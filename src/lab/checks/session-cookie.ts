@@ -6,25 +6,38 @@ import { clipText, noVerdictResult } from './common.ts';
 
 export type { ProbeResult, ProbeCookie } from '../../../lab-probe/probe.mjs';
 
+const MAX_LISTED_COOKIES = 20;
+
 /** Shape of what the probe prints. Anything else coming out of a container is rejected. */
 export const probeResultSchema = z.strictObject({
   reachable: z.boolean(),
   signIn: z
     .strictObject({
       status: z.number().int().min(0).max(999),
+      cookieCount: z.number().int().min(0).max(100_000),
+      withoutHttpOnly: z.number().int().min(0).max(100_000),
       cookies: z
         .array(
           z.strictObject({
             name: z.string().max(100),
             valueLength: z.number().int().min(0).max(1_000_000),
             attributes: z.array(z.string().max(100)).max(20),
+            unknownAttributes: z.number().int().min(0).max(1_000_000),
             httpOnly: z.boolean(),
             secure: z.boolean(),
             sameSite: z.string().max(100).nullable(),
           }),
         )
-        .max(20),
+        .max(MAX_LISTED_COOKIES),
     })
+    // The totals must agree with the listing the probe makes: as many cookies as fit, those
+    // without HttpOnly first.
+    .refine((s) => s.withoutHttpOnly <= s.cookieCount, 'withoutHttpOnly exceeds cookieCount')
+    .refine((s) => s.cookies.length === Math.min(s.cookieCount, MAX_LISTED_COOKIES), 'cookie listing does not match cookieCount')
+    .refine(
+      (s) => s.cookies.filter((c) => !c.httpOnly).length === Math.min(s.withoutHttpOnly, s.cookies.length),
+      'cookie listing does not match withoutHttpOnly',
+    )
     .nullable(),
   error: z.string().max(1000).nullable(),
 });
@@ -61,8 +74,14 @@ const REMEDIATION =
   'For example: "Set-Cookie: sid=<id>; Path=/; HttpOnly; SameSite=Lax", ' +
   'or with a cookie options object: { httpOnly: true, sameSite: "lax", path: "/" }.';
 
-function quoteNames(names: string[]): string {
-  return names.map((name) => `"${name || '(unnamed)'}"`).join(', ');
+const NAMES_SHOWN = 3;
+
+/** Quotes at most `max` names, then says how many more there are. */
+function quoteNames(names: string[], total: number = names.length, max: number = NAMES_SHOWN): string {
+  const shown = names.slice(0, max).map((name) => `"${clipText(name || '(unnamed)', 60)}"`);
+  const more = total - shown.length;
+  if (more <= 0) return shown.join(', ');
+  return shown.length > 0 ? `${shown.join(', ')} and ${more} more` : `${more} cookie(s)`;
 }
 
 export function sessionCookieResult(input: SessionCookieInput): CheckResultV1 {
@@ -91,8 +110,13 @@ export function sessionCookieResult(input: SessionCookieInput): CheckResultV1 {
     );
   }
 
-  if (signIn.status < 200 || signIn.status > 399 || signIn.cookies.length === 0) {
-    const what = signIn.cookies.length === 0 ? 'set no cookie' : 'was not a success or a redirect';
+  // Decided from the totals over every Set-Cookie header, not only the listed ones.
+  const total = Math.max(signIn.cookieCount, signIn.cookies.length);
+  const missingCount = Math.max(signIn.withoutHttpOnly, signIn.cookies.filter((cookie) => !cookie.httpOnly).length);
+  const presentCount = total - missingCount;
+
+  if (signIn.status < 200 || signIn.status > 399 || total === 0) {
+    const what = total === 0 ? 'set no cookie' : 'was not a success or a redirect';
     return noVerdictResult(
       check,
       KIND,
@@ -105,36 +129,47 @@ export function sessionCookieResult(input: SessionCookieInput): CheckResultV1 {
 
   const missing = signIn.cookies.filter((cookie) => !cookie.httpOnly);
   const present = signIn.cookies.filter((cookie) => cookie.httpOnly);
-  const violated = missing.length > 0;
+  const violated = missingCount > 0;
+  const listed = signIn.cookies.length;
+  const listing = listed < total ? ` ${listed} of them are listed, those without HttpOnly first.` : '';
 
   const parts: string[] = [];
-  if (missing.length > 0) {
-    parts.push(`${missing.length === 1 ? 'Cookie' : 'Cookies'} ${quoteNames(missing.map((c) => c.name))}: HttpOnly attribute absent.`);
+  if (missingCount > 0) {
+    parts.push(`${missingCount === 1 ? 'Cookie' : 'Cookies'} ${quoteNames(missing.map((c) => c.name), missingCount, 10)}: HttpOnly attribute absent.`);
   }
-  if (present.length > 0) {
-    parts.push(`${present.length === 1 ? 'Cookie' : 'Cookies'} ${quoteNames(present.map((c) => c.name))}: HttpOnly attribute present.`);
+  if (presentCount > 0) {
+    parts.push(`${presentCount === 1 ? 'Cookie' : 'Cookies'} ${quoteNames(present.map((c) => c.name), presentCount, 10)}: HttpOnly attribute present.`);
   }
-  const observed = clipText(`The sign-in response (HTTP ${signIn.status}) set ${signIn.cookies.length} cookie(s). ${parts.join(' ')}`, 1000);
+  const observed = clipText(`The sign-in response (HTTP ${signIn.status}) set ${total} cookie(s).${listing} ${parts.join(' ')}`, 1000);
 
-  const cookieData: JsonValue[] = signIn.cookies.map((cookie) => ({
-    name: cookie.name,
-    attributes: cookie.attributes,
-    value: '[redacted]',
-  }));
+  const cookieData: JsonValue[] = signIn.cookies.map((cookie) => {
+    const entry: { [key: string]: JsonValue } = { name: cookie.name, attributes: cookie.attributes, value: '[redacted]' };
+    if (cookie.unknownAttributes > 0) entry.unrecognized_attributes_removed = cookie.unknownAttributes;
+    return entry;
+  });
   const evidence: EvidenceV1 = {
     type: 'response_header',
-    summary: `Set-Cookie headers of the synthetic sign-in response (HTTP ${signIn.status}), with cookie values removed.`,
-    data: { status: signIn.status, cookies: cookieData },
-    redactions: signIn.cookies.slice(0, 20).map((cookie) => `cookie "${cookie.name}" value (${cookie.valueLength} characters)`),
+    summary: clipText(
+      `Set-Cookie headers of the synthetic sign-in response (HTTP ${signIn.status}), with cookie values removed. ` +
+        (listed < total ? `${listed} of ${total} cookies are listed; ${missingCount} lack HttpOnly.` : `All ${total} cookie(s) are listed.`),
+      500,
+    ),
+    data: { status: signIn.status, cookie_count: total, without_httponly: missingCount, cookies: cookieData },
+    redactions: signIn.cookies
+      .slice(0, 20)
+      .map((cookie) => clipText(`cookie "${cookie.name}" value (${cookie.valueLength} characters)`, 200)),
   };
 
   return {
     check: { id: check.id, version: check.version },
     kind: KIND,
     outcome: violated ? 'fail' : 'pass',
-    summary: violated
-      ? `The sign-in response set ${quoteNames(missing.map((c) => c.name))} without HttpOnly.`
-      : 'Every cookie set by the sign-in response carries HttpOnly.',
+    summary: clipText(
+      violated
+        ? `The sign-in response set ${missingCount} of ${total} cookie(s) without HttpOnly: ${quoteNames(missing.map((c) => c.name), missingCount)}.`
+        : `Every cookie set by the sign-in response (${total}) carries HttpOnly.`,
+      1000,
+    ),
     reason: null,
     observations: [
       {

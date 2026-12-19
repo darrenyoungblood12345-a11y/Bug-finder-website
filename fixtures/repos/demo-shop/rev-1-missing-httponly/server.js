@@ -111,6 +111,6 @@ const server = http.createServer(async (req, res) => {
   res.end('Not found.\n');
 });
 
-server.listen(PORT, '0.0.0.0', () => {
+server.listen(PORT, process.env.HOST || '0.0.0.0', () => {
   console.log(`Demo Shop listening on port ${PORT}`);
 });

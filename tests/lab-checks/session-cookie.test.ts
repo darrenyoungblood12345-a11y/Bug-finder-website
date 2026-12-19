@@ -2,15 +2,26 @@ import { describe, expect, it } from 'vitest';
 import { CHECK_SESSION_COOKIE_HTTPONLY, SCENARIO_SYNTHETIC_SIGN_IN } from '../../src/checks/catalog.ts';
 import { parseProbeOutput, sessionCookieResult } from '../../src/lab/checks/session-cookie.ts';
 import type { ProbeResult } from '../../src/lab/checks/session-cookie.ts';
+import { checkResultSchema } from '../../src/lab/contract.ts';
 import { expectValidResult } from './helpers.ts';
 
 const cookie = (name: string, httpOnly: boolean, valueLength = 43) => ({
   name,
   valueLength,
   attributes: httpOnly ? ['Path=/', 'HttpOnly', 'SameSite=Lax'] : ['Path=/', 'SameSite=Lax'],
+  unknownAttributes: 0,
   httpOnly,
   secure: false,
   sameSite: 'Lax',
+});
+
+type TestCookie = ReturnType<typeof cookie>;
+/** A sign-in as the probe reports it when every cookie is listed. */
+const signIn = (status: number, cookies: TestCookie[]) => ({
+  status,
+  cookieCount: cookies.length,
+  withoutHttpOnly: cookies.filter((c) => !c.httpOnly).length,
+  cookies,
 });
 
 function map(probe: ProbeResult, extra: { exitCode?: number | null; logTail?: string | null } = {}) {
@@ -43,20 +54,20 @@ describe('sessionCookieResult', () => {
   });
 
   it('non-2xx/3xx sign-in -> error, not pass or fail', () => {
-    const result = map({ reachable: true, signIn: { status: 401, cookies: [cookie('sid', false)] }, error: null });
+    const result = map({ reachable: true, signIn: signIn(401, [cookie('sid', false)]), error: null });
     expect(result.outcome).toBe('error');
     expect(result.reason).toContain('did not return a cookie');
   });
 
   it('no cookie -> error, not pass or fail', () => {
-    const result = map({ reachable: true, signIn: { status: 302, cookies: [] }, error: null });
+    const result = map({ reachable: true, signIn: signIn(302, []), error: null });
     expect(result.outcome).toBe('error');
     expect(result.reason).toContain('did not return a cookie');
     expect(result.observations).toEqual([]);
   });
 
   it('every cookie HttpOnly -> pass with a satisfied observation', () => {
-    const result = map({ reachable: true, signIn: { status: 302, cookies: [cookie('sid', true), cookie('csrf', true, 10)] }, error: null });
+    const result = map({ reachable: true, signIn: signIn(302, [cookie('sid', true), cookie('csrf', true, 10)]), error: null });
     expect(result.outcome).toBe('pass');
     expect(result.observations).toHaveLength(1);
     const obs = result.observations[0]!;
@@ -67,7 +78,7 @@ describe('sessionCookieResult', () => {
   });
 
   it('a cookie without HttpOnly -> fail with a violated observation and redacted evidence', () => {
-    const result = map({ reachable: true, signIn: { status: 302, cookies: [cookie('sid', false), cookie('csrf', true, 10)] }, error: null });
+    const result = map({ reachable: true, signIn: signIn(302, [cookie('sid', false), cookie('csrf', true, 10)]), error: null });
     expect(result.outcome).toBe('fail');
     const obs = result.observations[0]!;
     expect(obs).toMatchObject({
@@ -86,6 +97,8 @@ describe('sessionCookieResult', () => {
     expect(evidence.type).toBe('response_header');
     expect(evidence.data).toEqual({
       status: 302,
+      cookie_count: 2,
+      without_httponly: 1,
       cookies: [
         { name: 'sid', attributes: ['Path=/', 'SameSite=Lax'], value: '[redacted]' },
         { name: 'csrf', attributes: ['Path=/', 'HttpOnly', 'SameSite=Lax'], value: '[redacted]' },
@@ -95,12 +108,58 @@ describe('sessionCookieResult', () => {
   });
 });
 
+describe('sessionCookieResult regressions', () => {
+  it('decides from the totals: 25 cookies with the last 5 unlisted and without HttpOnly -> fail', () => {
+    // The probe lists those without HttpOnly first, but even a listing of only HttpOnly cookies
+    // must not pass when the totals say some lack it.
+    const listed = Array.from({ length: 20 }, (_, i) => cookie(`c${i}`, true));
+    const result = map({ reachable: true, signIn: { status: 302, cookieCount: 25, withoutHttpOnly: 5, cookies: listed }, error: null });
+    expect(result.outcome).toBe('fail');
+    const obs = result.observations[0]!;
+    expect(obs.status).toBe('violated');
+    expect(obs.observed).toContain('set 25 cookie(s)');
+    expect(obs.observed).toContain('20 of them are listed');
+    expect(result.summary).toContain('5 of 25');
+    expect(obs.evidence[0]?.summary).toContain('20 of 25 cookies are listed; 5 lack HttpOnly');
+    expect(obs.evidence[0]?.data).toMatchObject({ cookie_count: 25, without_httponly: 5 });
+  });
+
+  it('20 cookies with 100-character names stay inside the contract limits', () => {
+    const cookies = Array.from({ length: 20 }, (_, i) => cookie(`${'n'.repeat(98)}${String(i).padStart(2, '0')}`, false, 999_999));
+    for (const extra of [0, 30]) {
+      const result = map({ reachable: true, signIn: { status: 302, cookieCount: 20 + extra, withoutHttpOnly: 20 + extra, cookies }, error: null });
+      expect(checkResultSchema.safeParse(result).success).toBe(true);
+      expect(result.outcome).toBe('fail');
+      expect(result.summary.length).toBeLessThanOrEqual(1000);
+      expect(result.summary).toContain(`and ${17 + extra} more`);
+    }
+  });
+
+  it('reports how many unrecognized attributes were removed, never their text', () => {
+    const odd = { ...cookie('sid', false), unknownAttributes: 1 };
+    const result = map({ reachable: true, signIn: signIn(302, [odd]), error: null });
+    expect(result.observations[0]?.evidence[0]?.data.cookies).toEqual([
+      { name: 'sid', attributes: ['Path=/', 'SameSite=Lax'], value: '[redacted]', unrecognized_attributes_removed: 1 },
+    ]);
+  });
+});
+
 describe('parseProbeOutput', () => {
   it('accepts a valid last line', () => {
     expect(parseProbeOutput('noise\n{"reachable":false,"signIn":null,"error":null}\n')).toEqual({ reachable: false, signIn: null, error: null });
   });
 
-  it.each(['', 'not json', '{"reachable":true}', '[1,2]', '{"reachable":true,"signIn":null,"error":null,"extra":1}', `{"reachable":true,"signIn":{"status":200,"cookies":[{"name":"${'x'.repeat(200)}","valueLength":1,"attributes":[],"httpOnly":true,"secure":false,"sameSite":null}]},"error":null}`])(
+  it('accepts totals larger than the listing', () => {
+    const listed = Array.from({ length: 20 }, (_, i) => ({ ...cookie(`c${i}`, i < 5) }));
+    const line = JSON.stringify({ reachable: true, signIn: { status: 302, cookieCount: 25, withoutHttpOnly: 15, cookies: listed }, error: null });
+    expect(parseProbeOutput(line)?.signIn?.cookieCount).toBe(25);
+  });
+
+  it.each(['', 'not json', '{"reachable":true}', '[1,2]', '{"reachable":true,"signIn":null,"error":null,"extra":1}', `{"reachable":true,"signIn":{"status":200,"cookies":[{"name":"${'x'.repeat(200)}","valueLength":1,"attributes":[],"httpOnly":true,"secure":false,"sameSite":null}]},"error":null}`,
+    // Totals that disagree with the listing.
+    '{"reachable":true,"signIn":{"status":200,"cookieCount":1,"withoutHttpOnly":0,"cookies":[{"name":"a","valueLength":1,"attributes":[],"unknownAttributes":0,"httpOnly":false,"secure":false,"sameSite":null}]},"error":null}',
+    '{"reachable":true,"signIn":{"status":200,"cookieCount":0,"withoutHttpOnly":0,"cookies":[{"name":"a","valueLength":1,"attributes":[],"unknownAttributes":0,"httpOnly":true,"secure":false,"sameSite":null}]},"error":null}',
+    '{"reachable":true,"signIn":{"status":200,"cookieCount":1,"withoutHttpOnly":2,"cookies":[{"name":"a","valueLength":1,"attributes":[],"unknownAttributes":0,"httpOnly":false,"secure":false,"sameSite":null}]},"error":null}'])(
     'rejects %#',
     (text) => {
       expect(parseProbeOutput(text)).toBeNull();

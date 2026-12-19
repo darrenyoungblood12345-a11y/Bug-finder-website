@@ -5,6 +5,8 @@ import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { describeSetCookie, runSignInProbe } from '../../lab-probe/probe.mjs';
+import { parseProbeOutput, sessionCookieResult } from '../../src/lab/checks/session-cookie.ts';
+import { expectValidResult } from './helpers.ts';
 
 const SECRET_VALUE = 'S3cr3tCookieValue-do-not-leak-0123456789';
 
@@ -51,10 +53,12 @@ describe('runSignInProbe', () => {
     expect(result.reachable).toBe(true);
     expect(result.error).toBeNull();
     expect(result.signIn?.status).toBe(302);
+    expect(result.signIn?.cookieCount).toBe(3);
+    expect(result.signIn?.withoutHttpOnly).toBe(1);
     expect(result.signIn?.cookies).toEqual([
-      { name: 'sid', valueLength: SECRET_VALUE.length, attributes: ['Path=/', 'HttpOnly', 'Secure', 'SameSite=Strict'], httpOnly: true, secure: true, sameSite: 'Strict' },
-      { name: 'theme', valueLength: 4, attributes: ['Path=/'], httpOnly: false, secure: false, sameSite: null },
-      { name: 'pref', valueLength: SECRET_VALUE.length + 1, attributes: ['samesite=lax', 'httponly'], httpOnly: true, secure: false, sameSite: 'lax' },
+      { name: 'sid', valueLength: SECRET_VALUE.length, attributes: ['Path=/', 'HttpOnly', 'Secure', 'SameSite=Strict'], unknownAttributes: 0, httpOnly: true, secure: true, sameSite: 'Strict' },
+      { name: 'theme', valueLength: 4, attributes: ['Path=/'], unknownAttributes: 0, httpOnly: false, secure: false, sameSite: null },
+      { name: 'pref', valueLength: SECRET_VALUE.length + 1, attributes: ['samesite=lax', 'httponly'], unknownAttributes: 0, httpOnly: true, secure: false, sameSite: 'lax' },
     ]);
     expect(JSON.stringify(result)).not.toContain(SECRET_VALUE);
   });
@@ -65,24 +69,59 @@ describe('runSignInProbe', () => {
       res.end();
     });
     const result = await runSignInProbe({ baseUrl, username: 'u', password: 'p', startupTimeoutMs: 2000, requestTimeoutMs: 2000 });
-    expect(result).toEqual({ reachable: true, signIn: { status: 401, cookies: [] }, error: null });
+    expect(result).toEqual({ reachable: true, signIn: { status: 401, cookieCount: 0, withoutHttpOnly: 0, cookies: [] }, error: null });
   });
 
   it('bounds names, attributes and the number of cookies', async () => {
     const baseUrl = await serve((req, res) => {
       if (req.url === '/login') {
-        const cookies = Array.from({ length: 30 }, (_, i) => `${'n'.repeat(110)}${i}=v; ${'a'.repeat(120)}; ${Array.from({ length: 30 }, () => 'X').join('; ')}`);
+        const cookies = Array.from({ length: 30 }, (_, i) => `${'n'.repeat(110)}${i}=v; Path=/${'a'.repeat(120)}; ${Array.from({ length: 30 }, () => 'Secure').join('; ')}`);
         res.setHeader('Set-Cookie', cookies);
       }
       res.end();
     });
     const result = await runSignInProbe({ baseUrl, username: 'u', password: 'p', startupTimeoutMs: 2000, requestTimeoutMs: 2000 });
     expect(result.signIn?.cookies).toHaveLength(20);
+    expect(result.signIn?.cookieCount).toBe(30);
+    expect(result.signIn?.withoutHttpOnly).toBe(30);
     for (const cookie of result.signIn!.cookies) {
       expect(cookie.name.length).toBeLessThanOrEqual(100);
       expect(cookie.attributes.length).toBeLessThanOrEqual(20);
       for (const attribute of cookie.attributes) expect(attribute.length).toBeLessThanOrEqual(100);
     }
+    // The truncated output still parses and gives the verdict.
+    const parsed = parseProbeOutput(JSON.stringify(result));
+    expect(parsed).not.toBeNull();
+    const verdict = sessionCookieResult({ probe: parsed!, startupTimeoutMs: 2000, durationMs: 1 });
+    expectValidResult(verdict);
+    expect(verdict.outcome).toBe('fail');
+    expect(verdict.summary).toContain('30 of 30');
+  });
+
+  it('regression: 25 cookies whose last 5 lack HttpOnly -> counted, listed first, and fail', async () => {
+    const baseUrl = await serve((req, res) => {
+      if (req.url === '/login') {
+        res.statusCode = 302;
+        res.setHeader('Set-Cookie', Array.from({ length: 25 }, (_, i) => `c${i}=${SECRET_VALUE}; Path=/${i < 20 ? '; HttpOnly' : ''}`));
+      }
+      res.end();
+    });
+    const result = await runSignInProbe({ baseUrl, username: 'u', password: 'p', startupTimeoutMs: 2000, requestTimeoutMs: 2000 });
+    expect(result.signIn?.cookieCount).toBe(25);
+    expect(result.signIn?.withoutHttpOnly).toBe(5);
+    const names = result.signIn!.cookies.map((c) => c.name);
+    expect(names).toHaveLength(20);
+    for (const missing of ['c20', 'c21', 'c22', 'c23', 'c24']) expect(names).toContain(missing);
+    // Response order is kept among the listed cookies.
+    expect(names).toEqual([...names].sort((a, b) => Number(a.slice(1)) - Number(b.slice(1))));
+    expect(JSON.stringify(result)).not.toContain(SECRET_VALUE);
+
+    const parsed = parseProbeOutput(JSON.stringify(result));
+    expect(parsed).not.toBeNull();
+    const verdict = sessionCookieResult({ probe: parsed!, startupTimeoutMs: 2000, durationMs: 1 });
+    expectValidResult(verdict);
+    expect(verdict.outcome).toBe('fail');
+    expect(verdict.summary).toContain('5 of 25');
   });
 
   it('waits for the app to start listening', async () => {
@@ -161,9 +200,24 @@ describe('describeSetCookie', () => {
       name: 'a',
       valueLength: 3,
       attributes: ['Path=/', 'HttpOnly', 'SameSite=None', 'Secure'],
+      unknownAttributes: 0,
       httpOnly: true,
       secure: true,
       sameSite: 'None',
     });
+  });
+
+  it('regression: value text after a stray semicolon never lands in attributes', () => {
+    const plain = describeSetCookie('sid=abc;TOPSECRET; HttpOnly');
+    expect(plain).toEqual({ name: 'sid', valueLength: 3, attributes: ['HttpOnly'], unknownAttributes: 1, httpOnly: true, secure: false, sameSite: null });
+    const quoted = describeSetCookie('sid="ab;TOPSECRET"');
+    expect(quoted).toEqual({ name: 'sid', valueLength: 3, attributes: [], unknownAttributes: 1, httpOnly: false, secure: false, sameSite: null });
+    for (const result of [plain, quoted]) expect(JSON.stringify(result)).not.toContain('TOPSECRET');
+  });
+
+  it('keeps every standard attribute, case-insensitively', () => {
+    const result = describeSetCookie('a=1; expires=Thu, 01 Jan 2099 00:00:00 GMT; MAX-AGE=5; Domain=example.com; Path=/; Secure; HttpOnly; SameSite=Lax; Partitioned; Priority=High; Other=x');
+    expect(result.attributes).toHaveLength(9);
+    expect(result.unknownAttributes).toBe(1);
   });
 });

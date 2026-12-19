@@ -96,7 +96,65 @@ describe('cookie rules', () => {
     const result = check([{ path: 'many.js', content }]);
     expect(result.observations).toHaveLength(25);
     expect(new Set(result.observations.map((o) => o.key)).size).toBe(25);
-    expect(result.summary).toContain('40');
+    expect(result.summary).toContain('at least 25');
+    expect(result.summary).toContain('stopped after the first 25');
+  });
+});
+
+describe('cookie-flags-source cost and limits (regression: quadratic scan)', () => {
+  const timed = (files: Array<{ path: string; content: string }>) => {
+    const started = performance.now();
+    const result = check(files);
+    return { result, ms: performance.now() - started };
+  };
+
+  it("a 250 KB line of 'x.cookie(' finishes fast and the summary says the line was skipped", () => {
+    const { result, ms } = timed([{ path: 'big.js', content: 'x.cookie('.repeat(28444) }]);
+    expect(ms).toBeLessThan(500);
+    expect(result.outcome).toBe('nothing_flagged');
+    expect(result.summary).toContain('longer than 2000 characters');
+    expect(result.summary).toContain('1 line(s)');
+  });
+
+  it("a 300 KB line of 'a=', literals finishes fast", () => {
+    const { result, ms } = timed([{ path: 'big.js', content: "'a=',".repeat(51200) }]);
+    expect(ms).toBeLessThan(500);
+    expect(result.summary).toContain('skipped');
+  });
+
+  it('the same inputs split into short lines stay fast and bounded', () => {
+    const calls = Array.from({ length: 30_000 }, () => 'x.cookie(').join('\n');
+    const literals = Array.from({ length: 30_000 }, () => "'a=','a=','a=','a=','a=','a=','a=','a=','a=','a=','a=','a=','a=','a=','a=','a=','a=','a=','a=','a=','a=','a=',").join('\n');
+    const escapes = Array.from({ length: 2_000 }, () => "'" + "\\'".repeat(600)).join('\n');
+    const { result, ms } = timed([
+      { path: 'calls.js', content: calls },
+      { path: 'literals.js', content: literals },
+      { path: 'escapes.js', content: escapes },
+    ]);
+    expect(ms).toBeLessThan(1500);
+    expect(result.outcome).toBe('nothing_flagged');
+    expect(result.summary).toContain('only partly read');
+  });
+
+  it('stops after 25 hits across files', () => {
+    const files = Array.from({ length: 50 }, (_, i) => ({ path: `f${i}.js`, content: "res.cookie('sid', id);\nres.cookie('a', b);" }));
+    const result = check(files);
+    expect(result.observations).toHaveLength(25);
+    expect(result.summary).toContain('were not read');
+  });
+});
+
+describe('cookie-flags-source comments (regression)', () => {
+  it('a trailing // comment mentioning HttpOnly does not count as the attribute', () => {
+    expect(rules("res.setHeader('Set-Cookie', `sid=${id}; Path=/`); // TODO add HttpOnly")).toEqual(['1:set-cookie-literal']);
+    expect(rules("res.cookie('sid', id, { secure: true }); // httpOnly: true later")).toEqual(['1:cookie-call']);
+  });
+
+  it('calls inside a block comment are not flagged', () => {
+    expect(rules("/*\nres.cookie('sid', id);\nres.setHeader('Set-Cookie', 'sid=1; Path=/');\n*/")).toEqual([]);
+    expect(rules("/* res.cookie('sid', id); */ const a = 1;")).toEqual([]);
+    expect(rules("const url = 'http://example.com/x';\nres.cookie('sid', id);")).toEqual(['2:cookie-call']);
+    expect(rules("/* old */ res.cookie('sid', id);")).toEqual(['1:cookie-call']);
   });
 });
 

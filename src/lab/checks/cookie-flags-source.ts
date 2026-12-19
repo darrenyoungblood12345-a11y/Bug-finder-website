@@ -28,12 +28,23 @@ export function isSourceCodePath(filePath: string): boolean {
   return SOURCE_EXTENSIONS.some((ext) => lower.endsWith(ext));
 }
 
-function isCommentOnly(line: string): boolean {
-  const trimmed = line.trim();
-  return trimmed.startsWith('//') || trimmed.startsWith('/*') || trimmed.startsWith('*') || trimmed.startsWith('*/');
+/** A doc-comment continuation line (one starting with an asterisk). Other comments are removed by lexLine. */
+function isCommentContinuation(line: string): boolean {
+  return line.trimStart().startsWith('*');
 }
 
-const STRING_LITERAL = /'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|`(?:[^`\\]|\\.)*`/g;
+// Limits that keep the scan linear in the size of the source, whatever it contains.
+/** Longer lines (minified or generated code) are skipped and counted. */
+export const MAX_LINE_CHARS = 2_000;
+/** String literals and `.cookie(` calls examined on one line. */
+const MAX_MATCHES_PER_LINE = 20;
+/** String literals and `.cookie(` calls examined in one file; the rest of the file is not read. */
+const MAX_MATCHES_PER_FILE = 2_000;
+/** Characters of a statement looked at around a hit. */
+const STATEMENT_MAX_CHARS = 4_000;
+/** Characters after `.cookie(` looked at to find its arguments. */
+const CALL_MAX_CHARS = 2_000;
+
 /** `name=value; Path=/`-style text: a cookie pair followed by a cookie attribute. */
 const COOKIE_PAIR_WITH_ATTRIBUTE = /^\s*[A-Za-z0-9_.$\-{}]+=[^;]*;\s*(?:path|domain|expires|max-age|samesite|secure|httponly|partitioned)\b/i;
 const COOKIE_PAIR = /^\s*[A-Za-z0-9_.$\-{}]+=/;
@@ -44,20 +55,93 @@ const HTTPONLY_TRUE = /\bhttpOnly['"]?\s*:\s*true\b/i;
 const HTTPONLY_FALSE = /\bhttp_?only['"]?\s*[:=]\s*false\b/i;
 const COOKIE_CALL = /\.cookie\s*\(/g;
 
-/** The lines of the statement around `index`, approximated from line endings. */
+interface StringLiteral {
+  /** Index of the opening quote in the line. */
+  index: number;
+  /** The literal with its quotes. */
+  text: string;
+}
+
+interface LexedLine {
+  /** The line with comments replaced by spaces (same length as the line). */
+  code: string;
+  literals: StringLiteral[];
+  /** Whether a block comment is still open at the end of the line. */
+  inBlockComment: boolean;
+}
+
+const EMPTY_LINE: LexedLine = { code: '', literals: [], inBlockComment: false };
+
+/**
+ * One pass over a line: finds string literals and blanks out comments. Linear in the line length.
+ * A string left open at the end of the line ends the scan of that line.
+ */
+function lexLine(line: string, inBlockComment: boolean): LexedLine {
+  if (!inBlockComment && !/['"`/]/.test(line)) return { code: line, literals: [], inBlockComment: false };
+  const out: string[] = [];
+  const literals: StringLiteral[] = [];
+  let open = inBlockComment;
+  let i = 0;
+  while (i < line.length) {
+    const ch = line[i] as string;
+    if (open) {
+      const close = line.indexOf('*/', i);
+      const stop = close === -1 ? line.length : close + 2;
+      out.push(' '.repeat(stop - i));
+      i = stop;
+      if (close !== -1) open = false;
+      continue;
+    }
+    if (ch === '/' && line[i + 1] === '/') {
+      out.push(' '.repeat(line.length - i));
+      break;
+    }
+    if (ch === '/' && line[i + 1] === '*') {
+      open = true;
+      out.push('  ');
+      i += 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      let j = i + 1;
+      while (j < line.length && line[j] !== ch) j += line[j] === '\\' ? 2 : 1;
+      if (j >= line.length) {
+        out.push(line.slice(i));
+        break;
+      }
+      const text = line.slice(i, j + 1);
+      literals.push({ index: i, text });
+      out.push(text);
+      i = j + 1;
+      continue;
+    }
+    out.push(ch);
+    i++;
+  }
+  return { code: out.join(''), literals, inBlockComment: open };
+}
+
+/** The lines of the statement around `index`, approximated from line endings and bounded in size. */
 function statementAround(lines: readonly string[], index: number): string {
+  let budget = STATEMENT_MAX_CHARS - (lines[index] ?? '').length;
   let start = index;
   for (let k = index - 1; k >= Math.max(0, index - STATEMENT_REACH); k--) {
-    const trimmed = (lines[k] ?? '').trim();
+    const line = lines[k] ?? '';
+    const trimmed = line.trim();
     if (trimmed.endsWith(';') || trimmed.endsWith('}')) break;
+    budget -= line.length + 1;
+    if (budget < 0) break;
     start = k;
     if (trimmed.endsWith('{') || trimmed.endsWith('(')) break;
   }
   let end = index;
   if (!(lines[index] ?? '').trim().endsWith(';')) {
     for (let k = index + 1; k <= Math.min(lines.length - 1, index + STATEMENT_REACH); k++) {
+      const line = lines[k] ?? '';
+      budget -= line.length + 1;
+      if (budget < 0) break;
       end = k;
-      if ((lines[k] ?? '').trim().endsWith(';')) break;
+      if (line.trim().endsWith(';')) break;
     }
   }
   return lines.slice(start, end + 1).join('\n');
@@ -104,41 +188,81 @@ function callArguments(text: string): string[] | null {
   return null;
 }
 
-/** Finds the places in one file that the three rules match. */
-export function findCookieRuleHits(file: SourceFile): CookieRuleHit[] {
+export interface CookieScan {
+  hits: CookieRuleHit[];
+  /** Lines skipped for being longer than MAX_LINE_CHARS. */
+  longLinesSkipped: number;
+  /** True when the file had too many matches and its remainder was not read. */
+  truncated: boolean;
+}
+
+/** Finds the places in one file that the three rules match, stopping after `maxHits`. */
+export function scanCookieRules(file: SourceFile, maxHits: number = MAX_OBSERVATIONS): CookieScan {
   const lines = file.content.split(/\r?\n/);
-  const visible = lines.map((line) => (isCommentOnly(line) ? '' : line));
+  let longLinesSkipped = 0;
+  let inBlock = false;
+  const visible = lines.map((line): LexedLine => {
+    if (line.length > MAX_LINE_CHARS) {
+      longLinesSkipped++;
+      return EMPTY_LINE;
+    }
+    const wasInBlock = inBlock;
+    const lexed = lexLine(line, inBlock);
+    inBlock = lexed.inBlockComment;
+    if (!wasInBlock && isCommentContinuation(line)) return EMPTY_LINE;
+    return lexed;
+  });
+  const codeLines = visible.map((v) => v.code);
+
   const hits: CookieRuleHit[] = [];
   const seen = new Set<string>();
   const add = (index: number, rule: CookieRule) => {
     const id = `${index}:${rule}`;
-    if (seen.has(id)) return;
+    if (seen.has(id) || hits.length >= maxHits) return;
     seen.add(id);
     hits.push({ path: file.path, line: index + 1, rule, text: lines[index] ?? '' });
   };
 
-  for (let i = 0; i < visible.length; i++) {
-    const line = visible[i] as string;
+  let examined = 0;
+  let truncated = false;
+  for (let i = 0; i < visible.length && hits.length < maxHits; i++) {
+    const { code: line, literals } = visible[i] as LexedLine;
     if (!line.trim()) continue;
+    let statement: string | null = null;
+    const statementOf = () => (statement ??= statementAround(codeLines, i));
 
     // (a) a literal that builds a Set-Cookie value, in a statement with no HttpOnly.
-    for (const match of line.matchAll(STRING_LITERAL)) {
-      const inner = match[0].slice(1, -1);
+    let onLine = 0;
+    for (const literal of literals) {
+      if (onLine >= MAX_MATCHES_PER_LINE || examined >= MAX_MATCHES_PER_FILE) break;
+      onLine++;
+      examined++;
+      const inner = literal.text.slice(1, -1);
       let cookieLike = COOKIE_PAIR_WITH_ATTRIBUTE.test(inner);
       if (!cookieLike && COOKIE_PAIR.test(inner)) {
-        const outside = line.slice(0, match.index) + line.slice(match.index + match[0].length);
-        const statement = statementAround(visible, i);
-        cookieLike = SET_COOKIE.test(outside) || SET_COOKIE.test(statement) || COOKIE_ATTRIBUTE_TEXT.test(outside);
+        const outside = line.slice(0, literal.index) + line.slice(literal.index + literal.text.length);
+        cookieLike = SET_COOKIE.test(outside) || SET_COOKIE.test(statementOf()) || COOKIE_ATTRIBUTE_TEXT.test(outside);
       }
-      if (cookieLike && !HTTPONLY.test(statementAround(visible, i))) {
+      if (cookieLike && !HTTPONLY.test(statementOf())) {
         add(i, 'set-cookie-literal');
         break;
       }
     }
 
     // (b) .cookie(name, value[, options]) without httpOnly: true.
+    onLine = 0;
+    let following: string | null = null;
     for (const match of line.matchAll(COOKIE_CALL)) {
-      const after = [line.slice(match.index + match[0].length), ...visible.slice(i + 1, i + 1 + CALL_REACH)].join('\n');
+      if (onLine >= MAX_MATCHES_PER_LINE || examined >= MAX_MATCHES_PER_FILE) break;
+      onLine++;
+      examined++;
+      following ??= codeLines
+        .slice(i + 1, i + 1 + CALL_REACH)
+        .map((l) => l.slice(0, CALL_MAX_CHARS))
+        .join('\n')
+        .slice(0, CALL_MAX_CHARS);
+      const from = match.index + match[0].length;
+      const after = `${line.slice(from, from + CALL_MAX_CHARS)}\n${following}`.slice(0, CALL_MAX_CHARS);
       const args = callArguments(after);
       if (!args || args.length < 2) continue;
       const options = args[2];
@@ -151,8 +275,18 @@ export function findCookieRuleHits(file: SourceFile): CookieRuleHit[] {
 
     // (c) httpOnly explicitly turned off.
     if (HTTPONLY_FALSE.test(line)) add(i, 'httponly-false');
+
+    if (examined >= MAX_MATCHES_PER_FILE) {
+      truncated = i < visible.length - 1;
+      break;
+    }
   }
-  return hits;
+  return { hits, longLinesSkipped, truncated };
+}
+
+/** Finds the places in one file that the three rules match (at most MAX_OBSERVATIONS). */
+export function findCookieRuleHits(file: SourceFile): CookieRuleHit[] {
+  return scanCookieRules(file).hits;
 }
 
 function shortHash(text: string, length: number): string {
@@ -227,13 +361,38 @@ export function cookieFlagsSourceResult(files: readonly SourceFile[]): CheckResu
     );
   }
 
-  const hits = sources.flatMap(findCookieRuleHits);
+  const hits: CookieRuleHit[] = [];
+  let longLines = 0;
+  let filesWithLongLines = 0;
+  let truncatedFiles = 0;
+  let unreadFiles = 0;
+  for (const file of sources) {
+    if (hits.length >= MAX_OBSERVATIONS) {
+      unreadFiles++;
+      continue;
+    }
+    const scan = scanCookieRules(file, MAX_OBSERVATIONS - hits.length);
+    hits.push(...scan.hits);
+    if (scan.longLinesSkipped > 0) filesWithLongLines++;
+    longLines += scan.longLinesSkipped;
+    if (scan.truncated) truncatedFiles++;
+  }
+  const limits: string[] = [];
+  if (longLines > 0) {
+    limits.push(`${longLines} line(s) longer than ${MAX_LINE_CHARS} characters in ${filesWithLongLines} file(s) were skipped.`);
+  }
+  if (truncatedFiles > 0) limits.push(`${truncatedFiles} file(s) had too many matches and were only partly read.`);
+  const limitNote = limits.length > 0 ? ` ${limits.join(' ')}` : '';
+
   if (hits.length === 0) {
     return {
       check: { id: check.id, version: check.version },
       kind: KIND,
       outcome: 'nothing_flagged',
-      summary: `Read ${sources.length} JavaScript/TypeScript file(s); no cookie was found being set without HttpOnly. The code was not run, and cookies set in unusual ways can be missed.`,
+      summary: clipText(
+        `Read ${sources.length} JavaScript/TypeScript file(s); no cookie was found being set without HttpOnly. The code was not run, and cookies set in unusual ways can be missed.${limitNote}`,
+        1000,
+      ),
       reason: null,
       observations: [],
       duration_ms: elapsedMs(started),
@@ -242,19 +401,26 @@ export function cookieFlagsSourceResult(files: readonly SourceFile[]): CheckResu
 
   const observations: ObservationV1[] = [];
   const keys = new Set<string>();
-  for (const hit of hits.slice(0, MAX_OBSERVATIONS)) {
+  for (const hit of hits) {
     const base = observationKey(hit.path, hit.rule, hit.text);
     let key = base;
     for (let n = 2; keys.has(key); n++) key = `${base}-${n}`;
     keys.add(key);
     observations.push(toObservation(hit, key));
   }
-  const shown = hits.length > MAX_OBSERVATIONS ? ` (the first ${MAX_OBSERVATIONS} of ${hits.length} are listed)` : '';
+  const stopped = hits.length >= MAX_OBSERVATIONS;
+  const count = stopped ? `at least ${hits.length}` : String(hits.length);
+  const shown = stopped
+    ? ` (the review stopped after the first ${MAX_OBSERVATIONS}${unreadFiles > 0 ? `, and ${unreadFiles} file(s) were not read` : ''})`
+    : '';
   return {
     check: { id: check.id, version: check.version },
     kind: KIND,
     outcome: 'flagged',
-    summary: `Reading the source suggests ${hits.length} place(s) where a cookie may be set without HttpOnly${shown}. These are suspicions, not observed failures.`,
+    summary: clipText(
+      `Reading the source suggests ${count} place(s) where a cookie may be set without HttpOnly${shown}. These are suspicions, not observed failures.${limitNote}`,
+      1000,
+    ),
     reason: null,
     observations,
     duration_ms: elapsedMs(started),

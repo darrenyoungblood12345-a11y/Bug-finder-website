@@ -37,6 +37,17 @@ function reservePort(): Promise<number> {
   });
 }
 
+/** The whole environment of a demo app process. HOST keeps it on loopback: in fixture mode it runs on the host itself. */
+export function fixtureAppEnv(port: number, username: string, password: string): NodeJS.ProcessEnv {
+  return {
+    PORT: String(port),
+    HOST: '127.0.0.1',
+    LAB_SYNTHETIC_USER: username,
+    LAB_SYNTHETIC_PASSWORD: password,
+    PATH: process.env.PATH ?? '',
+  };
+}
+
 async function runFixtureApp(dir: string, startupTimeoutMs: number, signal: AbortSignal): Promise<CheckResultV1> {
   const started = performance.now();
   const port = await reservePort();
@@ -46,12 +57,7 @@ async function runFixtureApp(dir: string, startupTimeoutMs: number, signal: Abor
 
   const child = spawn(process.execPath, ['server.js'], {
     cwd: dir,
-    env: {
-      PORT: String(port),
-      LAB_SYNTHETIC_USER: username,
-      LAB_SYNTHETIC_PASSWORD: password,
-      PATH: process.env.PATH ?? '',
-    },
+    env: fixtureAppEnv(port, username, password),
     stdio: ['ignore', 'ignore', 'pipe'],
   });
 

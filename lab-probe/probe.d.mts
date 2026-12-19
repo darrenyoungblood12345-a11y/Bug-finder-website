@@ -1,7 +1,10 @@
 export interface ProbeCookie {
   name: string;
   valueLength: number;
+  /** Standard attributes only (Expires, Max-Age, Domain, Path, Secure, HttpOnly, SameSite, Partitioned, Priority). */
   attributes: string[];
+  /** Parts after the first `;` that are not standard attributes. Counted, never recorded. */
+  unknownAttributes: number;
   httpOnly: boolean;
   secure: boolean;
   sameSite: string | null;
@@ -9,6 +12,11 @@ export interface ProbeCookie {
 
 export interface ProbeSignIn {
   status: number;
+  /** Every Set-Cookie header of the response. */
+  cookieCount: number;
+  /** How many of them lack HttpOnly. */
+  withoutHttpOnly: number;
+  /** Details of at most 20 cookies, those without HttpOnly first, in response order. */
   cookies: ProbeCookie[];
 }
 
@@ -29,5 +37,7 @@ export interface SignInProbeOptions {
 }
 
 export function describeSetCookie(header: string): ProbeCookie;
+
+export function summarizeSetCookies(headers: Iterable<string>): Pick<ProbeSignIn, 'cookieCount' | 'withoutHttpOnly' | 'cookies'>;
 
 export function runSignInProbe(options: SignInProbeOptions): Promise<ProbeResult>;

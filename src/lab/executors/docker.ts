@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { CHECK_COOKIE_FLAGS_SOURCE, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../../checks/catalog.ts';
 import type { WorkerConfig } from '../../config.ts';
 import { checkRefKey, checkResultSchema } from '../contract.ts';
-import type { CheckRef, CheckResultV1, JobRequestV1 } from '../contract.ts';
+import type { CheckKind, CheckRef, CheckResultV1, JobRequestV1 } from '../contract.ts';
 import { JobFailure } from '../ports.ts';
 import type { ExecutionContext, JobExecutor, SourceReviewer } from '../ports.ts';
 import { clipTail, elapsedMs, noVerdictResult } from '../checks/common.ts';
@@ -42,6 +42,7 @@ const OUTPUT_CAP = 256 * 1024;
 const CLI_TIMEOUT_MS = 30_000;
 const APP_PORT = 8080;
 const CONTAINER_USER = '10001:10001';
+const REVIEWER_OUTCOMES: ReadonlySet<string> = new Set(['flagged', 'nothing_flagged', 'error']);
 const DEFAULT_PROBE_DIR = fileURLToPath(new URL('../../../lab-probe/', import.meta.url));
 
 function capOutput(value: unknown): string {
@@ -67,6 +68,62 @@ export function defaultDockerRun(bin: string): DockerRun {
         },
       );
     });
+}
+
+/** Every container and network the lab creates carries this label, so leftovers can be found. */
+export const LAB_LABEL = 'bug-finder-lab=1';
+const JOB_LABEL_KEY = 'bug-finder-job';
+const DOCKER_ID = /^[0-9a-f]{12,64}$/;
+
+function labelFlags(suffix: string): string[] {
+  return ['--label', LAB_LABEL, '--label', `${JOB_LABEL_KEY}=${suffix}`];
+}
+
+/** Ids printed one per line by `docker ps -q` / `docker network ls -q`. Anything else is ignored. */
+function parseIds(result: DockerRunResult): string[] {
+  if (result.code !== 0) return [];
+  return result.stdout
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => DOCKER_ID.test(line));
+}
+
+/** Runs a cleanup command; never throws. Returns whether it succeeded. */
+async function tryRun(run: DockerRun, args: string[]): Promise<boolean> {
+  try {
+    return (await run(args, { timeoutMs: CLI_TIMEOUT_MS })).code === 0;
+  } catch {
+    return false;
+  }
+}
+
+async function listIds(run: DockerRun, args: string[]): Promise<string[]> {
+  try {
+    return parseIds(await run(args, { timeoutMs: CLI_TIMEOUT_MS }));
+  } catch {
+    return [];
+  }
+}
+
+/** Removes containers, then networks, that carry `label`. Network removal is retried once. */
+async function removeLabelled(run: DockerRun, label: string): Promise<{ containers: number; networks: number }> {
+  const containers = await listIds(run, ['ps', '-aq', '--filter', `label=${label}`]);
+  if (containers.length > 0) await tryRun(run, ['rm', '-f', ...containers]);
+  let networks = await listIds(run, ['network', 'ls', '-q', '--filter', `label=${label}`]);
+  const found = networks.length;
+  for (let attempt = 0; attempt < 2 && networks.length > 0; attempt++) {
+    if (await tryRun(run, ['network', 'rm', ...networks])) break;
+    if (attempt === 0) networks = await listIds(run, ['network', 'ls', '-q', '--filter', `label=${label}`]);
+  }
+  return { containers: containers.length, networks: found };
+}
+
+/**
+ * Removes every container and network the lab ever created (label bug-finder-lab=1).
+ * Meant for worker startup, before any job runs. Never throws.
+ */
+export async function sweepLabLeftovers(run: DockerRun): Promise<{ containers: number; networks: number }> {
+  return removeLabelled(run, LAB_LABEL);
 }
 
 function hardeningFlags(docker: WorkerConfig['docker']): string[] {
@@ -136,10 +193,11 @@ export function createDockerExecutor(options: DockerExecutorOptions): JobExecuto
     const username = `synthetic-${randomBytes(4).toString('hex')}`;
     const password = randomBytes(18).toString('base64url');
     const hardening = hardeningFlags(docker);
+    const labels = labelFlags(suffix);
     const fail = (summary: string, reason: string) => noVerdictResult(check, 'assertion', 'error', summary, reason, elapsedMs(started));
 
     try {
-      const net = await cli(['network', 'create', '--internal', network], signal);
+      const net = await cli(['network', 'create', '--internal', ...labels, network], signal);
       if (net.code !== 0) return fail('The lab could not prepare an isolated network, so the check did not run.', 'Creating the isolated lab network failed.');
 
       const appRun = await cli(
@@ -148,6 +206,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): JobExecuto
           '--name', app,
           '--network', network,
           '--network-alias', 'app',
+          ...labels,
           ...hardening,
           '-v', `${appDir}:/app:ro`,
           '-w', '/app',
@@ -167,6 +226,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): JobExecuto
           'run', '--rm', '--pull', 'never',
           '--name', probe,
           '--network', network,
+          ...labels,
           ...hardening,
           '-v', `${probeDir}:/probe:ro`,
           '-e', `LAB_SYNTHETIC_USER=${username}`,
@@ -196,13 +256,11 @@ export function createDockerExecutor(options: DockerExecutorOptions): JobExecuto
       return sessionCookieResult({ probe: result, startupTimeoutMs: docker.startupTimeoutMs, exitCode, logTail, durationMs: elapsedMs(started) });
     } finally {
       // Cleanup runs without the job signal, so an abort cannot skip it.
-      for (const args of [['rm', '-f', app], ['rm', '-f', probe], ['network', 'rm', network]]) {
-        try {
-          await cli(args);
-        } catch {
-          // Best effort: anything left behind carries the bf- name prefix.
-        }
-      }
+      for (const args of [['rm', '-f', app], ['rm', '-f', probe], ['network', 'rm', network]]) await tryRun(run, args);
+      // A container still being created when `run -d` was stopped can appear after the removal
+      // above: remove anything that still carries this job's label. sweepLabLeftovers at worker
+      // startup catches whatever is created later still.
+      await removeLabelled(run, `${JOB_LABEL_KEY}=${suffix}`);
     }
   }
 
@@ -214,7 +272,14 @@ export function createDockerExecutor(options: DockerExecutorOptions): JobExecuto
     try {
       const result = await sourceReviewer({ check: { ...check }, files: sources.files, omitted: sources.omitted, signal });
       const parsed = checkResultSchema.safeParse(result);
-      if (parsed.success && checkRefKey(parsed.data.check) === checkRefKey(check)) return parsed.data;
+      if (
+        parsed.success &&
+        checkRefKey(parsed.data.check) === checkRefKey(check) &&
+        parsed.data.kind === 'source_review' &&
+        REVIEWER_OUTCOMES.has(parsed.data.outcome)
+      ) {
+        return parsed.data;
+      }
       return noVerdictResult(check, 'source_review', 'error', 'The model source review did not finish.', 'The model source review returned a result the lab could not accept.', elapsedMs(started));
     } catch {
       if (signal.aborted) throw abortError(signal);
@@ -243,12 +308,26 @@ export function createDockerExecutor(options: DockerExecutorOptions): JobExecuto
         await chmod(appDir, 0o755);
         await extractSnapshot({ snapshotDir, snapshotId: job.source.snapshot_id, destDir: appDir });
         if (signal.aborted) throw abortError(signal);
-        const sources = await readSourceFiles(appDir);
+        let sources: ReturnType<typeof readSourceFiles> | null = null;
+        const readSources = () => (sources ??= readSourceFiles(appDir));
+
+        /** An ordinary error inside one check becomes that check's error result; an abort still rejects. */
+        const guarded =
+          (kind: CheckKind, handler: CheckHandler): CheckHandler =>
+          async (check) => {
+            const started = performance.now();
+            try {
+              return await handler(check);
+            } catch {
+              if (signal.aborted) throw abortError(signal);
+              return noVerdictResult(check, kind, 'error', 'The check did not finish.', 'The check failed inside the lab before it produced a result.', elapsedMs(started));
+            }
+          };
 
         const handlers = new Map<string, CheckHandler>([
-          [checkRefKey(CHECK_SESSION_COOKIE_HTTPONLY), (check) => sessionCookieCheck(check, appDir, signal)],
-          [checkRefKey(CHECK_COOKIE_FLAGS_SOURCE), async () => cookieFlagsSourceResult(sources.files)],
-          [checkRefKey(CHECK_MODEL_SOURCE_REVIEW), (check) => modelReview(check, sources, signal)],
+          [checkRefKey(CHECK_SESSION_COOKIE_HTTPONLY), guarded('assertion', (check) => sessionCookieCheck(check, appDir, signal))],
+          [checkRefKey(CHECK_COOKIE_FLAGS_SOURCE), guarded('source_review', async () => cookieFlagsSourceResult((await readSources()).files))],
+          [checkRefKey(CHECK_MODEL_SOURCE_REVIEW), guarded('source_review', async (check) => modelReview(check, await readSources(), signal))],
         ]);
         return await runChecksInOrder(job, ctx, handlers);
       } finally {

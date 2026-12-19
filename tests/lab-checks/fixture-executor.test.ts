@@ -1,10 +1,14 @@
 import { spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import type { AddressInfo } from 'node:net';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { FIXTURE_REPOS, fixtureSnapshotId } from '../../fixtures/manifest.ts';
+import { FIXTURE_REPOS, FIXTURE_REPOS_DIR, fixtureSnapshotId } from '../../fixtures/manifest.ts';
 import { CHECK_COOKIE_FLAGS_SOURCE, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../../src/checks/catalog.ts';
 import type { CheckRef } from '../../src/lab/contract.ts';
 import { JobFailure } from '../../src/lab/ports.ts';
-import { createFixtureExecutor } from '../../src/lab/executors/fixture.ts';
+import { createFixtureExecutor, fixtureAppEnv } from '../../src/lab/executors/fixture.ts';
 import { expectValidResult, liveChildPids, makeContext, makeJob } from './helpers.ts';
 
 const ALL: CheckRef[] = [CHECK_SESSION_COOKIE_HTTPONLY, CHECK_COOKIE_FLAGS_SOURCE, CHECK_MODEL_SOURCE_REVIEW];
@@ -144,3 +148,71 @@ describe('fixture executor', () => {
     expectNoNewChildren(before);
   });
 });
+
+describe('demo app bind address (regression)', () => {
+  it('the fixture executor passes HOST=127.0.0.1', () => {
+    expect(fixtureAppEnv(1234, 'u', 'p')).toMatchObject({ HOST: '127.0.0.1', PORT: '1234' });
+  });
+
+  /** Local addresses (hex ip:port) in LISTEN state for `port`, from /proc/net/tcp. Null when unavailable. */
+  function listeners(port: number): string[] | null {
+    let table: string;
+    try {
+      table = readFileSync('/proc/net/tcp', 'utf8');
+    } catch {
+      return null;
+    }
+    const hexPort = port.toString(16).toUpperCase().padStart(4, '0');
+    return table
+      .split('\n')
+      .slice(1)
+      .map((line) => line.trim().split(/\s+/))
+      .filter((cols) => cols[3] === '0A' && cols[1]?.endsWith(`:${hexPort}`))
+      .map((cols) => cols[1]!);
+  }
+
+  async function freePort(): Promise<number> {
+    const server = createServer();
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    return port;
+  }
+
+  it.each(['rev-1-missing-httponly', 'rev-2-httponly-set'])('demo-shop %s listens on HOST when given, 0.0.0.0 otherwise', async (rev) => {
+    if (listeners(1) === null) return;
+    const dir = path.join(FIXTURE_REPOS_DIR, 'demo-shop', rev);
+    for (const [host, expected] of [['127.0.0.1', '0100007F'], [undefined, '00000000']] as const) {
+      const port = await freePort();
+      const env: NodeJS.ProcessEnv = { PATH: process.env.PATH ?? '', PORT: String(port) };
+      if (host) env.HOST = host;
+      const child = spawn(process.execPath, ['server.js'], { cwd: dir, env, stdio: ['ignore', 'pipe', 'ignore'] });
+      try {
+        await new Promise<void>((resolve, reject) => {
+          child.stdout!.once('data', () => resolve());
+          child.once('exit', () => reject(new Error('demo app exited')));
+        });
+        const found = listeners(port)!;
+        expect(found.length).toBeGreaterThan(0);
+        for (const address of found) expect(address.split(':')[0]).toBe(expected);
+      } finally {
+        child.kill('SIGKILL');
+        await new Promise((resolve) => child.once('exit', resolve));
+      }
+    }
+  });
+
+  it('rev-1 and rev-2 still differ only in the cookie line', () => {
+    const read = (rev: string) => readFileSync(path.join(FIXTURE_REPOS_DIR, 'demo-shop', rev, 'server.js'), 'utf8').split('\n');
+    const a = read('rev-1-missing-httponly');
+    const b = read('rev-2-httponly-set');
+    expect(a).toHaveLength(b.length);
+    const differing = a.map((line, i) => (line === b[i] ? null : i)).filter((i) => i !== null);
+    expect(differing).toHaveLength(1);
+    expect(b[differing[0]!]).toContain('HttpOnly');
+    for (const rev of ['rev-1-missing-httponly', 'rev-2-httponly-set', 'rev-3-does-not-start']) {
+      expect(read(rev).join('\n')).toContain("process.env.HOST || '0.0.0.0'");
+    }
+  });
+});
+

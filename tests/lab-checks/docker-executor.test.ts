@@ -10,7 +10,7 @@ import type { WorkerConfig } from '../../src/config.ts';
 import type { CheckRef, CheckResultV1 } from '../../src/lab/contract.ts';
 import { JobFailure } from '../../src/lab/ports.ts';
 import type { SourceReviewInput } from '../../src/lab/ports.ts';
-import { createDockerExecutor } from '../../src/lab/executors/docker.ts';
+import { createDockerExecutor, sweepLabLeftovers } from '../../src/lab/executors/docker.ts';
 import type { DockerRun, DockerRunResult } from '../../src/lab/executors/docker.ts';
 import { expectValidResult, makeContext, makeJob } from './helpers.ts';
 
@@ -58,7 +58,9 @@ const probeLine = (httpOnly: boolean) =>
     reachable: true,
     signIn: {
       status: 302,
-      cookies: [{ name: 'sid', valueLength: 43, attributes: httpOnly ? ['Path=/', 'HttpOnly', 'SameSite=Lax'] : ['Path=/', 'SameSite=Lax'], httpOnly, secure: false, sameSite: 'Lax' }],
+      cookieCount: 1,
+      withoutHttpOnly: httpOnly ? 0 : 1,
+      cookies: [{ name: 'sid', valueLength: 43, attributes: httpOnly ? ['Path=/', 'HttpOnly', 'SameSite=Lax'] : ['Path=/', 'SameSite=Lax'], unknownAttributes: 0, httpOnly, secure: false, sameSite: 'Lax' }],
     },
     error: null,
   });
@@ -74,6 +76,8 @@ interface FakeOptions {
   image?: DockerRunResult;
   probe?: DockerRunResult | 'hang';
   onProbe?: () => void;
+  /** Answers any other command first, when it returns a result. */
+  other?: (args: string[]) => DockerRunResult | undefined;
 }
 
 function fakeDocker(options: FakeOptions = {}) {
@@ -82,6 +86,8 @@ function fakeDocker(options: FakeOptions = {}) {
   const run: DockerRun = async (args, opts) => {
     calls.push({ args: [...args], timeoutMs: opts.timeoutMs, hadSignal: Boolean(opts.signal) });
     if (opts.signal?.aborted) throw opts.signal.reason;
+    const answer = options.other?.(args);
+    if (answer) return answer;
     const [cmd, sub] = args;
     if (cmd === 'version') {
       if (options.version === 'throw') throw new Error('spawn docker ENOENT');
@@ -178,7 +184,14 @@ describe('docker executor', () => {
     expect(appName).toMatch(/^bf-[0-9a-f]{12}-app$/);
     expect(probeName).toMatch(/^bf-[0-9a-f]{12}-probe$/);
     expect(network).toMatch(/^bf-[0-9a-f]{12}-net$/);
-    expect(fake.calls.find((c) => c.args[0] === 'network' && c.args[1] === 'create')?.args).toEqual(['network', 'create', '--internal', network]);
+    const suffix = network.slice(3, 15);
+    expect(fake.calls.find((c) => c.args[0] === 'network' && c.args[1] === 'create')?.args).toEqual([
+      'network', 'create', '--internal', '--label', 'bug-finder-lab=1', '--label', `bug-finder-job=${suffix}`, network,
+    ]);
+    for (const call of runs) {
+      expect(hasSequence(call.args, ['--label', 'bug-finder-lab=1'])).toBe(true);
+      expect(hasSequence(call.args, ['--label', `bug-finder-job=${suffix}`])).toBe(true);
+    }
     expect(hasSequence(probe.args, ['--network', network])).toBe(true);
     expect(hasSequence(app.args, ['--network-alias', 'app'])).toBe(true);
 
@@ -313,5 +326,154 @@ describe('docker executor', () => {
     expectValidResult(results[2]!);
     expect(results[2]?.outcome).toBe('error');
     expect(results[2]?.reason).not.toContain('secret');
+  });
+
+  it('regression: a reviewer result with the wrong kind or outcome -> error', async () => {
+    const wrong: CheckResultV1[] = [
+      {
+        check: CHECK_MODEL_SOURCE_REVIEW,
+        kind: 'assertion',
+        outcome: 'pass',
+        summary: 'All good.',
+        reason: null,
+        observations: [
+          {
+            key: 'k',
+            title: 't',
+            status: 'satisfied',
+            severity: 'low',
+            expected: 'e',
+            observed: 'o',
+            location: { type: 'scenario', scenario: 's@1', step: null },
+            remediation: null,
+            evidence: [],
+          },
+        ],
+        duration_ms: 1,
+      },
+      { check: CHECK_MODEL_SOURCE_REVIEW, kind: 'source_review', outcome: 'skipped', summary: 'Skipped.', reason: 'Because.', observations: [], duration_ms: 1 },
+      { check: CHECK_MODEL_SOURCE_REVIEW, kind: 'assertion', outcome: 'error', summary: 'x', reason: 'y', observations: [], duration_ms: 1 },
+    ];
+    for (const result of wrong) {
+      const { executor, job } = await setup('demo-shop/rev-1-missing-httponly', fakeDocker(), async () => result);
+      const results = await executor.execute(job, makeContext().ctx);
+      expectValidResult(results[2]!);
+      expect(results[2]).toMatchObject({ kind: 'source_review', outcome: 'error', reason: 'The model source review returned a result the lab could not accept.' });
+    }
+    const errorResult: CheckResultV1 = { check: CHECK_MODEL_SOURCE_REVIEW, kind: 'source_review', outcome: 'error', summary: 'x', reason: 'model timed out', observations: [], duration_ms: 1 };
+    const { executor, job } = await setup('demo-shop/rev-1-missing-httponly', fakeDocker(), async () => errorResult);
+    expect((await executor.execute(job, makeContext().ctx))[2]).toEqual(errorResult);
+  });
+
+  it('regression: an ordinary error inside the session-cookie check -> that check errors, the job goes on', async () => {
+    const fake = fakeDocker({
+      other: (args) => {
+        if (args[0] === 'network' && args[1] === 'create') throw new Error('spawn failed: secret detail');
+        return undefined;
+      },
+    });
+    const { executor, job, workDir } = await setup('demo-shop/rev-1-missing-httponly', fake);
+    const results = await executor.execute(job, makeContext().ctx);
+    results.forEach(expectValidResult);
+    expect(results[0]).toMatchObject({ kind: 'assertion', outcome: 'error', reason: 'The check failed inside the lab before it produced a result.' });
+    expect(JSON.stringify(results[0])).not.toContain('secret detail');
+    expect(results[1]?.outcome).toBe('flagged');
+    expect(readdirSync(workDir)).toEqual([]);
+  });
+
+  it('regression: the probe run throwing -> error, with cleanup', async () => {
+    const fake = fakeDocker({
+      other: (args) => {
+        if (args[0] === 'run' && args.includes('--rm')) throw new Error('boom');
+        return undefined;
+      },
+    });
+    const { executor, job } = await setup('demo-shop/rev-1-missing-httponly', fake);
+    const results = await executor.execute(job, makeContext().ctx);
+    expect(results[0]?.outcome).toBe('error');
+    expect(fake.calls.filter((c) => c.args[0] === 'rm').length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('regression: reading the source failing -> the source checks error, the job goes on', async () => {
+    const { executor, job, workDir } = await setup('demo-shop/rev-1-missing-httponly', fakeDocker(), async () => {
+      throw new Error('unreachable');
+    });
+    // The source tree vanishes right before the first source check reads it, so readSourceFiles throws.
+    const results = await executor.execute(job, {
+      ...makeContext().ctx,
+      onProgress(p) {
+        if (p.phase === 'running cookie-flags-source') {
+          const [jobDir] = readdirSync(workDir);
+          rmSync(path.join(workDir, jobDir!, 'src'), { recursive: true, force: true });
+        }
+      },
+    });
+    results.forEach(expectValidResult);
+    expect(results[0]?.outcome).toBe('fail');
+    expect(results[1]).toMatchObject({ kind: 'source_review', outcome: 'error', reason: 'The check failed inside the lab before it produced a result.' });
+    expect(results[2]).toMatchObject({ kind: 'source_review', outcome: 'error' });
+    expect(readdirSync(workDir)).toEqual([]);
+  });
+
+  it('regression: after cleanup, removes anything still carrying the job label', async () => {
+    let suffix = '';
+    const fake = fakeDocker({
+      other: (args) => {
+        if (args[0] === 'network' && args[1] === 'create') suffix = args[args.indexOf('--label', 4) + 1]!.split('=')[1]!;
+        if (args[0] === 'ps') return { code: 0, stdout: 'aaaaaaaaaaaa\nnot an id\nbbbbbbbbbbbb\n', stderr: '' };
+        if (args[0] === 'network' && args[1] === 'ls') return { code: 0, stdout: 'cccccccccccc\n', stderr: '' };
+        if (args[0] === 'network' && args[1] === 'rm' && args[2] === 'cccccccccccc') return { code: 1, stdout: '', stderr: 'in use' };
+        return undefined;
+      },
+    });
+    const { executor, job } = await setup('demo-shop/rev-1-missing-httponly', fake);
+    await executor.execute(job, makeContext().ctx);
+    const { appName, probeName, network } = names(fake.calls);
+    const after = fake.calls.slice(fake.calls.findIndex((c) => c.args[0] === 'rm')).map((c) => c.args);
+    expect(after).toEqual([
+      ['rm', '-f', appName],
+      ['rm', '-f', probeName],
+      ['network', 'rm', network],
+      ['ps', '-aq', '--filter', `label=bug-finder-job=${suffix}`],
+      ['rm', '-f', 'aaaaaaaaaaaa', 'bbbbbbbbbbbb'],
+      ['network', 'ls', '-q', '--filter', `label=bug-finder-job=${suffix}`],
+      ['network', 'rm', 'cccccccccccc'],
+      ['network', 'ls', '-q', '--filter', `label=bug-finder-job=${suffix}`],
+      ['network', 'rm', 'cccccccccccc'],
+    ]);
+    expect(suffix).toMatch(/^[0-9a-f]{12}$/);
+    for (const call of fake.calls.slice(-6)) expect(call.hadSignal).toBe(false);
+  });
+
+  it('sweepLabLeftovers removes every labelled container and network and never throws', async () => {
+    const calls: string[][] = [];
+    const run: DockerRun = async (args) => {
+      calls.push(args);
+      if (args[0] === 'ps') return { code: 0, stdout: 'aaaaaaaaaaaa\n', stderr: '' };
+      if (args[0] === 'network' && args[1] === 'ls') return { code: 0, stdout: 'cccccccccccc\ndddddddddddd\n', stderr: '' };
+      return { code: 0, stdout: '', stderr: '' };
+    };
+    expect(await sweepLabLeftovers(run)).toEqual({ containers: 1, networks: 2 });
+    expect(calls).toEqual([
+      ['ps', '-aq', '--filter', 'label=bug-finder-lab=1'],
+      ['rm', '-f', 'aaaaaaaaaaaa'],
+      ['network', 'ls', '-q', '--filter', 'label=bug-finder-lab=1'],
+      ['network', 'rm', 'cccccccccccc', 'dddddddddddd'],
+    ]);
+
+    const empty: string[][] = [];
+    expect(
+      await sweepLabLeftovers(async (args) => {
+        empty.push(args);
+        return { code: 0, stdout: '', stderr: '' };
+      }),
+    ).toEqual({ containers: 0, networks: 0 });
+    expect(empty.map((a) => a[0])).toEqual(['ps', 'network']);
+
+    await expect(
+      sweepLabLeftovers(async () => {
+        throw new Error('daemon down');
+      }),
+    ).resolves.toEqual({ containers: 0, networks: 0 });
   });
 });

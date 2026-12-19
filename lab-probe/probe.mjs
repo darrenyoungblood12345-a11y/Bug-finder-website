@@ -52,7 +52,14 @@ function describeError(err) {
   return 'unknown error';
 }
 
-/** Parses one Set-Cookie header into facts. The value is reduced to its length. */
+/** Attribute names (lowercase) that are reported. Anything else after the first `;` is only counted. */
+const KNOWN_ATTRIBUTES = new Set(['expires', 'max-age', 'domain', 'path', 'secure', 'httponly', 'samesite', 'partitioned', 'priority']);
+
+/**
+ * Parses one Set-Cookie header into facts. The value is reduced to its length. Only standard
+ * attributes are kept as text: for a malformed header such as `sid=abc;SECRET; HttpOnly` the
+ * stray part may be value text, so it is only counted in `unknownAttributes`.
+ */
 export function describeSetCookie(header) {
   const text = String(header);
   const semicolon = text.indexOf(';');
@@ -62,6 +69,7 @@ export function describeSetCookie(header) {
   const name = clip((equals === -1 ? '' : pair.slice(0, equals)).trim(), MAX_TEXT);
   const value = (equals === -1 ? pair : pair.slice(equals + 1)).trim();
   const attributes = [];
+  let unknownAttributes = 0;
   let httpOnly = false;
   let secure = false;
   let sameSite = null;
@@ -70,12 +78,29 @@ export function describeSetCookie(header) {
     if (!part) continue;
     const eq = part.indexOf('=');
     const key = (eq === -1 ? part : part.slice(0, eq)).trim().toLowerCase();
+    if (!KNOWN_ATTRIBUTES.has(key)) {
+      unknownAttributes++;
+      continue;
+    }
     if (key === 'httponly') httpOnly = true;
     else if (key === 'secure') secure = true;
     else if (key === 'samesite') sameSite = clip(eq === -1 ? '' : part.slice(eq + 1).trim(), MAX_TEXT);
     if (attributes.length < MAX_ATTRIBUTES) attributes.push(clip(part, MAX_TEXT));
   }
-  return { name, valueLength: value.length, attributes, httpOnly, secure, sameSite };
+  return { name, valueLength: value.length, attributes, unknownAttributes, httpOnly, secure, sameSite };
+}
+
+/**
+ * Facts about every Set-Cookie header. The totals cover all of them; details are listed for at
+ * most MAX_COOKIES, preferring cookies without HttpOnly, in response order.
+ */
+export function summarizeSetCookies(headers) {
+  const all = Array.from(headers, describeSetCookie);
+  const missing = [];
+  const present = [];
+  all.forEach((cookie, index) => (cookie.httpOnly ? present : missing).push(index));
+  const listed = [...missing, ...present].slice(0, MAX_COOKIES).sort((a, b) => a - b);
+  return { cookieCount: all.length, withoutHttpOnly: missing.length, cookies: listed.map((index) => all[index]) };
 }
 
 async function waitUntilReachable(baseUrl, startupTimeoutMs, requestTimeoutMs, signal) {
@@ -126,11 +151,11 @@ export async function runSignInProbe({ baseUrl, username, password, startupTimeo
       body: new URLSearchParams({ username: String(username ?? ''), password: String(password ?? '') }).toString(),
       signal: requestSignal(requestTimeoutMs, signal),
     });
-    const headers = response.headers.getSetCookie().slice(0, MAX_COOKIES);
+    const cookies = summarizeSetCookies(response.headers.getSetCookie());
     await discardBody(response);
     return {
       reachable: true,
-      signIn: { status: response.status, cookies: headers.map(describeSetCookie) },
+      signIn: { status: response.status, ...cookies },
       error: null,
     };
   } catch (err) {
