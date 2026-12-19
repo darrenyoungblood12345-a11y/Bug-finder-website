@@ -3,6 +3,7 @@ import type { Services } from '../../compose.ts';
 import { findCatalogEntry } from '../../checks/catalog.ts';
 import {
   AccessRevokedError,
+  AppError,
   GitHubAuthRequiredError,
   LabRejectedError,
   LabUnavailableError,
@@ -13,6 +14,7 @@ import {
 import { isId } from '../../core/ids.ts';
 import type { RepoRef } from '../../core/ports.ts';
 import type { CheckRef, Project, User } from '../../core/types.ts';
+import { GITHUB_UNAVAILABLE } from '../errors.ts';
 import { formField, idParam, newRequestToken, pageContext, requireAuth, requirePost, sendHtml, textField } from '../context.ts';
 import { renderAssistant } from '../views/assistant.ts';
 import { renderCompare } from '../views/compare.ts';
@@ -64,6 +66,7 @@ export function reviewErrorMessage(err: unknown): { status: number; text: string
   if (err instanceof LabUnavailableError) return { status: 503, text: 'The lab is offline, so the review was not started and nothing was recorded. Reports stay readable.' };
   if (err instanceof LabRejectedError) return { status: 502, text: `The lab refused this review (${err.labCode}). Nothing was recorded.` };
   if (err instanceof GitHubAuthRequiredError) return { status: 401, text: 'Your GitHub sign-in has expired. Sign in with GitHub again to start a review.' };
+  if (err instanceof AppError && err.code === GITHUB_UNAVAILABLE) return { status: 502, text: 'GitHub could not be reached, so the review was not started and nothing was recorded. Try again shortly.' };
   return null;
 }
 

@@ -19,7 +19,14 @@ async function main(): Promise<void> {
   }
 
   const app = buildApp(services);
-  await app.listen({ host: config.host, port: config.port });
+  try {
+    await app.listen({ host: config.host, port: config.port });
+  } catch (err) {
+    console.error(`Could not listen on port ${config.port}: ${err instanceof Error ? err.message : 'unknown error'}`);
+    await app.close().catch(() => undefined);
+    await Promise.resolve(services.close()).catch(() => undefined);
+    process.exit(1);
+  }
   services.startPolling();
   services.logger.info(`Bug Finder listening on http://${config.host.includes(':') ? `[${config.host}]` : config.host}:${config.port} (${config.mode} mode)`);
 

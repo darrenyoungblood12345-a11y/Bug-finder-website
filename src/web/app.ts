@@ -1,6 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import Fastify from 'fastify';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply } from 'fastify';
 import fastifyCookie from '@fastify/cookie';
 import fastifyFormbody from '@fastify/formbody';
 import fastifyStatic from '@fastify/static';
@@ -20,7 +20,19 @@ const SECURITY_HEADERS: Record<string, string> = {
 };
 
 export function buildApp(services: Services, options: { logger?: boolean } = {}): FastifyInstance {
-  const app = Fastify({ logger: options.logger ?? false, trustProxy: false });
+  const app = Fastify({
+    logger: options.logger ?? false,
+    trustProxy: false,
+    // Requests the router itself refuses (a malformed URL, an over-long path parameter) never
+    // reach the hooks or the error handler below, so they get the same headers here and a
+    // fixed body that does not repeat the URL.
+    frameworkErrors: (error, _request, reply) => {
+      const status = typeof error.statusCode === 'number' && error.statusCode >= 400 && error.statusCode < 500 ? error.statusCode : 400;
+      for (const [name, value] of Object.entries(SECURITY_HEADERS)) reply.header(name, value);
+      reply.header('cache-control', 'no-store');
+      return (reply as FastifyReply).code(status).type('text/plain; charset=utf-8').send('The request could not be read.');
+    },
+  });
 
   app.register(fastifyCookie);
   app.register(fastifyFormbody);
@@ -28,7 +40,7 @@ export function buildApp(services: Services, options: { logger?: boolean } = {})
 
   app.addHook('onSend', async (request, reply, payload) => {
     for (const [name, value] of Object.entries(SECURITY_HEADERS)) reply.header(name, value);
-    if (!request.url.startsWith('/static/')) reply.header('cache-control', 'no-store');
+    if (!request.url.startsWith('/static/') || reply.statusCode >= 400) reply.header('cache-control', 'no-store');
     return payload;
   });
 

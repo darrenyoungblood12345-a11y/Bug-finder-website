@@ -16,6 +16,9 @@ import { CsrfError, isApiRequest, pageContext, sendHtml } from './context.ts';
 import { renderError, renderNotFound } from './views/basic.ts';
 
 const NOT_FOUND_MESSAGE = 'Not found';
+/** The code the GitHub adapter uses for an outage (see src/github/client.ts). */
+export const GITHUB_UNAVAILABLE = 'github_unavailable';
+export const GITHUB_UNAVAILABLE_MESSAGE = 'GitHub could not be reached, so nothing was started or changed. Try again shortly.';
 
 interface Mapped {
   status: number;
@@ -33,6 +36,7 @@ function mapError(error: unknown): Mapped | null {
   if (error instanceof LabUnavailableError) return { status: 503, code: error.code, message: 'The lab is offline. Nothing was recorded as a run.' };
   if (error instanceof LabRejectedError) return { status: 502, code: error.code, message: `The lab refused the job (${error.labCode}).` };
   if (error instanceof InferenceUnavailableError) return { status: 503, code: error.code, message: 'The local model is unavailable. Reports are unaffected.' };
+  if (error instanceof AppError && error.code === GITHUB_UNAVAILABLE) return { status: 502, code: error.code, message: GITHUB_UNAVAILABLE_MESSAGE };
   if (error instanceof AppError) return null;
   const status = (error as { statusCode?: unknown } | null)?.statusCode;
   if (typeof status === 'number' && status >= 400 && status < 500) {
