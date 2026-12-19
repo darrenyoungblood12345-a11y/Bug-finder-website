@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
@@ -237,6 +237,36 @@ describe('GitHub sign-in', () => {
     clock.advance(601_000);
     await expect(auth.completeGitHubLogin({ code: 'c', state, stateCookieValue: stateCookie.value })).rejects.toThrow(ValidationError);
     expect(gh.calls).toHaveLength(0);
+  });
+
+  it('refuses a non-canonical issuedAtMs even with a valid signature', async () => {
+    const { auth, gh, config } = live();
+    const { redirectUrl, stateCookie } = auth.beginGitHubLogin();
+    const state = stateOf(redirectUrl);
+    const [s, issued] = stateCookie.value.split('.') as [string, string, string];
+    const resign = (issuedText: string) => createHmac('sha256', config.sessionSecret).update(`${s}.${Number(issuedText)}`).digest('base64url');
+    for (const variant of [`0${issued}`, `00${issued}`, `+${issued}`, `${issued}.0`, ` ${issued}`]) {
+      const value = `${s}.${variant}.${resign(variant)}`;
+      await expect(auth.completeGitHubLogin({ code: 'c', state, stateCookieValue: value })).rejects.toThrow(ValidationError);
+    }
+    expect(gh.calls).toHaveLength(0);
+    // The canonical spelling is still accepted.
+    await expect(auth.completeGitHubLogin({ code: 'c', state, stateCookieValue: `${s}.${issued}.${resign(issued)}` })).resolves.toBeTruthy();
+  });
+
+  it('a rate limit, 404 or other unexpected status from the token endpoint is unavailable, not a refusal', async () => {
+    for (const status of [403, 404, 429, 503]) {
+      const { auth } = live((req) => (req.url.pathname === '/login/oauth/access_token' ? json({ message: 'nope' }, status) : json({}, 404)));
+      const { redirectUrl, stateCookie } = auth.beginGitHubLogin();
+      const err = await auth.completeGitHubLogin({ code: 'c', state: stateOf(redirectUrl), stateCookieValue: stateCookie.value }).catch((e: unknown) => e);
+      expect(err, `status ${status}`).not.toBeInstanceOf(GitHubAuthRequiredError);
+      expect((err as { code?: string }).code).toBe('github_unavailable');
+    }
+    for (const status of [400, 401]) {
+      const { auth } = live((req) => (req.url.pathname === '/login/oauth/access_token' ? json({ error: 'bad' }, status) : json({}, 404)));
+      const { redirectUrl, stateCookie } = auth.beginGitHubLogin();
+      await expect(auth.completeGitHubLogin({ code: 'c', state: stateOf(redirectUrl), stateCookieValue: stateCookie.value })).rejects.toThrow(GitHubAuthRequiredError);
+    }
   });
 
   it('accepts state up to 10 minutes old', async () => {

@@ -27,13 +27,18 @@ const tokenResponseSchema = z.object({
   error: z.string().optional(),
 });
 
+function refused(): GitHubAuthRequiredError {
+  return new GitHubAuthRequiredError('GitHub did not accept the sign-in. Please sign in again.');
+}
+
 function addSeconds(now: Date, seconds: number | undefined): string | null {
   return seconds === undefined ? null : new Date(now.getTime() + seconds * 1000).toISOString();
 }
 
 /**
- * Calls GitHub's token endpoint (code exchange or refresh). A refusal from GitHub becomes
- * GitHubAuthRequiredError; an outage becomes `github_unavailable`. Error messages never
+ * Calls GitHub's token endpoint (code exchange or refresh). A refusal from GitHub (HTTP 400/401,
+ * or a 2xx body with an `error` field or without a token) becomes GitHubAuthRequiredError; any
+ * other failure (network, 403 rate limit, 404, 429, 5xx, malformed body) becomes `github_unavailable`. Error messages never
  * contain the code, the secret or a token.
  */
 export async function requestUserToken(
@@ -59,8 +64,10 @@ export async function requestUserToken(
   } catch {
     throw githubUnavailable();
   }
-  if (response.status >= 500 || response.status === 429) throw githubUnavailable();
-  if (!response.ok) throw new GitHubAuthRequiredError('GitHub did not accept the sign-in. Please sign in again.');
+  // Only 400/401 count as a refusal. Anything else that is not 2xx (403 rate limit, 404, 429,
+  // 5xx, ...) is an outage: during a refresh a refusal deletes the stored token, an outage must not.
+  if (response.status === 400 || response.status === 401) throw refused();
+  if (!response.ok) throw githubUnavailable();
 
   let json: unknown;
   try {
@@ -68,10 +75,14 @@ export async function requestUserToken(
   } catch {
     throw githubUnavailable('GitHub returned an unreadable response.');
   }
-  const parsed = tokenResponseSchema.safeParse(json);
-  if (!parsed.success || parsed.data.error !== undefined || parsed.data.access_token === undefined) {
-    throw new GitHubAuthRequiredError('GitHub did not accept the sign-in. Please sign in again.');
+  if (typeof json !== 'object' || json === null || Array.isArray(json)) throw githubUnavailable('GitHub returned an unexpected response.');
+  const record = json as Record<string, unknown>;
+  // A 2xx body carrying an `error` field (bad_refresh_token, bad_verification_code, ...) or no token is a refusal.
+  if ((record.error !== undefined && record.error !== null) || record.access_token === undefined || record.access_token === null || record.access_token === '') {
+    throw refused();
   }
+  const parsed = tokenResponseSchema.safeParse(json);
+  if (!parsed.success || parsed.data.access_token === undefined) throw githubUnavailable('GitHub returned an unexpected response.');
   const now = deps.now();
   return {
     accessToken: parsed.data.access_token,

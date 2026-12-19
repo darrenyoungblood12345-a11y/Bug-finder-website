@@ -68,7 +68,8 @@ export function createAuthService(deps: { config: AppConfig; store: Store; clock
     const parts = cookieValue.split('.');
     if (parts.length !== 3) return false;
     const [cookieState, issuedText, signature] = parts as [string, string, string];
-    if (!/^\d{1,16}$/.test(issuedText)) return false;
+    // Canonical digits only (no leading zeros), so a state cookie has exactly one valid spelling.
+    if (!/^(?:0|[1-9]\d{0,15})$/.test(issuedText)) return false;
     const issuedAtMs = Number(issuedText);
     if (!safeEqual(signature, signState(cookieState, issuedAtMs))) return false;
     const ageMs = clock.now().getTime() - issuedAtMs;

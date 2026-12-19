@@ -40,13 +40,13 @@ function setup(handler: Handler, options: { tokens?: Partial<{ accessExpiresAt: 
 const installed: Handler = (req) => {
   const page = Number(req.url.searchParams.get('page') ?? '1');
   if (req.url.pathname === '/user/installations') {
-    return json({ total_count: 2, installations: page === 1 ? [{ id: 1, account: {} }, { id: 2 }, { bogus: true }] : [] });
+    return json({ total_count: 2, installations: page === 1 ? [{ id: 1, account: {} }, { id: 2 }] : [] });
   }
   if (req.url.pathname === '/user/installations/1/repositories') {
     if (page === 1) return json({ repositories: [repo(11, 'example-org/Approved-Repo'), ...Array.from({ length: 99 }, (_, i) => repo(1000 + i, `example-org/other-${i}`))] });
     return json({ repositories: Array.from({ length: 50 }, (_, i) => repo(2000 + i, `example-org/more-${i}`)) });
   }
-  if (req.url.pathname === '/user/installations/2/repositories') return json({ repositories: [repo(22, 'someone/not-approved'), { id: 'bad' }] });
+  if (req.url.pathname === '/user/installations/2/repositories') return json({ repositories: [repo(22, 'someone/not-approved')] });
   return json({ message: 'Not Found' }, 404);
 };
 
@@ -111,6 +111,38 @@ describe('real GitHub provider: repositories and access', () => {
     }
   });
 
+  it('a malformed installation or repository item is an outage, not "no access"', async () => {
+    const variants: Handler[] = [
+      (req) => (req.url.pathname === '/user/installations' ? json({ installations: [{ id: 1 }, { bogus: true }] }) : installed(req)),
+      (req) => (req.url.pathname === '/user/installations/2/repositories' ? json({ repositories: [repo(22, 'someone/not-approved'), { id: 'bad' }] }) : installed(req)),
+      (req) => (req.url.pathname === '/user/installations/2/repositories' ? json({ repositories: [repo(23, 'someone/..')] }) : installed(req)),
+      (req) => (req.url.pathname === '/user/installations' ? json({ installations: [{ id: 1 }] }) : json({ repositories: [{ unexpected: 'shape' }] })),
+    ];
+    for (const handler of variants) {
+      const { provider, store, user } = setup(handler);
+      for (const call of [() => provider.checkRepoAccess(user.id, 999_999), () => provider.listAuthorizedRepos(user.id)]) {
+        const err = await call().catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(AppError);
+        expect((err as AppError).code).toBe('github_unavailable');
+      }
+      expect(store.getGitHubToken(user.id)).not.toBeNull();
+    }
+  });
+
+  it('bounds pagination when GitHub keeps returning full pages of duplicates', async () => {
+    const handler: Handler = (req) => {
+      if (req.url.pathname === '/user/installations') return json({ installations: Array.from({ length: 100 }, () => ({ id: 1 })) });
+      return json({ repositories: Array.from({ length: 100 }, () => repo(11, 'example-org/approved-repo')) });
+    };
+    const { provider, gh, user } = setup(handler);
+    expect(await provider.checkRepoAccess(user.id, 999_999)).toBeNull();
+    expect(gh.calls.filter((c) => c.url.pathname === '/user/installations')).toHaveLength(2);
+    expect(gh.calls.filter((c) => c.url.pathname === '/user/installations/1/repositories')).toHaveLength(11);
+    const listed = await provider.listAuthorizedRepos(user.id);
+    expect(listed).toMatchObject({ installationCount: 1, notApproved: [] });
+    expect(listed.repos.map((r) => r.id)).toEqual([11]);
+  });
+
   it('refreshes a token that is about to expire', async () => {
     let refreshBody: Record<string, string> | null = null;
     const handler: Handler = (req) => {
@@ -144,6 +176,30 @@ describe('real GitHub provider: repositories and access', () => {
     });
     await expect(provider.listAuthorizedRepos(user.id)).rejects.toThrow(GitHubAuthRequiredError);
     expect(store.getGitHubToken(user.id)).toBeNull();
+  });
+
+  it('a rate limit, 404 or other unexpected status from the token endpoint during refresh keeps the token', async () => {
+    for (const status of [403, 404, 409, 429, 500, 502]) {
+      const { provider, store, user } = setup((req) => (req.url.origin === WEB ? json({ message: 'nope' }, status) : json({ installations: [] })), {
+        tokens: { accessExpiresAt: '2026-12-19T12:00:10.000Z', refreshToken: 'ghr_FAKEoldREFRESH' },
+      });
+      const err = await provider.listAuthorizedRepos(user.id).catch((e: unknown) => e);
+      expect(err, `status ${status}`).toBeInstanceOf(AppError);
+      expect(err, `status ${status}`).not.toBeInstanceOf(GitHubAuthRequiredError);
+      expect((err as AppError).code).toBe('github_unavailable');
+      expect(store.getGitHubToken(user.id), `status ${status}`).not.toBeNull();
+    }
+  });
+
+  it('a 400/401 or a 2xx body without a token from the token endpoint during refresh deletes the token', async () => {
+    const answers = [() => json({ error: 'bad_request' }, 400), () => json({ message: 'Bad credentials' }, 401), () => json({ token_type: 'bearer' }), () => json({ access_token: '' })];
+    for (const answer of answers) {
+      const { provider, store, user } = setup((req) => (req.url.origin === WEB ? answer() : json({ installations: [] })), {
+        tokens: { accessExpiresAt: '2026-12-19T12:00:10.000Z', refreshToken: 'ghr_FAKEoldREFRESH' },
+      });
+      await expect(provider.listAuthorizedRepos(user.id)).rejects.toThrow(GitHubAuthRequiredError);
+      expect(store.getGitHubToken(user.id)).toBeNull();
+    }
   });
 });
 
@@ -291,6 +347,32 @@ describe('real GitHub provider: snapshots', () => {
     const loop = setup((req) => new Response(null, { status: 302, headers: { location: `${CODELOAD}/hop${req.url.pathname.length}` } }));
     await expect(loop.provider.prepareSnapshot(loop.user.id, APPROVED, SHA1)).rejects.toMatchObject({ code: 'github_unavailable' });
     expect(loop.gh.calls).toHaveLength(4);
+  });
+
+  it('never sends the token after a redirect, even when a later hop points back at the API origin', async () => {
+    const handler: Handler = (req) => {
+      if (req.url.origin === API && req.url.pathname === `/repos/example-org/approved-repo/tarball/${SHA1}`) {
+        return new Response(null, { status: 302, headers: { location: `${CODELOAD}/bounce` } });
+      }
+      if (req.url.origin === CODELOAD) return new Response(null, { status: 302, headers: { location: `${API}/chosen/by/other/host` } });
+      if (req.url.origin === API && req.url.pathname === '/chosen/by/other/host') return new Response(tarball, { status: 200 });
+      return json({}, 404);
+    };
+    const { provider, gh, user } = setup(handler);
+    await provider.prepareSnapshot(user.id, APPROVED, SHA1);
+    expect(gh.calls).toHaveLength(3);
+    expect(gh.calls[0]!.headers.get('authorization')).toBe(`Bearer ${ACCESS}`);
+    expect(gh.calls[1]!.headers.has('authorization')).toBe(false);
+    expect(gh.calls[2]!.url.origin).toBe(API);
+    expect(gh.calls[2]!.headers.has('authorization')).toBe(false);
+  });
+
+  it('a 401 after a redirect does not delete the stored token', async () => {
+    const handler: Handler = (req) =>
+      req.url.pathname.includes('/tarball/') ? new Response(null, { status: 302, headers: { location: `${API}/elsewhere` } }) : json({ message: 'Bad credentials' }, 401);
+    const { provider, store, user } = setup(handler);
+    await expect(provider.prepareSnapshot(user.id, APPROVED, SHA1)).rejects.toMatchObject({ code: 'github_unavailable' });
+    expect(store.getGitHubToken(user.id)).not.toBeNull();
   });
 
   it('validates the sha before any request', async () => {

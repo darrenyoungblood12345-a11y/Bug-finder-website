@@ -17,6 +17,9 @@ const FULL_NAME_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const MAX_INSTALLATIONS = 20;
 const MAX_REPOS = 1000;
 const PAGE_SIZE = 100;
+/** Hard page bounds, so full pages of duplicates can never loop forever. */
+const MAX_INSTALLATION_PAGES = Math.ceil(MAX_INSTALLATIONS / PAGE_SIZE) + 1;
+const MAX_REPO_PAGES = Math.ceil(MAX_REPOS / PAGE_SIZE) + 1;
 const REFRESH_MARGIN_MS = 60_000;
 const MAX_REDIRECTS = 3;
 const DOWNLOAD_TIMEOUT_MS = 10 * 60_000;
@@ -154,11 +157,13 @@ export function createRealGitHubProvider(deps: { config: AppConfig; store: Store
 
   async function listInstallationIds(userId: string): Promise<number[]> {
     const ids: number[] = [];
-    for (let page = 1; ids.length < MAX_INSTALLATIONS; page += 1) {
+    for (let page = 1; ids.length < MAX_INSTALLATIONS && page <= MAX_INSTALLATION_PAGES; page += 1) {
       const body = await readJson(await apiGet(userId, `/user/installations?per_page=${PAGE_SIZE}&page=${page}`), installationsSchema);
       for (const item of body.installations) {
+        // One malformed item makes the whole answer untrustworthy: an outage must never look like "no access".
         const parsed = installationSchema.safeParse(item);
-        if (parsed.success && !ids.includes(parsed.data.id) && ids.length < MAX_INSTALLATIONS) ids.push(parsed.data.id);
+        if (!parsed.success) throw githubUnavailable('GitHub returned an unexpected response.');
+        if (!ids.includes(parsed.data.id) && ids.length < MAX_INSTALLATIONS) ids.push(parsed.data.id);
       }
       if (body.installations.length < PAGE_SIZE) break;
     }
@@ -170,19 +175,25 @@ export function createRealGitHubProvider(deps: { config: AppConfig; store: Store
     const installationIds = await listInstallationIds(userId);
     const seen = new Set<number>();
     outer: for (const installationId of installationIds) {
-      for (let page = 1; seen.size < MAX_REPOS; page += 1) {
+      for (let page = 1; seen.size < MAX_REPOS && page <= MAX_REPO_PAGES; page += 1) {
         const response = await apiGet(userId, `/user/installations/${installationId}/repositories?per_page=${PAGE_SIZE}&page=${page}`);
         const body = await readJson(response, repositoriesSchema);
+        // Validate the whole page before visiting any of it: one malformed item → outage, never "no access".
+        const items: z.infer<typeof repositorySchema>[] = [];
         for (const item of body.repositories) {
           const parsed = repositorySchema.safeParse(item);
-          if (!parsed.success || !validFullName(parsed.data.full_name) || seen.has(parsed.data.id)) continue;
+          if (!parsed.success || !validFullName(parsed.data.full_name)) throw githubUnavailable('GitHub returned an unexpected response.');
+          items.push(parsed.data);
+        }
+        for (const data of items) {
+          if (seen.has(data.id)) continue;
           if (seen.size >= MAX_REPOS) break outer;
-          seen.add(parsed.data.id);
+          seen.add(data.id);
           const ref: RepoRef = {
-            id: parsed.data.id,
-            fullName: parsed.data.full_name,
-            private: parsed.data.private,
-            defaultBranch: parsed.data.default_branch,
+            id: data.id,
+            fullName: data.full_name,
+            private: data.private,
+            defaultBranch: data.default_branch,
             installationId,
           };
           if (visit(ref)) break outer;
@@ -201,8 +212,10 @@ export function createRealGitHubProvider(deps: { config: AppConfig; store: Store
   async function download(userId: string, firstUrl: URL): Promise<Response> {
     let url = firstUrl;
     for (let hop = 0; ; hop += 1) {
-      const sameOrigin = url.origin === apiOrigin;
-      const headers: Record<string, string> = sameOrigin
+      // The token goes only on the first request (to the API origin). After any redirect it is never
+      // sent again, even if a later hop points back at the API origin on a path another host chose.
+      const authed = hop === 0 && url.origin === apiOrigin;
+      const headers: Record<string, string> = authed
         ? apiHeaders(await accessToken(userId))
         : { Accept: 'application/octet-stream', 'User-Agent': USER_AGENT };
       let response: Response;
@@ -212,8 +225,8 @@ export function createRealGitHubProvider(deps: { config: AppConfig; store: Store
         throw githubUnavailable();
       }
       if (!REDIRECT_STATUSES.has(response.status)) {
-        if (response.status === 401 && sameOrigin) throw authRequired(userId);
-        if ((response.status === 404 || response.status === 422) && sameOrigin) {
+        if (response.status === 401 && authed) throw authRequired(userId);
+        if ((response.status === 404 || response.status === 422) && authed) {
           throw new ValidationError('The commit could not be downloaded from GitHub');
         }
         if (!response.ok || response.body === null) throw githubUnavailable();
