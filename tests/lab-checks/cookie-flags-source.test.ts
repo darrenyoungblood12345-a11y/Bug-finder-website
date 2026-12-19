@@ -223,6 +223,58 @@ describe('cookie-flags-source never hides code silently (regression)', () => {
     expect(clean.summary).toContain('comment that never closes');
   });
 
+  it('a slash-star inside a template literal that spans lines is not a comment', () => {
+    const content = "const cmd = `\n  rm -rf dist/*\n`;\napp.get('/', (req, res) => {\n  res.cookie('sid', token);\n});\n/** docs */";
+    expect(rules(content)).toEqual(['5:cookie-call']);
+    expect(rules("const html = `\n  <p>Don't // do that</p>\n`; res.cookie('sid', token);")).toEqual(['3:cookie-call']);
+  });
+
+  it('a division after ++ or -- is not the start of a regular expression', () => {
+    expect(rules("n = i++ / 2; const g = 'src/**/*.js';\nres.cookie('sid', token);\n/* c */")).toEqual(['2:cookie-call']);
+  });
+
+  it('a comment that closes on a skipped long line does not hide the lines after it', async () => {
+    const content = `/* header\n${'x'.repeat(2100)} */\nres.cookie('sid', token);\n/* c */`;
+    expect(rules(content)).toEqual(['3:cookie-call']);
+  });
+
+  it('an options object longer than eight lines is still read', () => {
+    const props = Array.from({ length: 12 }, (_, i) => `  p${i}: ${i},`).join('\n');
+    expect(rules(`res.cookie('sid', token, {\n${props}\n});`)).toEqual(['1:cookie-call']);
+    expect(rules(`res.cookie('sid', token, {\n${props}\n  httpOnly: true,\n});`)).toEqual([]);
+  });
+
+  it('an already aborted signal rejects', async () => {
+    await expect(cookieFlagsSourceResult([], { signal: AbortSignal.abort(new Error('gone')) })).rejects.toThrow('gone');
+  });
+
+  it('hostile paths still give a valid result', async () => {
+    for (const p of ['a\u0000\u202eb.js', `${'d/'.repeat(2500)}x.js`, '😀/\ud800.js', '../..//x y$.js', 'a\nb\t.js']) {
+      const result = await check([{ path: p, content: "res.cookie('sid', id);" }]);
+      expect(result.outcome).toBe('flagged');
+    }
+  });
+
+  it('one file cannot spend the whole shared budget in one stretch', async () => {
+    const filler = Array.from({ length: 70 }, (_, i) => ({ path: `pad${i}.js`, content: '\n'.repeat(256 * 1024) }));
+    const line = 'x.cookie('.repeat(222);
+    const hog = { path: 'hog.js', content: Array.from({ length: 128 }, () => line).join('\n') };
+    let longest = 0;
+    let last = performance.now();
+    const timer = setInterval(() => {
+      const t = performance.now();
+      longest = Math.max(longest, t - last);
+      last = t;
+    }, 1);
+    try {
+      const result = await check([...filler, hog]);
+      expect(result.outcome).toBe('error');
+    } finally {
+      clearInterval(timer);
+    }
+    expect(longest).toBeLessThan(250);
+  });
+
   it('a real call after many matches on the same line is found', () => {
     expect(rules(`${"'x'; ".repeat(20)}res.setHeader('Set-Cookie', 'sid=' + id + '; Path=/');`)).toEqual(['1:set-cookie-literal']);
     expect(rules(`${"x.cookie('a', b, {httpOnly: true}); ".repeat(20)}res.cookie('sid', token);`)).toEqual(['1:cookie-call']);

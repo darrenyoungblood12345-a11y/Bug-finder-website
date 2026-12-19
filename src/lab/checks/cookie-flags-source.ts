@@ -9,7 +9,7 @@ const SOURCE_EXTENSIONS = ['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.jsx',
 const MAX_OBSERVATIONS = 25;
 /** Lines looked at on each side of a hit when finding the statement it belongs to. */
 const STATEMENT_REACH = 4;
-const CALL_REACH = 8;
+const CALL_REACH = 24;
 const EXCERPT_MAX = 200;
 const KEY_MAX = 120;
 
@@ -47,6 +47,11 @@ const MAX_FAILED_REGEX_SCANS_PER_LINE = 8;
  */
 export const CALL_SCAN_BASE_CHARS = 1_000_000;
 const CALL_SCAN_PER_SOURCE_CHAR = 2;
+/** One file may use this much of the budget plus CALL_SCAN_PER_FILE_CHAR for each of its characters. */
+const CALL_SCAN_FILE_BASE_CHARS = 200_000;
+const CALL_SCAN_PER_FILE_CHAR = 8;
+/** What a line costs to handle besides its characters, in characters, when deciding when to pause. */
+const LINE_OVERHEAD_CHARS = 8;
 /** Characters of work between two pauses that let other work (and an abort) through. */
 const YIELD_EVERY_CHARS = 2_000_000;
 
@@ -87,13 +92,25 @@ interface LexedLine {
   /** The line with comments replaced by spaces (same length as the line). */
   code: string;
   literals: StringLiteral[];
-  /** Whether a block comment is still open at the end of the line. */
-  inBlockComment: boolean;
-  /** Column where the block comment still open at the end of the line began, if it began on this line. */
-  openedAt: number | null;
+  /** What is still open at the end of the line. */
+  state: LexState;
+  /** True when a block comment still open at the end of the line began on this line. */
+  openedHere: boolean;
 }
 
-const EMPTY_LINE: LexedLine = { code: '', literals: [], inBlockComment: false, openedAt: null };
+/** `block`: inside a block comment. `template`: inside a template literal that spans lines. */
+type LexState = 'code' | 'block' | 'template';
+
+const EMPTY_LINE: LexedLine = { code: '', literals: [], state: 'code', openedHere: false };
+
+/** Index of the next backtick that is not escaped, or -1. */
+function templateEnd(line: string, from: number): number {
+  for (let j = from; j < line.length; j++) {
+    if (line[j] === '\\') j++;
+    else if (line[j] === '`') return j;
+  }
+  return -1;
+}
 
 /** Whether a slash at `index` can start a regular expression, judged from what comes before it. */
 function regexMayStartAt(line: string, index: number): boolean {
@@ -101,6 +118,8 @@ function regexMayStartAt(line: string, index: number): boolean {
   while (k >= 0 && (line[k] === ' ' || line[k] === '\t')) k--;
   if (k < 0) return true;
   const ch = line[k] as string;
+  // `i++ / 2` and `i-- / 2` divide.
+  if ((ch === '+' || ch === '-') && line[k - 1] === ch) return false;
   if (REGEX_AFTER_CHAR.has(ch)) return true;
   // Just after a block comment that closed on this line.
   if (ch === '/' && line[k - 1] === '*') return true;
@@ -129,28 +148,39 @@ function regexEnd(line: string, index: number): number {
 
 /**
  * One pass over a line: finds string literals, steps over regular expression literals and blanks
- * out comments. A string left open at the end of the line ends the scan of that line. With
- * `blockComments` false a slash-star is read as code, not as the start of a comment.
+ * out comments. A quote left open at the end of the line ends the scan of that line; an open
+ * backtick starts a template literal that runs until the next backtick, on whatever line. The
+ * text of such a template is kept as code, so nothing in it is hidden and nothing in it (a
+ * slash-star in a glob, an apostrophe) is read as a comment or a string. With `blockComments`
+ * false a slash-star is read as code, not as the start of a comment.
  */
-function lexLine(line: string, inBlockComment: boolean, blockComments: boolean): LexedLine {
-  if (!inBlockComment && !/['"`/]/.test(line)) return { code: line, literals: [], inBlockComment: false, openedAt: null };
+function lexLine(line: string, startState: LexState, blockComments: boolean): LexedLine {
+  if (startState === 'code' && !/['"`/]/.test(line)) return { code: line, literals: [], state: 'code', openedHere: false };
   const out: string[] = [];
   const literals: StringLiteral[] = [];
-  let open = inBlockComment;
-  let openedAt: number | null = null;
+  let state = startState;
+  let openedHere = false;
   let failedRegexScans = 0;
   let i = 0;
   while (i < line.length) {
     const ch = line[i] as string;
-    if (open) {
+    if (state === 'block') {
       const close = line.indexOf('*/', i);
       const stop = close === -1 ? line.length : close + 2;
       out.push(' '.repeat(stop - i));
       i = stop;
       if (close !== -1) {
-        open = false;
-        openedAt = null;
+        state = 'code';
+        openedHere = false;
       }
+      continue;
+    }
+    if (state === 'template') {
+      const close = templateEnd(line, i);
+      const stop = close === -1 ? line.length : close + 1;
+      out.push(line.slice(i, stop));
+      i = stop;
+      if (close !== -1) state = 'code';
       continue;
     }
     if (ch === '/') {
@@ -160,8 +190,8 @@ function lexLine(line: string, inBlockComment: boolean, blockComments: boolean):
         break;
       }
       if (next === '*' && blockComments) {
-        open = true;
-        openedAt = i;
+        state = 'block';
+        openedHere = true;
         out.push('  ');
         i += 2;
         continue;
@@ -185,6 +215,7 @@ function lexLine(line: string, inBlockComment: boolean, blockComments: boolean):
       while (j < line.length && line[j] !== ch) j += line[j] === '\\' ? 2 : 1;
       if (j >= line.length) {
         out.push(line.slice(i));
+        if (ch === '`') state = 'template';
         break;
       }
       const text = line.slice(i, j + 1);
@@ -196,7 +227,7 @@ function lexLine(line: string, inBlockComment: boolean, blockComments: boolean):
     out.push(ch);
     i++;
   }
-  return { code: out.join(''), literals, inBlockComment: open, openedAt };
+  return { code: out.join(''), literals, state, openedHere };
 }
 
 interface LexedFile {
@@ -215,29 +246,32 @@ function lexFile(lines: readonly string[]): LexedFile {
   const visible: LexedLine[] = new Array(lines.length);
   let longLinesSkipped = 0;
   let lastOpenLine = -1;
-  let lastOpenLineStartedOpen = false;
-  const pass = (from: number, startOpen: boolean, blockComments: boolean): boolean => {
-    let inBlock = startOpen;
+  let lastOpenLineStart: LexState = 'code';
+  const pass = (from: number, startState: LexState, blockComments: boolean): LexState => {
+    let state = startState;
     for (let i = from; i < lines.length; i++) {
       const line = lines[i] as string;
       if (line.length > MAX_LINE_CHARS) {
         if (blockComments) longLinesSkipped++;
         visible[i] = EMPTY_LINE;
+        // A skipped line can end a comment or a template, never start one: a stray slash-star or
+        // backtick in generated code must not hide the lines after it.
+        if ((state === 'block' && line.includes('*/')) || (state === 'template' && line.includes('`'))) state = 'code';
         continue;
       }
-      const lexed = lexLine(line, inBlock, blockComments);
-      if (lexed.openedAt !== null) {
+      const lexed = lexLine(line, state, blockComments);
+      if (lexed.openedHere) {
         lastOpenLine = i;
-        lastOpenLineStartedOpen = inBlock;
+        lastOpenLineStart = state;
       }
-      inBlock = lexed.inBlockComment;
+      state = lexed.state;
       visible[i] = lexed;
     }
-    return inBlock;
+    return state;
   };
-  if (!pass(0, false, true) || lastOpenLine === -1) return { visible, longLinesSkipped, unclosedComment: false };
+  if (pass(0, 'code', true) !== 'block' || lastOpenLine === -1) return { visible, longLinesSkipped, unclosedComment: false };
   // Re-read from the line where the unclosed comment began, this time reading slash-star as code.
-  pass(lastOpenLine, lastOpenLineStartedOpen, false);
+  pass(lastOpenLine, lastOpenLineStart, false);
   return { visible, longLinesSkipped, unclosedComment: true };
 }
 
@@ -340,8 +374,10 @@ export function scanCookieRules(
   maxHits: number = MAX_OBSERVATIONS,
   budget: ScanBudget = newScanBudget(file.content.length),
 ): CookieScan {
-  budget.work += file.content.length;
   const lines = file.content.split(/\r\n|\r|\n/);
+  budget.work += file.content.length + lines.length * LINE_OVERHEAD_CHARS;
+  // No single file may use more than its share: the review stops at the first one that tries.
+  const fileFloor = budget.remaining - (CALL_SCAN_FILE_BASE_CHARS + CALL_SCAN_PER_FILE_CHAR * file.content.length);
   const { visible, longLinesSkipped, unclosedComment } = lexFile(lines);
 
   const hits: CookieRuleHit[] = [];
@@ -384,7 +420,7 @@ export function scanCookieRules(
       // The line with the lines after it, built only if a call does not close on its own line.
       let text: string | null = null;
       for (const match of line.matchAll(COOKIE_CALL)) {
-        if (budget.remaining <= 0) {
+        if (budget.remaining <= 0 || budget.remaining <= fileFloor) {
           outOfBudget = true;
           break scan;
         }

@@ -55,11 +55,24 @@ describe('1. results for checks the run never requested', () => {
     expect(types(ctx, f.id)).toEqual(['opened']);
   });
 
+  it('a source check reported as an assertion cannot open a finding that a later pass would "fix"', async () => {
+    const ctx = setup();
+    const asAssertion = (outcome: 'pass' | 'fail'): CheckResultV1 => ({ ...cookieResult(outcome), check: { ...SOURCE } });
+    const first = await run(ctx, C1, [asAssertion('fail')], [SOURCE]);
+    expect(first.failure?.code).toBe('lab_mismatch');
+    const second = await run(ctx, C2, [asAssertion('pass')], [SOURCE]);
+    expect(second.failure?.code).toBe('lab_mismatch');
+    expect(ctx.w.store.listFindingsForProject(ctx.w.shop.id)).toEqual([]);
+  });
+
   for (const [name, mutate] of [
     ['checks_requested', (s: JobStatusV1) => ({ ...s, checks_requested: [{ ...COOKIE }, { ...SOURCE }] })],
     ['checks_requested order', (s: JobStatusV1) => ({ ...s, checks_requested: [...s.checks_requested].reverse() })],
     ['idempotency_key', (s: JobStatusV1) => ({ ...s, idempotency_key: 'rv_someone_else_entirely' })],
     ['mode', (s: JobStatusV1) => ({ ...s, mode: 'live' as const })],
+    ['job_id', (s: JobStatusV1) => ({ ...s, job_id: 'job_00000000someoneelse' })],
+    ['snapshot_id', (s: JobStatusV1) => ({ ...s, source: { ...s.source, snapshot_id: 'f'.repeat(64) } })],
+    ['result kind', (s: JobStatusV1) => ({ ...s, results: (s.results ?? []).map((r) => ({ ...r, kind: 'source_review' as const, outcome: 'nothing_flagged' as const, observations: [] })) })],
   ] as const) {
     it(`a status with a different ${name} is a lab_mismatch with no results stored`, async () => {
       const ctx = setup();

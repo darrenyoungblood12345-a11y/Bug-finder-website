@@ -9,7 +9,7 @@ export function clipText(text: string, max: number): string {
  * so it cannot hide or reorder what is shown next to it.
  */
 export function plainText(text: string): string {
-  return text.replace(/\t/g, ' ').replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '\ufffd');
+  return text.replace(/\t/g, ' ').replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, '\ufffd');
 }
 
 /** Keeps the end of a text, for log tails. */

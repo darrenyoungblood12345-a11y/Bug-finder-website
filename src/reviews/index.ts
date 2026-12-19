@@ -251,8 +251,15 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     if (status.mode !== run.mode) return 'it describes a different mode';
     const want = run.checksRequested.map(checkRefKey).join(',');
     if (status.checks_requested.map(checkRefKey).join(',') !== want) return 'it lists a different set of checks';
+    if (run.labJobId && status.job_id !== run.labJobId) return 'it describes a different job';
+    if (status.source.snapshot_id !== run.snapshotId) return 'it describes a different snapshot';
     if (status.state === 'complete' && (status.results ?? []).map((r) => checkRefKey(r.check)).join(',') !== want) {
       return 'its results do not match the requested checks';
+    }
+    // Only an assertion can pass or fail: a result must be of the kind the catalog gives its check.
+    for (const result of status.results ?? []) {
+      const entry = CHECK_CATALOG.find((candidate) => checkRefKey(candidate.ref) === checkRefKey(result.check));
+      if (!entry || entry.kind !== result.kind) return 'a result is not of the kind its check has in the catalog';
     }
     return null;
   }
