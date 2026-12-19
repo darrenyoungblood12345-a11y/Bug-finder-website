@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import { loadWorkerConfig } from '../config.ts';
 import { createModelClient } from '../model/client.ts';
 import { createModelSourceReviewer } from './checks/model-source-review.ts';
-import { createDockerExecutor } from './executors/docker.ts';
+import { createDockerExecutor, defaultDockerRun, sweepLabLeftovers } from './executors/docker.ts';
 import { createFileJobStore } from './job-store.ts';
 import { createLabEngine } from './engine.ts';
 import { createWorkerServer } from './worker-server.ts';
@@ -25,6 +25,10 @@ async function main(): Promise<void> {
   const model = createModelClient(config.model);
   const sourceReviewer = model.describe().configured ? createModelSourceReviewer({ model }) : null;
   if (!sourceReviewer) logger.warn('No local model configured: the model source review will report an error instead of running.');
+
+  // Containers and networks a crashed or killed worker left behind are removed before any new job runs.
+  const swept = await sweepLabLeftovers(defaultDockerRun(config.docker.bin));
+  if (swept.containers > 0 || swept.networks > 0) logger.warn(`removed ${swept.containers} leftover container(s) and ${swept.networks} network(s)`);
 
   const executor = createDockerExecutor({
     docker: config.docker,
