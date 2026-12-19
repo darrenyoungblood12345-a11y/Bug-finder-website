@@ -3,7 +3,7 @@ import { dirname } from 'node:path';
 import Database from 'better-sqlite3';
 import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
-import { NotFoundError } from '../core/errors.ts';
+import { NotFoundError, ValidationError } from '../core/errors.ts';
 import { newId } from '../core/ids.ts';
 import type { FindingPatch, NewFinding, NewFindingEvent, NewProject, NewRun, RunPatch, Store } from '../core/ports.ts';
 import type {
@@ -79,6 +79,14 @@ function applyPatch<T extends object, K extends keyof T>(current: T, patch: Part
     if (Object.hasOwn(patch, key) && patch[key] !== undefined) next[key] = patch[key] as T[K];
   }
   return next;
+}
+
+function isDuplicateIdempotencyKey(err: unknown): boolean {
+  return (
+    err instanceof Database.SqliteError &&
+    err.code === 'SQLITE_CONSTRAINT_UNIQUE' &&
+    err.message.includes('runs.idempotency_key')
+  );
 }
 
 export function openStore(options: { path: string; clock?: Clock }): Store {
@@ -440,22 +448,32 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     // ---- runs -------------------------------------------------------------------------
     createRun(input: NewRun) {
       return tx(() => {
-        requireOwnedProject(input.userId, input.projectId);
+        const project = requireOwnedProject(input.userId, input.projectId);
+        if (project.mode !== input.mode) throw new ValidationError('Run mode does not match the project');
         const id = newId('run');
-        q.insertRun.run({
-          id,
-          projectId: input.projectId,
-          userId: input.userId,
-          mode: input.mode,
-          commitSha: input.commitSha,
-          commitSummary: input.commitSummary,
-          commitCommittedAt: input.commitCommittedAt,
-          checksRequested: toJson(input.checksRequested),
-          idempotencyKey: input.idempotencyKey,
-          snapshotId: input.snapshotId,
-          commitRelations: toJson(input.commitRelations),
-          createdAt: now(),
-        });
+        try {
+          q.insertRun.run({
+            id,
+            projectId: input.projectId,
+            userId: input.userId,
+            mode: input.mode,
+            commitSha: input.commitSha,
+            commitSummary: input.commitSummary,
+            commitCommittedAt: input.commitCommittedAt,
+            checksRequested: toJson(input.checksRequested),
+            idempotencyKey: input.idempotencyKey,
+            snapshotId: input.snapshotId,
+            commitRelations: toJson(input.commitRelations),
+            createdAt: now(),
+          });
+        } catch (err) {
+          if (isDuplicateIdempotencyKey(err)) {
+            const error = new ValidationError('A run with this idempotency key already exists');
+            error.cause = err;
+            throw error;
+          }
+          throw err;
+        }
         return runUnscoped(id) as Run;
       });
     },
@@ -472,7 +490,8 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
 
     listRuns(userId, projectId, options) {
       const requested = options?.limit ?? DEFAULT_RUN_LIMIT;
-      const limit = Number.isFinite(requested) ? Math.min(MAX_RUN_LIMIT, Math.max(1, Math.floor(requested))) : DEFAULT_RUN_LIMIT;
+      const limit = Number.isFinite(requested) ? Math.min(MAX_RUN_LIMIT, Math.floor(requested)) : DEFAULT_RUN_LIMIT;
+      if (limit <= 0) return [];
       return (q.listRuns.all(projectId, userId, limit) as RunRow[]).map(toRun);
     },
 

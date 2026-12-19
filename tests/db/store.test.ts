@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { fixedClock } from '../../src/core/clock.ts';
-import { NotFoundError } from '../../src/core/errors.ts';
+import { NotFoundError, ValidationError } from '../../src/core/errors.ts';
 import { isId } from '../../src/core/ids.ts';
 import type { Store } from '../../src/core/ports.ts';
 import { openStore, SCHEMA_VERSION } from '../../src/db/index.ts';
@@ -200,9 +200,45 @@ describe('runs', () => {
   it('rejects a duplicate idempotency key', () => {
     const w = world();
     const input = newRunInput(w.aliceProject);
-    w.store.createRun(input);
-    expect(() => w.store.createRun({ ...input })).toThrow(/UNIQUE/);
-    expect(() => w.store.createRun({ ...newRunInput(w.bobProject), idempotencyKey: input.idempotencyKey })).toThrow();
+    const first = w.store.createRun(input);
+    let caught: unknown;
+    try {
+      w.store.createRun({ ...input });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(ValidationError);
+    expect((caught as Error).message).toBe('A run with this idempotency key already exists');
+    expect((caught as { cause?: { code?: string } }).cause?.code).toBe('SQLITE_CONSTRAINT_UNIQUE');
+    expect(() => w.store.createRun({ ...newRunInput(w.bobProject), idempotencyKey: input.idempotencyKey })).toThrow(
+      'A run with this idempotency key already exists',
+    );
+    expect(w.store.listActiveRuns()).toEqual([first]);
+    expect(w.store.getRunByIdempotencyKey(input.idempotencyKey)).toEqual(first);
+  });
+
+  it('lets other constraint errors on run insert propagate unchanged', () => {
+    const w = world();
+    const bad = { ...newRunInput(w.aliceProject), commitSummary: null } as unknown as Parameters<Store['createRun']>[0];
+    let caught: unknown;
+    try {
+      w.store.createRun(bad);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Database.SqliteError);
+    expect(caught).not.toBeInstanceOf(ValidationError);
+    expect((caught as { code: string }).code).toBe('SQLITE_CONSTRAINT_NOTNULL');
+  });
+
+  it('refuses a run whose mode differs from the project', () => {
+    const w = world();
+    expect(() => w.store.createRun(newRunInput(w.aliceProject, { mode: 'live' }))).toThrow(ValidationError);
+    expect(() => w.store.createRun(newRunInput(w.aliceProject, { mode: 'live' }))).toThrow('Run mode does not match the project');
+    expect(w.store.listRuns(w.alice.id, w.aliceProject.id)).toEqual([]);
+    const live = w.store.createProject({ userId: w.alice.id, mode: 'live', repoId: 9, repoFullName: 'demo/live', installationId: 1, defaultBranch: 'main' });
+    expect(() => w.store.createRun(newRunInput(live, { mode: 'fixture' }))).toThrow('Run mode does not match the project');
+    expect(w.store.createRun(newRunInput(live)).mode).toBe('live');
   });
 
   it('refuses to create a run in another user\'s project', () => {
@@ -274,7 +310,9 @@ describe('runs', () => {
     const otherProjectRun = w.store.createRun(newRunInput(w.aliceOtherProject));
     expect(w.store.listRuns(w.alice.id, w.aliceProject.id).map((r) => r.id)).toEqual([...ids].reverse());
     expect(w.store.listRuns(w.alice.id, w.aliceProject.id, { limit: 2 }).map((r) => r.id)).toEqual([ids[4], ids[3]]);
-    expect(w.store.listRuns(w.alice.id, w.aliceProject.id, { limit: 0 })).toHaveLength(1);
+    expect(w.store.listRuns(w.alice.id, w.aliceProject.id, { limit: 0 })).toEqual([]);
+    expect(w.store.listRuns(w.alice.id, w.aliceProject.id, { limit: -3 })).toEqual([]);
+    expect(w.store.listRuns(w.alice.id, w.aliceProject.id, { limit: 0.5 })).toEqual([]);
     expect(w.store.listRuns(w.alice.id, w.aliceOtherProject.id).map((r) => r.id)).toEqual([otherProjectRun.id]);
 
     for (let i = 0; i < 205; i++) w.store.createRun(newRunInput(w.aliceProject));
@@ -288,6 +326,24 @@ describe('runs', () => {
     expect(active[0]!.id).toBe(ids[1]);
     expect(active.map((r) => r.id)).toContain(bobRun.id);
     expect(active.map((r) => r.id)).not.toContain(ids[0]);
+  });
+
+  it('denies run reports and evidence across users in both directions', () => {
+    const w = world();
+    const aliceRun = w.store.createRun(newRunInput(w.aliceProject));
+    const bobRun = w.store.createRun(newRunInput(w.bobProject));
+    w.store.saveRunResults(aliceRun.id, sampleResults());
+    w.store.saveRunResults(bobRun.id, sampleResults());
+    const aliceEvidence = w.store.getRunReport(w.alice.id, aliceRun.id)!.checks[0]!.observations[0]!.evidence[0]!;
+    const bobEvidence = w.store.getRunReport(w.bob.id, bobRun.id)!.checks[0]!.observations[0]!.evidence[0]!;
+
+    expect(w.store.getRunReport(w.bob.id, aliceRun.id)).toBeNull();
+    expect(w.store.getRunReport(w.alice.id, bobRun.id)).toBeNull();
+    expect(w.store.getRunReport(w.bob.id, bobRun.id)!.run.id).toBe(bobRun.id);
+    expect(w.store.getEvidence(w.bob.id, aliceEvidence.id)).toBeNull();
+    expect(w.store.getEvidence(w.alice.id, bobEvidence.id)).toBeNull();
+    expect(w.store.getEvidence(w.alice.id, aliceEvidence.id)).toEqual(aliceEvidence);
+    expect(w.store.getEvidence(w.bob.id, bobEvidence.id)).toEqual(bobEvidence);
   });
 
   it('denies other users', () => {
@@ -502,6 +558,103 @@ describe('findings', () => {
     expect(w.store.getFinding(w.alice.id, 'fnd_missing000000')).toBeNull();
   });
 
+  it('lists findings across users in both directions', () => {
+    const w = world();
+    const { finding: aliceFinding } = runWithFinding(w);
+    const bobRun = w.store.createRun(newRunInput(w.bobProject));
+    const bobFinding = w.store.insertFinding({
+      projectId: w.bobProject.id,
+      checkId: 'session-cookie-flags',
+      key: aliceFinding.key,
+      kind: 'failed_assertion',
+      title: 'Bob finding',
+      severity: 'low',
+      firstRunId: bobRun.id,
+      lastSeenRunId: bobRun.id,
+      lastSeenCommitSha: SHA_A,
+    });
+    expect(w.store.listFindings(w.bob.id, w.aliceProject.id)).toEqual([]);
+    expect(w.store.listFindings(w.alice.id, w.bobProject.id)).toEqual([]);
+    expect(w.store.listFindings(w.alice.id, w.bobProject.id, { status: 'open' })).toEqual([]);
+    expect(w.store.listFindings(w.alice.id, w.aliceProject.id)).toEqual([aliceFinding]);
+    expect(w.store.listFindings(w.bob.id, w.bobProject.id)).toEqual([bobFinding]);
+    expect(w.store.getFinding(w.alice.id, bobFinding.id)).toBeNull();
+  });
+
+  it('refuses a finding whose runs belong to another project', () => {
+    const w = world();
+    const aliceRun = w.store.createRun(newRunInput(w.aliceProject));
+    const bobRun = w.store.createRun(newRunInput(w.bobProject));
+    const base = {
+      projectId: w.aliceProject.id,
+      checkId: 'session-cookie-flags',
+      kind: 'failed_assertion' as const,
+      title: 't',
+      severity: 'low' as const,
+      lastSeenCommitSha: SHA_A,
+    };
+    expect(() => w.store.insertFinding({ ...base, key: 'k1', firstRunId: bobRun.id, lastSeenRunId: aliceRun.id })).toThrow(/FOREIGN KEY/);
+    expect(() => w.store.insertFinding({ ...base, key: 'k2', firstRunId: aliceRun.id, lastSeenRunId: bobRun.id })).toThrow(/FOREIGN KEY/);
+    expect(w.store.listFindingsForProject(w.aliceProject.id)).toEqual([]);
+
+    const finding = w.store.insertFinding({ ...base, key: 'k3', firstRunId: aliceRun.id, lastSeenRunId: aliceRun.id });
+    expect(finding.resolvedRunId).toBeNull();
+    expect(() => w.store.updateFinding(finding.id, { status: 'verified_fixed', resolvedRunId: bobRun.id })).toThrow(/FOREIGN KEY/);
+    expect(() => w.store.updateFinding(finding.id, { lastSeenRunId: bobRun.id })).toThrow(/FOREIGN KEY/);
+    expect(w.store.listFindingsForProject(w.aliceProject.id)).toEqual([finding]);
+    const resolved = w.store.updateFinding(finding.id, { status: 'verified_fixed', resolvedRunId: aliceRun.id });
+    expect(resolved.resolvedRunId).toBe(aliceRun.id);
+    expect(w.store.updateFinding(finding.id, { status: 'open', resolvedRunId: null }).resolvedRunId).toBeNull();
+  });
+
+  it('refuses an event whose observation belongs to another project', () => {
+    const w = world();
+    const { run, finding } = runWithFinding(w);
+    const bobRun = w.store.createRun(newRunInput(w.bobProject));
+    w.store.saveRunResults(bobRun.id, sampleResults());
+    const bobObservation = w.store.getRunReport(w.bob.id, bobRun.id)!.checks[0]!.observations[0]!;
+    expect(() =>
+      w.store.addFindingEvent({
+        findingId: finding.id,
+        projectId: w.aliceProject.id,
+        runId: run.id,
+        observationId: bobObservation.id,
+        type: 'reopened',
+        detail: '',
+      }),
+    ).toThrow(/another project/);
+    expect(() =>
+      w.store.addFindingEvent({
+        findingId: finding.id,
+        projectId: w.aliceProject.id,
+        runId: run.id,
+        observationId: 'obs_missing000000',
+        type: 'reopened',
+        detail: '',
+      }),
+    ).toThrow();
+    expect(w.store.getFinding(w.alice.id, finding.id)!.events).toHaveLength(1);
+  });
+
+  it('keeps events and nulls their observation when run results are replaced', () => {
+    const w = world();
+    const { run, finding, event } = runWithFinding(w);
+    expect(event.observationId).not.toBeNull();
+    w.store.saveRunResults(run.id, sampleResults());
+    const after = w.store.getFinding(w.alice.id, finding.id)!;
+    expect(after.events).toEqual([{ ...event, observationId: null }]);
+    const newObservation = w.store.getRunReport(w.alice.id, run.id)!.checks[0]!.observations[0]!;
+    const linked = w.store.addFindingEvent({
+      findingId: finding.id,
+      projectId: w.aliceProject.id,
+      runId: run.id,
+      observationId: newObservation.id,
+      type: 'reopened',
+      detail: 'Seen again',
+    });
+    expect(linked.observationId).toBe(newObservation.id);
+  });
+
   it('refuses an event whose run or finding belongs to another project', () => {
     const w = world();
     const { finding } = runWithFinding(w);
@@ -534,6 +687,8 @@ describe('assistant messages and notes', () => {
     expect(w.store.listAssistantMessages(w.alice.id, w.aliceProject.id)).toEqual(messages);
     expect(w.store.listAssistantMessages(w.alice.id, w.aliceProject.id, { limit: 2 }).map((m) => m.content)).toEqual(['three', 'four']);
     expect(w.store.listAssistantMessages(w.alice.id, w.aliceProject.id, { limit: 3 }).map((m) => m.content)).toEqual(['two', 'three', 'four']);
+    expect(w.store.listAssistantMessages(w.alice.id, w.aliceProject.id, { limit: 0 })).toEqual([]);
+    expect(w.store.listAssistantMessages(w.alice.id, w.aliceProject.id, { limit: -1 })).toEqual([]);
     expect(w.store.listAssistantMessages(w.alice.id, w.aliceOtherProject.id).map((m) => m.content)).toEqual(['elsewhere']);
     expect(w.store.listAssistantMessages(w.bob.id, w.aliceProject.id)).toEqual([]);
     expect(w.store.listAssistantMessages(w.bob.id, w.bobProject.id)).toEqual([]);
@@ -613,6 +768,20 @@ describe('transactions', () => {
       }),
     ).toThrow('outer failure');
     expect(w.store.listProjectNotes(w.alice.id, w.aliceProject.id)).toEqual([]);
+
+    const kept = w.store.transaction(() => {
+      const outer = w.store.addProjectNote({ userId: w.alice.id, projectId: w.aliceProject.id, body: 'outer kept', author: 'user' });
+      expect(() =>
+        w.store.transaction(() => {
+          w.store.addProjectNote({ userId: w.alice.id, projectId: w.aliceProject.id, body: 'inner rolled back', author: 'user' });
+          w.store.createRun(newRunInput(w.aliceProject));
+          throw new Error('inner caught');
+        }),
+      ).toThrow('inner caught');
+      return outer;
+    });
+    expect(w.store.listProjectNotes(w.alice.id, w.aliceProject.id)).toEqual([kept]);
+    expect(w.store.listRuns(w.alice.id, w.aliceProject.id)).toEqual([]);
 
     const value = w.store.transaction(() => w.store.transaction(() => 7));
     expect(value).toBe(7);

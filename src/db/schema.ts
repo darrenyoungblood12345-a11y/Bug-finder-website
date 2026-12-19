@@ -111,7 +111,8 @@ export const MIGRATIONS: readonly string[] = [
     observed        TEXT NOT NULL,
     location        TEXT NOT NULL,
     remediation     TEXT,
-    position        INTEGER NOT NULL
+    position        INTEGER NOT NULL,
+    UNIQUE (id, project_id)
   );
   CREATE INDEX observations_check ON observations (check_result_id, position);
   CREATE INDEX observations_run ON observations (run_id);
@@ -140,14 +141,17 @@ export const MIGRATIONS: readonly string[] = [
     title                TEXT NOT NULL,
     severity             TEXT NOT NULL,
     status               TEXT NOT NULL CHECK (status IN ('open', 'verified_fixed', 'no_longer_flagged')),
-    first_run_id         TEXT NOT NULL REFERENCES runs (id),
-    last_seen_run_id     TEXT NOT NULL REFERENCES runs (id),
+    first_run_id         TEXT NOT NULL,
+    last_seen_run_id     TEXT NOT NULL,
     last_seen_commit_sha TEXT NOT NULL,
-    resolved_run_id      TEXT REFERENCES runs (id),
+    resolved_run_id      TEXT,
     created_at           TEXT NOT NULL,
     updated_at           TEXT NOT NULL,
     UNIQUE (project_id, check_id, key),
-    UNIQUE (id, project_id)
+    UNIQUE (id, project_id),
+    FOREIGN KEY (first_run_id, project_id) REFERENCES runs (id, project_id),
+    FOREIGN KEY (last_seen_run_id, project_id) REFERENCES runs (id, project_id),
+    FOREIGN KEY (resolved_run_id, project_id) REFERENCES runs (id, project_id)
   );
   CREATE INDEX findings_project_status ON findings (project_id, status, updated_at);
 
@@ -166,6 +170,22 @@ export const MIGRATIONS: readonly string[] = [
   CREATE INDEX finding_events_finding ON finding_events (finding_id, created_at);
   CREATE INDEX finding_events_run ON finding_events (run_id, created_at);
   CREATE INDEX finding_events_observation ON finding_events (observation_id);
+
+  -- A composite key cannot null only observation_id on delete, so the project match is enforced here.
+  CREATE TRIGGER finding_events_observation_project_insert
+  BEFORE INSERT ON finding_events
+  WHEN NEW.observation_id IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM observations o WHERE o.id = NEW.observation_id AND o.project_id = NEW.project_id)
+  BEGIN
+    SELECT RAISE(ABORT, 'finding event observation belongs to another project');
+  END;
+  CREATE TRIGGER finding_events_observation_project_update
+  BEFORE UPDATE OF observation_id, project_id ON finding_events
+  WHEN NEW.observation_id IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM observations o WHERE o.id = NEW.observation_id AND o.project_id = NEW.project_id)
+  BEGIN
+    SELECT RAISE(ABORT, 'finding event observation belongs to another project');
+  END;
 
   CREATE TABLE assistant_messages (
     id         TEXT PRIMARY KEY,
