@@ -15,7 +15,7 @@ The styling in `public/style.css` is a deliberate placeholder.
 
 | | |
 |---|---|
-| Works today, tested here | Fixture mode end to end: sign-in, projects, reviews, findings, comparison, assistant answers from records, JSON API. 518 automated tests. The demo path below was also clicked through in headless Chrome. |
+| Works today, tested here | Fixture mode end to end: sign-in, projects, reviews, findings, comparison, assistant answers from records, JSON API. 528 automated tests. The demo path below was also clicked through in headless Chrome. |
 | Built and unit tested, not yet run for real | Live mode: GitHub App sign-in and snapshots (tested against a fake GitHub), the HTTP lab worker (tested over real local HTTP), the Docker executor (tested with a fake `docker` command; no Docker daemon was available), the local model client and model source review (tested against a local fake server). |
 | Built, and run against a real Hermes with a stand-in model | Personal agents: one Hermes agent per user and project, each with its own home and memory. Twelve more tests drive a real Hermes Agent 0.19.0 gateway (run them with `REAL_HERMES_BIN`). Not yet run against a real model. See [deploy/hermes](deploy/hermes/README.md). |
 | Not built | Deployment scripts, a reverse proxy or TLS setup, clean-up of old snapshots, any check beyond the three listed below. |
@@ -40,7 +40,7 @@ that really starts the demo apps as local processes, and no model. Every page ca
 "Fixture mode" banner, and fixture records are kept in their own database file.
 
 ```sh
-npm test             # 518 tests, about 8 seconds
+npm test             # 528 tests, about 8 seconds
 npm run typecheck
 ```
 
@@ -157,6 +157,14 @@ Every request carries `Authorization: Bearer <shared secret>`.
 Node does not read `.env` by itself. Use `node --env-file=.env src/server.ts`, or export the
 variables from your service manager.
 
+Notes from a first install on a small Linux machine:
+
+- Use a Node build from nodejs.org. Some distribution packages of Node 22 are built without
+  TypeScript support and fail with `ERR_UNKNOWN_FILE_EXTENSION` on `src/server.ts`.
+- Rootless Docker works for the lab worker. Run the worker as the account that owns the
+  Docker socket and set `DOCKER_HOST` to it.
+- Before inviting people, set `ALLOWED_GITHUB_LOGINS` and read [docs/testers.md](docs/testers.md).
+
 ### Environment variables
 
 Every value in `.env.example` is a placeholder.
@@ -173,6 +181,7 @@ Every value in `.env.example` is a placeholder.
 | `TOKEN_ENCRYPTION_KEY` | website | 32 random bytes, base64. Encrypts GitHub tokens at rest. Required in live mode |
 | `GITHUB_APP_SLUG`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | website | The GitHub App. Required in live mode |
 | `GITHUB_API_BASE_URL`, `GITHUB_WEB_BASE_URL` | website | Only for GitHub Enterprise |
+| `ALLOWED_GITHUB_LOGINS` | website | Invite list: comma-separated GitHub user names. When set, only these accounts can sign in, and the sessions of an account that is off the list are refused. Empty means any GitHub account |
 | `APPROVED_REPOS` | website | Comma-separated `owner/name` list. Only these can be reviewed |
 | `MAX_SNAPSHOT_BYTES` | website | Largest snapshot download accepted |
 | `LAB_URL` | website | Base URL of the lab worker. Required in live mode |
@@ -205,6 +214,8 @@ Every value in `.env.example` is a placeholder.
   run, finding, evidence or note behaves exactly like one that does not exist.
 - GitHub tokens are encrypted at rest, stay on the website's server and are never sent to the
   browser, the lab or the model. A token is never resent after a redirect.
+- With `ALLOWED_GITHUB_LOGINS` set, a GitHub account that is not on the list is turned away at
+  sign-in and nothing about it is stored.
 - State-changing requests need a per-session CSRF token. Sessions are `HttpOnly` cookies.
 - The app under test runs in a container with no outside network, a read-only file system,
   dropped capabilities, and memory, CPU and process limits. Repository content and model

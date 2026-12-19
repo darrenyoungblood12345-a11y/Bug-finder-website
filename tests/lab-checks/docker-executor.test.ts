@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { create, WriteEntry } from 'tar';
@@ -27,6 +27,7 @@ const DOCKER: WorkerConfig['docker'] = {
   startupTimeoutMs: 4000,
 };
 
+const PROBE_SOURCE = '// stand-in for the sign-in probe\n';
 const temps: string[] = [];
 function tempDir(): string {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'bf-lab-docker-'));
@@ -115,7 +116,12 @@ async function setup(revisionDir = 'demo-shop/rev-1-missing-httponly', fake = fa
   const snapshotDir = tempDir();
   const workDir = path.join(tempDir(), 'work');
   const snapshotId = await snapshotOf(snapshotDir, revisionDir);
-  const executor = createDockerExecutor({ docker: DOCKER, snapshotDir, workDir, probeDir: '/opt/lab-probe', sourceReviewer: reviewer, run: fake.run });
+  // A probe folder as a strict umask leaves it: nobody but the worker's own account may read it.
+  const probeDir = path.join(tempDir(), 'lab-probe');
+  mkdirSync(probeDir, { mode: 0o700 });
+  writeFileSync(path.join(probeDir, 'probe.mjs'), PROBE_SOURCE, { mode: 0o600 });
+  chmodSync(probeDir, 0o700);
+  const executor = createDockerExecutor({ docker: DOCKER, snapshotDir, workDir, probeDir, sourceReviewer: reviewer, run: fake.run });
   const job = makeJob({ repository: REPOSITORY, commitSha: COMMIT, snapshotId, checks: ALL });
   job.mode = 'live';
   return { executor, job, workDir, fake, snapshotId };
@@ -199,7 +205,9 @@ describe('docker executor', () => {
     expect(appMount).toMatch(/:\/app:ro$/);
     expect(appMount.startsWith(workDir)).toBe(true);
     expect(app.args.slice(-3)).toEqual([DOCKER.runtimeImage, 'node', 'server.js']);
-    expect(hasSequence(probe.args, ['-v', '/opt/lab-probe:/probe:ro'])).toBe(true);
+    const probeMount = probe.args[probe.args.indexOf('-v') + 1]!;
+    expect(probeMount).toMatch(/\/probe:\/probe:ro$/);
+    expect(probeMount.startsWith(workDir)).toBe(true);
     expect(probe.args.slice(-4)).toEqual([DOCKER.runtimeImage, 'node', '/probe/probe.mjs', 'http://app:8080']);
 
     for (const call of fake.calls) {
@@ -211,6 +219,36 @@ describe('docker executor', () => {
       expect(joined).not.toContain(snapshotId);
     }
     expectCleanup(fake.calls);
+    expect(readdirSync(workDir)).toEqual([]);
+  });
+
+  it('gives the probe container its own readable copy of the probe, whatever the modes of the original', async () => {
+    let seen: { dir: number; file: number; text: string } | null = null;
+    const fake = fakeDocker({
+      other: (args) => {
+        if (args[0] === 'run' && args.includes('--rm')) {
+          const dir = args[args.indexOf('-v') + 1]!.replace(/:\/probe:ro$/, '');
+          seen = { dir: statSync(dir).mode & 0o777, file: statSync(path.join(dir, 'probe.mjs')).mode & 0o777, text: readFileSync(path.join(dir, 'probe.mjs'), 'utf8') };
+        }
+        return undefined;
+      },
+    });
+    const { executor, job, workDir } = await setup('demo-shop/rev-1-missing-httponly', fake);
+    await executor.execute(job, makeContext().ctx);
+    expect(seen).toEqual({ dir: 0o755, file: 0o644, text: PROBE_SOURCE });
+    expect(readdirSync(workDir)).toEqual([]);
+  });
+
+  it('fails the job, with no containers started, when the probe cannot be prepared', async () => {
+    const snapshotDir = tempDir();
+    const workDir = path.join(tempDir(), 'work');
+    const snapshotId = await snapshotOf(snapshotDir, 'demo-shop/rev-1-missing-httponly');
+    const fake = fakeDocker();
+    const executor = createDockerExecutor({ docker: DOCKER, snapshotDir, workDir, probeDir: path.join(tempDir(), 'missing'), sourceReviewer: null, run: fake.run });
+    const job = makeJob({ repository: REPOSITORY, commitSha: COMMIT, snapshotId, checks: ALL });
+    job.mode = 'live';
+    await expect(executor.execute(job, makeContext().ctx)).rejects.toMatchObject({ code: 'runtime_unavailable' });
+    expect(fake.calls.some((c) => c.args[0] === 'run')).toBe(false);
     expect(readdirSync(workDir)).toEqual([]);
   });
 

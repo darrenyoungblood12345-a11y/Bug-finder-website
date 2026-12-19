@@ -4,7 +4,7 @@ import { FIXTURE_USERS } from '../../fixtures/manifest.ts';
 import type { AppConfig } from '../config.ts';
 import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
-import { GitHubAuthRequiredError, ValidationError } from '../core/errors.ts';
+import { GitHubAuthRequiredError, NotInvitedError, ValidationError } from '../core/errors.ts';
 import type { AuthService, AuthenticatedRequest, Store } from '../core/ports.ts';
 import type { Session, User } from '../core/types.ts';
 import { API_TIMEOUT_MS, apiHeaders, githubUnavailable, requestUserToken } from '../github/client.ts';
@@ -50,6 +50,9 @@ export function createAuthService(deps: { config: AppConfig; store: Store; clock
   const cookieName = secure ? '__Host-bf_session' : 'bf_session';
   const stateCookieName = secure ? '__Host-bf_oauth_state' : 'bf_oauth_state';
   const redirectUri = `${config.publicBaseUrl}/auth/github/callback`;
+  const inviteList = new Set(config.github.allowedLogins);
+  /** With no invite list, every GitHub account that completes sign-in is let in. */
+  const invited = (login: string): boolean => inviteList.size === 0 || inviteList.has(login.toLowerCase());
   const vault = createTokenVault({ config, store, clock });
   let lastPurgeMs = Number.NEGATIVE_INFINITY;
 
@@ -134,6 +137,8 @@ export function createAuthService(deps: { config: AppConfig; store: Store; clock
       if (session === null) return null;
       const user = store.getUser(session.userId);
       if (user === null) return null;
+      // An account taken off the invite list loses its open sessions too.
+      if (live && !invited(user.login)) return null;
       return { user, session };
     },
 
@@ -166,6 +171,8 @@ export function createAuthService(deps: { config: AppConfig; store: Store; clock
       }
       const tokens = await requestUserToken({ config, fetch: doFetch, now: () => clock.now() }, { code, redirectUri });
       const githubUser = await fetchGitHubUser(tokens.accessToken);
+      // Checked before anything about the account is stored: no user row, no token.
+      if (!invited(githubUser.login)) throw new NotInvitedError();
       const displayName = (githubUser.name?.trim() || githubUser.login).slice(0, 100);
       const user = store.upsertGitHubUser({ githubUserId: githubUser.id, login: githubUser.login, displayName });
       vault.save(user.id, tokens);

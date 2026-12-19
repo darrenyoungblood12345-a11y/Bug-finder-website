@@ -27,6 +27,8 @@ export interface AppConfig {
     clientSecret: string | null;
     apiBaseUrl: string;
     webBaseUrl: string;
+    /** Lower-case GitHub logins. When not empty, only these accounts can sign in (live mode). */
+    allowedLogins: string[];
     /** Lower-case "owner/name" entries. Only these can be reviewed in live mode. */
     approvedRepos: string[];
     /** Refuse snapshots larger than this many bytes (compressed). */
@@ -198,6 +200,13 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
     .split(',')
     .map((entry) => entry.trim().toLowerCase())
     .filter(Boolean);
+  const allowedLogins = (str(env, 'ALLOWED_GITHUB_LOGINS') ?? '')
+    .split(',')
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(Boolean);
+  for (const entry of live ? allowedLogins : []) {
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,38})$/.test(entry)) throw new ConfigError(`ALLOWED_GITHUB_LOGINS entry "${entry}" must be a GitHub user name`);
+  }
   for (const entry of approvedRepos) {
     if (!/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/.test(entry)) throw new ConfigError(`APPROVED_REPOS entry "${entry}" must look like owner/name`);
   }
@@ -219,6 +228,7 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
       clientSecret: live ? required(env, 'GITHUB_CLIENT_SECRET', 'in live mode') : null,
       apiBaseUrl: httpUrl(env, 'GITHUB_API_BASE_URL') ?? 'https://api.github.com',
       webBaseUrl: httpUrl(env, 'GITHUB_WEB_BASE_URL') ?? 'https://github.com',
+      allowedLogins,
       approvedRepos,
       maxSnapshotBytes: int(env, 'MAX_SNAPSHOT_BYTES', 50 * 1024 * 1024, 1024, 2 * 1024 * 1024 * 1024),
     },

@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Services } from '../../compose.ts';
-import { AppError, ValidationError } from '../../core/errors.ts';
+import { AppError, NotInvitedError, ValidationError } from '../../core/errors.ts';
 import { CsrfError, cookieSecure, formField, getAuth, newRequestToken, pageContext, requirePost, safeEqual, sendHtml } from '../context.ts';
 import { renderSignIn } from '../views/basic.ts';
 
@@ -81,7 +81,7 @@ export function registerAuthRoutes(app: FastifyInstance, services: Services): vo
     } catch (err) {
       const message = err instanceof AppError ? err.message : 'Sign-in with GitHub failed. Please try again.';
       if (!(err instanceof AppError)) services.logger.warn(`web: GitHub sign-in failed: ${err instanceof Error ? err.name : 'unknown error'}`);
-      return renderSignInPage(services, request, reply, message, 400);
+      return renderSignInPage(services, request, reply, message, err instanceof NotInvitedError ? 403 : 400);
     }
   });
 

@@ -1,0 +1,45 @@
+# Running a small test with real people
+
+This is for the operator of a live-mode site who wants a handful of invited people to try it.
+
+## Before you invite anyone
+
+- Run in live mode behind an `https://` address and set `PUBLIC_BASE_URL` to it. The GitHub
+  App's callback URL must be `<PUBLIC_BASE_URL>/auth/github/callback`.
+- Set `ALLOWED_GITHUB_LOGINS` to the GitHub user names of your testers. Without it, anyone
+  with a GitHub account can sign in.
+- Set `APPROVED_REPOS` to the repositories that may be reviewed. A tester can only review a
+  repository that is on this list, that the GitHub App is installed on, and that their own
+  GitHub account can read.
+- Sign in yourself and run one review end to end.
+- With a second GitHub account, confirm that it cannot see the first account's projects.
+
+Changing either list needs a restart of the website.
+
+## What to tell testers
+
+- They sign in with GitHub. The site asks GitHub for read access to code and metadata only,
+  through the GitHub App, and only on repositories the app is installed on.
+- A review downloads one commit of the repository to the operator's machines. The code is
+  read by rule-based checks and, when a local model is configured, by that model. It is not
+  sent to any outside service by this software.
+- The check that actually runs an app only supports one stack today: a `server.js` at the
+  repository root with no dependencies to install. Other repositories get source reviews
+  only, and the report says so.
+- Only an assertion (a check that ran the app) can pass or fail. A source review can only
+  flag something for a person to look at, and the model's flags can be wrong.
+- The assistant explains results from the stored records. It cannot change a result.
+
+## What to expect as the operator
+
+- Reviews queue. One model server answers one request at a time, and the lab runs a bounded
+  number of jobs.
+- Snapshots and reports accumulate in `DATA_DIR`; old snapshots are not cleaned up yet.
+- To remove a tester, take their name off `ALLOWED_GITHUB_LOGINS` and restart. Their sessions
+  are refused for as long as the name is off the list. Reviews they already started still
+  finish, and their projects and reports stay in the database.
+- The list holds GitHub user names, not account ids. A tester who renames their account must
+  be listed again under the new name, and a name that a tester gives up should come off the
+  list, because GitHub lets someone else take it.
+- An account that is turned away has still completed GitHub's authorization screen for the
+  app. Nothing about it is stored here.

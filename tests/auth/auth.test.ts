@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { fixedClock } from '../../src/core/clock.ts';
 import { openStore } from '../../src/db/index.ts';
 import { createAuthService } from '../../src/auth/index.ts';
-import { GitHubAuthRequiredError, ValidationError } from '../../src/core/errors.ts';
+import { GitHubAuthRequiredError, NotInvitedError, ValidationError } from '../../src/core/errors.ts';
 import { createTokenVault } from '../../src/github/token-vault.ts';
 import { API, WEB, fakeFetch, json, memoryStore, tempDir, testConfig } from '../github/helpers.ts';
 import type { Handler } from '../github/helpers.ts';
@@ -212,6 +212,49 @@ describe('GitHub sign-in', () => {
     const tokens = createTokenVault({ config, store, clock }).load(user.id);
     expect(tokens?.accessToken).toBe(FAKE_ACCESS);
     expect(tokens?.refreshToken).toBe(FAKE_REFRESH);
+  });
+
+  describe('invite list', () => {
+    function withList(allowedLogins: string[]) {
+      const { store, clock, file } = fileStore();
+      const config = testConfig({ mode: 'live', allowedLogins });
+      const gh = fakeFetch(githubOk);
+      const auth = createAuthService({ config, store, clock, fetch: gh.fetch });
+      return { store, clock, config, gh, auth, file };
+    }
+
+    it('lets an invited account in, whatever the case GitHub reports', async () => {
+      const upper: Handler = (req) => (req.url.href === `${API}/user` ? json({ id: 4242, login: 'Example-Dev', name: null }) : githubOk(req));
+      const { store, clock } = fileStore();
+      const auth = createAuthService({ config: testConfig({ mode: 'live', allowedLogins: ['example-dev'] }), store, clock, fetch: fakeFetch(upper).fetch });
+      const { redirectUrl, stateCookie } = auth.beginGitHubLogin();
+      const user = await auth.completeGitHubLogin({ code: 'c', state: stateOf(redirectUrl), stateCookieValue: stateCookie.value });
+      expect(user.login).toBe('Example-Dev');
+      expect(auth.authenticate(auth.createSession(user.id).cookieValue)?.user.id).toBe(user.id);
+    });
+
+    it('turns away an account that is not on the list and keeps nothing about it', async () => {
+      const { auth, file } = withList(['someone-else']);
+      const { redirectUrl, stateCookie } = auth.beginGitHubLogin();
+      await expect(auth.completeGitHubLogin({ code: 'c', state: stateOf(redirectUrl), stateCookieValue: stateCookie.value })).rejects.toThrow(NotInvitedError);
+      const raw = dumpDb(file);
+      expect(raw).not.toContain('example-dev');
+      expect(raw).not.toContain(FAKE_ACCESS);
+    });
+
+    it('ends the open sessions of an account that was taken off the list', async () => {
+      const { store, clock } = fileStore();
+      const open = createAuthService({ config: testConfig({ mode: 'live' }), store, clock, fetch: fakeFetch(githubOk).fetch });
+      const { redirectUrl, stateCookie } = open.beginGitHubLogin();
+      const user = await open.completeGitHubLogin({ code: 'c', state: stateOf(redirectUrl), stateCookieValue: stateCookie.value });
+      const { cookieValue } = open.createSession(user.id);
+      expect(open.authenticate(cookieValue)).not.toBeNull();
+
+      const listed = createAuthService({ config: testConfig({ mode: 'live', allowedLogins: ['example-dev'] }), store, clock });
+      expect(listed.authenticate(cookieValue)).not.toBeNull();
+      const removed = createAuthService({ config: testConfig({ mode: 'live', allowedLogins: ['someone-else'] }), store, clock });
+      expect(removed.authenticate(cookieValue)).toBeNull();
+    });
   });
 
   it('refuses tampered, expired, mismatched and missing state', async () => {

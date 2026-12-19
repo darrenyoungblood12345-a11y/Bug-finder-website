@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CHECK_COOKIE_FLAGS_SOURCE, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../../checks/catalog.ts';
@@ -32,7 +32,7 @@ export interface DockerExecutorOptions {
   snapshotDir: string;
   /** Scratch space for per-job extraction. */
   workDir: string;
-  /** Directory with probe.mjs, mounted read-only into the probe container. */
+  /** Directory with probe.mjs. Each job gets its own copy, mounted read-only into the probe container. */
   probeDir?: string;
   sourceReviewer: SourceReviewer | null;
   run?: DockerRun;
@@ -43,6 +43,7 @@ const CLI_TIMEOUT_MS = 30_000;
 const APP_PORT = 8080;
 const CONTAINER_USER = '10001:10001';
 const REVIEWER_OUTCOMES: ReadonlySet<string> = new Set(['flagged', 'nothing_flagged', 'error']);
+const PROBE_FILE = 'probe.mjs';
 const DEFAULT_PROBE_DIR = fileURLToPath(new URL('../../../lab-probe/', import.meta.url));
 
 function capOutput(value: unknown): string {
@@ -179,7 +180,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): JobExecuto
     }
   }
 
-  async function sessionCookieCheck(check: CheckRef, appDir: string, signal: AbortSignal): Promise<CheckResultV1> {
+  async function sessionCookieCheck(check: CheckRef, appDir: string, probeMount: string, signal: AbortSignal): Promise<CheckResultV1> {
     const started = performance.now();
     const stack = await detectStack(appDir);
     if (!stack.supported) {
@@ -228,12 +229,12 @@ export function createDockerExecutor(options: DockerExecutorOptions): JobExecuto
           '--network', network,
           ...labels,
           ...hardening,
-          '-v', `${probeDir}:/probe:ro`,
+          '-v', `${probeMount}:/probe:ro`,
           '-e', `LAB_SYNTHETIC_USER=${username}`,
           '-e', `LAB_SYNTHETIC_PASSWORD=${password}`,
           '-e', `LAB_PROBE_STARTUP_TIMEOUT_MS=${docker.startupTimeoutMs}`,
           docker.runtimeImage,
-          'node', '/probe/probe.mjs', `http://app:${APP_PORT}`,
+          'node', `/probe/${PROBE_FILE}`, `http://app:${APP_PORT}`,
         ],
         signal,
         docker.startupTimeoutMs + CLI_TIMEOUT_MS,
@@ -309,6 +310,19 @@ export function createDockerExecutor(options: DockerExecutorOptions): JobExecuto
         await chmod(appDir, 0o755);
         await extractSnapshot({ snapshotDir, snapshotId: job.source.snapshot_id, destDir: appDir });
         if (signal.aborted) throw abortError(signal);
+        // The probe container runs as an unprivileged user that is not the worker's. It gets
+        // its own world-readable copy, so the modes of the worker's checkout do not matter.
+        const probeMount = path.join(jobDir, 'probe');
+        if (wantsApp) {
+          try {
+            await mkdir(probeMount, { mode: 0o755 });
+            await chmod(probeMount, 0o755);
+            await copyFile(path.join(probeDir, PROBE_FILE), path.join(probeMount, PROBE_FILE));
+            await chmod(path.join(probeMount, PROBE_FILE), 0o644);
+          } catch (err) {
+            throw new JobFailure('runtime_unavailable', 'The lab worker could not prepare its sign-in probe.', { cause: err });
+          }
+        }
         let sources: ReturnType<typeof readSourceFiles> | null = null;
         const readSources = () => (sources ??= readSourceFiles(appDir));
 
@@ -326,7 +340,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): JobExecuto
           };
 
         const handlers = new Map<string, CheckHandler>([
-          [checkRefKey(CHECK_SESSION_COOKIE_HTTPONLY), guarded('assertion', (check) => sessionCookieCheck(check, appDir, signal))],
+          [checkRefKey(CHECK_SESSION_COOKIE_HTTPONLY), guarded('assertion', (check) => sessionCookieCheck(check, appDir, probeMount, signal))],
           [checkRefKey(CHECK_COOKIE_FLAGS_SOURCE), guarded('source_review', async () => {
             const read = await readSources();
             return cookieFlagsSourceResult(read.files, { signal, omitted: read.omitted });

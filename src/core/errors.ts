@@ -5,6 +5,7 @@
  *   AuthRequiredError        -> redirect to sign-in / 401 on the API
  *   GitHubAuthRequiredError  -> ask the user to sign in with GitHub again
  *   AccessRevokedError       -> 409 with a "reconnect the repository" next action
+ *   NotInvitedError          -> 403 "this account is not on the invite list"
  *   RepoNotApprovedError     -> 403 "this repository is not on the operator's approved list"
  *   LabUnavailableError      -> 503 "lab offline", nothing is recorded as run
  *   LabRejectedError         -> 502, the lab refused the job (contract problem)
@@ -42,6 +43,11 @@ export class GitHubAuthRequiredError extends AppError {
 export class AccessRevokedError extends AppError {
   constructor(message = 'Access to this repository was revoked') {
     super('access_revoked', message);
+  }
+}
+export class NotInvitedError extends AppError {
+  constructor(message = 'This GitHub account is not on the invite list for this site.') {
+    super('not_invited', message);
   }
 }
 export class RepoNotApprovedError extends AppError {
