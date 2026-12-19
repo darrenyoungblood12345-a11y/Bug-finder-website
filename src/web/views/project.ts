@@ -1,0 +1,144 @@
+import type { CatalogEntry, CommitInfo } from '../../core/ports.ts';
+import type { Finding, Project, Run } from '../../core/types.ts';
+import { catalogTitle } from '../../checks/catalog.ts';
+import { html } from '../html.ts';
+import type { SafeHtml } from '../html.ts';
+import { FINDING_KIND_LABELS, findingStatusBadge, formatTime, runStateBadge, shortSha } from '../labels.ts';
+import { csrfField, layout, notice } from '../layout.ts';
+import type { PageContext } from '../layout.ts';
+
+export type CommitListState = { state: 'ok'; commits: CommitInfo[] } | { state: 'github_auth' } | { state: 'unavailable' } | { state: 'not_loaded' };
+
+export interface ProjectView {
+  project: Project;
+  lab: { online: boolean; detail: string | null };
+  runs: Run[];
+  findings: Finding[];
+  commits: CommitListState;
+  checks: CatalogEntry[];
+  requestToken: string;
+  message: { kind: 'info' | 'warning' | 'error'; text: string } | null;
+}
+
+export const LAB_OFFLINE_TEXT = 'The lab is offline. Reports stay readable; new reviews cannot start until it is back.';
+export const REVOKED_TEXT = 'Access to this repository was revoked or could not be confirmed. Earlier reports stay readable. Reinstall the GitHub App on this repository or ask the operator to approve it, then recheck access.';
+
+function findingRows(findings: Finding[]): SafeHtml {
+  return html`<table class="table">
+    <thead><tr><th>Finding</th><th>Kind</th><th>Check</th><th>Severity</th><th>Status</th></tr></thead>
+    <tbody>
+      ${findings.map(
+        (f) => html`<tr>
+          <td><a href="/findings/${f.id}">${f.title}</a></td>
+          <td>${FINDING_KIND_LABELS[f.kind]}</td>
+          <td>${catalogTitle(f.checkId)}</td>
+          <td>${f.severity}</td>
+          <td>${findingStatusBadge(f.status)}</td>
+        </tr>`,
+      )}
+    </tbody>
+  </table>`;
+}
+
+function runOption(run: Run, selected: boolean): SafeHtml {
+  return html`<option value="${run.id}"${selected ? html` selected` : ''}>${shortSha(run.commitSha)} ${run.commitSummary} (${formatTime(run.createdAt)})</option>`;
+}
+
+function compareForm(view: ProjectView): SafeHtml {
+  if (view.runs.length < 2) return html`<p class="muted">Two runs are needed to compare.</p>`;
+  return html`<form method="get" action="/projects/${view.project.id}/compare" class="form-row">
+    <label>Base run <select name="base">${view.runs.map((r, i) => runOption(r, i === 1))}</select></label>
+    <label>Head run <select name="head">${view.runs.map((r, i) => runOption(r, i === 0))}</select></label>
+    <button type="submit" class="button">Compare</button>
+  </form>`;
+}
+
+function commitSelect(view: ProjectView): SafeHtml {
+  const commits = view.commits;
+  if (commits.state === 'github_auth') {
+    return notice('warning', html`Your GitHub sign-in has expired, so the commit list cannot be loaded. <a href="/auth/github">Sign in with GitHub again</a>.`);
+  }
+  if (commits.state === 'unavailable' || commits.state === 'not_loaded') {
+    return notice('warning', 'GitHub is unavailable right now, so the commit list cannot be loaded. Try again in a few minutes.');
+  }
+  if (commits.commits.length === 0) return html`<p class="muted">No commits were found on the default branch.</p>`;
+  return html`<label class="field">Commit (newest first)
+    <select name="commitSha" required>
+      ${commits.commits.map((c) => html`<option value="${c.sha}">${shortSha(c.sha)} ${c.summary} (${formatTime(c.committedAt)})</option>`)}
+    </select></label>`;
+}
+
+function reviewForm(ctx: PageContext, view: ProjectView): SafeHtml {
+  const { project } = view;
+  if (project.accessState === 'revoked') {
+    return html`${notice('error', REVOKED_TEXT)}
+      <form method="post" action="/projects/${project.id}/access/refresh" class="inline-form">${csrfField(ctx)}<button type="submit" class="button">Recheck access</button></form>`;
+  }
+  const canSubmit = view.lab.online && view.commits.state === 'ok' && view.commits.commits.length > 0;
+  return html`<form method="post" action="/projects/${project.id}/reviews" class="review-form">
+    ${csrfField(ctx)}
+    <input type="hidden" name="requestToken" value="${view.requestToken}">
+    ${commitSelect(view)}
+    <fieldset class="checks">
+      <legend>Checks</legend>
+      ${view.checks.map(
+        (c) => html`<div class="check-option">
+          <label><input type="checkbox" name="checks" value="${c.ref.id}@${c.ref.version}" checked> <strong>${c.title}</strong>
+            <span class="muted">(${c.kind === 'assertion' ? 'assertion' : 'source review'}${c.needsModel ? ', needs the local model' : ''})</span></label>
+          <p>${c.description}</p>
+          <p class="muted">Not tested: ${c.notTested}</p>
+          <p class="muted">Supported: ${c.supportedStacks}</p>
+        </div>`,
+      )}
+    </fieldset>
+    <button type="submit" class="button button--primary"${canSubmit ? '' : html` disabled`}>Start review</button>
+  </form>`;
+}
+
+export function renderProject(ctx: PageContext, view: ProjectView): string {
+  const { project, runs } = view;
+  const open = view.findings.filter((f) => f.status === 'open');
+  const resolved = view.findings.filter((f) => f.status !== 'open');
+  const last = runs[0];
+  const access = project.accessState === 'ok' ? 'Confirmed' : project.accessState === 'revoked' ? 'Revoked' : 'Not checked yet';
+  return layout(ctx, {
+    title: project.repoFullName,
+    body: html`<h1>${project.repoFullName}</h1>
+      ${view.message ? notice(view.message.kind, view.message.text) : ''}
+      ${view.lab.online ? '' : notice('warning', LAB_OFFLINE_TEXT)}
+      <section class="card">
+        <dl class="facts">
+          <dt>Default branch</dt><dd>${project.defaultBranch}</dd>
+          <dt>Access</dt><dd>${access}${project.accessCheckedAt ? html` <span class="muted">(checked ${formatTime(project.accessCheckedAt)})</span>` : ''}</dd>
+          <dt>Lab</dt><dd>${view.lab.online ? 'Online' : 'Offline'}</dd>
+          <dt>Last run</dt><dd>${last ? html`<a href="/runs/${last.id}">${shortSha(last.commitSha)} ${last.commitSummary}</a> ${runStateBadge(last.state)}` : 'No runs yet'}</dd>
+        </dl>
+        <p><a href="/projects/${project.id}/assistant">Ask the assistant about this project</a></p>
+      </section>
+      <section class="card">
+        <h2>Start a review</h2>
+        ${reviewForm(ctx, view)}
+      </section>
+      <section class="card">
+        <h2>Open findings</h2>
+        ${open.length ? findingRows(open) : html`<p class="muted">No open findings.</p>`}
+      </section>
+      <section class="card">
+        <h2>Resolved findings</h2>
+        ${resolved.length ? findingRows(resolved) : html`<p class="muted">No resolved findings.</p>`}
+      </section>
+      <section class="card">
+        <h2>Runs</h2>
+        ${runs.length === 0
+          ? html`<p class="empty">No runs yet. Pick a commit and the checks above, then start a review.</p>`
+          : html`<table class="table">
+              <thead><tr><th>Commit</th><th>State</th><th>Started</th></tr></thead>
+              <tbody>${runs.map(
+                (r) => html`<tr><td><a href="/runs/${r.id}">${shortSha(r.commitSha)}</a> ${r.commitSummary}</td><td>${runStateBadge(r.state)}</td><td>${formatTime(r.createdAt)}</td></tr>`,
+              )}</tbody>
+            </table>`}
+        <h3>Compare two runs</h3>
+        ${compareForm(view)}
+      </section>`,
+  });
+}

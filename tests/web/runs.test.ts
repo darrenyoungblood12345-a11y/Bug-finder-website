@@ -1,0 +1,249 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { LabUnavailableError } from '../../src/core/errors.ts';
+import type { LabAdapter } from '../../src/core/ports.ts';
+import { createFixtureGitHubProvider } from '../../src/github/index.ts';
+import { createInProcessLabAdapter } from '../../src/lab/adapters.ts';
+import type { JobRequestV1, JobStatusV1 } from '../../src/lab/contract.ts';
+import { createLabEngine } from '../../src/lab/engine.ts';
+import { createFixtureExecutor } from '../../src/lab/executors/fixture.ts';
+import { createMemoryJobStore } from '../../src/lab/job-store.ts';
+import type { LabEngine } from '../../src/lab/ports.ts';
+import { C1, C2, C3, NOTES, SHOP, addProject, closeWorlds, finishRun, formValue, makeWorld, reviewForm, signIn, startReview, userIdOf } from './helpers.ts';
+
+const engines: LabEngine[] = [];
+
+afterEach(async () => {
+  await closeWorlds();
+  for (const engine of engines.splice(0)) await engine.stop();
+});
+
+function ownEngine(): LabEngine {
+  const engine = createLabEngine({
+    executor: createFixtureExecutor(),
+    jobs: createMemoryJobStore(),
+    workerId: 'web-test',
+    maxAttempts: 2,
+    jobTimeoutMs: 30_000,
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  engine.start();
+  engines.push(engine);
+  return engine;
+}
+
+/** A lab adapter that can be switched offline. */
+function switchableLab(engine: LabEngine): LabAdapter & { offline: boolean } {
+  const inner = createInProcessLabAdapter(engine);
+  const lab = {
+    offline: false,
+    async health() {
+      if (lab.offline) return { online: false as const, detail: 'The lab cannot be reached.' };
+      return inner.health();
+    },
+    async submit(request: JobRequestV1) {
+      if (lab.offline) throw new LabUnavailableError();
+      return inner.submit(request);
+    },
+    async status(jobId: string) {
+      if (lab.offline) throw new LabUnavailableError();
+      return inner.status(jobId);
+    },
+  };
+  return lab;
+}
+
+/** A lab whose every job ends as failed: the worker was interrupted too often. */
+function interruptedLab(): LabAdapter {
+  const jobs = new Map<string, JobRequestV1>();
+  let n = 0;
+  return {
+    async health() {
+      return { online: true, health: { contract_version: '1', ok: true, worker_id: 'fake', runner: 'fixture', checks: [], queued: 0, running: 0, detail: null } };
+    },
+    async submit(request) {
+      n += 1;
+      const jobId = `job_interrupted${String(n).padStart(4, '0')}`;
+      jobs.set(jobId, request);
+      return { contract_version: '1', job_id: jobId, state: 'queued', duplicate: false };
+    },
+    async status(jobId): Promise<JobStatusV1 | null> {
+      const request = jobs.get(jobId);
+      if (!request) return null;
+      return {
+        contract_version: '1',
+        job_id: jobId,
+        idempotency_key: request.idempotency_key,
+        mode: request.mode,
+        state: 'failed',
+        attempt: 2,
+        max_attempts: 2,
+        source: request.source,
+        checks_requested: request.checks,
+        progress: { phase: 'failed', checks_done: 0, checks_total: request.checks.length },
+        results: null,
+        failure: { code: 'worker_interrupted', message: 'The worker stopped twice while running this job.' },
+        accepted_at: request.submitted_at,
+        started_at: request.submitted_at,
+        finished_at: request.submitted_at,
+        lab: { worker_id: 'fake', runner: 'fixture' },
+      };
+    },
+  };
+}
+
+describe('run pages', () => {
+  it('shows an error outcome for the commit that does not start, and leaves the finding alone', async () => {
+    const world = makeWorld();
+    const alex = await signIn(world.app);
+    const projectId = await addProject(alex, SHOP.id);
+    await finishRun(world, alex, await startReview(alex, projectId, C1));
+    const userId = userIdOf(world, alex);
+    const before = world.services.store.listFindings(userId, projectId).find((f) => f.checkId === 'session-cookie-httponly')!;
+
+    const run3 = await startReview(alex, projectId, C3);
+    const page = await finishRun(world, alex, run3);
+    expect(page.body).toContain(C3);
+    expect(page.body).toContain('Error (no verdict)');
+    expect(page.body).not.toContain('Passed');
+    const after = world.services.store.getFinding(userId, before.id)!;
+    expect(after.finding.status).toBe(before.status);
+    expect(after.finding.status).toBe('open');
+  });
+
+  it('keeps two projects of one account apart, and shows unsupported for the Python repo', async () => {
+    const world = makeWorld();
+    const alex = await signIn(world.app);
+    const shop = await addProject(alex, SHOP.id);
+    const notes = await addProject(alex, NOTES.id);
+    expect(notes).not.toBe(shop);
+
+    const shopRun = await startReview(alex, shop, C1);
+    await finishRun(world, alex, shopRun);
+    const notesRun = await startReview(alex, notes, NOTES.commits[0]!.sha);
+    const notesPage = await finishRun(world, alex, notesRun);
+    expect(notesPage.body).toContain('Unsupported (did not run)');
+    expect(notesPage.body).not.toContain('Passed');
+
+    const csrf = await alex.csrf();
+    await alex.post(`/projects/${shop}/assistant/ask`, { _csrf: csrf, question: 'What are the open findings?' });
+    await alex.post(`/projects/${notes}/notes`, { _csrf: csrf, body: 'notes-project-only note' });
+
+    const shopProject = await alex.get(`/projects/${shop}`);
+    const notesProject = await alex.get(`/projects/${notes}`);
+    expect(shopProject.body).toContain(`/runs/${shopRun}`);
+    expect(shopProject.body).not.toContain(`/runs/${notesRun}`);
+    expect(notesProject.body).toContain(`/runs/${notesRun}`);
+    expect(notesProject.body).not.toContain(`/runs/${shopRun}`);
+    expect(notesProject.body).not.toContain('/findings/');
+
+    const shopAssistant = await alex.get(`/projects/${shop}/assistant`);
+    const notesAssistant = await alex.get(`/projects/${notes}/assistant`);
+    expect(shopAssistant.body).toContain('What are the open findings?');
+    expect(notesAssistant.body).not.toContain('What are the open findings?');
+    expect(notesAssistant.body).toContain('notes-project-only note');
+    expect(shopAssistant.body).not.toContain('notes-project-only note');
+
+    // A run of one project cannot be compared through the other.
+    expect((await alex.get(`/projects/${notes}/compare?base=${shopRun}&head=${notesRun}`)).status).toBe(404);
+  });
+
+  it('turns a double submit of the start-review form into one run', async () => {
+    const world = makeWorld();
+    const alex = await signIn(world.app);
+    const projectId = await addProject(alex, SHOP.id);
+    const form = await reviewForm(alex, projectId, C1);
+    const first = await alex.post(`/projects/${projectId}/reviews`, { ...form });
+    const second = await alex.post(`/projects/${projectId}/reviews`, { ...form });
+    expect(first.status).toBe(303);
+    expect(second.location).toBe(first.location);
+    await world.services.labEngine!.idle();
+    const page = await alex.get(`/projects/${projectId}`);
+    expect(page.body.match(/<td><a href="\/runs\//g)?.length).toBe(1);
+  });
+
+  it('shows the lab offline state, refuses new reviews and keeps reports readable', async () => {
+    const engine = ownEngine();
+    const lab = switchableLab(engine);
+    const world = makeWorld({ lab });
+    const alex = await signIn(world.app);
+    const projectId = await addProject(alex, SHOP.id);
+    const runId = await startReview(alex, projectId, C1);
+    await engine.idle();
+    expect((await alex.get(`/runs/${runId}`)).body).toContain('>Failed<');
+
+    lab.offline = true;
+    const page = await alex.get(`/projects/${projectId}`);
+    expect(page.body).toContain('The lab is offline. Reports stay readable; new reviews cannot start until it is back.');
+    expect(page.body).toMatch(/<button type="submit" class="button button--primary" disabled>Start review<\/button>/);
+
+    const form = await reviewForm(alex, projectId, C2);
+    const res = await alex.post(`/projects/${projectId}/reviews`, { ...form });
+    expect(res.status).toBe(503);
+    expect(res.body).toContain('The lab is offline, so the review was not started');
+    expect(res.body.match(/href="\/runs\/run_[0-9a-z]+"/g)).toEqual([`href="/runs/${runId}"`, `href="/runs/${runId}"`]);
+    const userId = userIdOf(world, alex);
+    expect(world.services.store.listRuns(userId, projectId).map((r) => r.id)).toEqual([runId]);
+
+    const report = await alex.get(`/runs/${runId}`);
+    expect(report.status).toBe(200);
+    expect(report.body).toContain('>Failed<');
+  });
+
+  it('shows the revoked state with a recheck button, and brings the form back after a recheck', async () => {
+    const github = createFixtureGitHubProvider();
+    const world = makeWorld({ github });
+    const alex = await signIn(world.app);
+    const userId = userIdOf(world, alex);
+    const projectId = await addProject(alex, SHOP.id);
+    const runId = await startReview(alex, projectId, C1);
+    await finishRun(world, alex, runId);
+
+    github.setAccess(userId, SHOP.id, false);
+    const form = await reviewForm(alex, projectId, C2);
+    const refused = await alex.post(`/projects/${projectId}/reviews`, { ...form });
+    expect(refused.status).toBe(409);
+    expect(refused.body).toContain('Access to this repository was revoked, so the review was not started');
+    expect(world.services.store.listRuns(userId, projectId)).toHaveLength(1);
+
+    const page = await alex.get(`/projects/${projectId}`);
+    expect(page.body).toContain('Recheck access');
+    expect(page.body).toContain(`action="/projects/${projectId}/access/refresh"`);
+    expect(page.body).not.toContain('name="requestToken"');
+    expect((await alex.get(`/runs/${runId}`)).status).toBe(200);
+
+    github.setAccess(userId, SHOP.id, true);
+    const recheck = await alex.post(`/projects/${projectId}/access/refresh`, { _csrf: formValue(page.body, '_csrf') });
+    expect(recheck.status).toBe(303);
+    const back = await alex.get(`/projects/${projectId}`);
+    expect(back.body).toContain('name="requestToken"');
+    expect(back.body).not.toContain('Recheck access');
+  });
+
+  it('shows a failed lab job as incomplete, never as passed', async () => {
+    const world = makeWorld({ lab: interruptedLab() });
+    const alex = await signIn(world.app);
+    const projectId = await addProject(alex, SHOP.id);
+    const runId = await startReview(alex, projectId, C1);
+    const page = await alex.get(`/runs/${runId}`);
+    expect(page.status).toBe(200);
+    expect(page.body).toContain('Incomplete: the lab did not finish this run');
+    expect(page.body).toContain('worker_interrupted');
+    expect(page.body).toContain('No result (the run did not finish)');
+    expect(page.body).not.toContain('Passed');
+    expect(page.body).not.toContain('http-equiv="refresh"');
+  });
+
+  it('refreshes a run page only while the run is active', async () => {
+    const world = makeWorld();
+    const alex = await signIn(world.app);
+    const projectId = await addProject(alex, SHOP.id);
+    const runId = await startReview(alex, projectId, C1);
+    const userId = userIdOf(world, alex);
+    if (world.services.store.getRun(userId, runId)!.state !== 'complete') {
+      const page = await alex.get(`/runs/${runId}`);
+      if (/Queued|Running/.test(page.body)) expect(page.body).toContain('<meta http-equiv="refresh" content="3">');
+    }
+    const done = await finishRun(world, alex, runId);
+    expect(done.body).not.toContain('http-equiv="refresh"');
+  });
+});

@@ -1,0 +1,82 @@
+import type { AuthorizedRepos } from '../../core/ports.ts';
+import type { Project, Run } from '../../core/types.ts';
+import { html } from '../html.ts';
+import type { SafeHtml } from '../html.ts';
+import { formatTime, runStateBadge, shortSha } from '../labels.ts';
+import { csrfField, layout, notice } from '../layout.ts';
+import type { PageContext } from '../layout.ts';
+
+export interface ProjectSummary {
+  project: Project;
+  lastRun: Run | null;
+  openFindings: number;
+}
+
+export type RepoListState =
+  | { state: 'ok'; repos: AuthorizedRepos; installUrl: string | null }
+  | { state: 'no_installation'; installUrl: string | null }
+  | { state: 'github_auth' }
+  | { state: 'unavailable' };
+
+export interface ProjectsView {
+  projects: ProjectSummary[];
+  repos: RepoListState;
+  message: { kind: 'info' | 'warning' | 'error'; text: string } | null;
+}
+
+function projectTable(projects: ProjectSummary[]): SafeHtml {
+  if (projects.length === 0) return html`<p class="muted">No repositories added yet. Add one below to start a review.</p>`;
+  return html`<table class="table">
+    <thead><tr><th>Repository</th><th>Last run</th><th>Open findings</th></tr></thead>
+    <tbody>
+      ${projects.map(
+        ({ project, lastRun, openFindings }) => html`<tr>
+          <td><a href="/projects/${project.id}">${project.repoFullName}</a>${project.accessState === 'revoked' ? html` <span class="badge badge--error">Access revoked</span>` : ''}</td>
+          <td>${lastRun ? html`<a href="/runs/${lastRun.id}">${shortSha(lastRun.commitSha)}</a> ${runStateBadge(lastRun.state)} <span class="muted">${formatTime(lastRun.createdAt)}</span>` : html`<span class="muted">No runs yet</span>`}</td>
+          <td>${openFindings}</td>
+        </tr>`,
+      )}
+    </tbody>
+  </table>`;
+}
+
+function repoSection(ctx: PageContext, view: ProjectsView): SafeHtml {
+  const repos = view.repos;
+  if (repos.state === 'github_auth') {
+    return notice('warning', html`Your GitHub sign-in has expired, so the repository list cannot be loaded. <a href="/auth/github">Sign in with GitHub again</a>.`);
+  }
+  if (repos.state === 'unavailable') {
+    return notice('warning', 'GitHub is unavailable right now, so the repository list cannot be loaded. Your existing projects are listed above. Try again in a few minutes.');
+  }
+  if (repos.state === 'no_installation') {
+    return notice(
+      'info',
+      html`The GitHub App is not installed on any of your repositories yet. Installing it is how you grant access to the repositories you choose.
+        ${repos.installUrl ? html` <a href="${repos.installUrl}">Install the GitHub App</a>, then reload this page.` : ''}`,
+    );
+  }
+  const added = new Set(view.projects.map((p) => p.project.repoId));
+  const approved = repos.repos.repos;
+  const notApproved = repos.repos.notApproved;
+  return html`<ul class="repo-list">
+      ${approved.map((repo) =>
+        added.has(repo.id)
+          ? html`<li class="repo-list__item"><span>${repo.fullName}</span> <span class="muted">already added</span></li>`
+          : html`<li class="repo-list__item"><span>${repo.fullName}</span>
+              <form method="post" action="/projects" class="inline-form">${csrfField(ctx)}<input type="hidden" name="repoId" value="${repo.id}"><button type="submit" class="button button--small">Add</button></form></li>`,
+      )}
+      ${notApproved.map((repo) => html`<li class="repo-list__item repo-list__item--disabled"><span>${repo.fullName}</span> <span class="muted">not on the operator's approved list</span></li>`)}
+    </ul>
+    ${approved.length === 0 && notApproved.length === 0 ? html`<p class="muted">The app is installed, but no repositories are visible to it.</p>` : ''}
+    ${repos.installUrl ? html`<p class="muted"><a href="${repos.installUrl}">Install the GitHub App on more repositories</a></p>` : ''}`;
+}
+
+export function renderProjects(ctx: PageContext, view: ProjectsView): string {
+  return layout(ctx, {
+    title: 'Projects',
+    body: html`<h1>Your projects</h1>
+      ${view.message ? notice(view.message.kind, view.message.text) : ''}
+      <section class="card">${projectTable(view.projects)}</section>
+      <section class="card"><h2>Add a repository</h2>${repoSection(ctx, view)}</section>`,
+  });
+}

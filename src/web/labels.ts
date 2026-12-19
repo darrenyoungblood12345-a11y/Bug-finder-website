@@ -1,0 +1,143 @@
+import type { CheckKind, CheckOutcome, CommitRelation, FindingEventType, FindingKind, FindingStatus, Location, RunState } from '../core/types.ts';
+import type { ObservationChange } from '../core/ports.ts';
+import { html } from './html.ts';
+import type { SafeHtml } from './html.ts';
+
+export const OUTCOME_LABELS: Record<CheckOutcome, string> = {
+  pass: 'Passed',
+  fail: 'Failed',
+  flagged: 'Flagged (suspicion from source)',
+  nothing_flagged: 'Nothing flagged (not proof of absence)',
+  skipped: 'Skipped (did not run)',
+  unsupported: 'Unsupported (did not run)',
+  error: 'Error (no verdict)',
+};
+
+/** Only a pass is styled as a success. Everything that is not a verdict is neutral or a warning. */
+const OUTCOME_CLASSES: Record<CheckOutcome, string> = {
+  pass: 'badge--pass',
+  fail: 'badge--fail',
+  flagged: 'badge--flagged',
+  nothing_flagged: 'badge--neutral',
+  skipped: 'badge--noverdict',
+  unsupported: 'badge--noverdict',
+  error: 'badge--error',
+};
+
+export function outcomeBadge(outcome: CheckOutcome): SafeHtml {
+  return html`<span class="badge ${OUTCOME_CLASSES[outcome]}">${OUTCOME_LABELS[outcome]}</span>`;
+}
+
+export const INCOMPLETE_LABEL = 'Incomplete: the lab did not finish this run';
+export const NO_RESULT_LABEL = 'No result (the run did not finish)';
+
+export function noResultBadge(): SafeHtml {
+  return html`<span class="badge badge--noverdict">${NO_RESULT_LABEL}</span>`;
+}
+
+export const RUN_STATE_LABELS: Record<RunState, string> = {
+  queued: 'Queued',
+  running: 'Running',
+  complete: 'Finished',
+  failed: 'Incomplete',
+};
+
+export function runStateBadge(state: RunState): SafeHtml {
+  const cls = state === 'failed' ? 'badge--error' : state === 'complete' ? 'badge--neutral' : 'badge--active';
+  return html`<span class="badge ${cls}">${RUN_STATE_LABELS[state]}</span>`;
+}
+
+export const CHECK_KIND_LABELS: Record<CheckKind, string> = {
+  assertion: 'Assertion (runs the app)',
+  source_review: 'Source review (reads the code)',
+};
+
+export const FINDING_KIND_LABELS: Record<FindingKind, string> = {
+  failed_assertion: 'Failed assertion (observed by running the app)',
+  source_suspicion: 'Source suspicion (from reading the code)',
+};
+
+export const FINDING_STATUS_LABELS: Record<FindingStatus, string> = {
+  open: 'Open',
+  verified_fixed: 'Verified fixed',
+  no_longer_flagged: 'No longer flagged',
+};
+
+export function findingStatusBadge(status: FindingStatus): SafeHtml {
+  const cls = status === 'open' ? 'badge--fail' : status === 'verified_fixed' ? 'badge--pass' : 'badge--neutral';
+  return html`<span class="badge ${cls}">${FINDING_STATUS_LABELS[status]}</span>`;
+}
+
+export const FINDING_EVENT_LABELS: Record<FindingEventType, string> = {
+  opened: 'Opened',
+  observed_again: 'Seen again',
+  verified_fixed: 'Verified fixed',
+  no_longer_flagged: 'No longer flagged',
+  reopened: 'Reopened',
+  not_evaluated: 'Not evaluated (status unchanged)',
+  passed_same_commit: 'Check passed on the same commit (not counted as a fix)',
+  passed_unrelated_commit: 'Check passed on a commit that is not newer (not counted as a fix)',
+};
+
+export const CHANGE_LABELS: Record<ObservationChange, string> = {
+  fixed: 'Verified fixed',
+  passed_not_newer: 'Passed, but not counted as a fix',
+  still_present: 'Still present',
+  new: 'New',
+  no_longer_flagged: 'No longer flagged',
+  not_flagged_not_newer: 'Not flagged, but not counted as resolved',
+  unchanged_ok: 'Unchanged (satisfied)',
+  not_evaluated: 'Not evaluated (not a pass, not a fix)',
+};
+
+const CHANGE_CLASSES: Record<ObservationChange, string> = {
+  fixed: 'badge--pass',
+  passed_not_newer: 'badge--noverdict',
+  still_present: 'badge--fail',
+  new: 'badge--fail',
+  no_longer_flagged: 'badge--neutral',
+  not_flagged_not_newer: 'badge--noverdict',
+  unchanged_ok: 'badge--neutral',
+  not_evaluated: 'badge--noverdict',
+};
+
+export function changeBadge(change: ObservationChange): SafeHtml {
+  return html`<span class="badge ${CHANGE_CLASSES[change]}">${CHANGE_LABELS[change]}</span>`;
+}
+
+/** How the head commit relates to the base commit, as words between the two. */
+export const RELATION_WORDS: Record<CommitRelation, string> = {
+  ahead: 'newer than',
+  behind: 'older than',
+  identical: 'the same commit as',
+  diverged: 'has diverged from',
+  unknown: 'relation unknown',
+};
+
+export function relationSentence(relation: CommitRelation, head: string, base: string): string {
+  if (relation === 'unknown') return `Commit ${head} and commit ${base}: relation unknown.`;
+  if (relation === 'diverged') return `Commit ${head} has diverged from commit ${base}.`;
+  return `Commit ${head} is ${RELATION_WORDS[relation]} commit ${base}.`;
+}
+
+export function shortSha(sha: string): string {
+  return sha.slice(0, 7);
+}
+
+export function describeLocation(location: Location): string {
+  if (location.type === 'scenario') {
+    return location.step ? `Scenario ${location.scenario}, step ${location.step}` : `Scenario ${location.scenario}`;
+  }
+  const lines = location.line_end && location.line_end !== location.line_start ? `lines ${location.line_start}-${location.line_end}` : `line ${location.line_start}`;
+  return `${location.path}, ${lines}`;
+}
+
+export function formatTime(iso: string | null | undefined): string {
+  if (!iso) return '';
+  return iso.replace('T', ' ').replace(/\.\d+Z$/, ' UTC').replace(/Z$/, ' UTC');
+}
+
+export function formatDuration(ms: number): string {
+  if (ms < 1000) return `${ms} ms`;
+  return `${(ms / 1000).toFixed(1)} s`;
+}

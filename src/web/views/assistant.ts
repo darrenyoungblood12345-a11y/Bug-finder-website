@@ -1,0 +1,94 @@
+import type { ChangeSummary } from '../../core/ports.ts';
+import type { AssistantMessage, Citation, Project, ProjectNote } from '../../core/types.ts';
+import { html } from '../html.ts';
+import type { SafeHtml } from '../html.ts';
+import { formatTime } from '../labels.ts';
+import { csrfField, layout, notice } from '../layout.ts';
+import type { PageContext } from '../layout.ts';
+
+export interface AssistantView {
+  project: Project;
+  status: { available: boolean; configured: boolean; model: string | null; mode: 'fixture' | 'live' };
+  changes: ChangeSummary;
+  messages: AssistantMessage[];
+  notes: ProjectNote[];
+}
+
+const SOURCE_LABELS: Record<AssistantMessage['source'], string> = {
+  records: 'From the records',
+  model: 'Local model',
+  outage: 'Outage notice',
+  user: 'You',
+};
+
+const CITED_ID = /\[((?:run|fnd)_[0-9a-z]{8,40})\]/g;
+
+/** Escapes the text and turns `[run_…]` / `[fnd_…]` into links, but only for ids among the citations. */
+export function linkCitations(text: string, citations: Citation[]): SafeHtml {
+  const allowed = new Map(citations.map((c) => [c.id, c.type]));
+  const parts: SafeHtml[] = [];
+  let last = 0;
+  for (const match of text.matchAll(CITED_ID)) {
+    const id = match[1] as string;
+    const type = allowed.get(id);
+    if (!type) continue;
+    const start = match.index ?? 0;
+    parts.push(html`${text.slice(last, start)}`);
+    parts.push(html`[<a href="/${type === 'run' ? 'runs' : 'findings'}/${id}">${id}</a>]`);
+    last = start + match[0].length;
+  }
+  parts.push(html`${text.slice(last)}`);
+  return html`${parts}`;
+}
+
+function statusLine(view: AssistantView): string {
+  if (view.status.mode === 'fixture') return 'Fixture mode has no model: answers come straight from the records.';
+  if (!view.status.available) return 'The local model is unavailable. Reports are unaffected.';
+  return `The local model${view.status.model ? ` (${view.status.model})` : ''} is available. It answers from this project's records only.`;
+}
+
+export function renderAssistant(ctx: PageContext, view: AssistantView): string {
+  const { project } = view;
+  return layout(ctx, {
+    title: `Assistant: ${project.repoFullName}`,
+    body: html`<h1>Assistant for ${project.repoFullName}</h1>
+      ${notice('info', statusLine(view))}
+      <section class="card">
+        <h2>What changed since the last run</h2>
+        ${view.changes.lines.length
+          ? html`<ul class="plain-list">${view.changes.lines.map((l) => html`<li class="prewrap">${linkCitations(l.text, l.citations)}</li>`)}</ul>`
+          : html`<p class="muted">Nothing to compare yet.</p>`}
+      </section>
+      <section class="card">
+        <h2>Conversation</h2>
+        ${view.messages.length === 0 ? html`<p class="muted">No questions yet.</p>` : ''}
+        ${view.messages.map(
+          (m) => html`<div class="message message--${m.role}">
+            <p class="message__meta"><strong>${SOURCE_LABELS[m.source]}</strong> <span class="muted">${formatTime(m.createdAt)}</span></p>
+            <div class="prewrap">${linkCitations(m.content, m.citations)}</div>
+          </div>`,
+        )}
+        <form method="post" action="/projects/${project.id}/assistant/ask" class="stack-form">
+          ${csrfField(ctx)}
+          <label class="field">Question <textarea name="question" rows="3" maxlength="2000" required></textarea></label>
+          <button type="submit" class="button button--primary">Ask</button>
+        </form>
+      </section>
+      <section class="card">
+        <h2>Notes</h2>
+        ${view.notes.length === 0 ? html`<p class="muted">No notes yet.</p>` : ''}
+        <ul class="plain-list">
+          ${view.notes.map(
+            (n) => html`<li class="note"><span class="prewrap">${n.body}</span> <span class="muted">${formatTime(n.createdAt)}</span>
+              <form method="post" action="/projects/${project.id}/notes/${n.id}/delete" class="inline-form">${csrfField(ctx)}<button type="submit" class="button button--link">Delete</button></form></li>`,
+          )}
+        </ul>
+        <form method="post" action="/projects/${project.id}/notes" class="stack-form">
+          ${csrfField(ctx)}
+          <label class="field">New note <textarea name="body" rows="2" maxlength="2000" required></textarea></label>
+          <button type="submit" class="button">Add note</button>
+        </form>
+      </section>
+      <p class="links"><a href="/projects/${project.id}">Back to the project</a></p>`,
+  });
+}

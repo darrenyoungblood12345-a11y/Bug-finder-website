@@ -1,0 +1,125 @@
+import { findCatalogEntry } from '../../checks/catalog.ts';
+import type { CheckResultWithObservations, EvidenceRecord, FindingEvent, ObservationWithEvidence, RunReport } from '../../core/types.ts';
+import { html, jsonBlock } from '../html.ts';
+import type { SafeHtml } from '../html.ts';
+import {
+  CHECK_KIND_LABELS,
+  FINDING_EVENT_LABELS,
+  INCOMPLETE_LABEL,
+  describeLocation,
+  formatDuration,
+  formatTime,
+  noResultBadge,
+  outcomeBadge,
+  runStateBadge,
+} from '../labels.ts';
+import { layout, notice } from '../layout.ts';
+import type { PageContext } from '../layout.ts';
+
+export interface RunView {
+  report: RunReport;
+  syncFailed: boolean;
+  events: Array<{ event: FindingEvent; findingTitle: string }>;
+  previousRunId: string | null;
+}
+
+export function evidenceBlock(e: EvidenceRecord): SafeHtml {
+  return html`<div class="evidence">
+    <p><strong>Evidence (${e.type}):</strong> ${e.summary}</p>
+    ${e.redactions.length
+      ? html`<p class="muted">Removed before storing:</p><ul class="redactions">${e.redactions.map((r) => html`<li>${r}</li>`)}</ul>`
+      : html`<p class="muted">Nothing was removed from this evidence.</p>`}
+    ${jsonBlock(e.data)}
+  </div>`;
+}
+
+export function observationBlock(o: ObservationWithEvidence): SafeHtml {
+  return html`<div class="observation observation--${o.status}">
+    <h4>${o.title}</h4>
+    <dl class="facts">
+      <dt>Status</dt><dd>${o.status}</dd>
+      <dt>Severity</dt><dd>${o.severity}</dd>
+      <dt>Expected</dt><dd>${o.expected}</dd>
+      <dt>Observed</dt><dd>${o.observed}</dd>
+      <dt>Where</dt><dd>${describeLocation(o.location)}</dd>
+      ${o.remediation ? html`<dt>Suggested fix</dt><dd>${o.remediation}</dd>` : ''}
+    </dl>
+    ${o.evidence.map(evidenceBlock)}
+  </div>`;
+}
+
+function checkBlock(title: string, kindLabel: string, result: CheckResultWithObservations | null, finished: boolean): SafeHtml {
+  if (!result) {
+    return html`<article class="card check">
+      <h3>${title}</h3>
+      <p class="muted">${kindLabel}</p>
+      <p>${finished ? noResultBadge() : html`<span class="badge badge--active">Waiting for the lab</span>`}</p>
+    </article>`;
+  }
+  return html`<article class="card check">
+    <h3>${title}</h3>
+    <p class="muted">${kindLabel} &middot; ${formatDuration(result.durationMs)}</p>
+    <p>${outcomeBadge(result.outcome)}</p>
+    <p>${result.summary}</p>
+    ${result.reason ? html`<p><strong>Reason:</strong> ${result.reason}</p>` : ''}
+    ${result.observations.map(observationBlock)}
+  </article>`;
+}
+
+export function renderRun(ctx: PageContext, view: RunView): string {
+  const { run, project, checks } = view.report;
+  const active = run.state === 'queued' || run.state === 'running';
+  const finished = !active;
+
+  const status = html`<dl class="facts">
+    <dt>Repository</dt><dd><a href="/projects/${project.id}">${project.repoFullName}</a></dd>
+    <dt>Commit</dt><dd><code>${run.commitSha}</code> ${run.commitSummary}</dd>
+    <dt>Mode</dt><dd>${run.mode}</dd>
+    <dt>Lab runner</dt><dd>${run.labRunner ?? 'not reported yet'}</dd>
+    <dt>State</dt><dd>${runStateBadge(run.state)}${run.progress && active ? html` ${run.progress.phase} (${run.progress.checks_done} of ${run.progress.checks_total} checks done)` : ''}</dd>
+    ${run.attempt > 1 ? html`<dt>Attempt</dt><dd>${run.attempt}</dd>` : ''}
+    <dt>Requested</dt><dd>${formatTime(run.createdAt)}</dd>
+    ${run.finishedAt ? html`<dt>Finished</dt><dd>${formatTime(run.finishedAt)}</dd>` : ''}
+  </dl>`;
+
+  const failure =
+    run.state === 'failed'
+      ? html`<div class="notice notice--error" role="alert">
+          <p><strong>${INCOMPLETE_LABEL}</strong></p>
+          ${run.failure ? html`<p>${run.failure.code}: ${run.failure.message}</p>` : ''}
+          <p>Nothing in this run counts as a pass, and nothing here is evidence of a fix.</p>
+        </div>`
+      : '';
+
+  const checkBlocks = run.checksRequested.map((ref) => {
+    const result = checks.find((c) => c.checkId === ref.id && c.checkVersion === ref.version) ?? null;
+    const entry = findCatalogEntry(ref);
+    const title = entry?.title ?? ref.id;
+    const kind = result?.kind ?? entry?.kind ?? 'assertion';
+    return checkBlock(title, CHECK_KIND_LABELS[kind], result, finished);
+  });
+
+  const events = view.events.length
+    ? html`<ul class="events">${view.events.map(
+        ({ event, findingTitle }) => html`<li><a href="/findings/${event.findingId}">${findingTitle}</a>: ${FINDING_EVENT_LABELS[event.type]}. ${event.detail}</li>`,
+      )}</ul>`
+    : html`<p class="muted">${finished ? 'This run did not change any findings.' : 'Findings are updated when the run finishes.'}</p>`;
+
+  return layout(ctx, {
+    title: `Run on ${run.commitSha.slice(0, 7)}`,
+    refreshSeconds: active ? 3 : undefined,
+    body: html`<h1>Review of ${project.repoFullName}</h1>
+      ${view.syncFailed ? notice('warning', 'The latest status could not be fetched from the lab. Showing the stored run.') : ''}
+      ${run.labUnreachableSince ? notice('warning', `The lab has been unreachable since ${formatTime(run.labUnreachableSince)}.`) : ''}
+      ${failure}
+      <section class="card">${status}</section>
+      <h2>Checks</h2>
+      ${checkBlocks}
+      <section class="card">
+        <h2>What this run changed in findings</h2>
+        ${events}
+      </section>
+      <p class="links"><a href="/projects/${project.id}">Back to the project</a>
+        ${view.previousRunId ? html` &middot; <a href="/projects/${project.id}/compare?base=${view.previousRunId}&amp;head=${run.id}">Compare with the previous run</a>` : ''}</p>`,
+  });
+}
