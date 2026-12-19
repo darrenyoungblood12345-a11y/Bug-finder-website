@@ -15,13 +15,19 @@ const chatResponseSchema = z.object({
       }),
     )
     .min(1),
-  usage: z
-    .object({
-      prompt_tokens: z.number().int().min(0).optional(),
-      completion_tokens: z.number().int().min(0).optional(),
-    })
-    .nullish(),
+  usage: z.unknown().optional(),
 });
+
+/** Usage is informational: anything other than two whole, non-negative counts is ignored. */
+const usageSchema = z.object({
+  prompt_tokens: z.number().int().min(0),
+  completion_tokens: z.number().int().min(0),
+});
+
+function readUsage(raw: unknown): ModelChatResponse['usage'] {
+  const result = usageSchema.safeParse(raw);
+  return result.success ? { promptTokens: result.data.prompt_tokens, completionTokens: result.data.completion_tokens } : null;
+}
 
 export function estimateTokens(text: string): number {
   return Math.ceil(text.length / 3.5);
@@ -60,6 +66,8 @@ export function createModelClient(config: ModelConfig, deps: { fetch?: typeof fe
         headers: headers(true),
         body: JSON.stringify(body),
         signal,
+        // Never follow a redirect: the prompt must not be re-sent anywhere but the configured endpoint.
+        redirect: 'error',
       });
     } catch {
       throw new InferenceUnavailableError(failureMessage(timeout, request.signal));
@@ -82,11 +90,7 @@ export function createModelClient(config: ModelConfig, deps: { fetch?: typeof fe
 
     const first = parsed.choices[0];
     if (!first) throw new InferenceUnavailableError("The local model's reply could not be read");
-    const usage =
-      parsed.usage && (parsed.usage.prompt_tokens !== undefined || parsed.usage.completion_tokens !== undefined)
-        ? { promptTokens: parsed.usage.prompt_tokens ?? 0, completionTokens: parsed.usage.completion_tokens ?? 0 }
-        : null;
-    return { content: first.message.content, model: parsed.model ?? config.name ?? '', usage };
+    return { content: first.message.content, model: parsed.model ?? config.name ?? '', usage: readUsage(parsed.usage) };
   }
 
   async function available(): Promise<boolean> {
@@ -96,6 +100,7 @@ export function createModelClient(config: ModelConfig, deps: { fetch?: typeof fe
         method: 'GET',
         headers: headers(false),
         signal: AbortSignal.timeout(AVAILABILITY_TIMEOUT_MS),
+        redirect: 'error',
       });
       await discard(response);
       return response.ok;

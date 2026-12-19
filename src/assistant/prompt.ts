@@ -16,7 +16,8 @@ export const ASSISTANT_SYSTEM_PROMPT = [
 ].join('\n');
 
 export const DEFAULT_PROMPT_RUNS = 10;
-export const MAX_HISTORY_MESSAGES = 6;
+export const MAX_HISTORY_PAIRS = 3;
+export const MAX_HISTORY_MESSAGES = MAX_HISTORY_PAIRS * 2;
 export const PROMPT_MARGIN_TOKENS = 2000;
 
 export interface PromptInput {
@@ -26,6 +27,7 @@ export interface PromptInput {
   userId: string;
   changes: SummaryLine[];
   notes: ProjectNote[];
+  /** Complete user/assistant pairs, oldest first (see completePairs). */
   history: AssistantMessage[];
   question: string;
 }
@@ -137,8 +139,9 @@ export function buildAssistantPrompt(input: PromptInput, model: ModelClient): Bu
     reports = reports.slice(0, -1);
     prompt = build();
   }
+  // History is complete user/assistant pairs: drop a whole pair at a time so turns keep alternating.
   while (estimate(prompt) > budget && history.length > 0) {
-    history = history.slice(1);
+    history = history.slice(2);
     prompt = build();
   }
   return prompt;

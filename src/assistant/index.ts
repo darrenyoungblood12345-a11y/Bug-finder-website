@@ -3,7 +3,7 @@ import { InferenceUnavailableError, NotFoundError, ValidationError } from '../co
 import type { AssistantService, ModelClient, ReviewService, Store } from '../core/ports.ts';
 import type { AssistantMessage, Citation, Mode, Project, RunReport, User } from '../core/types.ts';
 import { checkModelCitations } from './citations.ts';
-import { buildAssistantPrompt, DEFAULT_PROMPT_RUNS } from './prompt.ts';
+import { buildAssistantPrompt, DEFAULT_PROMPT_RUNS, MAX_HISTORY_PAIRS } from './prompt.ts';
 import { buildChangeSummary, openFindingLine, runOutcomeLine } from './summary.ts';
 import type { SummaryLine } from './summary.ts';
 import { shortSha } from './wording.ts';
@@ -24,6 +24,24 @@ function requireText(value: unknown, what: string): string {
   const text = value.trim();
   if (text.length < 1 || text.length > MAX_TEXT) throw new ValidationError(`${what} must be between 1 and ${MAX_TEXT} characters`);
   return text;
+}
+
+/**
+ * Earlier conversation as complete exchanges only: a user question immediately followed by
+ * a model answer. Questions that got only outage/records answers are left out, so the chat
+ * strictly alternates user/assistant. Keeps the last MAX_HISTORY_PAIRS exchanges, oldest first.
+ */
+export function completePairs(messages: AssistantMessage[]): AssistantMessage[] {
+  const out: AssistantMessage[] = [];
+  for (let i = 0; i + 1 < messages.length; i++) {
+    const question = messages[i]!;
+    const answer = messages[i + 1]!;
+    if (question.role === 'user' && answer.role === 'assistant' && answer.source === 'model') {
+      out.push(question, answer);
+      i += 1;
+    }
+  }
+  return out.slice(-MAX_HISTORY_PAIRS * 2);
 }
 
 function mergeCitations(lines: SummaryLine[]): Citation[] {
@@ -113,9 +131,7 @@ export function createAssistantService(deps: {
       .listRuns(user.id, projectId, { limit: DEFAULT_PROMPT_RUNS })
       .map((r) => store.getRunReport(user.id, r.id))
       .filter((r): r is RunReport => r !== null && r.run.projectId === projectId);
-    const history = store
-      .listAssistantMessages(user.id, projectId, { limit: HISTORY_SCAN })
-      .filter((m) => m.id !== asked.id && (m.role === 'user' || m.source === 'model'));
+    const history = completePairs(store.listAssistantMessages(user.id, projectId, { limit: HISTORY_SCAN }).filter((m) => m.id !== asked.id));
     const prompt = buildAssistantPrompt(
       {
         project,

@@ -334,8 +334,9 @@ describe('ask', () => {
   it('drops history after runs when still over budget', async () => {
     const w = world();
     addRun(w.store, w.project, { summary: 'only-run', results: [failResult('z'.repeat(900))] });
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 3; i++) {
       w.store.addAssistantMessage({ userId: w.alice.id, projectId: w.project.id, role: 'user', content: `history-${i}-${'h'.repeat(3000)}`, citations: [], source: 'user' });
+      w.store.addAssistantMessage({ userId: w.alice.id, projectId: w.project.id, role: 'assistant', content: `answer-${i}-${'a'.repeat(3000)}`, citations: [], source: 'model' });
     }
     const model = fakeModel({ contextTokens: 256 + 2000 + 2500, maxOutputTokens: 256, reply: () => 'ok' });
     const assistant = createAssistantService({ store: w.store, model, reviews: fakeReviews(w.store), mode: 'live' });
@@ -346,7 +347,10 @@ describe('ask', () => {
     expect(prompt).toContain('"runs": []');
     expect(prompt).not.toContain('history-0-');
     expect(prompt).not.toContain('z'.repeat(900));
+    expect(prompt).not.toContain('answer-0-');
     expect(request.messages.length).toBeLessThan(7);
+    expect(request.messages.length % 2).toBe(1);
+    request.messages.forEach((m, i) => expect(m.role).toBe(i % 2 === 0 ? 'user' : 'assistant'));
     expect(request.messages.at(-1)!.content).toContain('Question: Anything?');
   });
 
