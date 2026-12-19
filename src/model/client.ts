@@ -3,6 +3,7 @@ import type { ModelConfig } from '../config.ts';
 import { InferenceUnavailableError } from '../core/errors.ts';
 import type { ModelChatRequest, ModelChatResponse, ModelClient } from '../core/ports.ts';
 import { replyReserveTokens } from './limits.ts';
+import { modelFetch } from './transport.ts';
 
 const AVAILABILITY_TIMEOUT_MS = 3000;
 const DEFAULT_TEMPERATURE = 0.2;
@@ -36,7 +37,8 @@ export function estimateTokens(text: string): number {
 }
 
 export function createModelClient(config: ModelConfig, deps: { fetch?: typeof fetch } = {}): ModelClient {
-  const doFetch = deps.fetch ?? globalThis.fetch;
+  // Not the built-in fetch: it ends a request after 300 seconds of silence, sooner than a long review takes.
+  const doFetch = deps.fetch ?? modelFetch;
   const configured = Boolean(config.baseUrl && config.name);
   const baseUrl = (config.baseUrl ?? '').replace(/\/+$/, '');
 
@@ -60,6 +62,7 @@ export function createModelClient(config: ModelConfig, deps: { fetch?: typeof fe
     if (limit !== null) body.max_tokens = limit;
     if (request.json) body.response_format = { type: 'json_object' };
 
+    // The one deadline on a request: the transport adds none of its own.
     const timeout = AbortSignal.timeout(config.timeoutMs);
     const signal = request.signal ? AbortSignal.any([timeout, request.signal]) : timeout;
 
