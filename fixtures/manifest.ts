@@ -59,7 +59,7 @@ export const FIXTURE_REPOS: readonly FixtureRepo[] = [
       },
       {
         sha: 'c3d5e7f9b1a2c4d6e8f0a2b4c6d8e0f2a3b5c7d9',
-        summary: 'Load settings from a config file (does not start)',
+        summary: 'Load settings from a config file',
         authorName: 'Fixture Author',
         committedAt: '2026-12-05T10:00:00.000Z',
         revisionDir: 'demo-shop/rev-3-does-not-start',
