@@ -1,0 +1,60 @@
+/**
+ * Operator-approved checks. A review can only request checks listed here, and the lab
+ * keeps its own allowlist as well. Adding a check is a code change, not a user action.
+ */
+import type { CheckRef } from '../lab/contract.ts';
+import type { CatalogEntry } from '../core/ports.ts';
+
+export const CHECK_SESSION_COOKIE_HTTPONLY: CheckRef = { id: 'session-cookie-httponly', version: '1' };
+export const CHECK_COOKIE_FLAGS_SOURCE: CheckRef = { id: 'cookie-flags-source', version: '1' };
+export const CHECK_MODEL_SOURCE_REVIEW: CheckRef = { id: 'model-source-review', version: '1' };
+
+/** The scenario the session-cookie check runs. Shown in reports as the location of the observation. */
+export const SCENARIO_SYNTHETIC_SIGN_IN = 'synthetic-sign-in@1';
+
+/** The only application stack version 1 of the lab will start. */
+export const SUPPORTED_STACK = 'node-server-js@1';
+
+export const CHECK_CATALOG: readonly CatalogEntry[] = [
+  {
+    ref: CHECK_SESSION_COOKIE_HTTPONLY,
+    title: 'Session cookie is HttpOnly',
+    kind: 'assertion',
+    description:
+      'Starts the app from the selected commit in a throwaway lab, signs in with a synthetic account, and checks that every cookie set by the sign-in response carries the HttpOnly attribute. The cookie value is never stored.',
+    notTested:
+      'Only the sign-in response is examined. Other cookies, the Secure and SameSite attributes, and how the session is used afterwards are not covered. A pass does not mean the app is secure.',
+    supportedStacks: 'Node apps with a server.js at the repository root and no install step.',
+    needsModel: false,
+  },
+  {
+    ref: CHECK_COOKIE_FLAGS_SOURCE,
+    title: 'Cookie settings in source',
+    kind: 'source_review',
+    description:
+      'Reads JavaScript and TypeScript files at the selected commit and flags places where a cookie is set without HttpOnly. Rule based and repeatable. It reads the code and does not run it.',
+    notTested:
+      'A flag is a suspicion from reading source, not an observed failure. Cookies built in unusual ways, or set by a framework default, can be missed.',
+    supportedStacks: 'JavaScript and TypeScript source files.',
+    needsModel: false,
+  },
+  {
+    ref: CHECK_MODEL_SOURCE_REVIEW,
+    title: 'Model source review',
+    kind: 'source_review',
+    description:
+      'Sends the source at the selected commit to the local model and asks for security concerns, each tied to a file and line that is checked against the real file. Runs on local hardware only.',
+    notTested:
+      'Everything it reports is a suspicion to confirm, and it can miss real problems. "Nothing flagged" is not a clean bill of health. It cannot declare a pass.',
+    supportedStacks: 'Any text source that fits in the model context.',
+    needsModel: true,
+  },
+];
+
+export function findCatalogEntry(ref: CheckRef): CatalogEntry | null {
+  return CHECK_CATALOG.find((entry) => entry.ref.id === ref.id && entry.ref.version === ref.version) ?? null;
+}
+
+export function catalogTitle(checkId: string): string {
+  return CHECK_CATALOG.find((entry) => entry.ref.id === checkId)?.title ?? checkId;
+}

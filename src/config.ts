@@ -1,0 +1,229 @@
+/**
+ * All configuration comes from environment variables. Nothing about a particular machine
+ * (addresses, account names, keys) belongs in this repository: see .env.example.
+ */
+import { randomBytes } from 'node:crypto';
+import path from 'node:path';
+import type { Mode } from './lab/contract.ts';
+
+export interface AppConfig {
+  mode: Mode;
+  host: string;
+  port: number;
+  /** Public origin of the site, without a trailing slash. Decides whether cookies are Secure. */
+  publicBaseUrl: string;
+  dataDir: string;
+  databasePath: string;
+  /** Where prepared snapshots are written for the lab to read. */
+  snapshotDir: string;
+  /** Signs the short-lived sign-in state cookie. */
+  sessionSecret: string;
+  sessionTtlSeconds: number;
+  /** 32 bytes, base64. Encrypts GitHub tokens at rest. Null in fixture mode. */
+  tokenEncryptionKey: string | null;
+  github: {
+    appSlug: string | null;
+    clientId: string | null;
+    clientSecret: string | null;
+    apiBaseUrl: string;
+    webBaseUrl: string;
+    /** Lower-case "owner/name" entries. Only these can be reviewed in live mode. */
+    approvedRepos: string[];
+    /** Refuse snapshots larger than this many bytes (compressed). */
+    maxSnapshotBytes: number;
+  };
+  lab: {
+    /** Base URL of the lab worker. Null in fixture mode, where the lab runs in process. */
+    url: string | null;
+    sharedSecret: string | null;
+    requestTimeoutMs: number;
+    /** How often the website polls the lab for active runs. */
+    pollIntervalMs: number;
+  };
+  model: ModelConfig;
+}
+
+export interface ModelConfig {
+  /** OpenAI-compatible base URL ending in /v1. Null means "no model configured". */
+  baseUrl: string | null;
+  apiKey: string | null;
+  name: string | null;
+  /** Context window to budget prompts against. */
+  contextTokens: number;
+  maxOutputTokens: number;
+  timeoutMs: number;
+}
+
+export interface WorkerConfig {
+  host: string;
+  port: number;
+  workerId: string;
+  sharedSecret: string;
+  /** Where job records are kept so they survive a restart. */
+  jobsDir: string;
+  /** Where the website writes snapshots (read-only for the worker). */
+  snapshotDir: string;
+  /** Scratch space for extracted snapshots. Emptied per job. */
+  workDir: string;
+  maxAttempts: number;
+  jobTimeoutMs: number;
+  docker: {
+    bin: string;
+    /** Image the app under test and the probe run in. Must already be present; the lab never pulls. */
+    runtimeImage: string;
+    memory: string;
+    cpus: string;
+    pidsLimit: number;
+    startupTimeoutMs: number;
+  };
+  model: ModelConfig;
+}
+
+export class ConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ConfigError';
+  }
+}
+
+type Env = Record<string, string | undefined>;
+
+function str(env: Env, key: string): string | null {
+  const value = env[key]?.trim();
+  return value ? value : null;
+}
+
+function int(env: Env, key: string, fallback: number, min: number, max: number): number {
+  const raw = str(env, key);
+  if (raw === null) return fallback;
+  if (!/^\d+$/.test(raw)) throw new ConfigError(`${key} must be a whole number`);
+  const value = Number(raw);
+  if (value < min || value > max) throw new ConfigError(`${key} must be between ${min} and ${max}`);
+  return value;
+}
+
+function required(env: Env, key: string, why: string): string {
+  const value = str(env, key);
+  if (value === null) throw new ConfigError(`${key} is required ${why}`);
+  return value;
+}
+
+function httpUrl(env: Env, key: string): string | null {
+  const raw = str(env, key);
+  if (raw === null) return null;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new ConfigError(`${key} must be a URL`);
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new ConfigError(`${key} must start with http:// or https://`);
+  return raw.replace(/\/+$/, '');
+}
+
+/** The full context window of the first model the project uses (1,048,576 tokens). */
+export const DEFAULT_MODEL_CONTEXT_TOKENS = 1_048_576;
+
+export function loadModelConfig(env: Env): ModelConfig {
+  return {
+    baseUrl: httpUrl(env, 'MODEL_BASE_URL'),
+    apiKey: str(env, 'MODEL_API_KEY'),
+    name: str(env, 'MODEL_NAME'),
+    contextTokens: int(env, 'MODEL_CONTEXT_TOKENS', DEFAULT_MODEL_CONTEXT_TOKENS, 4096, 4_000_000),
+    maxOutputTokens: int(env, 'MODEL_MAX_OUTPUT_TOKENS', 4096, 256, 65_536),
+    timeoutMs: int(env, 'MODEL_TIMEOUT_MS', 600_000, 1000, 3_600_000),
+  };
+}
+
+function loadMode(env: Env): Mode {
+  const mode = str(env, 'APP_MODE') ?? 'fixture';
+  if (mode !== 'fixture' && mode !== 'live') throw new ConfigError('APP_MODE must be "fixture" or "live"');
+  return mode;
+}
+
+export function loadAppConfig(env: Env = process.env): AppConfig {
+  const mode = loadMode(env);
+  const live = mode === 'live';
+  const port = int(env, 'PORT', 3000, 1, 65535);
+  const host = str(env, 'HOST') ?? '127.0.0.1';
+  const publicBaseUrl = httpUrl(env, 'PUBLIC_BASE_URL') ?? `http://localhost:${port}`;
+  const dataDir = path.resolve(str(env, 'DATA_DIR') ?? './data');
+
+  let sessionSecret = str(env, 'SESSION_SECRET');
+  if (sessionSecret === null) {
+    if (live) throw new ConfigError('SESSION_SECRET is required in live mode');
+    sessionSecret = randomBytes(32).toString('hex'); // fixture mode: new secret each start
+  }
+  if (sessionSecret.length < 32) throw new ConfigError('SESSION_SECRET must be at least 32 characters');
+
+  let tokenEncryptionKey: string | null = null;
+  if (live) {
+    tokenEncryptionKey = required(env, 'TOKEN_ENCRYPTION_KEY', 'in live mode');
+    if (Buffer.from(tokenEncryptionKey, 'base64').length !== 32) {
+      throw new ConfigError('TOKEN_ENCRYPTION_KEY must be 32 bytes, base64 encoded');
+    }
+  }
+
+  const approvedRepos = (str(env, 'APPROVED_REPOS') ?? '')
+    .split(',')
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(Boolean);
+  for (const entry of approvedRepos) {
+    if (!/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/.test(entry)) throw new ConfigError(`APPROVED_REPOS entry "${entry}" must look like owner/name`);
+  }
+
+  return {
+    mode,
+    host,
+    port,
+    publicBaseUrl,
+    dataDir,
+    databasePath: path.join(dataDir, mode === 'fixture' ? 'fixture.db' : 'app.db'),
+    snapshotDir: path.resolve(str(env, 'SNAPSHOT_DIR') ?? path.join(dataDir, 'snapshots')),
+    sessionSecret,
+    sessionTtlSeconds: int(env, 'SESSION_TTL_SECONDS', 60 * 60 * 12, 300, 60 * 60 * 24 * 30),
+    tokenEncryptionKey,
+    github: {
+      appSlug: live ? required(env, 'GITHUB_APP_SLUG', 'in live mode') : null,
+      clientId: live ? required(env, 'GITHUB_CLIENT_ID', 'in live mode') : null,
+      clientSecret: live ? required(env, 'GITHUB_CLIENT_SECRET', 'in live mode') : null,
+      apiBaseUrl: httpUrl(env, 'GITHUB_API_BASE_URL') ?? 'https://api.github.com',
+      webBaseUrl: httpUrl(env, 'GITHUB_WEB_BASE_URL') ?? 'https://github.com',
+      approvedRepos,
+      maxSnapshotBytes: int(env, 'MAX_SNAPSHOT_BYTES', 50 * 1024 * 1024, 1024, 2 * 1024 * 1024 * 1024),
+    },
+    lab: {
+      url: live ? (httpUrl(env, 'LAB_URL') ?? required(env, 'LAB_URL', 'in live mode')) : null,
+      sharedSecret: live ? required(env, 'LAB_SHARED_SECRET', 'in live mode') : null,
+      requestTimeoutMs: int(env, 'LAB_REQUEST_TIMEOUT_MS', 10_000, 100, 120_000),
+      pollIntervalMs: int(env, 'LAB_POLL_INTERVAL_MS', 2000, 50, 60_000),
+    },
+    model: loadModelConfig(env),
+  };
+}
+
+export function loadWorkerConfig(env: Env = process.env): WorkerConfig {
+  const dataDir = path.resolve(str(env, 'DATA_DIR') ?? './data');
+  const sharedSecret = required(env, 'LAB_SHARED_SECRET', 'for the lab worker');
+  if (sharedSecret.length < 32) throw new ConfigError('LAB_SHARED_SECRET must be at least 32 characters');
+  return {
+    host: str(env, 'LAB_HOST') ?? '127.0.0.1',
+    port: int(env, 'LAB_PORT', 3100, 1, 65535),
+    workerId: str(env, 'LAB_WORKER_ID') ?? 'lab-1',
+    sharedSecret,
+    jobsDir: path.resolve(str(env, 'LAB_JOBS_DIR') ?? path.join(dataDir, 'lab-jobs')),
+    snapshotDir: path.resolve(str(env, 'SNAPSHOT_DIR') ?? path.join(dataDir, 'snapshots')),
+    workDir: path.resolve(str(env, 'LAB_WORK_DIR') ?? path.join(dataDir, 'lab-work')),
+    maxAttempts: int(env, 'LAB_MAX_ATTEMPTS', 2, 1, 5),
+    jobTimeoutMs: int(env, 'LAB_JOB_TIMEOUT_MS', 900_000, 1000, 3_600_000),
+    docker: {
+      bin: str(env, 'LAB_DOCKER_BIN') ?? 'docker',
+      runtimeImage: str(env, 'LAB_RUNTIME_IMAGE') ?? 'node:22-slim',
+      memory: str(env, 'LAB_APP_MEMORY') ?? '512m',
+      cpus: str(env, 'LAB_APP_CPUS') ?? '1',
+      pidsLimit: int(env, 'LAB_APP_PIDS', 128, 16, 4096),
+      startupTimeoutMs: int(env, 'LAB_APP_STARTUP_TIMEOUT_MS', 20_000, 1000, 300_000),
+    },
+    model: loadModelConfig(env),
+  };
+}

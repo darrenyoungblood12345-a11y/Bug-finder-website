@@ -1,0 +1,68 @@
+/**
+ * Errors that cross module boundaries. The web layer maps them to responses:
+ *   NotFoundError            -> 404 (also used when the record exists but belongs to someone else)
+ *   ValidationError          -> 400
+ *   AuthRequiredError        -> redirect to sign-in / 401 on the API
+ *   GitHubAuthRequiredError  -> ask the user to sign in with GitHub again
+ *   AccessRevokedError       -> 409 with a "reconnect the repository" next action
+ *   RepoNotApprovedError     -> 403 "this repository is not on the operator's approved list"
+ *   LabUnavailableError      -> 503 "lab offline", nothing is recorded as run
+ *   LabRejectedError         -> 502, the lab refused the job (contract problem)
+ *   InferenceUnavailableError-> chat reports the outage; never a silent fallback
+ */
+export class AppError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.code = code;
+    this.name = new.target.name;
+  }
+}
+
+export class NotFoundError extends AppError {
+  constructor(message = 'Not found') {
+    super('not_found', message);
+  }
+}
+export class ValidationError extends AppError {
+  constructor(message: string) {
+    super('invalid_request', message);
+  }
+}
+export class AuthRequiredError extends AppError {
+  constructor(message = 'Sign in required') {
+    super('auth_required', message);
+  }
+}
+export class GitHubAuthRequiredError extends AppError {
+  constructor(message = 'GitHub sign-in has expired or was revoked') {
+    super('github_auth_required', message);
+  }
+}
+export class AccessRevokedError extends AppError {
+  constructor(message = 'Access to this repository was revoked') {
+    super('access_revoked', message);
+  }
+}
+export class RepoNotApprovedError extends AppError {
+  constructor(message = 'This repository is not on the approved list') {
+    super('repo_not_approved', message);
+  }
+}
+export class LabUnavailableError extends AppError {
+  constructor(message = 'The lab is offline', options?: { cause?: unknown }) {
+    super('lab_unavailable', message, options);
+  }
+}
+export class LabRejectedError extends AppError {
+  readonly labCode: string;
+  constructor(labCode: string, message: string) {
+    super('lab_rejected', message);
+    this.labCode = labCode;
+  }
+}
+export class InferenceUnavailableError extends AppError {
+  constructor(message = 'Local inference is unavailable', options?: { cause?: unknown }) {
+    super('inference_unavailable', message, options);
+  }
+}

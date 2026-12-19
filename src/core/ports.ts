@@ -1,0 +1,417 @@
+/**
+ * Module boundaries. Each module is built and tested against these interfaces, and
+ * `src/compose.ts` wires the real implementations together.
+ *
+ * Ownership rule: every method that takes a `userId` returns `null` (or an empty list)
+ * when the record does not exist OR belongs to someone else. Callers cannot tell the
+ * two apart, and neither can the person at the browser.
+ */
+import type { CheckRef, CheckResultV1, JobAcceptedV1, JobRequestV1, JobStatusV1, LabHealthV1 } from '../lab/contract.ts';
+import type {
+  AccessState,
+  AssistantMessage,
+  AssistantSource,
+  CheckOutcome,
+  Citation,
+  CommitRelation,
+  EvidenceRecord,
+  Finding,
+  FindingEvent,
+  FindingEventType,
+  FindingKind,
+  FindingStatus,
+  FindingWithEvents,
+  Mode,
+  ObservationWithEvidence,
+  Project,
+  ProjectNote,
+  Run,
+  RunReport,
+  Session,
+  Severity,
+  StoredGitHubToken,
+  User,
+} from './types.ts';
+
+// =======================================================================================
+// Store (src/db) - SQLite, synchronous
+// =======================================================================================
+
+export interface NewProject {
+  userId: string;
+  mode: Mode;
+  repoId: number;
+  repoFullName: string;
+  installationId: number | null;
+  defaultBranch: string;
+}
+
+export interface NewRun {
+  projectId: string;
+  userId: string;
+  mode: Mode;
+  commitSha: string;
+  commitSummary: string;
+  commitCommittedAt: string | null;
+  checksRequested: CheckRef[];
+  idempotencyKey: string;
+  snapshotId: string;
+  commitRelations: Record<string, CommitRelation>;
+}
+
+/** Fields the review service may change on a run after it is created. */
+export type RunPatch = Partial<
+  Pick<Run, 'labJobId' | 'state' | 'attempt' | 'progress' | 'failure' | 'labRunner' | 'labWorkerId' | 'labUnreachableSince' | 'reconciled' | 'startedAt' | 'finishedAt'>
+>;
+
+export interface NewFinding {
+  projectId: string;
+  checkId: string;
+  key: string;
+  kind: FindingKind;
+  title: string;
+  severity: Severity;
+  firstRunId: string;
+  lastSeenRunId: string;
+  lastSeenCommitSha: string;
+}
+
+export type FindingPatch = Partial<Pick<Finding, 'title' | 'severity' | 'status' | 'lastSeenRunId' | 'lastSeenCommitSha' | 'resolvedRunId'>>;
+
+export interface NewFindingEvent {
+  findingId: string;
+  projectId: string;
+  runId: string;
+  observationId: string | null;
+  type: FindingEventType;
+  detail: string;
+}
+
+export interface Store {
+  /** Runs `fn` in one SQLite transaction. Nested calls join the outer transaction. */
+  transaction<T>(fn: () => T): T;
+  close(): void;
+
+  // ---- users --------------------------------------------------------------------------
+  /** Creates the user on first sign-in, otherwise updates login and display name. */
+  upsertGitHubUser(input: { githubUserId: number; login: string; displayName: string }): User;
+  /** Creates the fixture user if missing. Keyed by login among fixture users. */
+  ensureFixtureUser(input: { login: string; displayName: string }): User;
+  getUser(userId: string): User | null;
+
+  // ---- sessions -----------------------------------------------------------------------
+  insertSession(session: Session): void;
+  /** Returns null for unknown or expired sessions (`now` is an ISO timestamp). */
+  getSession(tokenHash: string, now: string): Session | null;
+  deleteSession(tokenHash: string): void;
+  deleteExpiredSessions(now: string): number;
+
+  // ---- GitHub tokens (encrypted by the caller) -----------------------------------------
+  putGitHubToken(token: StoredGitHubToken): void;
+  getGitHubToken(userId: string): StoredGitHubToken | null;
+  deleteGitHubToken(userId: string): void;
+
+  // ---- projects -----------------------------------------------------------------------
+  /** One project per (user, mode, repoId). Returns the existing one if it is already there. */
+  createProject(input: NewProject): Project;
+  listProjects(userId: string, mode: Mode): Project[];
+  getProject(userId: string, projectId: string): Project | null;
+  setProjectAccess(projectId: string, state: AccessState, checkedAt: string): void;
+
+  // ---- runs ---------------------------------------------------------------------------
+  createRun(input: NewRun): Run;
+  /** Used for duplicate detection. Not owner-scoped: callers must compare `userId` themselves. */
+  getRunByIdempotencyKey(idempotencyKey: string): Run | null;
+  getRun(userId: string, runId: string): Run | null;
+  /** Newest first. */
+  listRuns(userId: string, projectId: string, options?: { limit?: number }): Run[];
+  /** System use (poller): every run that is queued or running, oldest first. */
+  listActiveRuns(): Run[];
+  /** System use. */
+  getRunUnscoped(runId: string): Run | null;
+  updateRun(runId: string, patch: RunPatch): Run;
+  /** Stores the lab's results for a run (check results, observations, evidence). Replaces any earlier results for the run. */
+  saveRunResults(runId: string, results: CheckResultV1[]): void;
+  /** The run with its project and every check result, observation and evidence record. */
+  getRunReport(userId: string, runId: string): RunReport | null;
+  /** System use: same as getRunReport without the owner check. */
+  getRunReportUnscoped(runId: string): RunReport | null;
+  getEvidence(userId: string, evidenceId: string): EvidenceRecord | null;
+
+  // ---- findings -----------------------------------------------------------------------
+  /** Open findings first, then resolved; newest update first within each group. */
+  listFindings(userId: string, projectId: string, options?: { status?: FindingStatus }): Finding[];
+  getFinding(userId: string, findingId: string): FindingWithEvents | null;
+  /** System use (reconciler). */
+  listFindingsForProject(projectId: string): Finding[];
+  findFinding(projectId: string, checkId: string, key: string): Finding | null;
+  insertFinding(input: NewFinding): Finding;
+  updateFinding(findingId: string, patch: FindingPatch): Finding;
+  addFindingEvent(input: NewFindingEvent): FindingEvent;
+  /** Events for one run, across findings (for the report page). Owner-scoped. */
+  listFindingEventsForRun(userId: string, runId: string): FindingEvent[];
+
+  // ---- assistant ----------------------------------------------------------------------
+  addAssistantMessage(input: {
+    userId: string;
+    projectId: string;
+    role: 'user' | 'assistant';
+    content: string;
+    citations: Citation[];
+    source: AssistantSource;
+  }): AssistantMessage;
+  /** Oldest first. Scoped by BOTH user and project. */
+  listAssistantMessages(userId: string, projectId: string, options?: { limit?: number }): AssistantMessage[];
+  addProjectNote(input: { userId: string; projectId: string; body: string; author: 'user' | 'assistant' }): ProjectNote;
+  /** Oldest first. Scoped by BOTH user and project. */
+  listProjectNotes(userId: string, projectId: string): ProjectNote[];
+  deleteProjectNote(userId: string, noteId: string): boolean;
+}
+
+// =======================================================================================
+// Sign-in and sessions (src/auth)
+// =======================================================================================
+
+export interface AuthenticatedRequest {
+  user: User;
+  session: Session;
+}
+
+export interface AuthService {
+  readonly mode: Mode;
+  /** Name of the session cookie. */
+  readonly cookieName: string;
+  /** Options to set on the session cookie (HttpOnly, SameSite=Lax, Secure when served over https). */
+  cookieOptions(): { httpOnly: true; sameSite: 'lax'; secure: boolean; path: '/'; maxAge: number };
+
+  createSession(userId: string): { cookieValue: string; session: Session };
+  authenticate(cookieValue: string | undefined): AuthenticatedRequest | null;
+  destroySession(cookieValue: string | undefined): void;
+  /** Constant-time comparison against the session's CSRF token. */
+  verifyCsrf(session: Session, token: unknown): boolean;
+
+  // Live mode: GitHub sign-in (identity only; repository access comes from the app installation).
+  /** Throws ValidationError in fixture mode. `stateCookie` must be set as a short-lived HttpOnly cookie. */
+  beginGitHubLogin(): { redirectUrl: string; stateCookie: { name: string; value: string; maxAge: number } };
+  /** Verifies state, exchanges the code, stores the encrypted token, returns the user. */
+  completeGitHubLogin(input: { code: unknown; state: unknown; stateCookieValue: string | undefined }): Promise<User>;
+
+  // Fixture mode only.
+  listFixtureUsers(): Array<{ login: string; displayName: string }>;
+  /** Throws ValidationError in live mode or for an unknown login. */
+  loginFixtureUser(login: string): User;
+}
+
+// =======================================================================================
+// GitHub (src/github) - read-only
+// =======================================================================================
+
+export interface RepoRef {
+  id: number;
+  fullName: string;
+  private: boolean;
+  defaultBranch: string;
+  installationId: number | null;
+}
+
+export interface CommitInfo {
+  sha: string; // 40 hex
+  summary: string; // first line of the commit message, at most 200 characters
+  authorName: string;
+  committedAt: string;
+}
+
+export interface AuthorizedRepos {
+  /** Number of installations of the GitHub App this user can see. 0 means "not installed yet". */
+  installationCount: number;
+  /** Repositories the app is installed on AND the operator has approved. */
+  repos: RepoRef[];
+  /** Installed but not on the operator's approved list. Shown greyed out, cannot be reviewed. */
+  notApproved: RepoRef[];
+}
+
+export interface GitHubProvider {
+  readonly mode: Mode;
+  /** Where to send the user to install the app on more repositories. Null in fixture mode. */
+  installUrl(): string | null;
+  /** Throws GitHubAuthRequiredError when there is no usable token for the user. */
+  listAuthorizedRepos(userId: string): Promise<AuthorizedRepos>;
+  /**
+   * Fresh check, made before every job: can this user still read this repository through
+   * the app, and is it approved? Returns null when not. Throws GitHubAuthRequiredError
+   * when the token is gone, RepoNotApprovedError when installed but not approved.
+   */
+  checkRepoAccess(userId: string, repoId: number): Promise<RepoRef | null>;
+  /** Newest first, from the default branch. */
+  listCommits(userId: string, repo: RepoRef, options?: { limit?: number }): Promise<CommitInfo[]>;
+  getCommit(userId: string, repo: RepoRef, sha: string): Promise<CommitInfo | null>;
+  /** How `headSha` relates to `baseSha`: "ahead" means head is a descendant of base. */
+  compareCommits(userId: string, repo: RepoRef, baseSha: string, headSha: string): Promise<CommitRelation>;
+  /**
+   * Fetches the source at exactly this commit into the snapshot directory the lab reads,
+   * and returns its snapshot id (sha256). The token never leaves this module.
+   */
+  prepareSnapshot(userId: string, repo: RepoRef, sha: string): Promise<{ snapshotId: string }>;
+  /** Removes a prepared snapshot. Safe to call twice. */
+  discardSnapshot(snapshotId: string): Promise<void>;
+}
+
+// =======================================================================================
+// Lab adapter (src/lab) - the website's side of the job contract
+// =======================================================================================
+
+export interface LabAdapter {
+  /** Never throws: an unreachable lab is `{ online: false }`. */
+  health(): Promise<{ online: true; health: LabHealthV1 } | { online: false; detail: string }>;
+  /** Throws LabUnavailableError (cannot reach it) or LabRejectedError (it said no). */
+  submit(request: JobRequestV1): Promise<JobAcceptedV1>;
+  /** Returns null when the lab does not know the job. Throws LabUnavailableError when unreachable. */
+  status(jobId: string): Promise<JobStatusV1 | null>;
+}
+
+// =======================================================================================
+// Local model (src/model) - OpenAI-compatible chat endpoint on the operator's own hardware
+// =======================================================================================
+
+export interface ModelChatRequest {
+  system: string;
+  messages: Array<{ role: 'user' | 'assistant'; content: string }>;
+  maxOutputTokens?: number;
+  temperature?: number;
+  /** Ask the server for a JSON object reply. */
+  json?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface ModelChatResponse {
+  content: string;
+  model: string;
+  usage: { promptTokens: number; completionTokens: number } | null;
+}
+
+export interface ModelClient {
+  describe(): { configured: boolean; model: string | null; contextTokens: number; maxOutputTokens: number };
+  /** Never throws. False when not configured or not answering. */
+  available(): Promise<boolean>;
+  /** Throws InferenceUnavailableError on any failure. There is no fallback to another provider. */
+  chat(request: ModelChatRequest): Promise<ModelChatResponse>;
+  /** Rough token estimate for budgeting prompts (characters / 3.5, rounded up). */
+  estimateTokens(text: string): number;
+}
+
+// =======================================================================================
+// Review service (src/reviews)
+// =======================================================================================
+
+export interface StartReviewInput {
+  commitSha: string;
+  checks: CheckRef[];
+  /**
+   * Random token minted with the "start review" form. Submitting the same form twice
+   * (double click, retry, back button) yields the same run instead of a second job.
+   */
+  requestToken: string;
+}
+
+/** What happened to one observation key between two runs of the same check. */
+export type ObservationChange =
+  | 'fixed' // violated in base, the check passed in head, and head's commit is newer
+  | 'passed_not_newer' // violated in base, passed in head, but head is not a descendant commit: not counted as a fix
+  | 'still_present' // violated/suspected in both
+  | 'new' // violated/suspected in head only
+  | 'no_longer_flagged' // suspected in base, head's source check completed on a newer commit without it
+  | 'not_flagged_not_newer' // suspected in base, not in head, but head is not a descendant commit
+  | 'unchanged_ok' // satisfied in both
+  | 'not_evaluated'; // one side has no verdict (not requested, skipped, unsupported, error, failed run)
+
+export interface CheckComparison {
+  check: CheckRef;
+  title: string;
+  base: { outcome: CheckOutcome; summary: string; reason: string | null } | null; // null: not part of that run
+  head: { outcome: CheckOutcome; summary: string; reason: string | null } | null;
+  observations: Array<{
+    key: string;
+    title: string;
+    change: ObservationChange;
+    base: ObservationWithEvidence | null;
+    head: ObservationWithEvidence | null;
+    findingId: string | null;
+    /** One plain sentence explaining the change, e.g. why it does not count as fixed. */
+    explanation: string;
+  }>;
+}
+
+export interface RunComparison {
+  base: Run;
+  head: Run;
+  /** How head's commit relates to base's commit. */
+  relation: CommitRelation;
+  checks: CheckComparison[];
+}
+
+export interface CatalogEntry {
+  ref: CheckRef;
+  title: string;
+  kind: 'assertion' | 'source_review';
+  description: string;
+  /** What this check does not cover, shown before a run starts. */
+  notTested: string;
+  supportedStacks: string;
+  needsModel: boolean;
+}
+
+export interface ReviewService {
+  /** Operator-approved checks, in display order. */
+  listChecks(): CatalogEntry[];
+  labStatus(): Promise<{ online: boolean; detail: string | null }>;
+  /**
+   * Rechecks repository access with GitHub and records the result on the project.
+   * Returns the updated project, or null if the user does not own it.
+   */
+  refreshAccess(user: User, projectId: string): Promise<Project | null>;
+  /**
+   * Starts a review. In order: validate the checks against the catalog, recheck access
+   * (AccessRevokedError), resolve the commit (ValidationError if unknown), return the
+   * existing run for a repeated requestToken, prepare the snapshot, submit the job
+   * (LabUnavailableError leaves no run behind), record the run.
+   * Throws NotFoundError when the project is not the user's.
+   */
+  startReview(user: User, projectId: string, input: StartReviewInput): Promise<Run>;
+  /** Polls the lab once for this run and updates records and findings. Owner-scoped: null if not theirs. */
+  syncRun(userId: string, runId: string): Promise<Run | null>;
+  /** One poller tick: syncs every active run. Never throws. */
+  syncActiveRuns(): Promise<void>;
+  /** Both runs must belong to the same project and to this user, otherwise null. */
+  compareRuns(userId: string, baseRunId: string, headRunId: string): RunComparison | null;
+}
+
+// =======================================================================================
+// Assistant (src/assistant)
+// =======================================================================================
+
+export interface ChangeSummary {
+  /** Null when the project has fewer than two finished runs to compare. */
+  baseRun: Run | null;
+  headRun: Run | null;
+  /** Plain sentences built from the records, each with the ids it rests on. */
+  lines: Array<{ text: string; citations: Citation[] }>;
+}
+
+export interface AssistantService {
+  status(): Promise<{ available: boolean; configured: boolean; model: string | null; mode: Mode }>;
+  /**
+   * Answers from this user's records for this project only. Stores the question and the
+   * answer. Never throws for a model outage: the reply then has source "outage" and says
+   * the model is unavailable (plus, where it applies, a "records" summary).
+   * Throws NotFoundError when the project is not the user's.
+   */
+  ask(user: User, projectId: string, question: string): Promise<AssistantMessage[]>;
+  history(userId: string, projectId: string): AssistantMessage[];
+  /** Deterministic: compares the two most recent finished runs. Throws NotFoundError when not the user's project. */
+  whatChanged(userId: string, projectId: string): ChangeSummary;
+  addNote(user: User, projectId: string, body: string): ProjectNote;
+  listNotes(userId: string, projectId: string): ProjectNote[];
+  deleteNote(userId: string, noteId: string): boolean;
+}
+
+export type { Finding, FindingEvent, FindingWithEvents, Project, Run, RunReport, User };

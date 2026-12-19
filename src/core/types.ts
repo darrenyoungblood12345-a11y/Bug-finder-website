@@ -1,0 +1,270 @@
+/**
+ * Records the website keeps. These are the authoritative history: the assistant and the
+ * report pages read from them, never from a model's recollection.
+ *
+ * Every timestamp is an ISO-8601 UTC string (`2026-12-19T12:00:00.000Z`).
+ */
+import type {
+  CheckKind,
+  CheckOutcome,
+  CheckRef,
+  EvidenceType,
+  JobProgress,
+  JsonValue,
+  Location,
+  Mode,
+  ObservationStatus,
+  RunnerKind,
+  Severity,
+} from '../lab/contract.ts';
+
+export type { CheckKind, CheckOutcome, CheckRef, EvidenceType, JsonValue, Location, Mode, ObservationStatus, RunnerKind, Severity };
+
+// ---------------------------------------------------------------------------------------
+// People and sessions
+// ---------------------------------------------------------------------------------------
+
+export interface User {
+  id: string; // usr_…
+  /** Null for the built-in fixture users. */
+  githubUserId: number | null;
+  login: string;
+  displayName: string;
+  isFixture: boolean;
+  createdAt: string;
+}
+
+export interface Session {
+  /** sha256 (hex) of the cookie token. The token itself is never stored. */
+  tokenHash: string;
+  userId: string;
+  csrfToken: string;
+  createdAt: string;
+  expiresAt: string;
+}
+
+/** GitHub user-to-server token, encrypted at rest. Only the GitHub adapter decrypts it. */
+export interface StoredGitHubToken {
+  userId: string;
+  accessTokenEnc: string;
+  refreshTokenEnc: string | null;
+  accessExpiresAt: string | null;
+  refreshExpiresAt: string | null;
+  updatedAt: string;
+}
+
+// ---------------------------------------------------------------------------------------
+// Projects
+// ---------------------------------------------------------------------------------------
+
+export type AccessState = 'ok' | 'revoked' | 'unknown';
+
+export interface Project {
+  id: string; // prj_…
+  userId: string;
+  mode: Mode;
+  repoId: number;
+  repoFullName: string; // owner/name
+  installationId: number | null;
+  defaultBranch: string;
+  /** Result of the latest access check against GitHub. */
+  accessState: AccessState;
+  accessCheckedAt: string | null;
+  createdAt: string;
+}
+
+// ---------------------------------------------------------------------------------------
+// Runs and what they observed
+// ---------------------------------------------------------------------------------------
+
+export type RunState = 'queued' | 'running' | 'complete' | 'failed';
+
+/** How the commit of a run relates to another commit: is it newer, older, the same, or unrelated? */
+export type CommitRelation = 'identical' | 'ahead' | 'behind' | 'diverged' | 'unknown';
+
+export interface Run {
+  id: string; // run_…
+  projectId: string;
+  userId: string;
+  mode: Mode;
+  commitSha: string;
+  commitSummary: string;
+  commitCommittedAt: string | null;
+  checksRequested: CheckRef[];
+  idempotencyKey: string;
+  snapshotId: string;
+  labJobId: string | null;
+  state: RunState;
+  attempt: number;
+  progress: JobProgress | null;
+  failure: { code: string; message: string } | null;
+  /**
+   * For each earlier commit this project has runs for: how THIS run's commit relates to it.
+   * `ahead` means this commit is a descendant of that one (it is newer).
+   * Worked out once, when the run is created, because it needs GitHub.
+   */
+  commitRelations: Record<string, CommitRelation>;
+  labRunner: RunnerKind | null;
+  labWorkerId: string | null;
+  /** Set while the lab cannot be reached for this run. Cleared on the next successful poll. */
+  labUnreachableSince: string | null;
+  /** True once findings have been updated from this run's results (exactly once per run). */
+  reconciled: boolean;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+export interface CheckResultRecord {
+  id: string; // chk_…
+  runId: string;
+  projectId: string;
+  checkId: string;
+  checkVersion: string;
+  kind: CheckKind;
+  outcome: CheckOutcome;
+  summary: string;
+  reason: string | null;
+  durationMs: number;
+  position: number;
+}
+
+export interface ObservationRecord {
+  id: string; // obs_…
+  checkResultId: string;
+  runId: string;
+  projectId: string;
+  key: string;
+  title: string;
+  status: ObservationStatus;
+  severity: Severity;
+  expected: string;
+  observed: string;
+  location: Location;
+  remediation: string | null;
+  position: number;
+}
+
+export interface EvidenceRecord {
+  id: string; // evd_…
+  observationId: string;
+  checkResultId: string;
+  runId: string;
+  projectId: string;
+  type: EvidenceType;
+  summary: string;
+  data: Record<string, JsonValue>;
+  redactions: string[];
+  position: number;
+}
+
+export interface ObservationWithEvidence extends ObservationRecord {
+  evidence: EvidenceRecord[];
+}
+
+export interface CheckResultWithObservations extends CheckResultRecord {
+  observations: ObservationWithEvidence[];
+}
+
+export interface RunReport {
+  run: Run;
+  project: Project;
+  checks: CheckResultWithObservations[];
+}
+
+// ---------------------------------------------------------------------------------------
+// Findings: one per (project, check, observation key), with a history of events
+// ---------------------------------------------------------------------------------------
+
+/** A failed assertion was observed by running the app. A source suspicion is something a source check flagged. */
+export type FindingKind = 'failed_assertion' | 'source_suspicion';
+
+/**
+ * open              - seen and not resolved
+ * verified_fixed    - failed_assertion only: the same check passed on a newer commit
+ * no_longer_flagged - source_suspicion only: the same check completed on a newer commit and did not flag it
+ */
+export type FindingStatus = 'open' | 'verified_fixed' | 'no_longer_flagged';
+
+export interface Finding {
+  id: string; // fnd_…
+  projectId: string;
+  checkId: string;
+  key: string;
+  kind: FindingKind;
+  title: string;
+  severity: Severity;
+  status: FindingStatus;
+  firstRunId: string;
+  /** Latest run in which the observation was violated/suspected. */
+  lastSeenRunId: string;
+  lastSeenCommitSha: string;
+  /** Run that resolved it, when status is not open. */
+  resolvedRunId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type FindingEventType =
+  | 'opened' // first time the observation was violated/suspected
+  | 'observed_again' // seen again while open
+  | 'verified_fixed' // same check passed on a newer commit
+  | 'no_longer_flagged' // same source check completed on a newer commit without flagging it
+  | 'reopened' // seen again after being resolved
+  | 'not_evaluated' // the check was requested but skipped/unsupported/error, or the run failed: status unchanged
+  | 'passed_same_commit' // the check passed on the very commit it failed on: status unchanged
+  | 'passed_unrelated_commit'; // the check passed on a commit that is not a descendant: status unchanged
+
+export interface FindingEvent {
+  id: string; // fev_…
+  findingId: string;
+  projectId: string;
+  runId: string;
+  /** The observation this event is based on, when there is one. */
+  observationId: string | null;
+  type: FindingEventType;
+  detail: string;
+  createdAt: string;
+}
+
+export interface FindingWithEvents {
+  finding: Finding;
+  events: FindingEvent[];
+}
+
+// ---------------------------------------------------------------------------------------
+// Assistant
+// ---------------------------------------------------------------------------------------
+
+export interface Citation {
+  type: 'run' | 'finding';
+  id: string;
+}
+
+/**
+ * model   - written by the local model, from the records in its prompt
+ * records - written by the server straight from the records (no model involved)
+ * outage  - the model could not be reached; says so plainly
+ * user    - the user's own message
+ */
+export type AssistantSource = 'model' | 'records' | 'outage' | 'user';
+
+export interface AssistantMessage {
+  id: string; // msg_…
+  userId: string;
+  projectId: string;
+  role: 'user' | 'assistant';
+  content: string;
+  citations: Citation[];
+  source: AssistantSource;
+  createdAt: string;
+}
+
+export interface ProjectNote {
+  id: string; // note_…
+  userId: string;
+  projectId: string;
+  body: string;
+  author: 'user' | 'assistant';
+  createdAt: string;
+}

@@ -1,0 +1,79 @@
+# Architecture and conventions
+
+This is the map every contributor (human or agent) works from. The interfaces it refers to
+are in `src/core/ports.ts`, `src/core/types.ts`, `src/lab/contract.ts` and `src/lab/ports.ts`.
+Those four files, `src/checks/catalog.ts`, `src/config.ts` and `fixtures/manifest.ts` are the
+shared foundation: modules are built against them and do not change them.
+
+## What the product does
+
+A developer signs in, picks a repository and a commit, and starts a review made of
+operator-approved checks. The site shows the exact commit, which checks ran, what each one
+expected and observed, sanitized evidence and a suggested fix. The developer then picks the
+corrected commit, reruns the same checks, and sees both runs side by side. A finding is
+marked fixed only when the same check passes on a newer commit. An assistant answers
+questions about the project's history from the stored records.
+
+## Parts
+
+| Part | Directory | Role |
+|---|---|---|
+| Store | `src/db/` | SQLite. Every record, every owner-scoped query. Implements `Store`. |
+| Sign-in | `src/auth/` | Sessions, CSRF, GitHub sign-in, fixture sign-in. Implements `AuthService`. |
+| GitHub | `src/github/` | Read-only: repositories, commits, snapshots, access rechecks. Implements `GitHubProvider`. |
+| Lab engine | `src/lab/` (engine, job store, adapters, worker server) | Job states, duplicates, restart recovery, HTTP binding of the contract. Implements `LabEngine` and `LabAdapter`. |
+| Lab checks | `src/lab/checks/`, `src/lab/executors/`, `lab-probe/`, `fixtures/repos/` | The checks themselves and the two ways to run them (fixture, Docker). Implements `JobExecutor`. |
+| Reviews | `src/reviews/` | Start a review, sync results, finding lifecycle, run comparison. Implements `ReviewService`. |
+| Assistant | `src/assistant/`, `src/model/` | Record-based summaries, local model client, citations, notes. Implements `AssistantService`, `ModelClient`, `SourceReviewer`. |
+| Web | `src/web/`, `public/` | Fastify pages and JSON API. No business rules of its own. |
+| Composition | `src/compose.ts`, `src/server.ts` | Wires real implementations together from `AppConfig`. |
+
+## Two modes
+
+- **fixture**: built-in users and demo repositories (`fixtures/manifest.ts`), the lab engine
+  runs in process with the fixture executor, and there is no model. It uses the same job
+  contract and the same record types as live mode. Every page says "fixture", and fixture
+  records are stored with `mode = "fixture"` in a separate database file.
+- **live**: GitHub App sign-in, a separate lab worker process reached over HTTP, and an
+  optional local model. Nothing falls back from live to fixture.
+
+## Rules that are never relaxed
+
+1. **Ownership is checked on the server for every record.** A record that belongs to
+   someone else behaves exactly like one that does not exist (`null` from the store, 404
+   from the web layer).
+2. **No fake success.** Only an assertion can pass or fail. Source checks flag or do not
+   flag. `skipped`, `unsupported`, `error` and a failed job are shown as such and never
+   counted as a pass. A missing check is not a fix.
+3. **A finding is `verified_fixed` only** when the same check passes in a later run whose
+   commit is a descendant of the commit the finding was last seen on.
+4. **Secrets stay on the trusted server.** GitHub tokens are encrypted at rest and never
+   reach the browser, the lab, a model prompt or a log line. Evidence never contains cookie
+   values, passwords or tokens.
+5. **The lab decides nothing from user input** beyond the commit and the list of approved
+   check ids. No request carries a command, a path, a mount, a network or a URL to probe.
+6. **Text from repositories and from models is data.** It is never treated as instructions,
+   and it is always escaped when rendered.
+7. **No cloud inference.** If the local model is unavailable, the chat says so and reports
+   stay readable.
+8. **Assistant memory is scoped by user and project**, both, on every read and write.
+
+## Coding conventions
+
+- Node 22.18 or newer runs the TypeScript sources directly (type stripping). There is no
+  build step. So: **erasable syntax only** (no `enum`, no `namespace`, no constructor
+  parameter properties), `import type` for types, and **relative imports end in `.ts`**.
+- ES modules. Strict TypeScript, `noUncheckedIndexedAccess`. `npm run typecheck` must pass.
+- Runtime dependencies are limited to what `package.json` already lists (fastify and three
+  fastify plugins, better-sqlite3, zod, tar). Use the Node standard library for the rest
+  (`fetch`, `node:crypto`, `node:test` is not used; tests run on vitest).
+- Tests live in `tests/<module>/*.test.ts` and run with `npm test`. They must not need the
+  network, Docker, GitHub or a model: inject fakes through the ports. Use
+  `fixedClock()` from `src/core/clock.ts` and temporary directories from `node:os`.
+- Time comes from an injected `Clock`; ids come from `newId()` in `src/core/ids.ts`.
+- Errors that cross a module boundary are the classes in `src/core/errors.ts`.
+- Log with the logger you are given (or not at all). Never log tokens, cookies, request
+  bodies or repository contents.
+- Keep comments to what the code cannot say. No giveaway or placeholder comments.
+- This repository is public: no machine addresses, host names, account names, real tokens
+  or keys anywhere, including tests and fixtures. Use `example.com`-style placeholders.
