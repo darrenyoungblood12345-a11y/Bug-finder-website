@@ -1,0 +1,25 @@
+# config.yaml of the template profile. Every agent starts as a copy of this profile.
+# Replace the model address, name and key with those of your own model server.
+model:
+  provider: custom
+  default: local-model
+  base_url: http://127.0.0.1:8080/v1
+  api_key: replace-with-the-model-server-key
+  # The model's real context window. Without this line Hermes guesses, and may shorten long
+  # prompts. Keep it equal to MODEL_CONTEXT_TOKENS on the website.
+  context_length: 1048576
+
+# The agents answer over the API server only, and the only tool they get there is their own
+# memory: no terminal, files, browser, web, code execution or messaging. `no_mcp` keeps MCP
+# servers out as well. Do not add an `mcp_servers` section or other entries here: the
+# website's tool check does not see everything Hermes can be configured to offer.
+platform_toolsets:
+  api_server:
+    - memory
+    - no_mcp
+
+# No background reviews: an agent writes to its memory only while it answers a question.
+memory:
+  nudge_interval: 0
+skills:
+  creation_nudge_interval: 0

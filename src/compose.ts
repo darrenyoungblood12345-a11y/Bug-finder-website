@@ -7,7 +7,7 @@ import path from 'node:path';
 import type { AppConfig } from './config.ts';
 import type { Clock } from './core/clock.ts';
 import { systemClock } from './core/clock.ts';
-import type { AssistantService, AuthService, GitHubProvider, LabAdapter, ModelClient, ReviewService, Store } from './core/ports.ts';
+import type { AgentDirectory, AssistantService, AuthService, GitHubProvider, LabAdapter, ModelClient, ReviewService, Store } from './core/ports.ts';
 import type { LabEngine } from './lab/ports.ts';
 import { openStore } from './db/index.ts';
 import { createAuthService } from './auth/index.ts';
@@ -19,6 +19,7 @@ import { createFixtureExecutor } from './lab/executors/fixture.ts';
 import { createModelClient } from './model/client.ts';
 import { createReviewService } from './reviews/index.ts';
 import { createAssistantService } from './assistant/index.ts';
+import { createHermesAgents } from './hermes/agents.ts';
 
 export interface Logger {
   info(msg: string): void;
@@ -43,6 +44,8 @@ export interface Services {
   github: GitHubProvider;
   lab: LabAdapter;
   model: ModelClient;
+  /** Personal agents, one per user and project. Null when no agent host is configured. */
+  agents: AgentDirectory | null;
   reviews: ReviewService;
   assistant: AssistantService;
   /** The in-process lab engine. Present in fixture mode only (unless the lab was overridden). */
@@ -61,6 +64,7 @@ export interface ServiceOverrides {
   github?: GitHubProvider;
   lab?: LabAdapter;
   model?: ModelClient;
+  agents?: AgentDirectory | null;
 }
 
 export function composeServices(config: AppConfig, overrides: ServiceOverrides = {}): Services {
@@ -97,7 +101,15 @@ export function composeServices(config: AppConfig, overrides: ServiceOverrides =
   }
 
   const reviews = createReviewService({ store, github, lab, mode: config.mode, clock, logger });
-  const assistant = createAssistantService({ store, model, reviews, mode: config.mode, clock });
+  // Live mode with an agent host: every user gets one Hermes agent per project. Otherwise the
+  // assistant talks to the model directly (or, in fixture mode, answers from the records).
+  const agents =
+    overrides.agents !== undefined
+      ? overrides.agents
+      : config.mode === 'live' && config.hermes.baseUrl
+        ? createHermesAgents({ hermes: config.hermes, model: config.model, fetch: overrides.fetch, logger })
+        : null;
+  const assistant = createAssistantService({ store, model, agents, reviews, mode: config.mode, clock });
 
   let timer: NodeJS.Timeout | null = null;
   let ticking = false;
@@ -111,6 +123,7 @@ export function composeServices(config: AppConfig, overrides: ServiceOverrides =
     github,
     lab,
     model,
+    agents,
     reviews,
     assistant,
     labEngine,

@@ -25,6 +25,7 @@ questions about the project's history from the stored records.
 | Lab checks | `src/lab/checks/`, `src/lab/executors/`, `lab-probe/`, `fixtures/repos/` | The checks themselves and the two ways to run them (fixture, Docker). Implements `JobExecutor`. |
 | Reviews | `src/reviews/` | Start a review, sync results, finding lifecycle, run comparison. Implements `ReviewService`. |
 | Assistant | `src/assistant/`, `src/model/` | Record-based summaries, local model client, citations, notes. Implements `AssistantService`, `ModelClient`, `SourceReviewer`. |
+| Personal agents | `src/hermes/`, `deploy/hermes/` | Optional. One Hermes agent per user and project: naming, the gateway client, and the agent manager that creates homes. Implements `AgentDirectory`. |
 | Web | `src/web/`, `public/` | Fastify pages and JSON API. No business rules of its own. |
 | Composition | `src/compose.ts`, `src/server.ts` | Wires real implementations together from `AppConfig`. |
 

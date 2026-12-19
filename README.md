@@ -15,8 +15,9 @@ The styling in `public/style.css` is a deliberate placeholder.
 
 | | |
 |---|---|
-| Works today, tested here | Fixture mode end to end: sign-in, projects, reviews, findings, comparison, assistant answers from records, JSON API. 428 automated tests. The demo path below was also clicked through in headless Chrome. |
+| Works today, tested here | Fixture mode end to end: sign-in, projects, reviews, findings, comparison, assistant answers from records, JSON API. 518 automated tests. The demo path below was also clicked through in headless Chrome. |
 | Built and unit tested, not yet run for real | Live mode: GitHub App sign-in and snapshots (tested against a fake GitHub), the HTTP lab worker (tested over real local HTTP), the Docker executor (tested with a fake `docker` command; no Docker daemon was available), the local model client and model source review (tested against a local fake server). |
+| Built, and run against a real Hermes with a stand-in model | Personal agents: one Hermes agent per user and project, each with its own home and memory. Twelve more tests drive a real Hermes Agent 0.19.0 gateway (run them with `REAL_HERMES_BIN`). Not yet run against a real model. See [deploy/hermes](deploy/hermes/README.md). |
 | Not built | Deployment scripts, a reverse proxy or TLS setup, clean-up of old snapshots, any check beyond the three listed below. |
 
 ## Requirements
@@ -39,7 +40,7 @@ that really starts the demo apps as local processes, and no model. Every page ca
 "Fixture mode" banner, and fixture records are kept in their own database file.
 
 ```sh
-npm test             # 428 tests, about 7 seconds
+npm test             # 518 tests, about 8 seconds
 npm run typecheck
 ```
 
@@ -76,6 +77,8 @@ browser ── website (src/server.ts) ──────────── GitH
            lab worker (src/lab/worker-main.ts) ── Docker (no network, read-only, limits)
               │
            local model (optional, OpenAI-compatible, your own hardware)
+              ▲
+           Hermes gateway + agent manager (optional): one agent per user and project
 ```
 
 - The **website** holds every record and makes every decision about findings. It prepares a
@@ -84,6 +87,11 @@ browser ── website (src/server.ts) ──────────── GitH
   job. It takes no URLs, commands or free text from users.
 - The **model** is optional. Without it the assistant answers from the records and says so, and
   the model source review reports that it did not run. There is no cloud fallback.
+- **Personal agents** are optional. With a Hermes gateway and the agent manager configured,
+  each user's assistant for a project is a Hermes agent with its own home and memory. It gets
+  the project's records with every question, has no tool but its memory, and can explain a
+  result but never decide one. Set-up and limits are in
+  [deploy/hermes/README.md](deploy/hermes/README.md).
 
 More detail, including the rules the code is held to, is in
 [docs/architecture.md](docs/architecture.md).
@@ -143,6 +151,9 @@ Every request carries `Authorization: Bearer <shared secret>`.
 5. The website writes snapshots to `SNAPSHOT_DIR`; the worker must be able to read the same
    directory.
 
+6. Optional: personal agents. Follow [deploy/hermes/README.md](deploy/hermes/README.md) on the
+   agent host, then set the `HERMES_` and `AGENT_MANAGER_` variables on the website.
+
 Node does not read `.env` by itself. Use `node --env-file=.env src/server.ts`, or export the
 variables from your service manager.
 
@@ -175,6 +186,18 @@ Every value in `.env.example` is a placeholder.
 | `MODEL_BASE_URL`, `MODEL_API_KEY`, `MODEL_NAME` | both | Optional local model, OpenAI-compatible, ending in `/v1` |
 | `MODEL_CONTEXT_TOKENS` | both | Context window to budget prompts against. Default 1,048,576 |
 | `MODEL_MAX_OUTPUT_TOKENS`, `MODEL_TIMEOUT_MS` | both | Model limits |
+| `HERMES_BASE_URL` | website | Address of the Hermes gateway, without `/v1`. Setting it turns personal agents on (live mode only) |
+| `HERMES_API_KEY` | website | The gateway's `API_SERVER_KEY` |
+| `HERMES_AGENT_KEY_SECRET` | website, agent manager | Instead of `HERMES_API_KEY`, for Hermes versions with one key per agent. At least 32 characters. Not yet run for real |
+| `AGENT_MANAGER_URL` | website | Base URL of the agent manager. Required with `HERMES_BASE_URL` |
+| `AGENT_MANAGER_SECRET` | website, agent manager | At least 32 characters |
+| `AGENT_MANAGER_TIMEOUT_MS` | website | How long creating an agent may take. Default 150,000 |
+| `AGENT_MANAGER_HOST`, `AGENT_MANAGER_PORT` | agent manager | Listen address. Defaults `127.0.0.1`, `3200` |
+| `HERMES_BIN`, `HERMES_HOME` | agent manager | The `hermes` command and the Hermes home the gateway runs from |
+| `HERMES_TEMPLATE_PROFILE` | agent manager | Profile every agent is copied from. Default `bugfinder-template` |
+| `HERMES_CREATE_TIMEOUT_MS` | agent manager | Time limit for creating one agent home |
+
+"Both" means the website and the lab worker.
 
 ## Security notes
 
@@ -187,6 +210,14 @@ Every value in `.env.example` is a placeholder.
   dropped capabilities, and memory, CPU and process limits. Repository content and model
   output are treated as data and are escaped wherever they are shown.
 - Evidence is redacted before it is stored, and each record says what was removed.
+- A personal agent is named by the website from ids it has already authorized, never from
+  anything a user sent. The agent manager can only create a home with such a name from the
+  operator's template; neither the browser nor an agent can choose a path, a command, a
+  template or a tool. Before every question the website checks that the agent host keeps
+  agents apart and that Hermes reports no tool but memory for the agent, and it deletes the
+  agent's copy of the conversation afterwards. Agent answers go through the same citation
+  check as the bare model's. The gateway key gives access to Hermes on the agent host, so it
+  belongs on the website's server only.
 
 ## Known limits
 
@@ -197,6 +228,9 @@ Every value in `.env.example` is a placeholder.
   resolved automatically, because commit relations are only computed for a bounded set.
 - Old snapshots are not cleaned up yet.
 - Only one application stack is supported by the assertion check.
+- Personal agents: agent homes are never cleaned up, a change to the template does not reach
+  existing agents, and the whole path has only been run with a stand-in model. More in
+  [deploy/hermes/README.md](deploy/hermes/README.md).
 
 ## Layout
 
@@ -209,6 +243,8 @@ src/lab/         job contract, engine, worker server, checks, executors
 src/reviews/     starting reviews, findings lifecycle, comparison
 src/assistant/   record-based answers, prompts, citations
 src/model/       local model client
+src/hermes/      personal agents: naming, Hermes client, agent manager
+deploy/hermes/   template and set-up notes for the agent host
 src/web/         pages, JSON API
 fixtures/        demo repositories and fixture users
 lab-probe/       the synthetic sign-in probe that runs next to the app under test

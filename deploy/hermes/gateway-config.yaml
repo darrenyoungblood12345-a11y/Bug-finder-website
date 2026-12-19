@@ -1,0 +1,18 @@
+# config.yaml of the default Hermes home (the one the gateway runs from).
+# One gateway process serves every agent under /p/<agent>/v1/...
+gateway:
+  multiplex_profiles: true
+
+# The default home needs a model entry too, although no user ever talks to it.
+model:
+  provider: custom
+  default: local-model
+  base_url: http://127.0.0.1:8080/v1
+  api_key: replace-with-the-model-server-key
+
+# The default home is reachable with the same API key as the agents. Give it nothing but
+# memory either, so that the key the website holds cannot be used to run commands here.
+platform_toolsets:
+  api_server:
+    - memory
+    - no_mcp

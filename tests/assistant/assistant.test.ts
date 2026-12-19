@@ -403,8 +403,8 @@ describe('ownership, history, notes and status', () => {
   it('reports status per mode', async () => {
     const w = world();
     const live = createAssistantService({ store: w.store, model: fakeModel(), reviews: fakeReviews(w.store), mode: 'live' });
-    expect(await live.status()).toEqual({ available: true, configured: true, model: 'fake-local-model', mode: 'live' });
+    expect(await live.status()).toEqual({ available: true, configured: true, model: 'fake-local-model', mode: 'live', backend: 'model' });
     const fixture = createAssistantService({ store: w.store, model: fakeModel(), reviews: fakeReviews(w.store), mode: 'fixture' });
-    expect(await fixture.status()).toEqual({ available: false, configured: false, model: null, mode: 'fixture' });
+    expect(await fixture.status()).toEqual({ available: false, configured: false, model: null, mode: 'fixture', backend: 'none' });
   });
 });

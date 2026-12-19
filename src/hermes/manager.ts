@@ -1,0 +1,233 @@
+/**
+ * The agent manager: a small service on the agent host that creates Hermes agent homes.
+ *
+ * It exists so that the website never gets a shell, a file system or the `hermes` command on
+ * the agent host. The only thing a caller can ask for is "make sure the agent named X exists",
+ * where X must have the exact shape the site uses. The manager then runs one fixed command,
+ *   hermes profile create <name> --clone-from <template> --no-alias
+ * so every agent starts as a copy of a template the operator prepared (model endpoint, tools,
+ * SOUL.md), with an empty memory. Before a home is marked ready, the manager itself writes
+ * the template's settings and identity into it. Nothing in the request chooses a path, a
+ * flag, a template or a command.
+ *
+ * It must run as the same account, with the same HERMES_HOME, as the Hermes gateway.
+ */
+import { execFile } from 'node:child_process';
+import { createHash, timingSafeEqual } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import Fastify from 'fastify';
+import type { FastifyInstance, FastifyReply } from 'fastify';
+import { agentKeyFor, isAgentName } from './names.ts';
+
+export const MANAGER_ROUTES = {
+  health: '/v1/health',
+  agent: (name: string) => `/v1/agents/${encodeURIComponent(name)}`,
+} as const;
+
+/** Written into an agent's home once it is fully set up. */
+export const AGENT_MARKER_FILE = '.bug-finder-agent';
+const MIN_SECRET_LENGTH = 32;
+/** What every agent home must share with the template: its settings (model, tools) and its identity. */
+const TEMPLATE_FILES = ['config.yaml', 'SOUL.md'];
+/** Hermes' memory files, which `profile create --clone-from` copies along with the rest. */
+const MEMORY_FILES = ['MEMORY.md', 'USER.md'];
+/** Settings that belong to the shared gateway listener, never to a single agent's home. */
+const LISTENER_ENV_KEYS = /^\s*(?:export\s+)?API_SERVER_(?:ENABLED|KEY|PORT|HOST|CORS_ORIGINS|MODEL_NAME)\s*=/;
+
+export type HermesRun = (args: string[], options: { timeoutMs: number }) => Promise<{ code: number; stdout: string; stderr: string }>;
+
+export class AgentProvisionError extends Error {
+  readonly code: 'invalid_name' | 'template_missing' | 'create_failed';
+  constructor(code: AgentProvisionError['code'], message: string) {
+    super(message);
+    this.name = 'AgentProvisionError';
+    this.code = code;
+  }
+}
+
+export interface ProvisionerOptions {
+  /** The Hermes home that holds `profiles/`. The same one the gateway runs with. */
+  hermesHome: string;
+  /** Name of the profile every agent is cloned from. */
+  templateProfile: string;
+  run: HermesRun;
+  /**
+   * Set only for Hermes versions that give every agent its own API key: the key derived from
+   * this secret is written into each agent's `.env`. Leave null for versions where the
+   * gateway's one key covers every agent (there, a key in an agent's home is a config error).
+   */
+  agentKeySecret?: string | null;
+  createTimeoutMs?: number;
+  logger?: { info(msg: string): void; warn(msg: string): void };
+}
+
+export interface AgentProvisioner {
+  templatePresent(): boolean;
+  /** Makes sure the agent's home exists and is set up. Safe to repeat. One creation runs at a time. */
+  ensure(name: string): Promise<{ created: boolean }>;
+}
+
+/** The only variables the `hermes` command gets: none of the manager's own secrets. */
+const PASSED_ENV = ['PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'TMPDIR', 'VIRTUAL_ENV'];
+
+export function defaultHermesRun(bin: string, hermesHome: string, source: NodeJS.ProcessEnv = process.env): HermesRun {
+  const env: NodeJS.ProcessEnv = { HERMES_HOME: hermesHome };
+  for (const key of PASSED_ENV) if (source[key] !== undefined) env[key] = source[key];
+  return (args, options) =>
+    new Promise((resolve) => {
+      execFile(
+        bin,
+        args,
+        { env, timeout: options.timeoutMs, maxBuffer: 1024 * 1024, windowsHide: true },
+        (error, stdout, stderr) => {
+          const code = error ? (typeof (error as { code?: unknown }).code === 'number' ? ((error as { code: number }).code) : 1) : 0;
+          resolve({ code, stdout: String(stdout), stderr: String(stderr) });
+        },
+      );
+    });
+}
+
+export function createAgentProvisioner(options: ProvisionerOptions): AgentProvisioner {
+  const profilesDir = path.join(options.hermesHome, 'profiles');
+  const templateDir = path.join(profilesDir, options.templateProfile);
+  const createTimeoutMs = options.createTimeoutMs ?? 120_000;
+  if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(options.templateProfile)) throw new Error('the template profile name is not a valid Hermes profile name');
+  if (options.templateProfile === 'default' || isAgentName(options.templateProfile)) throw new Error('the template profile must not be "default" or an agent');
+  let queue: Promise<unknown> = Promise.resolve();
+
+  /** Rewrites the agent's .env so it holds no listener settings, plus its own key when keys are per agent. */
+  function writeAgentEnv(agentDir: string, name: string): void {
+    const file = path.join(agentDir, '.env');
+    let lines: string[] = [];
+    try {
+      lines = fs.readFileSync(file, 'utf8').split('\n');
+    } catch {
+      // no .env yet
+    }
+    const kept = lines.filter((line) => !LISTENER_ENV_KEYS.test(line));
+    while (kept.length > 0 && kept[kept.length - 1]?.trim() === '') kept.pop();
+    if (options.agentKeySecret) kept.push(`API_SERVER_KEY=${agentKeyFor(options.agentKeySecret, name)}`);
+    fs.writeFileSync(file, `${kept.join('\n')}\n`, { mode: 0o600 });
+    fs.chmodSync(file, 0o600);
+  }
+
+  /**
+   * Puts the template's settings and identity into the home, byte for byte. The settings are
+   * what limit an agent to its memory tool, so they are never taken on trust from whatever a
+   * creation left behind (Hermes rewrites the file when it clones, and a creation that was
+   * cut short can leave it missing or half written): this process writes them itself.
+   */
+  function installTemplateFiles(agentDir: string): void {
+    for (const file of TEMPLATE_FILES) {
+      const target = path.join(agentDir, file);
+      const staged = `${target}.new`;
+      fs.copyFileSync(path.join(templateDir, file), staged);
+      fs.chmodSync(staged, 0o600);
+      fs.renameSync(staged, target);
+    }
+  }
+
+  /** A new agent starts with no memory of its own, whatever the template's memory holds. */
+  function clearMemory(agentDir: string): void {
+    for (const file of MEMORY_FILES) fs.rmSync(path.join(agentDir, 'memories', file), { force: true });
+  }
+
+  function templatePresent(): boolean {
+    return TEMPLATE_FILES.every((file) => fs.statSync(path.join(templateDir, file), { throwIfNoEntry: false })?.isFile() === true);
+  }
+
+  async function ensureNow(name: string): Promise<{ created: boolean }> {
+    const agentDir = path.join(profilesDir, name);
+    if (fs.existsSync(path.join(agentDir, AGENT_MARKER_FILE))) return { created: false };
+    if (!templatePresent()) {
+      throw new AgentProvisionError('template_missing', `The template profile "${options.templateProfile}" does not exist on the agent host, or lacks ${TEMPLATE_FILES.join(' or ')}.`);
+    }
+
+    let created = false;
+    if (!fs.existsSync(agentDir)) {
+      const result = await options.run(['profile', 'create', name, '--clone-from', options.templateProfile, '--no-alias'], { timeoutMs: createTimeoutMs });
+      if (result.code !== 0 || !fs.statSync(agentDir, { throwIfNoEntry: false })?.isDirectory()) {
+        options.logger?.warn(`agent ${name}: profile create ended with code ${result.code}: ${result.stderr.trim().slice(-500)}`);
+        throw new AgentProvisionError('create_failed', 'The agent home could not be created.');
+      }
+      created = true;
+    }
+    // Reached for a new home, and for one left behind by a creation that was cut short. Such a
+    // home has never been used (the site only talks to an agent after this call succeeds), so
+    // it is brought to a known state here, and only then marked ready.
+    installTemplateFiles(agentDir);
+    clearMemory(agentDir);
+    writeAgentEnv(agentDir, name);
+    fs.writeFileSync(path.join(agentDir, AGENT_MARKER_FILE), `${JSON.stringify({ version: 1, template: options.templateProfile })}\n`, { mode: 0o600 });
+    options.logger?.info(`agent ${name}: ${created ? 'created' : 'setup completed'}`);
+    return { created };
+  }
+
+  return {
+    templatePresent,
+    ensure(name) {
+      if (!isAgentName(name)) return Promise.reject(new AgentProvisionError('invalid_name', 'Not an agent name.'));
+      const next = queue.then(
+        () => ensureNow(name),
+        () => ensureNow(name),
+      );
+      queue = next.catch(() => undefined);
+      return next;
+    },
+  };
+}
+
+function digest(value: string): Buffer {
+  return createHash('sha256').update(value, 'utf8').digest();
+}
+
+function sendError(reply: FastifyReply, status: number, code: string, message: string): FastifyReply {
+  return reply.code(status).type('application/json').send({ error: { code, message } });
+}
+
+export function createManagerServer(options: { provisioner: AgentProvisioner; sharedSecret: string; logger?: boolean; onError?: (message: string) => void }): FastifyInstance {
+  if (typeof options.sharedSecret !== 'string' || options.sharedSecret.length < MIN_SECRET_LENGTH) {
+    throw new Error(`the agent manager secret must be at least ${MIN_SECRET_LENGTH} characters`);
+  }
+  const expected = digest(`Bearer ${options.sharedSecret}`);
+  const authorized = (header: unknown) => timingSafeEqual(digest(typeof header === 'string' ? header : ''), expected);
+
+  const app = Fastify({
+    bodyLimit: 1024,
+    logger: options.logger ? { redact: ['req.headers.authorization'] } : false,
+    return503OnClosing: true,
+    frameworkErrors(_error, request, reply) {
+      const r = reply as FastifyReply;
+      if (!authorized(request.headers.authorization)) return sendError(r, 401, 'unauthorized', 'A valid bearer token is required.');
+      return sendError(r, 400, 'invalid_request', 'The request could not be read.');
+    },
+  });
+
+  app.addHook('onRequest', async (request, reply) => {
+    if (!authorized(request.headers.authorization)) return sendError(reply, 401, 'unauthorized', 'A valid bearer token is required.');
+  });
+  app.setNotFoundHandler((_request, reply) => sendError(reply, 404, 'not_found', 'No such route.'));
+  app.setErrorHandler((error: { statusCode?: number }, _request, reply) => {
+    const status = typeof error.statusCode === 'number' && error.statusCode >= 400 && error.statusCode < 500 ? error.statusCode : 500;
+    return sendError(reply, status, status === 500 ? 'internal' : 'invalid_request', status === 500 ? 'Internal error.' : 'The request could not be read.');
+  });
+
+  app.get(MANAGER_ROUTES.health, async () => ({ ok: options.provisioner.templatePresent(), template_present: options.provisioner.templatePresent() }));
+
+  app.put<{ Params: { name: string } }>('/v1/agents/:name', async (request, reply) => {
+    const { name } = request.params;
+    if (!isAgentName(name)) return sendError(reply, 400, 'invalid_name', 'Not an agent name.');
+    try {
+      const result = await options.provisioner.ensure(name);
+      return reply.code(result.created ? 201 : 200).send({ name, created: result.created });
+    } catch (err) {
+      if (err instanceof AgentProvisionError) return sendError(reply, err.code === 'invalid_name' ? 400 : 503, err.code, err.message);
+      // The caller learns nothing about the host's files; the operator's own log does.
+      options.onError?.(`agent ${name}: could not be set up: ${err instanceof Error ? err.message : String(err)}`);
+      return sendError(reply, 500, 'internal', 'Internal error.');
+    }
+  });
+
+  return app;
+}

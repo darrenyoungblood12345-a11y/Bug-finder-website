@@ -8,7 +8,7 @@ import type { PageContext } from '../layout.ts';
 
 export interface AssistantView {
   project: Project;
-  status: { available: boolean; configured: boolean; model: string | null; mode: 'fixture' | 'live' };
+  status: { available: boolean; configured: boolean; model: string | null; mode: 'fixture' | 'live'; backend?: 'agent' | 'model' | 'none' };
   changes: ChangeSummary;
   messages: AssistantMessage[];
   notes: ProjectNote[];
@@ -17,6 +17,7 @@ export interface AssistantView {
 const SOURCE_LABELS: Record<AssistantMessage['source'], string> = {
   records: 'From the records',
   model: 'Local model',
+  agent: 'Your agent',
   outage: 'Outage notice',
   user: 'You',
 };
@@ -43,6 +44,11 @@ export function linkCitations(text: string, citations: Citation[]): SafeHtml {
 
 function statusLine(view: AssistantView): string {
   if (view.status.mode === 'fixture') return 'Fixture mode has no model: answers come straight from the records.';
+  if (view.status.backend === 'agent') {
+    return view.status.available
+      ? 'Your own agent for this project is available. It keeps its memory for this project only, and it answers from this project\'s records.'
+      : 'Your agent for this project is unavailable. Reports are unaffected.';
+  }
   if (!view.status.available) return 'The local model is unavailable. Reports are unaffected.';
   return `The local model${view.status.model ? ` (${view.status.model})` : ''} is available. It answers from this project's records only.`;
 }

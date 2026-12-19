@@ -1,0 +1,270 @@
+import { z } from 'zod';
+import { InferenceUnavailableError } from '../core/errors.ts';
+import type { ModelChatRequest, ModelChatResponse, ModelClient } from '../core/ports.ts';
+import { estimateTokens } from '../model/client.ts';
+
+/**
+ * Talks to one Hermes agent through the gateway's run routes:
+ *
+ *   POST /p/<agent>/v1/runs               start a run, answers at once with a run id
+ *   GET  /p/<agent>/v1/runs/<id>          the run's status, and its answer once it has one
+ *   POST /p/<agent>/v1/runs/<id>/stop     interrupt it
+ *   DELETE /p/<agent>/api/sessions/<id>   remove the run's stored conversation
+ *
+ * Runs are used rather than chat completions because they can be stopped and watched until
+ * Hermes has really finished with the agent's home, because every run is a session of its
+ * own (so the agent always starts from its current memory), and because the run routes pass
+ * a long prompt through whole.
+ */
+
+/**
+ * Tokens kept free for what Hermes adds around the site's prompt: its own instructions, the
+ * agent's SOUL.md and its memory files. Measured at roughly 1,500 tokens with an empty memory;
+ * memory is capped by Hermes at a few thousand characters.
+ */
+export const HERMES_PROMPT_RESERVE_TOKENS = 6_000;
+
+/**
+ * The Hermes API server refuses request bodies over 10 MB. A prompt that would not fit is
+ * stopped here, as an outage, instead of being sent and refused.
+ */
+export const HERMES_MAX_REQUEST_BYTES = 9_500_000;
+
+/**
+ * What Hermes puts in place of an answer when a turn ended without one (an empty model reply,
+ * retries used up, an interrupted call). The run still counts as completed there, so this
+ * text is the only sign, and it must never be shown as the agent's answer.
+ */
+export const HERMES_NO_REPLY_PREFIX = '\u26a0\ufe0f No reply:';
+
+/** How long an abandoned run is watched for Hermes to report that it has ended. */
+export const HERMES_SETTLE_MS = 120_000;
+const POLL_FIRST_MS = 200;
+const POLL_MAX_MS = 1500;
+const CONTROL_TIMEOUT_MS = 5000;
+/** Status reads that may fail in a row (a blip, a restart) before the run is given up. */
+const MAX_FAILED_POLLS = 4;
+
+export interface HermesEndpoint {
+  /** Gateway origin, without a trailing slash and without /v1. */
+  baseUrl: string;
+  agentName: string;
+  apiKey: string;
+  contextTokens: number;
+  maxOutputTokens: number;
+  /** Longest a whole answer may take. */
+  timeoutMs: number;
+}
+
+const startedSchema = z.object({ run_id: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/) });
+const statusSchema = z.object({
+  status: z.string(),
+  output: z.string().nullable().optional(),
+});
+type RunStatus = z.infer<typeof statusSchema>;
+
+/** A run in one of these states will not touch the agent's home again. */
+const ENDED = new Set(['completed', 'failed', 'cancelled']);
+
+export function agentPath(agentName: string, path: string): string {
+  return `/p/${encodeURIComponent(agentName)}${path}`;
+}
+
+/** A refusal from the agent host. 404 means the host does not serve this agent (yet). */
+export class AgentHttpError extends InferenceUnavailableError {
+  readonly status: number;
+  constructor(status: number) {
+    super(`The agent host answered with status ${status}`);
+    this.status = status;
+  }
+}
+
+/**
+ * The answer was given up on (too slow, cancelled, or the run could no longer be followed)
+ * while the run may still have been going. `settled` resolves, and never rejects, once Hermes
+ * reports the run ended or the watch gave up; until then nothing else should be sent to this
+ * agent, so that its home keeps a single writer.
+ */
+export class AgentRunAbandonedError extends InferenceUnavailableError {
+  readonly settled: Promise<void>;
+  constructor(message: string, settled: Promise<void>) {
+    super(message);
+    this.settled = settled;
+  }
+}
+
+export interface HermesClientDeps {
+  fetch?: typeof fetch;
+  /** Test hooks. */
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+  settleMs?: number;
+  logger?: { warn(msg: string): void };
+}
+
+export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesClientDeps = {}): ModelClient {
+  const doFetch = deps.fetch ?? globalThis.fetch;
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const now = deps.now ?? Date.now;
+  const settleMs = deps.settleMs ?? HERMES_SETTLE_MS;
+  const url = (path: string) => `${endpoint.baseUrl}${agentPath(endpoint.agentName, path)}`;
+  const headers = { accept: 'application/json', authorization: `Bearer ${endpoint.apiKey}` };
+
+  /** One short request about a run. The prompt is never in it. Redirects are never followed. */
+  function control(method: 'GET' | 'POST' | 'DELETE', path: string): Promise<Response> {
+    return doFetch(url(path), { method, headers, signal: AbortSignal.timeout(CONTROL_TIMEOUT_MS), redirect: 'error' });
+  }
+
+  /** The run's status; null when it could not be read this time. */
+  async function readStatus(runId: string): Promise<RunStatus | 'gone' | null> {
+    try {
+      const response = await control('GET', `/v1/runs/${runId}`);
+      if (response.status === 404) {
+        await discard(response);
+        return 'gone';
+      }
+      if (!response.ok) {
+        await discard(response);
+        return null;
+      }
+      const parsed = statusSchema.safeParse(await response.json());
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Removes what Hermes stored of the run: the question, the records sent with it, the answer. */
+  async function forget(runId: string): Promise<void> {
+    try {
+      await discard(await control('DELETE', `/api/sessions/${runId}`));
+    } catch {
+      // Best effort: the conversation then stays in the agent's own home.
+    }
+  }
+
+  /** Asks Hermes to stop the run, then watches until it has ended or the watch gives up. */
+  async function settle(runId: string): Promise<void> {
+    try {
+      await discard(await control('POST', `/v1/runs/${runId}/stop`));
+    } catch {
+      // The status below still tells whether the run ended.
+    }
+    const giveUpAt = now() + settleMs;
+    let wait = POLL_FIRST_MS;
+    for (;;) {
+      const status = await readStatus(runId);
+      if (status === 'gone') return; // the host restarted or forgot the run: nothing is running
+      if (status && ENDED.has(status.status)) break;
+      if (now() >= giveUpAt) {
+        deps.logger?.warn(`hermes: agent ${endpoint.agentName} did not confirm that a stopped run ended`);
+        break;
+      }
+      await sleep(wait);
+      wait = Math.min(wait * 2, POLL_MAX_MS);
+    }
+    await forget(runId);
+  }
+
+  async function chat(request: ModelChatRequest): Promise<ModelChatResponse> {
+    const body = {
+      model: endpoint.agentName,
+      instructions: request.system,
+      input: request.messages.map((m) => ({ role: m.role, content: m.content })),
+    };
+    const payload = JSON.stringify(body);
+    if (Buffer.byteLength(payload, 'utf8') > HERMES_MAX_REQUEST_BYTES) {
+      throw new InferenceUnavailableError("The question and its records are too large for the agent's host");
+    }
+    if (request.signal?.aborted) throw new InferenceUnavailableError('The request to the agent was cancelled');
+    const deadline = now() + endpoint.timeoutMs;
+
+    let response: Response;
+    try {
+      response = await doFetch(url('/v1/runs'), {
+        method: 'POST',
+        headers: { ...headers, 'content-type': 'application/json' },
+        body: payload,
+        signal: AbortSignal.timeout(Math.min(endpoint.timeoutMs, 60_000)),
+        // The prompt holds this user's records: it is sent to the configured agent host and nowhere else.
+        redirect: 'error',
+      });
+    } catch {
+      throw new InferenceUnavailableError('The agent could not be reached');
+    }
+    if (!response.ok) {
+      await discard(response);
+      throw new AgentHttpError(response.status);
+    }
+    let runId: string;
+    try {
+      runId = startedSchema.parse(await response.json()).run_id;
+    } catch {
+      // Without a run id the run can be neither followed nor stopped.
+      throw new InferenceUnavailableError("The agent's reply could not be read");
+    }
+
+    const abandon = (message: string) => new AgentRunAbandonedError(message, settle(runId).catch(() => undefined));
+    let wait = POLL_FIRST_MS;
+    let failedPolls = 0;
+    for (;;) {
+      const status = await readStatus(runId);
+      if (status === 'gone') throw new InferenceUnavailableError('The agent host lost track of the answer (it may have restarted)');
+      if (status === null) {
+        failedPolls += 1;
+        if (failedPolls >= MAX_FAILED_POLLS) throw abandon('The agent could no longer be reached');
+      } else {
+        failedPolls = 0;
+        if (status.status === 'completed') {
+          await forget(runId);
+          const content = status.output ?? '';
+          if (!content.trim()) throw new InferenceUnavailableError('The agent returned an empty answer');
+          // Hermes puts this notice first when the model said nothing, and after a blank line when
+          // the model stopped part-way. Either way the text is not an answer.
+          if (content.split('\n').some((line) => line.trimStart().startsWith(HERMES_NO_REPLY_PREFIX))) throw new InferenceUnavailableError('The agent could not produce an answer (its model returned nothing usable)');
+          return { content, model: endpoint.agentName, usage: null };
+        }
+        if (status.status === 'failed' || status.status === 'cancelled') {
+          await forget(runId);
+          // The run's own error text is not passed on: it can quote the model server's reply.
+          throw new InferenceUnavailableError('The agent could not finish an answer (its model may be unavailable)');
+        }
+        // An agent with only its memory tool never needs an approval. Asking for one means
+        // the agent is not set up as intended, so the run is stopped, not approved.
+        if (status.status === 'waiting_for_approval') throw abandon('The agent asked for an approval it should never need');
+      }
+      if (request.signal?.aborted) throw abandon('The request to the agent was cancelled');
+      if (now() >= deadline) throw abandon('The agent did not answer in time');
+      await sleep(Math.min(wait, Math.max(1, deadline - now())));
+      wait = Math.min(wait * 2, POLL_MAX_MS);
+    }
+  }
+
+  return {
+    describe: () => ({
+      configured: true,
+      model: 'Hermes agent',
+      contextTokens: Math.max(4096, endpoint.contextTokens - HERMES_PROMPT_RESERVE_TOKENS),
+      maxOutputTokens: endpoint.maxOutputTokens,
+    }),
+    async available() {
+      try {
+        const response = await doFetch(url('/v1/models'), { method: 'GET', headers, signal: AbortSignal.timeout(3000), redirect: 'error' });
+        await discard(response);
+        return response.ok;
+      } catch {
+        return false;
+      }
+    },
+    chat,
+    estimateTokens,
+  };
+}
+
+async function discard(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // nothing to release
+  }
+}

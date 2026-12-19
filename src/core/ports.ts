@@ -299,6 +299,23 @@ export interface ModelClient {
   estimateTokens(text: string): number;
 }
 
+/**
+ * One personal agent per (user, project), each with its own home on the agent host
+ * (src/hermes). The website only ever names an agent from ids it has already authorized;
+ * a user never supplies or sees an agent name.
+ */
+export interface AgentDirectory {
+  describe(): { configured: boolean; kind: 'hermes' };
+  /** Never throws. False when the agent host is not configured or not answering. */
+  available(): Promise<boolean>;
+  /**
+   * The chat client of this user's agent for this project, creating the agent's home first
+   * when it does not exist yet. Throws InferenceUnavailableError when the agent cannot be
+   * reached or created. The caller must already have checked that the project is the user's.
+   */
+  clientFor(userId: string, projectId: string): Promise<ModelClient>;
+}
+
 // =======================================================================================
 // Review service (src/reviews)
 // =======================================================================================
@@ -399,7 +416,8 @@ export interface ChangeSummary {
 }
 
 export interface AssistantService {
-  status(): Promise<{ available: boolean; configured: boolean; model: string | null; mode: Mode }>;
+  /** `backend` says who answers in the user's own words: a personal agent, the bare model, or nobody. */
+  status(): Promise<{ available: boolean; configured: boolean; model: string | null; mode: Mode; backend: 'agent' | 'model' | 'none' }>;
   /**
    * Answers from this user's records for this project only. Stores the question and the
    * answer. Never throws for a model outage: the reply then has source "outage" and says

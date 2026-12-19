@@ -41,6 +41,36 @@ export interface AppConfig {
     pollIntervalMs: number;
   };
   model: ModelConfig;
+  hermes: HermesConfig;
+}
+
+/**
+ * Personal Hermes agents (live mode, optional). When `baseUrl` is set, the assistant of each
+ * user and project is a Hermes agent with its own home; otherwise the assistant talks to the
+ * model directly.
+ */
+export interface HermesConfig {
+  /** Origin of the Hermes gateway's API server, without /v1. Null means "no agents". */
+  baseUrl: string | null;
+  /** The gateway's API key, for Hermes versions where one key covers every agent. */
+  apiKey: string | null;
+  /** For Hermes versions with one key per agent: the secret those keys are derived from. */
+  agentKeySecret: string | null;
+  /** Base URL and shared secret of the agent manager (src/hermes/manager-main.ts). */
+  managerUrl: string | null;
+  managerSecret: string | null;
+  managerTimeoutMs: number;
+}
+
+export interface AgentManagerConfig {
+  host: string;
+  port: number;
+  sharedSecret: string;
+  hermesBin: string;
+  hermesHome: string;
+  templateProfile: string;
+  agentKeySecret: string | null;
+  createTimeoutMs: number;
 }
 
 export interface ModelConfig {
@@ -199,6 +229,74 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
       pollIntervalMs: int(env, 'LAB_POLL_INTERVAL_MS', 2000, 50, 60_000),
     },
     model: loadModelConfig(env),
+    hermes: loadHermesConfig(env, live),
+  };
+}
+
+function agentKeySecret(env: Env): string | null {
+  const secret = str(env, 'HERMES_AGENT_KEY_SECRET');
+  if (secret !== null && secret.length < 32) throw new ConfigError('HERMES_AGENT_KEY_SECRET must be at least 32 characters');
+  return secret;
+}
+
+/** An address the site appends its own paths to: no credentials, query or fragment in it. */
+function plainHttpUrl(env: Env, key: string): string | null {
+  const value = httpUrl(env, key);
+  if (value === null) return null;
+  const url = new URL(value);
+  if (url.username || url.password || url.search || url.hash) throw new ConfigError(`${key} must not contain credentials, a query or a fragment`);
+  return value;
+}
+
+/** Settings that only mean something together with HERMES_BASE_URL. */
+const AGENT_SETTINGS = ['HERMES_API_KEY', 'HERMES_AGENT_KEY_SECRET', 'AGENT_MANAGER_URL', 'AGENT_MANAGER_SECRET'];
+
+function loadHermesConfig(env: Env, live: boolean): HermesConfig {
+  const none: HermesConfig = { baseUrl: null, apiKey: null, agentKeySecret: null, managerUrl: null, managerSecret: null, managerTimeoutMs: 150_000 };
+  if (!live) return none;
+  const baseUrl = plainHttpUrl(env, 'HERMES_BASE_URL');
+  if (baseUrl === null) {
+    // Half a set-up must not quietly become "no agents, use the bare model".
+    const stray = AGENT_SETTINGS.filter((key) => str(env, key) !== null);
+    if (stray.length > 0) throw new ConfigError(`${stray.join(', ')} ${stray.length === 1 ? 'is' : 'are'} set but HERMES_BASE_URL is not: set it, or remove ${stray.length === 1 ? 'that setting' : 'those settings'}`);
+    return none;
+  }
+  if (/\/v1$/.test(baseUrl)) throw new ConfigError('HERMES_BASE_URL is the gateway address without /v1');
+  const apiKey = str(env, 'HERMES_API_KEY');
+  const keySecret = agentKeySecret(env);
+  if (apiKey === null && keySecret === null) throw new ConfigError('HERMES_API_KEY or HERMES_AGENT_KEY_SECRET is required when HERMES_BASE_URL is set');
+  if (apiKey !== null && keySecret !== null) throw new ConfigError('Set HERMES_API_KEY or HERMES_AGENT_KEY_SECRET, not both');
+  if (apiKey !== null && apiKey.length < 16) throw new ConfigError('HERMES_API_KEY must be at least 16 characters');
+  const managerSecret = required(env, 'AGENT_MANAGER_SECRET', 'when HERMES_BASE_URL is set');
+  if (managerSecret.length < 32) throw new ConfigError('AGENT_MANAGER_SECRET must be at least 32 characters');
+  return {
+    baseUrl,
+    apiKey,
+    agentKeySecret: keySecret,
+    managerUrl: plainHttpUrl(env, 'AGENT_MANAGER_URL') ?? required(env, 'AGENT_MANAGER_URL', 'when HERMES_BASE_URL is set'),
+    managerSecret,
+    managerTimeoutMs: int(env, 'AGENT_MANAGER_TIMEOUT_MS', 150_000, 1000, 600_000),
+  };
+}
+
+export function loadAgentManagerConfig(env: Env = process.env): AgentManagerConfig {
+  const sharedSecret = required(env, 'AGENT_MANAGER_SECRET', 'for the agent manager');
+  if (sharedSecret.length < 32) throw new ConfigError('AGENT_MANAGER_SECRET must be at least 32 characters');
+  const home = str(env, 'HERMES_HOME') ?? (str(env, 'HOME') ? path.join(str(env, 'HOME') as string, '.hermes') : null);
+  if (home === null) throw new ConfigError('HERMES_HOME is required for the agent manager');
+  const templateProfile = str(env, 'HERMES_TEMPLATE_PROFILE') ?? 'bugfinder-template';
+  if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(templateProfile)) throw new ConfigError('HERMES_TEMPLATE_PROFILE must be a Hermes profile name');
+  // "default" is Hermes' own home, with its full set of tools: never a template for agents.
+  if (templateProfile === 'default' || /^bf-/.test(templateProfile)) throw new ConfigError('HERMES_TEMPLATE_PROFILE must name a profile made for this purpose, not "default" or an agent');
+  return {
+    host: str(env, 'AGENT_MANAGER_HOST') ?? '127.0.0.1',
+    port: int(env, 'AGENT_MANAGER_PORT', 3200, 1, 65535),
+    sharedSecret,
+    hermesBin: str(env, 'HERMES_BIN') ?? 'hermes',
+    hermesHome: path.resolve(home),
+    templateProfile,
+    agentKeySecret: agentKeySecret(env),
+    createTimeoutMs: int(env, 'HERMES_CREATE_TIMEOUT_MS', 120_000, 1000, 600_000),
   };
 }
 

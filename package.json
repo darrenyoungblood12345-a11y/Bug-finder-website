@@ -10,6 +10,7 @@
   "scripts": {
     "start": "node src/server.ts",
     "start:worker": "node src/lab/worker-main.ts",
+    "start:agents": "node src/hermes/manager-main.ts",
     "dev": "node --watch src/server.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",

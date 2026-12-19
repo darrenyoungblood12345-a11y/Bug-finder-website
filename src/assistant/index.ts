@@ -1,6 +1,6 @@
 import type { Clock } from '../core/clock.ts';
 import { InferenceUnavailableError, NotFoundError, ValidationError } from '../core/errors.ts';
-import type { AssistantService, ModelClient, ReviewService, Store } from '../core/ports.ts';
+import type { AgentDirectory, AssistantService, ModelClient, ReviewService, Store } from '../core/ports.ts';
 import type { AssistantMessage, Citation, Mode, Project, RunReport, User } from '../core/types.ts';
 import { checkModelCitations } from './citations.ts';
 import { buildAssistantPrompt, DEFAULT_PROMPT_RUNS, MAX_HISTORY_PAIRS } from './prompt.ts';
@@ -14,6 +14,7 @@ const HISTORY_SCAN = 50;
 
 export const FIXTURE_PREFIX = 'Fixture mode has no model, so this answer comes straight from the records.';
 export const OUTAGE_TEXT = "The local model is unavailable, so I can't answer in my own words right now. Reports and findings are unaffected.";
+export const AGENT_OUTAGE_TEXT = "Your agent for this project is unavailable, so I can't answer in my own words right now. Reports and findings are unaffected.";
 const EMPTY_MODEL_REPLY = 'The local model returned an empty answer.';
 
 const CHANGE_INTENT = /\b(chang\w*|since|differ\w*|compar\w*|fix\w*)\b/i;
@@ -28,7 +29,7 @@ function requireText(value: unknown, what: string): string {
 
 /**
  * Earlier conversation as complete exchanges only: a user question immediately followed by
- * a model answer. Questions that got only outage/records answers are left out, so the chat
+ * a model or agent answer. Questions that got only outage/records answers are left out, so the chat
  * strictly alternates user/assistant. Keeps the last MAX_HISTORY_PAIRS exchanges, oldest first.
  */
 export function completePairs(messages: AssistantMessage[]): AssistantMessage[] {
@@ -36,7 +37,7 @@ export function completePairs(messages: AssistantMessage[]): AssistantMessage[] 
   for (let i = 0; i + 1 < messages.length; i++) {
     const question = messages[i]!;
     const answer = messages[i + 1]!;
-    if (question.role === 'user' && answer.role === 'assistant' && answer.source === 'model') {
+    if (question.role === 'user' && answer.role === 'assistant' && (answer.source === 'model' || answer.source === 'agent')) {
       out.push(question, answer);
       i += 1;
     }
@@ -61,11 +62,14 @@ function mergeCitations(lines: SummaryLine[]): Citation[] {
 export function createAssistantService(deps: {
   store: Store;
   model: ModelClient;
+  /** When set, each user's own agent for the project answers instead of the bare model. */
+  agents?: AgentDirectory | null;
   reviews: Pick<ReviewService, 'compareRuns'>;
   mode: Mode;
   clock?: Clock;
 }): AssistantService {
   const { store, model, reviews, mode } = deps;
+  const agents = deps.agents ?? null;
 
   function ownedProject(userId: string, projectId: string): Project {
     const project = store.getProject(userId, projectId);
@@ -126,6 +130,24 @@ export function createAssistantService(deps: {
       return [addAssistant(user, projectId, `${FIXTURE_PREFIX}\n\n${answer.text}`, answer.citations, 'records')];
     }
 
+    const outageAnswer = () => {
+      const outage = addAssistant(user, projectId, agents ? AGENT_OUTAGE_TEXT : OUTAGE_TEXT, [], 'outage');
+      const answer = recordsAnswer(user.id, projectId, text);
+      return [outage, addAssistant(user, projectId, answer.text, answer.citations, 'records')];
+    };
+
+    // With an agent host, the answer comes from this user's own agent for this project. Its
+    // name is derived here from the ids just authorized above, never from anything the user sent.
+    let chatModel = model;
+    if (agents) {
+      try {
+        chatModel = await agents.clientFor(user.id, projectId);
+      } catch (error) {
+        if (!(error instanceof InferenceUnavailableError)) throw error;
+        return outageAnswer();
+      }
+    }
+
     const changes = buildChangeSummary(store, reviews, user.id, projectId).lines;
     const reports = store
       .listRuns(user.id, projectId, { limit: DEFAULT_PROMPT_RUNS })
@@ -142,30 +164,33 @@ export function createAssistantService(deps: {
         notes: store.listProjectNotes(user.id, projectId),
         history,
         question: text,
+        agentMemory: agents !== null,
       },
-      model,
+      chatModel,
     );
 
     let reply: string;
     try {
-      const response = await model.chat({ system: prompt.system, messages: prompt.messages, maxOutputTokens: model.describe().maxOutputTokens });
+      const response = await chatModel.chat({ system: prompt.system, messages: prompt.messages, maxOutputTokens: chatModel.describe().maxOutputTokens });
       reply = response.content;
     } catch (error) {
       if (!(error instanceof InferenceUnavailableError)) throw error;
-      const outage = addAssistant(user, projectId, OUTAGE_TEXT, [], 'outage');
-      const answer = recordsAnswer(user.id, projectId, text);
-      return [outage, addAssistant(user, projectId, answer.text, answer.citations, 'records')];
+      return outageAnswer();
     }
 
     const checked = checkModelCitations(store, user.id, projectId, reply.trim() ? reply : EMPTY_MODEL_REPLY);
-    return [addAssistant(user, projectId, checked.content, checked.citations, 'model')];
+    return [addAssistant(user, projectId, checked.content, checked.citations, agents ? 'agent' : 'model')];
   }
 
   return {
     async status() {
-      if (mode === 'fixture') return { available: false, configured: false, model: null, mode };
+      if (mode === 'fixture') return { available: false, configured: false, model: null, mode, backend: 'none' as const };
+      if (agents) {
+        const configured = agents.describe().configured;
+        return { available: await agents.available(), configured, model: null, mode, backend: configured ? ('agent' as const) : ('none' as const) };
+      }
       const description = model.describe();
-      return { available: await model.available(), configured: description.configured, model: description.model, mode };
+      return { available: await model.available(), configured: description.configured, model: description.model, mode, backend: description.configured ? ('model' as const) : ('none' as const) };
     },
     ask,
     history(userId, projectId) {

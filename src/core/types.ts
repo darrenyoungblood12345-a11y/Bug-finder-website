@@ -243,11 +243,12 @@ export interface Citation {
 
 /**
  * model   - written by the local model, from the records in its prompt
+ * agent   - written by the user's own agent for the project, from the records in its prompt
  * records - written by the server straight from the records (no model involved)
  * outage  - the model could not be reached; says so plainly
  * user    - the user's own message
  */
-export type AssistantSource = 'model' | 'records' | 'outage' | 'user';
+export type AssistantSource = 'model' | 'agent' | 'records' | 'outage' | 'user';
 
 export interface AssistantMessage {
   id: string; // msg_…
