@@ -1,0 +1,132 @@
+import { z } from 'zod';
+import type { ModelConfig } from '../config.ts';
+import { InferenceUnavailableError } from '../core/errors.ts';
+import type { ModelChatRequest, ModelChatResponse, ModelClient } from '../core/ports.ts';
+
+const AVAILABILITY_TIMEOUT_MS = 3000;
+const DEFAULT_TEMPERATURE = 0.2;
+
+const chatResponseSchema = z.object({
+  model: z.string().optional(),
+  choices: z
+    .array(
+      z.object({
+        message: z.object({ content: z.string() }),
+      }),
+    )
+    .min(1),
+  usage: z
+    .object({
+      prompt_tokens: z.number().int().min(0).optional(),
+      completion_tokens: z.number().int().min(0).optional(),
+    })
+    .nullish(),
+});
+
+export function estimateTokens(text: string): number {
+  return Math.ceil(text.length / 3.5);
+}
+
+export function createModelClient(config: ModelConfig, deps: { fetch?: typeof fetch } = {}): ModelClient {
+  const doFetch = deps.fetch ?? globalThis.fetch;
+  const configured = Boolean(config.baseUrl && config.name);
+  const baseUrl = (config.baseUrl ?? '').replace(/\/+$/, '');
+
+  function headers(json: boolean): Record<string, string> {
+    const out: Record<string, string> = { accept: 'application/json' };
+    if (json) out['content-type'] = 'application/json';
+    if (config.apiKey) out.authorization = `Bearer ${config.apiKey}`;
+    return out;
+  }
+
+  async function chat(request: ModelChatRequest): Promise<ModelChatResponse> {
+    if (!configured) throw new InferenceUnavailableError('No local model is configured');
+    const body: Record<string, unknown> = {
+      model: config.name,
+      messages: [{ role: 'system', content: request.system }, ...request.messages.map((m) => ({ role: m.role, content: m.content }))],
+      max_tokens: request.maxOutputTokens ?? config.maxOutputTokens,
+      temperature: request.temperature ?? DEFAULT_TEMPERATURE,
+      stream: false,
+    };
+    if (request.json) body.response_format = { type: 'json_object' };
+
+    const timeout = AbortSignal.timeout(config.timeoutMs);
+    const signal = request.signal ? AbortSignal.any([timeout, request.signal]) : timeout;
+
+    let response: Response;
+    try {
+      response = await doFetch(`${baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: headers(true),
+        body: JSON.stringify(body),
+        signal,
+      });
+    } catch {
+      throw new InferenceUnavailableError(failureMessage(timeout, request.signal));
+    }
+    if (!response.ok) {
+      await discard(response);
+      throw new InferenceUnavailableError(`The local model answered with status ${response.status}`);
+    }
+
+    let parsed: z.infer<typeof chatResponseSchema>;
+    try {
+      const raw: unknown = await response.json();
+      const result = chatResponseSchema.safeParse(raw);
+      if (!result.success) throw new Error('shape');
+      parsed = result.data;
+    } catch {
+      if (timeout.aborted || request.signal?.aborted) throw new InferenceUnavailableError(failureMessage(timeout, request.signal));
+      throw new InferenceUnavailableError("The local model's reply could not be read");
+    }
+
+    const first = parsed.choices[0];
+    if (!first) throw new InferenceUnavailableError("The local model's reply could not be read");
+    const usage =
+      parsed.usage && (parsed.usage.prompt_tokens !== undefined || parsed.usage.completion_tokens !== undefined)
+        ? { promptTokens: parsed.usage.prompt_tokens ?? 0, completionTokens: parsed.usage.completion_tokens ?? 0 }
+        : null;
+    return { content: first.message.content, model: parsed.model ?? config.name ?? '', usage };
+  }
+
+  async function available(): Promise<boolean> {
+    if (!configured) return false;
+    try {
+      const response = await doFetch(`${baseUrl}/models`, {
+        method: 'GET',
+        headers: headers(false),
+        signal: AbortSignal.timeout(AVAILABILITY_TIMEOUT_MS),
+      });
+      await discard(response);
+      return response.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  return {
+    describe: () => ({
+      configured,
+      model: config.name,
+      contextTokens: config.contextTokens,
+      maxOutputTokens: config.maxOutputTokens,
+    }),
+    available,
+    chat,
+    estimateTokens,
+  };
+}
+
+function failureMessage(timeout: AbortSignal, callerSignal: AbortSignal | undefined): string {
+  if (callerSignal?.aborted) return 'The request to the local model was cancelled';
+  if (timeout.aborted) return 'The local model did not answer in time';
+  return 'The local model could not be reached';
+}
+
+async function discard(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // nothing to release
+  }
+}

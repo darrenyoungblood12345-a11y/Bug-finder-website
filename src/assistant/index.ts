@@ -1,0 +1,171 @@
+import type { Clock } from '../core/clock.ts';
+import { InferenceUnavailableError, NotFoundError, ValidationError } from '../core/errors.ts';
+import type { AssistantService, ModelClient, ReviewService, Store } from '../core/ports.ts';
+import type { AssistantMessage, Citation, Mode, Project, RunReport, User } from '../core/types.ts';
+import { checkModelCitations } from './citations.ts';
+import { buildAssistantPrompt, DEFAULT_PROMPT_RUNS } from './prompt.ts';
+import { buildChangeSummary, openFindingLine, runOutcomeLine } from './summary.ts';
+import type { SummaryLine } from './summary.ts';
+import { shortSha } from './wording.ts';
+
+const MAX_TEXT = 2000;
+const HISTORY_LIMIT = 100;
+const HISTORY_SCAN = 50;
+
+export const FIXTURE_PREFIX = 'Fixture mode has no model, so this answer comes straight from the records.';
+export const OUTAGE_TEXT = "The local model is unavailable, so I can't answer in my own words right now. Reports and findings are unaffected.";
+const EMPTY_MODEL_REPLY = 'The local model returned an empty answer.';
+
+const CHANGE_INTENT = /\b(chang\w*|since|differ\w*|compar\w*|fix\w*)\b/i;
+const FINDING_INTENT = /\b(open\w*|findings?|bugs?|issues?|problems?)\b/i;
+
+function requireText(value: unknown, what: string): string {
+  if (typeof value !== 'string') throw new ValidationError(`${what} must be text`);
+  const text = value.trim();
+  if (text.length < 1 || text.length > MAX_TEXT) throw new ValidationError(`${what} must be between 1 and ${MAX_TEXT} characters`);
+  return text;
+}
+
+function mergeCitations(lines: SummaryLine[]): Citation[] {
+  const seen = new Set<string>();
+  const out: Citation[] = [];
+  for (const line of lines) {
+    for (const c of line.citations) {
+      const key = `${c.type}:${c.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(c);
+    }
+  }
+  return out;
+}
+
+export function createAssistantService(deps: {
+  store: Store;
+  model: ModelClient;
+  reviews: Pick<ReviewService, 'compareRuns'>;
+  mode: Mode;
+  clock?: Clock;
+}): AssistantService {
+  const { store, model, reviews, mode } = deps;
+
+  function ownedProject(userId: string, projectId: string): Project {
+    const project = store.getProject(userId, projectId);
+    if (!project) throw new NotFoundError('Project not found');
+    return project;
+  }
+
+  function whatChanged(userId: string, projectId: string) {
+    ownedProject(userId, projectId);
+    return buildChangeSummary(store, reviews, userId, projectId);
+  }
+
+  function findingsLines(userId: string, projectId: string): SummaryLine[] {
+    const open = store.listFindings(userId, projectId, { status: 'open' });
+    if (open.length === 0) return [{ text: 'There are no open findings for this project.', citations: [] }];
+    return [{ text: `There ${open.length === 1 ? 'is 1 open finding' : `are ${open.length} open findings`}:`, citations: [] }, ...open.map(openFindingLine)];
+  }
+
+  function overviewLines(userId: string, projectId: string, changes: SummaryLine[]): SummaryLine[] {
+    const latest = store.listRuns(userId, projectId, { limit: 1 })[0];
+    const lines: SummaryLine[] = [];
+    if (latest) {
+      lines.push(
+        latest.state === 'complete'
+          ? runOutcomeLine(store, userId, latest, 'The latest review is')
+          : {
+              text: `The latest review is run [${latest.id}] on commit ${shortSha(latest.commitSha)}, which is ${latest.state}${latest.failure ? ` (${latest.failure.code}: ${latest.failure.message})` : ''}.`,
+              citations: [{ type: 'run', id: latest.id }],
+            },
+      );
+    }
+    const findings = store.listFindings(userId, projectId);
+    const open = findings.filter((f) => f.status === 'open').length;
+    lines.push({ text: `Findings: ${open} open, ${findings.length - open} resolved.`, citations: [] });
+    return [...lines, ...changes];
+  }
+
+  function recordsAnswer(userId: string, projectId: string, question: string): { text: string; citations: Citation[] } {
+    const changes = buildChangeSummary(store, reviews, userId, projectId).lines;
+    let lines: SummaryLine[];
+    if (CHANGE_INTENT.test(question)) lines = changes;
+    else if (FINDING_INTENT.test(question)) lines = findingsLines(userId, projectId);
+    else lines = overviewLines(userId, projectId, changes);
+    return { text: lines.map((l) => l.text).join('\n'), citations: mergeCitations(lines) };
+  }
+
+  function addAssistant(user: User, projectId: string, content: string, citations: Citation[], source: AssistantMessage['source']) {
+    return store.addAssistantMessage({ userId: user.id, projectId, role: 'assistant', content, citations, source });
+  }
+
+  async function ask(user: User, projectId: string, question: unknown): Promise<AssistantMessage[]> {
+    const project = ownedProject(user.id, projectId);
+    const text = requireText(question, 'The question');
+    const asked = store.addAssistantMessage({ userId: user.id, projectId, role: 'user', content: text, citations: [], source: 'user' });
+
+    if (mode === 'fixture') {
+      const answer = recordsAnswer(user.id, projectId, text);
+      return [addAssistant(user, projectId, `${FIXTURE_PREFIX}\n\n${answer.text}`, answer.citations, 'records')];
+    }
+
+    const changes = buildChangeSummary(store, reviews, user.id, projectId).lines;
+    const reports = store
+      .listRuns(user.id, projectId, { limit: DEFAULT_PROMPT_RUNS })
+      .map((r) => store.getRunReport(user.id, r.id))
+      .filter((r): r is RunReport => r !== null && r.run.projectId === projectId);
+    const history = store
+      .listAssistantMessages(user.id, projectId, { limit: HISTORY_SCAN })
+      .filter((m) => m.id !== asked.id && (m.role === 'user' || m.source === 'model'));
+    const prompt = buildAssistantPrompt(
+      {
+        project,
+        reports,
+        store,
+        userId: user.id,
+        changes,
+        notes: store.listProjectNotes(user.id, projectId),
+        history,
+        question: text,
+      },
+      model,
+    );
+
+    let reply: string;
+    try {
+      const response = await model.chat({ system: prompt.system, messages: prompt.messages, maxOutputTokens: model.describe().maxOutputTokens });
+      reply = response.content;
+    } catch (error) {
+      if (!(error instanceof InferenceUnavailableError)) throw error;
+      const outage = addAssistant(user, projectId, OUTAGE_TEXT, [], 'outage');
+      const answer = recordsAnswer(user.id, projectId, text);
+      return [outage, addAssistant(user, projectId, answer.text, answer.citations, 'records')];
+    }
+
+    const checked = checkModelCitations(store, user.id, projectId, reply.trim() ? reply : EMPTY_MODEL_REPLY);
+    return [addAssistant(user, projectId, checked.content, checked.citations, 'model')];
+  }
+
+  return {
+    async status() {
+      if (mode === 'fixture') return { available: false, configured: false, model: null, mode };
+      const description = model.describe();
+      return { available: await model.available(), configured: description.configured, model: description.model, mode };
+    },
+    ask,
+    history(userId, projectId) {
+      return store.listAssistantMessages(userId, projectId, { limit: HISTORY_LIMIT });
+    },
+    whatChanged,
+    addNote(user, projectId, body) {
+      ownedProject(user.id, projectId);
+      const text = requireText(body, 'The note');
+      return store.addProjectNote({ userId: user.id, projectId, body: text, author: 'user' });
+    },
+    listNotes(userId, projectId) {
+      return store.listProjectNotes(userId, projectId);
+    },
+    deleteNote(userId, noteId) {
+      return store.deleteProjectNote(userId, noteId);
+    },
+  };
+}

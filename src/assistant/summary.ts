@@ -1,0 +1,163 @@
+import { catalogTitle } from '../checks/catalog.ts';
+import type { ChangeSummary, CheckComparison, ReviewService, Store } from '../core/ports.ts';
+import type { Citation, Finding, Run } from '../core/types.ts';
+import { checkTitle, cite, describeOutcome, describeRunState, isNonVerdict, isSourceReviewCheck, relationPhrase, shortSha } from './wording.ts';
+
+export type SummaryLine = ChangeSummary['lines'][number];
+
+const RUN_SCAN_LIMIT = 200;
+
+function runCitation(id: string): Citation {
+  return { type: 'run', id };
+}
+
+function findingCitation(id: string): Citation {
+  return { type: 'finding', id };
+}
+
+export function openFindingLine(finding: Finding): SummaryLine {
+  const kind = finding.kind === 'source_suspicion' ? 'source suspicion' : 'failed assertion';
+  return {
+    text: `Open finding ${cite(finding.id)}: "${finding.title}" (${catalogTitle(finding.checkId)}, ${kind}, ${finding.severity} severity), last seen on commit ${shortSha(finding.lastSeenCommitSha)} in ${cite(finding.lastSeenRunId)}.`,
+    citations: [findingCitation(finding.id), runCitation(finding.lastSeenRunId)],
+  };
+}
+
+export function runOutcomeLine(store: Store, userId: string, run: Run, lead: string): SummaryLine {
+  const report = store.getRunReport(userId, run.id);
+  const outcomes = (report?.checks ?? []).map((c) => `${catalogTitle(c.checkId)}: ${describeOutcome(c.outcome, c.reason)}`);
+  const results = outcomes.length > 0 ? ` Results: ${outcomes.join('; ')}.` : ' It has no stored check results.';
+  return {
+    text: `${lead} run ${cite(run.id)} on commit ${shortSha(run.commitSha)} ("${run.commitSummary}").${results}`,
+    citations: [runCitation(run.id)],
+  };
+}
+
+function observationLine(cc: CheckComparison, o: CheckComparison['observations'][number], base: Run, head: Run): SummaryLine | null {
+  if (o.change === 'unchanged_ok') return null;
+  const source = isSourceReviewCheck(cc);
+  const label = `"${o.title}" (${checkTitle(cc)})`;
+  const b = cite(base.id);
+  const h = cite(head.id);
+  const notDescendant = `commit ${shortSha(head.commitSha)} is not a descendant of commit ${shortSha(base.commitSha)}`;
+  let text: string;
+  switch (o.change) {
+    case 'fixed':
+      text = source
+        ? `${label} is no longer flagged: the source check completed in ${h} on a newer commit without flagging it. A source flag is a suspicion, so this is not an observed fix.`
+        : `${label} is verified fixed: it was violated in ${b} and the same check passed in ${h} on a newer commit.`;
+      break;
+    case 'passed_not_newer':
+      text = source
+        ? `${label} was flagged in ${b} and not flagged in ${h}, but this does not count as a fix because ${notDescendant}.`
+        : `${label} was violated in ${b} and the check passed in ${h}, but this does not count as a fix because ${notDescendant}.`;
+      break;
+    case 'still_present':
+      text = source ? `${label} is still flagged in both ${b} and ${h}.` : `${label} is still failing: violated in both ${b} and ${h}.`;
+      break;
+    case 'new':
+      text = source ? `${label} is newly flagged in ${h}; it was not flagged in ${b}.` : `${label} is new: violated in ${h} and not in ${b}.`;
+      break;
+    case 'no_longer_flagged':
+      text = `${label} is no longer flagged: the source check completed in ${h} on a newer commit without flagging it. A source flag is a suspicion, so this is not an observed fix.`;
+      break;
+    case 'not_flagged_not_newer':
+      text = `${label} was flagged in ${b} and not flagged in ${h}, but this does not count as a fix because ${notDescendant}.`;
+      break;
+    case 'not_evaluated':
+      text = `${label} could not be compared between ${b} and ${h}, so this does not count as a fix: ${notEvaluatedWhy(cc, o, base, head)}`;
+      break;
+  }
+  const citations: Citation[] = [runCitation(base.id), runCitation(head.id)];
+  if (o.findingId) {
+    text += ` Finding ${cite(o.findingId)}.`;
+    citations.push(findingCitation(o.findingId));
+  }
+  return { text, citations };
+}
+
+function notEvaluatedWhy(cc: CheckComparison, o: CheckComparison['observations'][number], base: Run, head: Run): string {
+  if (!cc.head) return `the check was not part of ${cite(head.id)}.`;
+  if (isNonVerdict(cc.head.outcome)) return `the check did not produce a verdict in ${cite(head.id)} (${cc.head.outcome}${cc.head.reason ? `: ${cc.head.reason}` : ''}).`;
+  if (!cc.base) return `the check was not part of ${cite(base.id)}.`;
+  if (isNonVerdict(cc.base.outcome)) return `the check did not produce a verdict in ${cite(base.id)} (${cc.base.outcome}${cc.base.reason ? `: ${cc.base.reason}` : ''}).`;
+  const explanation = o.explanation.trim();
+  return explanation ? (/[.!?]$/.test(explanation) ? explanation : `${explanation}.`) : 'one of the runs has no verdict for it.';
+}
+
+function checkLines(cc: CheckComparison, head: Run): SummaryLine[] {
+  if (!cc.head) {
+    return [{ text: `${checkTitle(cc)} was not part of ${cite(head.id)}, so nothing is known about it for that commit.`, citations: [runCitation(head.id)] }];
+  }
+  if (isNonVerdict(cc.head.outcome)) {
+    return [
+      {
+        text: `${checkTitle(cc)} did not produce a verdict in ${cite(head.id)} (${cc.head.outcome}${cc.head.reason ? `: ${cc.head.reason}` : ''}). This is not a pass.`,
+        citations: [runCitation(head.id)],
+      },
+    ];
+  }
+  return [];
+}
+
+export function buildChangeSummary(
+  store: Store,
+  reviews: Pick<ReviewService, 'compareRuns'>,
+  userId: string,
+  projectId: string,
+): ChangeSummary {
+  const runs = store.listRuns(userId, projectId, { limit: RUN_SCAN_LIMIT });
+  if (runs.length === 0) {
+    return { baseRun: null, headRun: null, lines: [{ text: 'No reviews have run yet for this project.', citations: [] }] };
+  }
+
+  const complete = runs.filter((r) => r.state === 'complete');
+  const headRun = complete[0] ?? null;
+  const baseRun = complete[1] ?? null;
+  const newer = headRun ? runs.slice(0, runs.indexOf(headRun)) : runs;
+  const unfinished: SummaryLine[] = newer
+    .filter((r) => r.state !== 'complete')
+    .map((r) => ({
+      text: `A newer run ${cite(r.id)} on commit ${shortSha(r.commitSha)} ${describeRunState(r)}.`,
+      citations: [runCitation(r.id)],
+    }));
+
+  if (!headRun) {
+    return { baseRun: null, headRun: null, lines: [{ text: 'No review has finished yet for this project.', citations: [] }, ...unfinished] };
+  }
+
+  if (!baseRun) {
+    const open = store.listFindings(userId, projectId, { status: 'open' }).map(openFindingLine);
+    return {
+      baseRun: null,
+      headRun,
+      lines: [runOutcomeLine(store, userId, headRun, 'Only one review has finished so far:'), ...unfinished, ...open],
+    };
+  }
+
+  const comparison = reviews.compareRuns(userId, baseRun.id, headRun.id);
+  const header: SummaryLine = {
+    text: `Comparing the earlier run ${cite(baseRun.id)} on commit ${shortSha(baseRun.commitSha)} with the latest finished run ${cite(headRun.id)} on commit ${shortSha(headRun.commitSha)}: ${relationPhrase(comparison?.relation ?? 'unknown')}.`,
+    citations: [runCitation(baseRun.id), runCitation(headRun.id)],
+  };
+  if (!comparison) {
+    return {
+      baseRun,
+      headRun,
+      lines: [header, ...unfinished, { text: 'The two runs could not be compared.', citations: [runCitation(baseRun.id), runCitation(headRun.id)] }],
+    };
+  }
+
+  const changes: SummaryLine[] = [];
+  for (const cc of comparison.checks) {
+    for (const o of cc.observations) {
+      const line = observationLine(cc, o, baseRun, headRun);
+      if (line) changes.push(line);
+    }
+    changes.push(...checkLines(cc, headRun));
+  }
+  if (changes.length === 0) {
+    changes.push({ text: 'Nothing observed changed between the two runs.', citations: [runCitation(baseRun.id), runCitation(headRun.id)] });
+  }
+  return { baseRun, headRun, lines: [header, ...unfinished, ...changes] };
+}
