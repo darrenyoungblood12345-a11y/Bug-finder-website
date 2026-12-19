@@ -14,7 +14,7 @@ export function tempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}-`));
 }
 
-export function testConfig(overrides: { mode?: 'fixture' | 'live'; publicBaseUrl?: string; snapshotDir?: string; maxSnapshotBytes?: number; approvedRepos?: string[]; allowedLogins?: string[] } = {}): AppConfig {
+export function testConfig(overrides: { mode?: 'fixture' | 'live'; publicBaseUrl?: string; snapshotDir?: string; maxSnapshotBytes?: number; approvedRepos?: string[]; approveAnyRepo?: boolean; allowedLogins?: string[] } = {}): AppConfig {
   const mode = overrides.mode ?? 'live';
   const live = mode === 'live';
   return {
@@ -36,6 +36,7 @@ export function testConfig(overrides: { mode?: 'fixture' | 'live'; publicBaseUrl
       webBaseUrl: WEB,
       allowedLogins: overrides.allowedLogins ?? [],
       approvedRepos: overrides.approvedRepos ?? ['example-org/approved-repo'],
+      approveAnyRepo: overrides.approveAnyRepo ?? false,
       maxSnapshotBytes: overrides.maxSnapshotBytes ?? 1024 * 1024,
     },
     lab: { url: null, sharedSecret: null, requestTimeoutMs: 1000, pollIntervalMs: 1000 },

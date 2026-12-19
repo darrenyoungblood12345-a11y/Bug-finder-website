@@ -19,10 +19,10 @@ function repo(id: number, fullName: string) {
 
 const APPROVED: RepoRef = { id: 11, fullName: 'example-org/approved-repo', private: true, defaultBranch: 'main', installationId: 1 };
 
-function setup(handler: Handler, options: { tokens?: Partial<{ accessExpiresAt: string | null; refreshToken: string | null }>; maxSnapshotBytes?: number } = {}) {
+function setup(handler: Handler, options: { tokens?: Partial<{ accessExpiresAt: string | null; refreshToken: string | null }>; maxSnapshotBytes?: number; approveAnyRepo?: boolean } = {}) {
   const { store, clock } = memoryStore();
   const snapshotDir = path.join(tempDir('bf-gh'), 'snapshots');
-  const config = testConfig({ mode: 'live', snapshotDir, maxSnapshotBytes: options.maxSnapshotBytes });
+  const config = testConfig({ mode: 'live', snapshotDir, maxSnapshotBytes: options.maxSnapshotBytes, ...(options.approveAnyRepo ? { approveAnyRepo: true, approvedRepos: [], allowedLogins: ['example-dev'] } : {}) });
   const user = store.upsertGitHubUser({ githubUserId: 7, login: 'example-dev', displayName: 'Example' });
   const vault = createTokenVault({ config, store, clock });
   vault.save(user.id, {
@@ -62,6 +62,15 @@ describe('real GitHub provider: repositories and access', () => {
     expect(gh.calls.every((c) => c.url.origin === API && c.headers.get('authorization') === `Bearer ${ACCESS}`)).toBe(true);
     expect(gh.calls.every((c) => c.url.searchParams.get('per_page') === '100')).toBe(true);
     expect(gh.calls.filter((c) => c.url.pathname === '/user/installations/1/repositories')).toHaveLength(2);
+  });
+
+  it('with every repository approved, lists and accepts all the app can see, and still nothing else', async () => {
+    const { provider, user } = setup(installed, { approveAnyRepo: true });
+    const result = await provider.listAuthorizedRepos(user.id);
+    expect(result.repos).toHaveLength(151);
+    expect(result.notApproved).toEqual([]);
+    expect((await provider.checkRepoAccess(user.id, 22))?.fullName).toBe('someone/not-approved');
+    expect(await provider.checkRepoAccess(user.id, 999_999)).toBeNull();
   });
 
   it('reports installationCount 0 when the app is not installed', async () => {

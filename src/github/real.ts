@@ -206,7 +206,7 @@ export function createRealGitHubProvider(deps: { config: AppConfig; store: Store
   }
 
   function isApproved(repo: RepoRef): boolean {
-    return approved.has(repo.fullName.toLowerCase());
+    return config.github.approveAnyRepo || approved.has(repo.fullName.toLowerCase());
   }
 
   async function download(userId: string, firstUrl: URL): Promise<Response> {

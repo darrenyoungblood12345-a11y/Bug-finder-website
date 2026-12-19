@@ -31,6 +31,8 @@ export interface AppConfig {
     allowedLogins: string[];
     /** Lower-case "owner/name" entries. Only these can be reviewed in live mode. */
     approvedRepos: string[];
+    /** True when APPROVED_REPOS is "*": any repository the app is installed on and the signed-in account can read. */
+    approveAnyRepo: boolean;
     /** Refuse snapshots larger than this many bytes (compressed). */
     maxSnapshotBytes: number;
   };
@@ -207,10 +209,13 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
     }
   }
 
-  const approvedRepos = (str(env, 'APPROVED_REPOS') ?? '')
+  const approvedEntries = (str(env, 'APPROVED_REPOS') ?? '')
     .split(',')
     .map((entry) => entry.trim().toLowerCase())
     .filter(Boolean);
+  const approveAnyRepo = approvedEntries.includes('*');
+  if (approveAnyRepo && approvedEntries.length > 1) throw new ConfigError('APPROVED_REPOS must be either "*" on its own or a list of owner/name entries');
+  const approvedRepos = approveAnyRepo ? [] : approvedEntries;
   const allowedLogins = (str(env, 'ALLOWED_GITHUB_LOGINS') ?? '')
     .split(',')
     .map((entry) => entry.trim().toLowerCase())
@@ -220,6 +225,10 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
   }
   for (const entry of approvedRepos) {
     if (!/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/.test(entry)) throw new ConfigError(`APPROVED_REPOS entry "${entry}" must look like owner/name`);
+  }
+  // Every repository is only acceptable when the people who can sign in are named.
+  if (live && approveAnyRepo && allowedLogins.length === 0) {
+    throw new ConfigError('APPROVED_REPOS="*" needs an invite list: set ALLOWED_GITHUB_LOGINS');
   }
 
   return {
@@ -241,6 +250,7 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
       webBaseUrl: httpUrl(env, 'GITHUB_WEB_BASE_URL') ?? 'https://github.com',
       allowedLogins,
       approvedRepos,
+      approveAnyRepo,
       maxSnapshotBytes: int(env, 'MAX_SNAPSHOT_BYTES', 50 * 1024 * 1024, 1024, 2 * 1024 * 1024 * 1024),
     },
     lab: {

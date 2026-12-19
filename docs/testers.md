@@ -10,7 +10,9 @@ This is for the operator of a live-mode site who wants a handful of invited peop
   with a GitHub account can sign in.
 - Set `APPROVED_REPOS` to the repositories that may be reviewed. A tester can only review a
   repository that is on this list, that the GitHub App is installed on, and that their own
-  GitHub account can read.
+  GitHub account can read. `APPROVED_REPOS=*` drops the list: every repository the app is
+  installed on and the tester can read may be reviewed. It is only accepted together with an
+  invite list, because the lab then runs code from repositories you have not looked at.
 - Sign in yourself and run one review end to end.
 - With a second GitHub account, confirm that it cannot see the first account's projects.
 
