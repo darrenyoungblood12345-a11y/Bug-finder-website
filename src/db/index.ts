@@ -1,0 +1,704 @@
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import Database from 'better-sqlite3';
+import { systemClock } from '../core/clock.ts';
+import type { Clock } from '../core/clock.ts';
+import { NotFoundError } from '../core/errors.ts';
+import { newId } from '../core/ids.ts';
+import type { FindingPatch, NewFinding, NewFindingEvent, NewProject, NewRun, RunPatch, Store } from '../core/ports.ts';
+import type {
+  CheckResultWithObservations,
+  EvidenceRecord,
+  Finding,
+  FindingStatus,
+  ObservationWithEvidence,
+  Project,
+  Run,
+  RunReport,
+  User,
+} from '../core/types.ts';
+import type { CheckResultV1 } from '../lab/contract.ts';
+import {
+  toAssistantMessage,
+  toCheckResult,
+  toEvidence,
+  toFinding,
+  toFindingEvent,
+  toGitHubToken,
+  toJson,
+  toJsonOrNull,
+  toObservation,
+  toProject,
+  toProjectNote,
+  toRun,
+  toSession,
+  toUser,
+} from './rows.ts';
+import type {
+  AssistantMessageRow,
+  CheckResultRow,
+  EvidenceRow,
+  FindingEventRow,
+  FindingRow,
+  GitHubTokenRow,
+  ObservationRow,
+  ProjectNoteRow,
+  ProjectRow,
+  RunRow,
+  SessionRow,
+  UserRow,
+} from './rows.ts';
+import { migrate } from './schema.ts';
+
+export { MIGRATIONS, SCHEMA_VERSION } from './schema.ts';
+
+const DEFAULT_RUN_LIMIT = 50;
+const MAX_RUN_LIMIT = 200;
+
+const RUN_PATCH_KEYS = [
+  'labJobId',
+  'state',
+  'attempt',
+  'progress',
+  'failure',
+  'labRunner',
+  'labWorkerId',
+  'labUnreachableSince',
+  'reconciled',
+  'startedAt',
+  'finishedAt',
+] as const;
+
+const FINDING_PATCH_KEYS = ['title', 'severity', 'status', 'lastSeenRunId', 'lastSeenCommitSha', 'resolvedRunId'] as const;
+
+const FINDING_ORDER = `CASE f.status WHEN 'open' THEN 0 ELSE 1 END, f.updated_at DESC, f.rowid DESC`;
+
+function applyPatch<T extends object, K extends keyof T>(current: T, patch: Partial<Pick<T, K>>, keys: readonly K[]): T {
+  const next = { ...current };
+  for (const key of keys) {
+    if (Object.hasOwn(patch, key) && patch[key] !== undefined) next[key] = patch[key] as T[K];
+  }
+  return next;
+}
+
+export function openStore(options: { path: string; clock?: Clock }): Store {
+  const clock = options.clock ?? systemClock;
+  const inMemory = options.path === ':memory:';
+  if (!inMemory) mkdirSync(dirname(options.path), { recursive: true });
+
+  const db = new Database(options.path);
+  try {
+    db.pragma('foreign_keys = ON');
+    if (!inMemory) db.pragma('journal_mode = WAL');
+    db.pragma('busy_timeout = 5000');
+    migrate(db);
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+
+  const now = (): string => clock.now().toISOString();
+  const tx = <T>(fn: () => T): T => db.transaction(fn)();
+
+  const q = {
+    userById: db.prepare('SELECT * FROM users WHERE id = ?'),
+    userByGitHubId: db.prepare('SELECT * FROM users WHERE github_user_id = ?'),
+    fixtureUserByLogin: db.prepare('SELECT * FROM users WHERE is_fixture = 1 AND login = ?'),
+    insertUser: db.prepare(
+      `INSERT INTO users (id, github_user_id, login, display_name, is_fixture, created_at)
+       VALUES (@id, @githubUserId, @login, @displayName, @isFixture, @createdAt)`,
+    ),
+    updateGitHubUser: db.prepare('UPDATE users SET login = @login, display_name = @displayName WHERE github_user_id = @githubUserId'),
+
+    insertSession: db.prepare(
+      `INSERT INTO sessions (token_hash, user_id, csrf_token, created_at, expires_at)
+       VALUES (@tokenHash, @userId, @csrfToken, @createdAt, @expiresAt)`,
+    ),
+    getSession: db.prepare('SELECT * FROM sessions WHERE token_hash = ? AND expires_at > ?'),
+    deleteSession: db.prepare('DELETE FROM sessions WHERE token_hash = ?'),
+    deleteExpiredSessions: db.prepare('DELETE FROM sessions WHERE expires_at <= ?'),
+
+    putToken: db.prepare(
+      `INSERT INTO github_tokens (user_id, access_token_enc, refresh_token_enc, access_expires_at, refresh_expires_at, updated_at)
+       VALUES (@userId, @accessTokenEnc, @refreshTokenEnc, @accessExpiresAt, @refreshExpiresAt, @updatedAt)
+       ON CONFLICT (user_id) DO UPDATE SET
+         access_token_enc = excluded.access_token_enc,
+         refresh_token_enc = excluded.refresh_token_enc,
+         access_expires_at = excluded.access_expires_at,
+         refresh_expires_at = excluded.refresh_expires_at,
+         updated_at = excluded.updated_at`,
+    ),
+    getToken: db.prepare('SELECT * FROM github_tokens WHERE user_id = ?'),
+    deleteToken: db.prepare('DELETE FROM github_tokens WHERE user_id = ?'),
+
+    upsertProject: db.prepare(
+      `INSERT INTO projects (id, user_id, mode, repo_id, repo_full_name, installation_id, default_branch, access_state, access_checked_at, created_at)
+       VALUES (@id, @userId, @mode, @repoId, @repoFullName, @installationId, @defaultBranch, 'unknown', NULL, @createdAt)
+       ON CONFLICT (user_id, mode, repo_id) DO UPDATE SET
+         repo_full_name = excluded.repo_full_name,
+         installation_id = excluded.installation_id,
+         default_branch = excluded.default_branch`,
+    ),
+    projectByKey: db.prepare('SELECT * FROM projects WHERE user_id = ? AND mode = ? AND repo_id = ?'),
+    projectOwned: db.prepare('SELECT * FROM projects WHERE id = ? AND user_id = ?'),
+    projectById: db.prepare('SELECT * FROM projects WHERE id = ?'),
+    listProjects: db.prepare('SELECT * FROM projects WHERE user_id = ? AND mode = ? ORDER BY created_at, rowid'),
+    setProjectAccess: db.prepare('UPDATE projects SET access_state = ?, access_checked_at = ? WHERE id = ?'),
+
+    insertRun: db.prepare(
+      `INSERT INTO runs (id, project_id, user_id, mode, commit_sha, commit_summary, commit_committed_at, checks_requested,
+         idempotency_key, snapshot_id, lab_job_id, state, attempt, progress, failure, commit_relations, lab_runner,
+         lab_worker_id, lab_unreachable_since, reconciled, created_at, started_at, finished_at)
+       VALUES (@id, @projectId, @userId, @mode, @commitSha, @commitSummary, @commitCommittedAt, @checksRequested,
+         @idempotencyKey, @snapshotId, NULL, 'queued', 1, NULL, NULL, @commitRelations, NULL,
+         NULL, NULL, 0, @createdAt, NULL, NULL)`,
+    ),
+    runById: db.prepare('SELECT * FROM runs WHERE id = ?'),
+    runByIdempotencyKey: db.prepare('SELECT * FROM runs WHERE idempotency_key = ?'),
+    runOwned: db.prepare(
+      `SELECT r.* FROM runs r JOIN projects p ON p.id = r.project_id AND p.user_id = r.user_id
+       WHERE r.id = ? AND r.user_id = ?`,
+    ),
+    listRuns: db.prepare(
+      `SELECT r.* FROM runs r JOIN projects p ON p.id = r.project_id AND p.user_id = r.user_id
+       WHERE r.project_id = ? AND r.user_id = ?
+       ORDER BY r.created_at DESC, r.rowid DESC LIMIT ?`,
+    ),
+    listActiveRuns: db.prepare(`SELECT * FROM runs WHERE state IN ('queued', 'running') ORDER BY created_at, rowid`),
+    updateRun: db.prepare(
+      `UPDATE runs SET lab_job_id = @labJobId, state = @state, attempt = @attempt, progress = @progress, failure = @failure,
+         lab_runner = @labRunner, lab_worker_id = @labWorkerId, lab_unreachable_since = @labUnreachableSince,
+         reconciled = @reconciled, started_at = @startedAt, finished_at = @finishedAt
+       WHERE id = @id`,
+    ),
+
+    deleteEvidenceForRun: db.prepare('DELETE FROM evidence WHERE run_id = ?'),
+    deleteObservationsForRun: db.prepare('DELETE FROM observations WHERE run_id = ?'),
+    deleteCheckResultsForRun: db.prepare('DELETE FROM check_results WHERE run_id = ?'),
+    insertCheckResult: db.prepare(
+      `INSERT INTO check_results (id, run_id, project_id, check_id, check_version, kind, outcome, summary, reason, duration_ms, position)
+       VALUES (@id, @runId, @projectId, @checkId, @checkVersion, @kind, @outcome, @summary, @reason, @durationMs, @position)`,
+    ),
+    insertObservation: db.prepare(
+      `INSERT INTO observations (id, check_result_id, run_id, project_id, key, title, status, severity, expected, observed, location, remediation, position)
+       VALUES (@id, @checkResultId, @runId, @projectId, @key, @title, @status, @severity, @expected, @observed, @location, @remediation, @position)`,
+    ),
+    insertEvidence: db.prepare(
+      `INSERT INTO evidence (id, observation_id, check_result_id, run_id, project_id, type, summary, data, redactions, position)
+       VALUES (@id, @observationId, @checkResultId, @runId, @projectId, @type, @summary, @data, @redactions, @position)`,
+    ),
+    checkResultsForRun: db.prepare('SELECT * FROM check_results WHERE run_id = ? ORDER BY position, rowid'),
+    observationsForRun: db.prepare('SELECT * FROM observations WHERE run_id = ? ORDER BY position, rowid'),
+    evidenceForRun: db.prepare('SELECT * FROM evidence WHERE run_id = ? ORDER BY position, rowid'),
+    evidenceOwned: db.prepare(
+      `SELECT e.* FROM evidence e
+       JOIN runs r ON r.id = e.run_id AND r.project_id = e.project_id
+       JOIN projects p ON p.id = r.project_id AND p.user_id = r.user_id
+       WHERE e.id = ? AND p.user_id = ?`,
+    ),
+
+    listFindingsOwned: db.prepare(
+      `SELECT f.* FROM findings f JOIN projects p ON p.id = f.project_id
+       WHERE f.project_id = @projectId AND p.user_id = @userId AND (@status IS NULL OR f.status = @status)
+       ORDER BY ${FINDING_ORDER}`,
+    ),
+    listFindingsForProject: db.prepare(`SELECT f.* FROM findings f WHERE f.project_id = ? ORDER BY ${FINDING_ORDER}`),
+    findingOwned: db.prepare('SELECT f.* FROM findings f JOIN projects p ON p.id = f.project_id WHERE f.id = ? AND p.user_id = ?'),
+    findingById: db.prepare('SELECT * FROM findings WHERE id = ?'),
+    findingByKey: db.prepare('SELECT * FROM findings WHERE project_id = ? AND check_id = ? AND key = ?'),
+    insertFinding: db.prepare(
+      `INSERT INTO findings (id, project_id, check_id, key, kind, title, severity, status, first_run_id, last_seen_run_id,
+         last_seen_commit_sha, resolved_run_id, created_at, updated_at)
+       VALUES (@id, @projectId, @checkId, @key, @kind, @title, @severity, 'open', @firstRunId, @lastSeenRunId,
+         @lastSeenCommitSha, NULL, @createdAt, @createdAt)`,
+    ),
+    updateFinding: db.prepare(
+      `UPDATE findings SET title = @title, severity = @severity, status = @status, last_seen_run_id = @lastSeenRunId,
+         last_seen_commit_sha = @lastSeenCommitSha, resolved_run_id = @resolvedRunId, updated_at = @updatedAt
+       WHERE id = @id`,
+    ),
+    insertFindingEvent: db.prepare(
+      `INSERT INTO finding_events (id, finding_id, project_id, run_id, observation_id, type, detail, created_at)
+       VALUES (@id, @findingId, @projectId, @runId, @observationId, @type, @detail, @createdAt)`,
+    ),
+    findingEventById: db.prepare('SELECT * FROM finding_events WHERE id = ?'),
+    eventsForFinding: db.prepare('SELECT * FROM finding_events WHERE finding_id = ? ORDER BY created_at, rowid'),
+    eventsForRunOwned: db.prepare(
+      `SELECT e.* FROM finding_events e
+       JOIN runs r ON r.id = e.run_id AND r.project_id = e.project_id
+       JOIN projects p ON p.id = r.project_id AND p.user_id = r.user_id
+       WHERE e.run_id = ? AND p.user_id = ?
+       ORDER BY e.created_at, e.rowid`,
+    ),
+
+    insertMessage: db.prepare(
+      `INSERT INTO assistant_messages (id, user_id, project_id, role, content, citations, source, created_at)
+       VALUES (@id, @userId, @projectId, @role, @content, @citations, @source, @createdAt)`,
+    ),
+    messageById: db.prepare('SELECT * FROM assistant_messages WHERE id = ?'),
+    listMessages: db.prepare(
+      `SELECT * FROM (
+         SELECT m.*, m.rowid AS seq FROM assistant_messages m JOIN projects p ON p.id = m.project_id AND p.user_id = m.user_id
+         WHERE m.user_id = ? AND m.project_id = ?
+         ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?
+       ) ORDER BY created_at, seq`,
+    ),
+    insertNote: db.prepare(
+      `INSERT INTO project_notes (id, user_id, project_id, body, author, created_at)
+       VALUES (@id, @userId, @projectId, @body, @author, @createdAt)`,
+    ),
+    noteById: db.prepare('SELECT * FROM project_notes WHERE id = ?'),
+    listNotes: db.prepare(
+      `SELECT n.* FROM project_notes n JOIN projects p ON p.id = n.project_id AND p.user_id = n.user_id
+       WHERE n.user_id = ? AND n.project_id = ?
+       ORDER BY n.created_at, n.rowid`,
+    ),
+    deleteNote: db.prepare('DELETE FROM project_notes WHERE id = ? AND user_id = ?'),
+  };
+
+  function requireOwnedProject(userId: string, projectId: string): Project {
+    const row = q.projectOwned.get(projectId, userId) as ProjectRow | undefined;
+    if (!row) throw new NotFoundError('Project not found');
+    return toProject(row);
+  }
+
+  function runUnscoped(runId: string): Run | null {
+    const row = q.runById.get(runId) as RunRow | undefined;
+    return row ? toRun(row) : null;
+  }
+
+  function buildReport(run: Run): RunReport | null {
+    const projectRow = q.projectById.get(run.projectId) as ProjectRow | undefined;
+    if (!projectRow) return null;
+    const evidenceByObservation = new Map<string, EvidenceRecord[]>();
+    for (const row of q.evidenceForRun.all(run.id) as EvidenceRow[]) {
+      const record = toEvidence(row);
+      const list = evidenceByObservation.get(record.observationId) ?? [];
+      list.push(record);
+      evidenceByObservation.set(record.observationId, list);
+    }
+    const observationsByCheck = new Map<string, ObservationWithEvidence[]>();
+    for (const row of q.observationsForRun.all(run.id) as ObservationRow[]) {
+      const record = toObservation(row);
+      const list = observationsByCheck.get(record.checkResultId) ?? [];
+      list.push({ ...record, evidence: evidenceByObservation.get(record.id) ?? [] });
+      observationsByCheck.set(record.checkResultId, list);
+    }
+    const checks: CheckResultWithObservations[] = (q.checkResultsForRun.all(run.id) as CheckResultRow[]).map((row) => {
+      const record = toCheckResult(row);
+      return { ...record, observations: observationsByCheck.get(record.id) ?? [] };
+    });
+    return { run, project: toProject(projectRow), checks };
+  }
+
+  function writeRun(run: Run): void {
+    q.updateRun.run({
+      id: run.id,
+      labJobId: run.labJobId,
+      state: run.state,
+      attempt: run.attempt,
+      progress: toJsonOrNull(run.progress),
+      failure: toJsonOrNull(run.failure),
+      labRunner: run.labRunner,
+      labWorkerId: run.labWorkerId,
+      labUnreachableSince: run.labUnreachableSince,
+      reconciled: run.reconciled ? 1 : 0,
+      startedAt: run.startedAt,
+      finishedAt: run.finishedAt,
+    });
+  }
+
+  function findingUnscoped(findingId: string): Finding | null {
+    const row = q.findingById.get(findingId) as FindingRow | undefined;
+    return row ? toFinding(row) : null;
+  }
+
+  const store: Store = {
+    transaction: tx,
+
+    close() {
+      if (db.open) db.close();
+    },
+
+    // ---- users ------------------------------------------------------------------------
+    upsertGitHubUser(input) {
+      return tx(() => {
+        const existing = q.userByGitHubId.get(input.githubUserId) as UserRow | undefined;
+        if (existing) {
+          q.updateGitHubUser.run({ githubUserId: input.githubUserId, login: input.login, displayName: input.displayName });
+        } else {
+          q.insertUser.run({
+            id: newId('usr'),
+            githubUserId: input.githubUserId,
+            login: input.login,
+            displayName: input.displayName,
+            isFixture: 0,
+            createdAt: now(),
+          });
+        }
+        return toUser(q.userByGitHubId.get(input.githubUserId) as UserRow);
+      });
+    },
+
+    ensureFixtureUser(input) {
+      return tx(() => {
+        const existing = q.fixtureUserByLogin.get(input.login) as UserRow | undefined;
+        if (existing) return toUser(existing);
+        const user: User = {
+          id: newId('usr'),
+          githubUserId: null,
+          login: input.login,
+          displayName: input.displayName,
+          isFixture: true,
+          createdAt: now(),
+        };
+        q.insertUser.run({ ...user, isFixture: 1 });
+        return user;
+      });
+    },
+
+    getUser(userId) {
+      const row = q.userById.get(userId) as UserRow | undefined;
+      return row ? toUser(row) : null;
+    },
+
+    // ---- sessions ---------------------------------------------------------------------
+    insertSession(session) {
+      q.insertSession.run({
+        tokenHash: session.tokenHash,
+        userId: session.userId,
+        csrfToken: session.csrfToken,
+        createdAt: session.createdAt,
+        expiresAt: session.expiresAt,
+      });
+    },
+
+    getSession(tokenHash, nowIso) {
+      const row = q.getSession.get(tokenHash, nowIso) as SessionRow | undefined;
+      return row ? toSession(row) : null;
+    },
+
+    deleteSession(tokenHash) {
+      q.deleteSession.run(tokenHash);
+    },
+
+    deleteExpiredSessions(nowIso) {
+      return q.deleteExpiredSessions.run(nowIso).changes;
+    },
+
+    // ---- GitHub tokens ----------------------------------------------------------------
+    putGitHubToken(token) {
+      q.putToken.run({
+        userId: token.userId,
+        accessTokenEnc: token.accessTokenEnc,
+        refreshTokenEnc: token.refreshTokenEnc,
+        accessExpiresAt: token.accessExpiresAt,
+        refreshExpiresAt: token.refreshExpiresAt,
+        updatedAt: token.updatedAt,
+      });
+    },
+
+    getGitHubToken(userId) {
+      const row = q.getToken.get(userId) as GitHubTokenRow | undefined;
+      return row ? toGitHubToken(row) : null;
+    },
+
+    deleteGitHubToken(userId) {
+      q.deleteToken.run(userId);
+    },
+
+    // ---- projects ---------------------------------------------------------------------
+    createProject(input: NewProject) {
+      return tx(() => {
+        q.upsertProject.run({
+          id: newId('prj'),
+          userId: input.userId,
+          mode: input.mode,
+          repoId: input.repoId,
+          repoFullName: input.repoFullName,
+          installationId: input.installationId,
+          defaultBranch: input.defaultBranch,
+          createdAt: now(),
+        });
+        return toProject(q.projectByKey.get(input.userId, input.mode, input.repoId) as ProjectRow);
+      });
+    },
+
+    listProjects(userId, mode) {
+      return (q.listProjects.all(userId, mode) as ProjectRow[]).map(toProject);
+    },
+
+    getProject(userId, projectId) {
+      const row = q.projectOwned.get(projectId, userId) as ProjectRow | undefined;
+      return row ? toProject(row) : null;
+    },
+
+    setProjectAccess(projectId, state, checkedAt) {
+      q.setProjectAccess.run(state, checkedAt, projectId);
+    },
+
+    // ---- runs -------------------------------------------------------------------------
+    createRun(input: NewRun) {
+      return tx(() => {
+        requireOwnedProject(input.userId, input.projectId);
+        const id = newId('run');
+        q.insertRun.run({
+          id,
+          projectId: input.projectId,
+          userId: input.userId,
+          mode: input.mode,
+          commitSha: input.commitSha,
+          commitSummary: input.commitSummary,
+          commitCommittedAt: input.commitCommittedAt,
+          checksRequested: toJson(input.checksRequested),
+          idempotencyKey: input.idempotencyKey,
+          snapshotId: input.snapshotId,
+          commitRelations: toJson(input.commitRelations),
+          createdAt: now(),
+        });
+        return runUnscoped(id) as Run;
+      });
+    },
+
+    getRunByIdempotencyKey(idempotencyKey) {
+      const row = q.runByIdempotencyKey.get(idempotencyKey) as RunRow | undefined;
+      return row ? toRun(row) : null;
+    },
+
+    getRun(userId, runId) {
+      const row = q.runOwned.get(runId, userId) as RunRow | undefined;
+      return row ? toRun(row) : null;
+    },
+
+    listRuns(userId, projectId, options) {
+      const requested = options?.limit ?? DEFAULT_RUN_LIMIT;
+      const limit = Number.isFinite(requested) ? Math.min(MAX_RUN_LIMIT, Math.max(1, Math.floor(requested))) : DEFAULT_RUN_LIMIT;
+      return (q.listRuns.all(projectId, userId, limit) as RunRow[]).map(toRun);
+    },
+
+    listActiveRuns() {
+      return (q.listActiveRuns.all() as RunRow[]).map(toRun);
+    },
+
+    getRunUnscoped: runUnscoped,
+
+    updateRun(runId, patch: RunPatch) {
+      return tx(() => {
+        const current = runUnscoped(runId);
+        if (!current) throw new NotFoundError('Run not found');
+        writeRun(applyPatch(current, patch, RUN_PATCH_KEYS));
+        return runUnscoped(runId) as Run;
+      });
+    },
+
+    saveRunResults(runId, results: CheckResultV1[]) {
+      tx(() => {
+        const run = runUnscoped(runId);
+        if (!run) throw new NotFoundError('Run not found');
+        const base = { runId: run.id, projectId: run.projectId };
+        q.deleteEvidenceForRun.run(run.id);
+        q.deleteObservationsForRun.run(run.id);
+        q.deleteCheckResultsForRun.run(run.id);
+        results.forEach((result, checkPosition) => {
+          const checkResultId = newId('chk');
+          q.insertCheckResult.run({
+            ...base,
+            id: checkResultId,
+            checkId: result.check.id,
+            checkVersion: result.check.version,
+            kind: result.kind,
+            outcome: result.outcome,
+            summary: result.summary,
+            reason: result.reason,
+            durationMs: result.duration_ms,
+            position: checkPosition,
+          });
+          result.observations.forEach((observation, observationPosition) => {
+            const observationId = newId('obs');
+            q.insertObservation.run({
+              ...base,
+              id: observationId,
+              checkResultId,
+              key: observation.key,
+              title: observation.title,
+              status: observation.status,
+              severity: observation.severity,
+              expected: observation.expected,
+              observed: observation.observed,
+              location: toJson(observation.location),
+              remediation: observation.remediation,
+              position: observationPosition,
+            });
+            observation.evidence.forEach((evidence, evidencePosition) => {
+              q.insertEvidence.run({
+                ...base,
+                id: newId('evd'),
+                observationId,
+                checkResultId,
+                type: evidence.type,
+                summary: evidence.summary,
+                data: toJson(evidence.data),
+                redactions: toJson(evidence.redactions),
+                position: evidencePosition,
+              });
+            });
+          });
+        });
+      });
+    },
+
+    getRunReport(userId, runId) {
+      return tx(() => {
+        const row = q.runOwned.get(runId, userId) as RunRow | undefined;
+        return row ? buildReport(toRun(row)) : null;
+      });
+    },
+
+    getRunReportUnscoped(runId) {
+      return tx(() => {
+        const run = runUnscoped(runId);
+        return run ? buildReport(run) : null;
+      });
+    },
+
+    getEvidence(userId, evidenceId) {
+      const row = q.evidenceOwned.get(evidenceId, userId) as EvidenceRow | undefined;
+      return row ? toEvidence(row) : null;
+    },
+
+    // ---- findings ---------------------------------------------------------------------
+    listFindings(userId, projectId, options?: { status?: FindingStatus }) {
+      const rows = q.listFindingsOwned.all({ projectId, userId, status: options?.status ?? null }) as FindingRow[];
+      return rows.map(toFinding);
+    },
+
+    getFinding(userId, findingId) {
+      return tx(() => {
+        const row = q.findingOwned.get(findingId, userId) as FindingRow | undefined;
+        if (!row) return null;
+        const events = (q.eventsForFinding.all(row.id) as FindingEventRow[]).map(toFindingEvent);
+        return { finding: toFinding(row), events };
+      });
+    },
+
+    listFindingsForProject(projectId) {
+      return (q.listFindingsForProject.all(projectId) as FindingRow[]).map(toFinding);
+    },
+
+    findFinding(projectId, checkId, key) {
+      const row = q.findingByKey.get(projectId, checkId, key) as FindingRow | undefined;
+      return row ? toFinding(row) : null;
+    },
+
+    insertFinding(input: NewFinding) {
+      return tx(() => {
+        const id = newId('fnd');
+        q.insertFinding.run({
+          id,
+          projectId: input.projectId,
+          checkId: input.checkId,
+          key: input.key,
+          kind: input.kind,
+          title: input.title,
+          severity: input.severity,
+          firstRunId: input.firstRunId,
+          lastSeenRunId: input.lastSeenRunId,
+          lastSeenCommitSha: input.lastSeenCommitSha,
+          createdAt: now(),
+        });
+        return findingUnscoped(id) as Finding;
+      });
+    },
+
+    updateFinding(findingId, patch: FindingPatch) {
+      return tx(() => {
+        const current = findingUnscoped(findingId);
+        if (!current) throw new NotFoundError('Finding not found');
+        const next = applyPatch(current, patch, FINDING_PATCH_KEYS);
+        q.updateFinding.run({
+          id: findingId,
+          title: next.title,
+          severity: next.severity,
+          status: next.status,
+          lastSeenRunId: next.lastSeenRunId,
+          lastSeenCommitSha: next.lastSeenCommitSha,
+          resolvedRunId: next.resolvedRunId,
+          updatedAt: now(),
+        });
+        return findingUnscoped(findingId) as Finding;
+      });
+    },
+
+    addFindingEvent(input: NewFindingEvent) {
+      return tx(() => {
+        const id = newId('fev');
+        q.insertFindingEvent.run({
+          id,
+          findingId: input.findingId,
+          projectId: input.projectId,
+          runId: input.runId,
+          observationId: input.observationId,
+          type: input.type,
+          detail: input.detail,
+          createdAt: now(),
+        });
+        return toFindingEvent(q.findingEventById.get(id) as FindingEventRow);
+      });
+    },
+
+    listFindingEventsForRun(userId, runId) {
+      return (q.eventsForRunOwned.all(runId, userId) as FindingEventRow[]).map(toFindingEvent);
+    },
+
+    // ---- assistant --------------------------------------------------------------------
+    addAssistantMessage(input) {
+      return tx(() => {
+        requireOwnedProject(input.userId, input.projectId);
+        const id = newId('msg');
+        q.insertMessage.run({
+          id,
+          userId: input.userId,
+          projectId: input.projectId,
+          role: input.role,
+          content: input.content,
+          citations: toJson(input.citations),
+          source: input.source,
+          createdAt: now(),
+        });
+        return toAssistantMessage(q.messageById.get(id) as AssistantMessageRow);
+      });
+    },
+
+    listAssistantMessages(userId, projectId, options) {
+      const requested = options?.limit;
+      const limit = requested === undefined || !Number.isFinite(requested) ? -1 : Math.max(0, Math.floor(requested));
+      return (q.listMessages.all(userId, projectId, limit) as AssistantMessageRow[]).map(toAssistantMessage);
+    },
+
+    addProjectNote(input) {
+      return tx(() => {
+        requireOwnedProject(input.userId, input.projectId);
+        const id = newId('note');
+        q.insertNote.run({
+          id,
+          userId: input.userId,
+          projectId: input.projectId,
+          body: input.body,
+          author: input.author,
+          createdAt: now(),
+        });
+        return toProjectNote(q.noteById.get(id) as ProjectNoteRow);
+      });
+    },
+
+    listProjectNotes(userId, projectId) {
+      return (q.listNotes.all(userId, projectId) as ProjectNoteRow[]).map(toProjectNote);
+    },
+
+    deleteProjectNote(userId, noteId) {
+      return q.deleteNote.run(noteId, userId).changes > 0;
+    },
+  };
+
+  return store;
+}

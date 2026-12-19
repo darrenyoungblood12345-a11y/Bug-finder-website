@@ -1,0 +1,212 @@
+import type Database from 'better-sqlite3';
+
+/**
+ * Each entry moves the database from version `index` to `index + 1` (`PRAGMA user_version`).
+ * Append new migrations; never edit one that has shipped.
+ */
+export const MIGRATIONS: readonly string[] = [
+  `
+  CREATE TABLE users (
+    id             TEXT PRIMARY KEY,
+    github_user_id INTEGER UNIQUE,
+    login          TEXT NOT NULL,
+    display_name   TEXT NOT NULL,
+    is_fixture     INTEGER NOT NULL CHECK (is_fixture IN (0, 1)),
+    created_at     TEXT NOT NULL,
+    CHECK ((is_fixture = 1 AND github_user_id IS NULL) OR (is_fixture = 0 AND github_user_id IS NOT NULL))
+  );
+  CREATE UNIQUE INDEX users_fixture_login ON users (login) WHERE is_fixture = 1;
+
+  CREATE TABLE sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    csrf_token TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+  );
+  CREATE INDEX sessions_user ON sessions (user_id);
+  CREATE INDEX sessions_expires ON sessions (expires_at);
+
+  CREATE TABLE github_tokens (
+    user_id            TEXT PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+    access_token_enc   TEXT NOT NULL,
+    refresh_token_enc  TEXT,
+    access_expires_at  TEXT,
+    refresh_expires_at TEXT,
+    updated_at         TEXT NOT NULL
+  );
+
+  CREATE TABLE projects (
+    id                TEXT PRIMARY KEY,
+    user_id           TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    mode              TEXT NOT NULL CHECK (mode IN ('fixture', 'live')),
+    repo_id           INTEGER NOT NULL,
+    repo_full_name    TEXT NOT NULL,
+    installation_id   INTEGER,
+    default_branch    TEXT NOT NULL,
+    access_state      TEXT NOT NULL CHECK (access_state IN ('ok', 'revoked', 'unknown')),
+    access_checked_at TEXT,
+    created_at        TEXT NOT NULL,
+    UNIQUE (user_id, mode, repo_id),
+    UNIQUE (id, user_id)
+  );
+
+  CREATE TABLE runs (
+    id                    TEXT PRIMARY KEY,
+    project_id            TEXT NOT NULL,
+    user_id               TEXT NOT NULL,
+    mode                  TEXT NOT NULL CHECK (mode IN ('fixture', 'live')),
+    commit_sha            TEXT NOT NULL,
+    commit_summary        TEXT NOT NULL,
+    commit_committed_at   TEXT,
+    checks_requested      TEXT NOT NULL,
+    idempotency_key       TEXT NOT NULL UNIQUE,
+    snapshot_id           TEXT NOT NULL,
+    lab_job_id            TEXT,
+    state                 TEXT NOT NULL CHECK (state IN ('queued', 'running', 'complete', 'failed')),
+    attempt               INTEGER NOT NULL,
+    progress              TEXT,
+    failure               TEXT,
+    commit_relations      TEXT NOT NULL,
+    lab_runner            TEXT,
+    lab_worker_id         TEXT,
+    lab_unreachable_since TEXT,
+    reconciled            INTEGER NOT NULL CHECK (reconciled IN (0, 1)),
+    created_at            TEXT NOT NULL,
+    started_at            TEXT,
+    finished_at           TEXT,
+    UNIQUE (id, project_id),
+    FOREIGN KEY (project_id, user_id) REFERENCES projects (id, user_id) ON DELETE CASCADE
+  );
+  CREATE INDEX runs_project_created ON runs (project_id, created_at);
+  CREATE INDEX runs_user ON runs (user_id);
+  CREATE INDEX runs_state ON runs (state, created_at);
+
+  CREATE TABLE check_results (
+    id            TEXT PRIMARY KEY,
+    run_id        TEXT NOT NULL,
+    project_id    TEXT NOT NULL,
+    check_id      TEXT NOT NULL,
+    check_version TEXT NOT NULL,
+    kind          TEXT NOT NULL,
+    outcome       TEXT NOT NULL,
+    summary       TEXT NOT NULL,
+    reason        TEXT,
+    duration_ms   INTEGER NOT NULL,
+    position      INTEGER NOT NULL,
+    FOREIGN KEY (run_id, project_id) REFERENCES runs (id, project_id) ON DELETE CASCADE
+  );
+  CREATE INDEX check_results_run ON check_results (run_id, position);
+
+  CREATE TABLE observations (
+    id              TEXT PRIMARY KEY,
+    check_result_id TEXT NOT NULL REFERENCES check_results (id) ON DELETE CASCADE,
+    run_id          TEXT NOT NULL,
+    project_id      TEXT NOT NULL,
+    key             TEXT NOT NULL,
+    title           TEXT NOT NULL,
+    status          TEXT NOT NULL,
+    severity        TEXT NOT NULL,
+    expected        TEXT NOT NULL,
+    observed        TEXT NOT NULL,
+    location        TEXT NOT NULL,
+    remediation     TEXT,
+    position        INTEGER NOT NULL
+  );
+  CREATE INDEX observations_check ON observations (check_result_id, position);
+  CREATE INDEX observations_run ON observations (run_id);
+
+  CREATE TABLE evidence (
+    id              TEXT PRIMARY KEY,
+    observation_id  TEXT NOT NULL REFERENCES observations (id) ON DELETE CASCADE,
+    check_result_id TEXT NOT NULL,
+    run_id          TEXT NOT NULL,
+    project_id      TEXT NOT NULL,
+    type            TEXT NOT NULL,
+    summary         TEXT NOT NULL,
+    data            TEXT NOT NULL,
+    redactions      TEXT NOT NULL,
+    position        INTEGER NOT NULL
+  );
+  CREATE INDEX evidence_observation ON evidence (observation_id, position);
+  CREATE INDEX evidence_run ON evidence (run_id);
+
+  CREATE TABLE findings (
+    id                   TEXT PRIMARY KEY,
+    project_id           TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+    check_id             TEXT NOT NULL,
+    key                  TEXT NOT NULL,
+    kind                 TEXT NOT NULL CHECK (kind IN ('failed_assertion', 'source_suspicion')),
+    title                TEXT NOT NULL,
+    severity             TEXT NOT NULL,
+    status               TEXT NOT NULL CHECK (status IN ('open', 'verified_fixed', 'no_longer_flagged')),
+    first_run_id         TEXT NOT NULL REFERENCES runs (id),
+    last_seen_run_id     TEXT NOT NULL REFERENCES runs (id),
+    last_seen_commit_sha TEXT NOT NULL,
+    resolved_run_id      TEXT REFERENCES runs (id),
+    created_at           TEXT NOT NULL,
+    updated_at           TEXT NOT NULL,
+    UNIQUE (project_id, check_id, key),
+    UNIQUE (id, project_id)
+  );
+  CREATE INDEX findings_project_status ON findings (project_id, status, updated_at);
+
+  CREATE TABLE finding_events (
+    id             TEXT PRIMARY KEY,
+    finding_id     TEXT NOT NULL,
+    project_id     TEXT NOT NULL,
+    run_id         TEXT NOT NULL,
+    observation_id TEXT REFERENCES observations (id) ON DELETE SET NULL,
+    type           TEXT NOT NULL,
+    detail         TEXT NOT NULL,
+    created_at     TEXT NOT NULL,
+    FOREIGN KEY (finding_id, project_id) REFERENCES findings (id, project_id) ON DELETE CASCADE,
+    FOREIGN KEY (run_id, project_id) REFERENCES runs (id, project_id) ON DELETE CASCADE
+  );
+  CREATE INDEX finding_events_finding ON finding_events (finding_id, created_at);
+  CREATE INDEX finding_events_run ON finding_events (run_id, created_at);
+  CREATE INDEX finding_events_observation ON finding_events (observation_id);
+
+  CREATE TABLE assistant_messages (
+    id         TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    role       TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+    content    TEXT NOT NULL,
+    citations  TEXT NOT NULL,
+    source     TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (project_id, user_id) REFERENCES projects (id, user_id) ON DELETE CASCADE
+  );
+  CREATE INDEX assistant_messages_scope ON assistant_messages (user_id, project_id, created_at);
+
+  CREATE TABLE project_notes (
+    id         TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    body       TEXT NOT NULL,
+    author     TEXT NOT NULL CHECK (author IN ('user', 'assistant')),
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (project_id, user_id) REFERENCES projects (id, user_id) ON DELETE CASCADE
+  );
+  CREATE INDEX project_notes_scope ON project_notes (user_id, project_id, created_at);
+  `,
+];
+
+export const SCHEMA_VERSION = MIGRATIONS.length;
+
+/** Brings the database up to SCHEMA_VERSION. Refuses a database written by a newer version. */
+export function migrate(db: Database.Database): void {
+  const current = db.pragma('user_version', { simple: true }) as number;
+  if (current > SCHEMA_VERSION) {
+    throw new Error(`Database schema version ${current} is newer than this code supports (${SCHEMA_VERSION})`);
+  }
+  for (let version = current; version < SCHEMA_VERSION; version++) {
+    const sql = MIGRATIONS[version];
+    if (sql === undefined) throw new Error(`Missing migration ${version + 1}`);
+    db.transaction(() => {
+      db.exec(sql);
+      db.pragma(`user_version = ${version + 1}`);
+    })();
+  }
+}
