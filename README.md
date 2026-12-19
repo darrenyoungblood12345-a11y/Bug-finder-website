@@ -15,7 +15,7 @@ The styling in `public/style.css` is a deliberate placeholder.
 
 | | |
 |---|---|
-| Works today, tested here | Fixture mode end to end: sign-in, projects, reviews, findings, comparison, assistant answers from records, JSON API. 528 automated tests. The demo path below was also clicked through in headless Chrome. |
+| Works today, tested here | Fixture mode end to end: sign-in, projects, reviews, findings, comparison, assistant answers from records, JSON API. 543 automated tests. The demo path below was also clicked through in headless Chrome. |
 | Built and unit tested, not yet run for real | Live mode: GitHub App sign-in and snapshots (tested against a fake GitHub), the HTTP lab worker (tested over real local HTTP), the Docker executor (tested with a fake `docker` command; no Docker daemon was available), the local model client and model source review (tested against a local fake server). |
 | Built, and run against a real Hermes with a stand-in model | Personal agents: one Hermes agent per user and project, each with its own home and memory. Twelve more tests drive a real Hermes Agent 0.19.0 gateway (run them with `REAL_HERMES_BIN`). Not yet run against a real model. See [deploy/hermes](deploy/hermes/README.md). |
 | Not built | Deployment scripts, a reverse proxy or TLS setup, clean-up of old snapshots, any check beyond the three listed below. |
@@ -40,7 +40,7 @@ that really starts the demo apps as local processes, and no model. Every page ca
 "Fixture mode" banner, and fixture records are kept in their own database file.
 
 ```sh
-npm test             # 528 tests, about 8 seconds
+npm test             # 543 tests, about 8 seconds
 npm run typecheck
 ```
 
@@ -194,7 +194,8 @@ Every value in `.env.example` is a placeholder.
 | `LAB_APP_MEMORY`, `LAB_APP_CPUS`, `LAB_APP_PIDS`, `LAB_APP_STARTUP_TIMEOUT_MS` | worker | Limits for the app under test |
 | `MODEL_BASE_URL`, `MODEL_API_KEY`, `MODEL_NAME` | both | Optional local model, OpenAI-compatible, ending in `/v1` |
 | `MODEL_CONTEXT_TOKENS` | both | Context window to budget prompts against. Default 1,048,576 |
-| `MODEL_MAX_OUTPUT_TOKENS`, `MODEL_TIMEOUT_MS` | both | Model limits |
+| `MODEL_MAX_OUTPUT_TOKENS` | both | Most tokens one reply may have: a whole number from 256 to 4,000,000, or `unlimited`. Unset means no limit, so a reply ends when the model stops, the context window fills or the request times out. With no limit, prompts leave a quarter of the context window free for the reply, at most 65,536 tokens |
+| `MODEL_TIMEOUT_MS` | both | Longest one request to the model may take. Default 600,000 (10 minutes) |
 | `HERMES_BASE_URL` | website | Address of the Hermes gateway, without `/v1`. Setting it turns personal agents on (live mode only) |
 | `HERMES_API_KEY` | website | The gateway's `API_SERVER_KEY` |
 | `HERMES_AGENT_KEY_SECRET` | website, agent manager | Instead of `HERMES_API_KEY`, for Hermes versions with one key per agent. At least 32 characters. Not yet run for real |

@@ -276,6 +276,7 @@ export interface LabAdapter {
 export interface ModelChatRequest {
   system: string;
   messages: Array<{ role: 'user' | 'assistant'; content: string }>;
+  /** Overrides the configured output limit for this request. Left out, the configured limit (or none) applies. */
   maxOutputTokens?: number;
   temperature?: number;
   /** Ask the server for a JSON object reply. */
@@ -287,10 +288,16 @@ export interface ModelChatResponse {
   content: string;
   model: string;
   usage: { promptTokens: number; completionTokens: number } | null;
+  /** True when the server reports that the reply stopped at a length limit instead of at its end. */
+  truncated?: boolean;
 }
 
 export interface ModelClient {
-  describe(): { configured: boolean; model: string | null; contextTokens: number; maxOutputTokens: number };
+  /**
+   * `maxOutputTokens` is null when replies have no token limit. `replyReserveTokens` is the room a
+   * prompt must leave free in the context window for the reply.
+   */
+  describe(): { configured: boolean; model: string | null; contextTokens: number; maxOutputTokens: number | null; replyReserveTokens: number };
   /** Never throws. False when not configured or not answering. */
   available(): Promise<boolean>;
   /** Throws InferenceUnavailableError on any failure. There is no fallback to another provider. */

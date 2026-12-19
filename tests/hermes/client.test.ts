@@ -76,7 +76,7 @@ describe('Hermes agent client: a question is one run', () => {
   });
 
   it("keeps room in the context for Hermes' own instructions and the agent's memory", () => {
-    expect(setup().client.describe()).toEqual({ configured: true, model: 'Hermes agent', contextTokens: 1_048_576 - HERMES_PROMPT_RESERVE_TOKENS, maxOutputTokens: 4096 });
+    expect(setup().client.describe()).toEqual({ configured: true, model: 'Hermes agent', contextTokens: 1_048_576 - HERMES_PROMPT_RESERVE_TOKENS, maxOutputTokens: 4096, replyReserveTokens: 4096 });
     expect(setup({ contextTokens: 5000 }).client.describe().contextTokens).toBe(4096);
   });
 

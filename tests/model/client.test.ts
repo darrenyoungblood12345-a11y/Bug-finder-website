@@ -66,7 +66,7 @@ describe('model client', () => {
     const client = createModelClient(config(), { fetch: fn });
     const reply = await client.chat({ ...request, maxOutputTokens: 300 });
 
-    expect(reply).toEqual({ content: 'An answer [run_abcdefgh]', model: 'local-test-model', usage: { promptTokens: 120, completionTokens: 8 } });
+    expect(reply).toEqual({ content: 'An answer [run_abcdefgh]', model: 'local-test-model', usage: { promptTokens: 120, completionTokens: 8 }, truncated: false });
     expect(calls).toHaveLength(1);
     const call = calls[0]!;
     expect(call.url).toBe('http://model.example.com/v1/chat/completions');
@@ -112,7 +112,7 @@ describe('model client', () => {
   it('tolerates a reply without usage', async () => {
     const { fn } = fakeFetch(() => json({ choices: [{ message: { content: 'hi' } }] }));
     const reply = await createModelClient(config(), { fetch: fn }).chat(request);
-    expect(reply).toEqual({ content: 'hi', model: 'local-test-model', usage: null });
+    expect(reply).toEqual({ content: 'hi', model: 'local-test-model', usage: null, truncated: false });
   });
 
   it('turns a non-2xx status into InferenceUnavailableError', async () => {
@@ -175,7 +175,7 @@ describe('model client', () => {
 
   it('describes its configuration', () => {
     const client = createModelClient(config(), { fetch: fakeFetch(() => json({})).fn });
-    expect(client.describe()).toEqual({ configured: true, model: 'local-test-model', contextTokens: 1_048_576, maxOutputTokens: 4096 });
+    expect(client.describe()).toEqual({ configured: true, model: 'local-test-model', contextTokens: 1_048_576, maxOutputTokens: 4096, replyReserveTokens: 4096 });
   });
 
   it('available() is true on 2xx from /models and false otherwise, never throwing', async () => {

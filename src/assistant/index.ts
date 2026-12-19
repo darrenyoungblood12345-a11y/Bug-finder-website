@@ -171,7 +171,7 @@ export function createAssistantService(deps: {
 
     let reply: string;
     try {
-      const response = await chatModel.chat({ system: prompt.system, messages: prompt.messages, maxOutputTokens: chatModel.describe().maxOutputTokens });
+      const response = await chatModel.chat({ system: prompt.system, messages: prompt.messages });
       reply = response.content;
     } catch (error) {
       if (!(error instanceof InferenceUnavailableError)) throw error;

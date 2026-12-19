@@ -82,7 +82,8 @@ export interface ModelConfig {
   name: string | null;
   /** Context window to budget prompts against. */
   contextTokens: number;
-  maxOutputTokens: number;
+  /** Most tokens one reply may have. Null means no limit: the reply ends when the model stops, the context fills or the request times out. */
+  maxOutputTokens: number | null;
   timeoutMs: number;
 }
 
@@ -134,6 +135,16 @@ function int(env: Env, key: string, fallback: number, min: number, max: number):
   return value;
 }
 
+/** A whole number of tokens, or "unlimited" (also the meaning of leaving it unset) for no limit. */
+function outputLimit(env: Env, key: string): number | null {
+  const raw = str(env, key);
+  if (raw === null || raw.toLowerCase() === 'unlimited') return null;
+  if (!/^\d+$/.test(raw)) throw new ConfigError(`${key} must be a whole number or "unlimited"`);
+  const value = Number(raw);
+  if (value < 256 || value > 4_000_000) throw new ConfigError(`${key} must be between 256 and 4000000, or "unlimited"`);
+  return value;
+}
+
 function required(env: Env, key: string, why: string): string {
   const value = str(env, key);
   if (value === null) throw new ConfigError(`${key} is required ${why}`);
@@ -162,7 +173,7 @@ export function loadModelConfig(env: Env): ModelConfig {
     apiKey: str(env, 'MODEL_API_KEY'),
     name: str(env, 'MODEL_NAME'),
     contextTokens: int(env, 'MODEL_CONTEXT_TOKENS', DEFAULT_MODEL_CONTEXT_TOKENS, 4096, 4_000_000),
-    maxOutputTokens: int(env, 'MODEL_MAX_OUTPUT_TOKENS', 4096, 256, 65_536),
+    maxOutputTokens: outputLimit(env, 'MODEL_MAX_OUTPUT_TOKENS'),
     timeoutMs: int(env, 'MODEL_TIMEOUT_MS', 600_000, 1000, 3_600_000),
   };
 }

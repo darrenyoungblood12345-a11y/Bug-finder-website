@@ -132,11 +132,11 @@ export interface FakeModel extends ModelClient {
   reply: (request: ModelChatRequest) => string | Promise<string>;
 }
 
-export function fakeModel(options: { contextTokens?: number; maxOutputTokens?: number; reply?: FakeModel['reply'] } = {}): FakeModel {
+export function fakeModel(options: { contextTokens?: number; maxOutputTokens?: number | null; replyReserveTokens?: number; reply?: FakeModel['reply'] } = {}): FakeModel {
   const model: FakeModel = {
     requests: [],
     reply: options.reply ?? (() => 'No answer.'),
-    describe: () => ({ configured: true, model: 'fake-local-model', contextTokens: options.contextTokens ?? 1_048_576, maxOutputTokens: options.maxOutputTokens ?? 4096 }),
+    describe: () => ({ configured: true, model: 'fake-local-model', contextTokens: options.contextTokens ?? 1_048_576, maxOutputTokens: options.maxOutputTokens === undefined ? 4096 : options.maxOutputTokens, replyReserveTokens: options.replyReserveTokens ?? options.maxOutputTokens ?? 4096 }),
     available: async () => true,
     async chat(request: ModelChatRequest): Promise<ModelChatResponse> {
       model.requests.push(request);

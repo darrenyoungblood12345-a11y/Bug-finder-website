@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { InferenceUnavailableError } from '../core/errors.ts';
 import type { ModelChatRequest, ModelChatResponse, ModelClient } from '../core/ports.ts';
 import { estimateTokens } from '../model/client.ts';
+import { replyReserveTokens } from '../model/limits.ts';
 
 /**
  * Talks to one Hermes agent through the gateway's run routes:
@@ -51,7 +52,8 @@ export interface HermesEndpoint {
   agentName: string;
   apiKey: string;
   contextTokens: number;
-  maxOutputTokens: number;
+  /** Null means no limit. Only used to size prompts; Hermes sets its own limits on the reply. */
+  maxOutputTokens: number | null;
   /** Longest a whole answer may take. */
   timeoutMs: number;
 }
@@ -240,12 +242,16 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
     }
   }
 
+  // The window the website may fill, after what Hermes adds itself; the reply reserve is a share of that.
+  const promptWindow = Math.max(4096, endpoint.contextTokens - HERMES_PROMPT_RESERVE_TOKENS);
+
   return {
     describe: () => ({
       configured: true,
       model: 'Hermes agent',
-      contextTokens: Math.max(4096, endpoint.contextTokens - HERMES_PROMPT_RESERVE_TOKENS),
+      contextTokens: promptWindow,
       maxOutputTokens: endpoint.maxOutputTokens,
+      replyReserveTokens: replyReserveTokens(promptWindow, endpoint.maxOutputTokens),
     }),
     async available() {
       try {

@@ -47,7 +47,7 @@ const offlineLab: LabAdapter = {
 };
 
 const noModel: ModelClient = {
-  describe: () => ({ configured: false, model: null, contextTokens: 1_048_576, maxOutputTokens: 4096 }),
+  describe: () => ({ configured: false, model: null, contextTokens: 1_048_576, maxOutputTokens: 4096, replyReserveTokens: 4096 }),
   available: async () => false,
   chat: async () => {
     throw new InferenceUnavailableError();

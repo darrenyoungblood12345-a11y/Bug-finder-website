@@ -18,6 +18,7 @@ const REASON_NO_FILES = 'There were no readable source files to review.';
 const REASON_TOO_LARGE = "None of the source files fit in the local model's context window.";
 const REASON_UNAVAILABLE = 'The local model was unavailable, so the review did not run.';
 const REASON_UNREADABLE = "The model's reply could not be read as findings.";
+const REASON_TRUNCATED = "The model's reply was cut off before it finished, so it could not be read as findings.";
 const REASON_INTERNAL = 'The model source review stopped because of an internal error.';
 const REASON_CANCELLED = 'The review was cancelled before it finished.';
 /** Hand control back to the event loop this often while preparing files, so an abort can arrive. */
@@ -211,8 +212,8 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
       const readable = input.files.filter((f) => typeof f.content === 'string');
       if (readable.length === 0) return fail('The model source review did not run.', REASON_NO_FILES);
 
-      const { contextTokens, maxOutputTokens } = model.describe();
-      const budget = contextTokens - maxOutputTokens - PROMPT_MARGIN_TOKENS;
+      const { contextTokens, replyReserveTokens } = model.describe();
+      const budget = contextTokens - replyReserveTokens - PROMPT_MARGIN_TOKENS;
       const sorted = [...readable].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 
       // Split, number and estimate every file once; keep a running total.
@@ -262,18 +263,20 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
       if (input.signal.aborted) return cancelled();
 
       let claims: unknown[] | null = null;
-      for (let attempt = 0; attempt < 2 && claims === null; attempt++) {
+      let truncated = false;
+      // A cut-off reply is not asked for again: the same request would be cut off at the same place.
+      for (let attempt = 0; attempt < 2 && claims === null && !truncated; attempt++) {
         let content: string;
         try {
           const reply = await model.chat({
             system: SOURCE_REVIEW_SYSTEM_PROMPT,
             messages: [{ role: 'user', content: userText }],
-            maxOutputTokens,
             json: true,
             temperature: 0,
             signal: input.signal,
           });
           content = reply.content;
+          truncated = reply.truncated === true;
         } catch (error) {
           if (input.signal.aborted) return cancelled();
           if (error instanceof InferenceUnavailableError) return fail('The model source review did not run.', REASON_UNAVAILABLE);
@@ -282,7 +285,7 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
         claims = parseReply(content);
       }
       if (input.signal.aborted) return cancelled();
-      if (claims === null) return fail('The model source review did not produce a result.', REASON_UNREADABLE);
+      if (claims === null) return fail('The model source review did not produce a result.', truncated ? REASON_TRUNCATED : REASON_UNREADABLE);
 
       const fileLines = new Map<string, ReviewedFile>(included.map((f) => [f.path, { lines: f.lines, normalized: null }] as const));
       const observations: ObservationV1[] = [];

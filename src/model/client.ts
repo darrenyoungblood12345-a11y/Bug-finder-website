@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type { ModelConfig } from '../config.ts';
 import { InferenceUnavailableError } from '../core/errors.ts';
 import type { ModelChatRequest, ModelChatResponse, ModelClient } from '../core/ports.ts';
+import { replyReserveTokens } from './limits.ts';
 
 const AVAILABILITY_TIMEOUT_MS = 3000;
 const DEFAULT_TEMPERATURE = 0.2;
@@ -12,6 +13,7 @@ const chatResponseSchema = z.object({
     .array(
       z.object({
         message: z.object({ content: z.string() }),
+        finish_reason: z.unknown().optional(),
       }),
     )
     .min(1),
@@ -50,10 +52,12 @@ export function createModelClient(config: ModelConfig, deps: { fetch?: typeof fe
     const body: Record<string, unknown> = {
       model: config.name,
       messages: [{ role: 'system', content: request.system }, ...request.messages.map((m) => ({ role: m.role, content: m.content }))],
-      max_tokens: request.maxOutputTokens ?? config.maxOutputTokens,
       temperature: request.temperature ?? DEFAULT_TEMPERATURE,
       stream: false,
     };
+    // No limit configured and none asked for: max_tokens is left out, so the server sets no cap of ours.
+    const limit = request.maxOutputTokens ?? config.maxOutputTokens;
+    if (limit !== null) body.max_tokens = limit;
     if (request.json) body.response_format = { type: 'json_object' };
 
     const timeout = AbortSignal.timeout(config.timeoutMs);
@@ -90,7 +94,12 @@ export function createModelClient(config: ModelConfig, deps: { fetch?: typeof fe
 
     const first = parsed.choices[0];
     if (!first) throw new InferenceUnavailableError("The local model's reply could not be read");
-    return { content: first.message.content, model: parsed.model ?? config.name ?? '', usage: readUsage(parsed.usage) };
+    return {
+      content: first.message.content,
+      model: parsed.model ?? config.name ?? '',
+      usage: readUsage(parsed.usage),
+      truncated: first.finish_reason === 'length',
+    };
   }
 
   async function available(): Promise<boolean> {
@@ -115,6 +124,7 @@ export function createModelClient(config: ModelConfig, deps: { fetch?: typeof fe
       model: config.name,
       contextTokens: config.contextTokens,
       maxOutputTokens: config.maxOutputTokens,
+      replyReserveTokens: replyReserveTokens(config.contextTokens, config.maxOutputTokens),
     }),
     available,
     chat,

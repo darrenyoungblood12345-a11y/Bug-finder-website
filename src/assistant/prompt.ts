@@ -117,8 +117,8 @@ export interface BuiltPrompt {
  * until the estimate fits the model's context budget.
  */
 export function buildAssistantPrompt(input: PromptInput, model: ModelClient): BuiltPrompt {
-  const { contextTokens, maxOutputTokens } = model.describe();
-  const budget = contextTokens - maxOutputTokens - PROMPT_MARGIN_TOKENS;
+  const { contextTokens, replyReserveTokens } = model.describe();
+  const budget = contextTokens - replyReserveTokens - PROMPT_MARGIN_TOKENS;
   const findings = findingRecords(input.store, input.userId, input.project.id);
   let reports = [...input.reports];
   let history = input.history.slice(-MAX_HISTORY_MESSAGES);
