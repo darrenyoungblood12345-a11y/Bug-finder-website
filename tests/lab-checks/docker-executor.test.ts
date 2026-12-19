@@ -415,6 +415,16 @@ describe('docker executor', () => {
     expect(readdirSync(workDir)).toEqual([]);
   });
 
+  it('regression: a reviewer that never settles does not keep an aborted job (or its directory) alive', async () => {
+    const controller = new AbortController();
+    const { executor, job, workDir } = await setup('demo-shop/rev-1-missing-httponly', fakeDocker(), () => {
+      setTimeout(() => controller.abort(new Error('stopped')), 10);
+      return new Promise<CheckResultV1>(() => {});
+    });
+    await expect(executor.execute(job, makeContext(controller.signal).ctx)).rejects.toThrow('stopped');
+    expect(readdirSync(workDir)).toEqual([]);
+  });
+
   it('regression: after cleanup, removes anything still carrying the job label', async () => {
     let suffix = '';
     const fake = fakeDocker({

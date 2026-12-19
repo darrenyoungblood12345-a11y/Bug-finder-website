@@ -12,6 +12,16 @@ export function abortError(signal: AbortSignal): unknown {
   return signal.reason ?? new DOMException('The job was aborted.', 'AbortError');
 }
 
+/** Settles with `promise`, or rejects as soon as the signal aborts, whichever comes first. */
+export function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(abortError(signal));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortError(signal));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+  });
+}
+
 /** Runs the requested checks one after another, in request order, reporting progress. */
 export async function runChecksInOrder(
   job: JobRequestV1,

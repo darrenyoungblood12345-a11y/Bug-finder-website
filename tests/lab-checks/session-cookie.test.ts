@@ -166,3 +166,14 @@ describe('parseProbeOutput', () => {
     },
   );
 });
+
+describe('sessionCookieResult with hostile cookie text (regression)', () => {
+  it('shows control and text-direction characters in names and attributes as plain text', () => {
+    const hostile = { ...cookie('sid\u202e\u0000x', false), attributes: ['Path=/\u2066a\u0007', 'SameSite=Lax'] };
+    const result = map({ reachable: true, signIn: signIn(200, [hostile]), error: null });
+    expect(result.outcome).toBe('fail');
+    expect(JSON.stringify(result)).not.toMatch(/\\u202e|\\u0000|\\u2066|\\u0007/);
+    expect(JSON.stringify(result)).not.toMatch(/[\u0000-\u001f\u202e\u2066]/);
+    expect(result.summary).toContain('sid');
+  });
+});

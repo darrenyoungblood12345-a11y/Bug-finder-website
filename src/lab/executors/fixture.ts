@@ -145,7 +145,13 @@ export function createFixtureExecutor(options: FixtureExecutorOptions = {}): Job
             return runFixtureApp(dir, startupTimeoutMs, ctx.signal);
           },
         ],
-        [checkRefKey(CHECK_COOKIE_FLAGS_SOURCE), async () => cookieFlagsSourceResult((await readSources()).files)],
+        [
+          checkRefKey(CHECK_COOKIE_FLAGS_SOURCE),
+          async () => {
+            const read = await readSources();
+            return cookieFlagsSourceResult(read.files, { signal: ctx.signal, omitted: read.omitted });
+          },
+        ],
         [
           checkRefKey(CHECK_MODEL_SOURCE_REVIEW),
           async (check) =>

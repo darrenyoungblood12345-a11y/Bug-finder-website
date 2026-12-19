@@ -14,7 +14,7 @@ import { cookieFlagsSourceResult } from '../checks/cookie-flags-source.ts';
 import { parseProbeOutput, sessionCookieResult } from '../checks/session-cookie.ts';
 import { detectStack } from '../checks/stack.ts';
 import { extractSnapshot, readSourceFiles } from '../snapshots.ts';
-import { ALL_LAB_CHECKS, abortError, runChecksInOrder } from './common.ts';
+import { ALL_LAB_CHECKS, abortError, runChecksInOrder, untilAborted } from './common.ts';
 import type { CheckHandler } from './common.ts';
 
 export interface DockerRunResult {
@@ -270,7 +270,8 @@ export function createDockerExecutor(options: DockerExecutorOptions): JobExecuto
       return noVerdictResult(check, 'source_review', 'error', 'The model source review did not run.', 'No local model is configured for the lab, so this check did not run.', 0);
     }
     try {
-      const result = await sourceReviewer({ check: { ...check }, files: sources.files, omitted: sources.omitted, signal });
+      // A reviewer that never settles must not keep the job (and its directory) alive after an abort.
+      const result = await untilAborted(Promise.resolve(sourceReviewer({ check: { ...check }, files: sources.files, omitted: sources.omitted, signal })), signal);
       const parsed = checkResultSchema.safeParse(result);
       if (
         parsed.success &&
@@ -326,7 +327,10 @@ export function createDockerExecutor(options: DockerExecutorOptions): JobExecuto
 
         const handlers = new Map<string, CheckHandler>([
           [checkRefKey(CHECK_SESSION_COOKIE_HTTPONLY), guarded('assertion', (check) => sessionCookieCheck(check, appDir, signal))],
-          [checkRefKey(CHECK_COOKIE_FLAGS_SOURCE), guarded('source_review', async () => cookieFlagsSourceResult((await readSources()).files))],
+          [checkRefKey(CHECK_COOKIE_FLAGS_SOURCE), guarded('source_review', async () => {
+            const read = await readSources();
+            return cookieFlagsSourceResult(read.files, { signal, omitted: read.omitted });
+          })],
           [checkRefKey(CHECK_MODEL_SOURCE_REVIEW), guarded('source_review', async (check) => modelReview(check, await readSources(), signal))],
         ]);
         return await runChecksInOrder(job, ctx, handlers);

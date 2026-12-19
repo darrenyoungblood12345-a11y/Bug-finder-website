@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { CHECK_SESSION_COOKIE_HTTPONLY, SCENARIO_SYNTHETIC_SIGN_IN } from '../../checks/catalog.ts';
 import type { CheckResultV1, EvidenceV1, JsonValue } from '../contract.ts';
 import type { ProbeResult } from '../../../lab-probe/probe.mjs';
-import { clipText, noVerdictResult } from './common.ts';
+import { clipText, noVerdictResult, plainText } from './common.ts';
 
 export type { ProbeResult, ProbeCookie } from '../../../lab-probe/probe.mjs';
 
@@ -85,8 +85,22 @@ function quoteNames(names: string[], total: number = names.length, max: number =
 }
 
 export function sessionCookieResult(input: SessionCookieInput): CheckResultV1 {
-  const { probe, durationMs } = input;
+  const { durationMs } = input;
   const check = CHECK_SESSION_COOKIE_HTTPONLY;
+  // Cookie names and attributes are chosen by the app under test: show them as plain text.
+  const probe: ProbeResult = {
+    ...input.probe,
+    error: input.probe.error === null ? null : plainText(input.probe.error),
+    signIn: input.probe.signIn && {
+      ...input.probe.signIn,
+      cookies: input.probe.signIn.cookies.map((cookie) => ({
+        ...cookie,
+        name: plainText(cookie.name),
+        attributes: cookie.attributes.map(plainText),
+        sameSite: cookie.sameSite === null ? null : plainText(cookie.sameSite),
+      })),
+    },
+  };
 
   if (!probe.reachable) {
     const seconds = Math.round(input.startupTimeoutMs / 100) / 10;
