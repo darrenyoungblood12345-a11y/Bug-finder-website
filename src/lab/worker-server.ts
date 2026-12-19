@@ -13,6 +13,7 @@ export interface WorkerServerOptions {
 }
 
 const BODY_LIMIT = 64 * 1024;
+const MIN_SECRET_LENGTH = 32;
 
 const CONTRACT_ERROR_STATUS: Record<LabErrorCode, number> = {
   invalid_request: 400,
@@ -39,18 +40,33 @@ function sendError(reply: FastifyReply, status: number, code: LabErrorCode, mess
 
 export function createWorkerServer(options: WorkerServerOptions): FastifyInstance {
   const { engine } = options;
+  if (typeof options.sharedSecret !== 'string' || options.sharedSecret.length < MIN_SECRET_LENGTH) {
+    throw new Error(`the lab shared secret must be at least ${MIN_SECRET_LENGTH} characters`);
+  }
   const expected = digest(`Bearer ${options.sharedSecret}`);
+
+  function authorized(header: unknown): boolean {
+    return timingSafeEqual(digest(typeof header === 'string' ? header : ''), expected);
+  }
 
   const app = Fastify({
     bodyLimit: BODY_LIMIT,
     logger: options.logger ? { redact: ['req.headers.authorization', 'req.headers.cookie'] } : false,
     return503OnClosing: true,
+    // Errors raised by the router (bad URL encoding, over-long parameters) skip the hooks,
+    // so authentication is checked here too. The URL is never echoed.
+    frameworkErrors(error, request, reply) {
+      if (!authorized(request.headers.authorization)) {
+        sendError(reply, 401, 'unauthorized', 'A valid bearer token is required.');
+        return;
+      }
+      const status = typeof error.statusCode === 'number' && error.statusCode >= 400 && error.statusCode < 500 ? error.statusCode : 400;
+      sendError(reply, status, 'invalid_request', 'The request URL could not be read.');
+    },
   });
 
   app.addHook('onRequest', async (request, reply) => {
-    const header = request.headers.authorization;
-    const given = digest(typeof header === 'string' ? header : '');
-    if (!timingSafeEqual(given, expected)) {
+    if (!authorized(request.headers.authorization)) {
       return sendError(reply, 401, 'unauthorized', 'A valid bearer token is required.');
     }
   });

@@ -1,4 +1,4 @@
-import { CONTRACT_VERSION, checkRefKey, checkResultSchema, jobProgressSchema, jobRequestSchema, jobStatusSchema } from './contract.ts';
+import { CONTRACT_VERSION, FAILURE_CODES, checkRefKey, checkResultSchema, jobProgressSchema, jobRequestSchema, jobStatusSchema } from './contract.ts';
 import type { CheckResultV1, FailureCode, JobAcceptedV1, JobRequestV1, JobStatusV1, LabHealthV1 } from './contract.ts';
 import { JobFailure, LabContractError } from './ports.ts';
 import type { JobExecutor, LabEngine } from './ports.ts';
@@ -21,12 +21,51 @@ export interface LabEngineOptions {
   jobTimeoutMs: number;
   clock?: Clock;
   logger?: EngineLogger;
+  /** How long stop() waits for a running job to settle after aborting it. Default 10 s. */
+  stopTimeoutMs?: number;
 }
 
 const silentLogger: EngineLogger = { info() {}, warn() {}, error() {} };
 
 /** After a timeout aborts the signal, how long the job may take to settle before it is reported failed anyway. */
 const MAX_TIMEOUT_GRACE_MS = 30_000;
+
+const DEFAULT_STOP_TIMEOUT_MS = 10_000;
+
+/** Waits between attempts to save a job's final state (so 1 + length attempts in all). */
+const SAVE_RETRY_DELAYS_MS = [25, 100, 250];
+
+const UNRECORDED_MESSAGE = 'The lab could not record the result';
+
+const FAILURE_MESSAGE_MAX = 1000;
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function normaliseFailureCode(code: unknown): FailureCode {
+  return (FAILURE_CODES as readonly unknown[]).includes(code) ? (code as FailureCode) : 'internal';
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function validateOptions(options: LabEngineOptions): void {
+  const { maxAttempts, jobTimeoutMs, workerId, stopTimeoutMs } = options;
+  if (typeof maxAttempts !== 'number' || !Number.isInteger(maxAttempts) || maxAttempts < 1) {
+    throw new Error('lab engine option maxAttempts must be an integer of at least 1');
+  }
+  if (typeof jobTimeoutMs !== 'number' || !Number.isFinite(jobTimeoutMs) || jobTimeoutMs <= 0) {
+    throw new Error('lab engine option jobTimeoutMs must be a number greater than 0');
+  }
+  if (typeof workerId !== 'string' || workerId.length < 1 || workerId.length > 100) {
+    throw new Error('lab engine option workerId must be 1 to 100 characters');
+  }
+  if (stopTimeoutMs !== undefined && (typeof stopTimeoutMs !== 'number' || !Number.isFinite(stopTimeoutMs) || stopTimeoutMs <= 0)) {
+    throw new Error('lab engine option stopTimeoutMs must be a number greater than 0');
+  }
+}
 
 interface RunningJob {
   record: StoredJob;
@@ -83,23 +122,36 @@ function resultsProblem(request: JobRequestV1, output: unknown): { problem: stri
 }
 
 export function createLabEngine(options: LabEngineOptions): LabEngine {
+  validateOptions(options);
   const { executor, jobs, workerId, maxAttempts, jobTimeoutMs } = options;
   const clock = options.clock ?? systemClock;
   const log = options.logger ?? silentLogger;
+  const stopTimeoutMs = options.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS;
 
   let started = false;
   let stopped = false;
   let running: RunningJob | null = null;
   let idleWaiters: Array<() => void> = [];
+  /**
+   * Final states not (yet) in the job store: being saved, or kept here because every save
+   * failed. They win over the store's copy in this process. On disk such a job is still
+   * queued or running, so a restart handles it by the normal interruption rule.
+   */
+  const unsaved = new Map<string, StoredJob>();
+  let pendingSaves = 0;
 
   const now = () => clock.now().toISOString();
 
   function queuedJobs(): StoredJob[] {
-    return jobs.list().filter((j) => j.state === 'queued');
+    return jobs.list().filter((j) => j.state === 'queued' && !unsaved.has(j.job_id));
+  }
+
+  function busy(): boolean {
+    return running !== null || pendingSaves > 0 || queuedJobs().length > 0;
   }
 
   function notifyIdleIfIdle(): void {
-    if (running || queuedJobs().length > 0) return;
+    if (busy()) return;
     const waiters = idleWaiters;
     idleWaiters = [];
     for (const w of waiters) w();
@@ -126,27 +178,67 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
     };
   }
 
-  function fail(record: StoredJob, code: FailureCode, message: string): void {
+  /** Sets the record to failed (in memory only), with a contract-valid code and message. */
+  function markFailed(record: StoredJob, code: unknown, message: unknown): void {
     record.state = 'failed';
     record.results = null;
-    record.failure = { code, message: short(message, 1000) };
+    record.failure = { code: normaliseFailureCode(code), message: short(typeof message === 'string' ? message : '', FAILURE_MESSAGE_MAX) };
     record.finished_at = now();
     record.progress = { ...record.progress, phase: 'failed' };
+  }
+
+  function fail(record: StoredJob, code: FailureCode, message: string): void {
+    markFailed(record, code, message);
     jobs.save(record);
   }
 
-  function complete(record: StoredJob, results: CheckResultV1[]): void {
+  function markComplete(record: StoredJob, results: CheckResultV1[]): void {
     record.state = 'complete';
     record.results = results;
     record.failure = null;
     record.finished_at = now();
     record.progress = { phase: 'complete', checks_done: results.length, checks_total: results.length };
-    jobs.save(record);
+  }
+
+  /**
+   * Saves a final state, retrying a few times. Until it is saved the state is served from
+   * `unsaved`; if every attempt fails, a failed/internal record stays there instead. Never throws.
+   */
+  async function persistFinal(record: StoredJob): Promise<void> {
+    const id = record.job_id;
+    unsaved.set(id, structuredClone(record));
+    pendingSaves += 1;
+    try {
+      let lastError: unknown;
+      for (let attempt = 0; attempt <= SAVE_RETRY_DELAYS_MS.length; attempt++) {
+        if (attempt > 0) await delay(SAVE_RETRY_DELAYS_MS[attempt - 1] ?? 0);
+        try {
+          jobs.save(record);
+          unsaved.delete(id);
+          return;
+        } catch (err) {
+          lastError = err;
+        }
+      }
+      log.error(`job ${id}: could not record its outcome: ${short(errorText(lastError), 500)}`);
+      const fallback = structuredClone(record);
+      markFailed(fallback, 'internal', UNRECORDED_MESSAGE);
+      unsaved.set(id, fallback);
+    } finally {
+      pendingSaves -= 1;
+      notifyIdleIfIdle();
+    }
   }
 
   function pump(): void {
     if (!started || stopped || running) return;
-    const next = queuedJobs()[0];
+    let next: StoredJob | undefined;
+    try {
+      next = queuedJobs()[0];
+    } catch (err) {
+      log.error(`could not read the job queue: ${short(errorText(err), 500)}`);
+      return;
+    }
     if (!next) {
       notifyIdleIfIdle();
       return;
@@ -159,7 +251,16 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
     record.started_at = now();
     record.finished_at = null;
     record.progress = { phase: 'running', checks_done: 0, checks_total: record.request.checks.length };
-    jobs.save(record);
+    try {
+      jobs.save(record);
+    } catch (err) {
+      log.error(`job ${record.job_id}: could not record its start: ${short(errorText(err), 500)}`);
+      markFailed(record, 'internal', UNRECORDED_MESSAGE);
+      // Registered in `unsaved` synchronously, so the next pump skips this job.
+      void persistFinal(record);
+      pump();
+      return;
+    }
 
     const controller = new AbortController();
     const job: RunningJob = { record, controller, settled: Promise.resolve(), abandoned: false, timedOut: false, recorded: false };
@@ -174,7 +275,8 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
         if (job.abandoned || job.recorded) return;
         job.recorded = true;
         log.error(`job ${record.job_id} did not stop after its timeout; recorded as failed`);
-        fail(record, 'timeout', `The job did not finish within ${jobTimeoutMs} ms.`);
+        markFailed(record, 'timeout', `The job did not finish within ${jobTimeoutMs} ms.`);
+        void persistFinal(record);
       }, Math.min(jobTimeoutMs, MAX_TIMEOUT_GRACE_MS));
     }, jobTimeoutMs);
 
@@ -198,7 +300,7 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
       (error: unknown) => settle({ ok: false, error }),
     );
 
-    function settle(outcome: { ok: true; output: unknown } | { ok: false; error: unknown }): void {
+    async function settle(outcome: { ok: true; output: unknown } | { ok: false; error: unknown }): Promise<void> {
       clearTimeout(timeoutTimer);
       if (graceTimer) clearTimeout(graceTimer);
       if (job.abandoned) {
@@ -209,28 +311,28 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
         if (!job.recorded) {
           job.recorded = true;
           if (job.timedOut) {
-            fail(record, 'timeout', `The job did not finish within ${jobTimeoutMs} ms.`);
+            markFailed(record, 'timeout', `The job did not finish within ${jobTimeoutMs} ms.`);
           } else if (outcome.ok) {
             const checked = resultsProblem(record.request, outcome.output);
             if ('results' in checked) {
-              complete(record, checked.results);
+              markComplete(record, checked.results);
             } else {
               log.error(`job ${record.job_id}: invalid executor output: ${checked.problem}`);
-              fail(record, 'internal', 'The lab produced an invalid result, so the job was not completed.');
+              markFailed(record, 'internal', 'The lab produced an invalid result, so the job was not completed.');
             }
           } else if (outcome.error instanceof JobFailure) {
-            fail(record, outcome.error.code, outcome.error.message);
+            markFailed(record, outcome.error.code, outcome.error.message);
           } else {
-            const detail = outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
-            log.error(`job ${record.job_id}: executor error: ${short(detail, 500)}`);
-            fail(record, 'internal', 'The lab hit an internal error while running the checks.');
+            log.error(`job ${record.job_id}: executor error: ${short(errorText(outcome.error), 500)}`);
+            markFailed(record, 'internal', 'The lab hit an internal error while running the checks.');
           }
-          log.info(`job ${record.job_id} finished: ${record.state}`);
+          await persistFinal(record);
+          log.info(`job ${record.job_id} finished: ${unsaved.get(record.job_id)?.state ?? record.state}`);
         }
       } catch (err) {
-        log.error(`job ${record.job_id}: could not record its outcome: ${err instanceof Error ? err.message : String(err)}`);
+        log.error(`job ${record.job_id}: could not record its outcome: ${short(errorText(err), 500)}`);
       } finally {
-        running = null;
+        if (running === job) running = null;
         pump();
       }
     }
@@ -260,7 +362,7 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
 
     async stop() {
       if (stopped) {
-        if (running) await running.settled;
+        if (running) await settledOrTimeout(running);
         return;
       }
       stopped = true;
@@ -268,7 +370,7 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
       if (current) {
         current.abandoned = true;
         current.controller.abort(new Error('lab worker stopping'));
-        await current.settled;
+        await settledOrTimeout(current);
       }
       running = null;
       const waiters = idleWaiters;
@@ -345,7 +447,7 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
 
     status(jobId: string): JobStatusV1 | null {
       if (!isId(jobId, 'job')) return null;
-      const job = running && running.record.job_id === jobId ? running.record : jobs.get(jobId);
+      const job = running && running.record.job_id === jobId ? running.record : (unsaved.get(jobId) ?? jobs.get(jobId));
       if (!job) return null;
       const status = toStatus(structuredClone(job));
       const check = jobStatusSchema.safeParse(status);
@@ -357,12 +459,24 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
     },
 
     idle(): Promise<void> {
-      if (stopped || (!running && queuedJobs().length === 0)) return Promise.resolve();
+      if (stopped || !busy()) return Promise.resolve();
       return new Promise((resolve) => idleWaiters.push(resolve));
     },
   };
 
   function currentState(job: StoredJob) {
-    return running && running.record.job_id === job.job_id ? running.record.state : job.state;
+    if (running && running.record.job_id === job.job_id) return running.record.state;
+    return unsaved.get(job.job_id)?.state ?? job.state;
+  }
+
+  /** Waits for the job to settle, but no longer than stopTimeoutMs. */
+  async function settledOrTimeout(job: RunningJob): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    const timedOut = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(true), stopTimeoutMs);
+    });
+    const finished = await Promise.race([job.settled.then(() => false), timedOut]);
+    clearTimeout(timer);
+    if (finished) log.warn(`job ${job.record.job_id} did not stop within ${stopTimeoutMs} ms of shutdown; left as running`);
   }
 }

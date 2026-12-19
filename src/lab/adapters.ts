@@ -10,6 +10,37 @@ type HealthResult = { online: true; health: LabHealthV1 } | { online: false; det
 /** Largest response body the website will read from the lab. */
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 
+/** Same shape the lab gives job ids; anything else is never sent. */
+const JOB_ID_PATTERN = /^job_[0-9a-z]{8,40}$/;
+
+class ResponseTooLarge extends Error {}
+
+/** Reads the body as bytes, stopping as soon as it passes `max`. */
+async function readCapped(response: Response, max: number): Promise<string> {
+  const body = response.body;
+  if (!body) return '';
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > max) {
+      await reader.cancel().catch(() => {});
+      throw new ResponseTooLarge();
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    all.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(all);
+}
+
 function invalidResponse(what: string): LabRejectedError {
   return new LabRejectedError('invalid_response', `The lab returned an invalid ${what}.`);
 }
@@ -19,7 +50,11 @@ export function createInProcessLabAdapter(engine: LabEngine): LabAdapter {
     try {
       return fn();
     } catch (err) {
-      if (err instanceof LabContractError) throw new LabRejectedError(err.code, err.message);
+      if (err instanceof LabContractError) {
+        // Not started or stopping: the HTTP path sees this as a 500, i.e. the lab is offline.
+        if (err.code === 'internal') throw new LabUnavailableError(err.message);
+        throw new LabRejectedError(err.code, err.message);
+      }
       throw new LabUnavailableError('The in-process lab failed', { cause: err });
     }
   }
@@ -110,12 +145,12 @@ export function createHttpLabAdapter(options: HttpLabAdapterOptions): LabAdapter
         await response.body?.cancel().catch(() => {});
         throw invalidResponse('response (too large)');
       }
-      text = await response.text();
+      text = await readCapped(response, MAX_RESPONSE_BYTES);
     } catch (err) {
       if (err instanceof LabRejectedError) throw err;
+      if (err instanceof ResponseTooLarge) throw invalidResponse('response (too large)');
       throw new LabUnavailableError('The lab connection failed while reading its answer.');
     }
-    if (text.length > MAX_RESPONSE_BYTES) throw invalidResponse('response (too large)');
 
     let parsedBody: unknown;
     try {
@@ -160,6 +195,7 @@ export function createHttpLabAdapter(options: HttpLabAdapterOptions): LabAdapter
     },
 
     async status(jobId: string): Promise<JobStatusV1 | null> {
+      if (!JOB_ID_PATTERN.test(jobId)) return null;
       const res = await request('GET', LAB_ROUTES.job(jobId));
       if (res.status === 404) {
         const parsed = labErrorSchema.safeParse(res.body);

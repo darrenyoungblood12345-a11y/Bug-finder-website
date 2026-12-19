@@ -80,6 +80,28 @@ function assertJobId(jobId: string): void {
   if (!isId(jobId, 'job')) throw new Error('invalid job id');
 }
 
+/** Temp files written by `writeAtomically`: `.<job_id>.<hex>.tmp`. */
+const LEFTOVER_TEMP = /^\.job_[0-9a-z]{8,40}\.[0-9a-f]+\.tmp$/;
+
+/** Makes a rename in `dir` durable. Some platforms cannot fsync a directory; that is ignored. */
+function syncDirectory(dir: string): void {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(dir, 'r');
+    fs.fsyncSync(fd);
+  } catch {
+    // Not supported here (for example Windows); the file itself was already fsynced.
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
 function byAcceptance(a: StoredJob, b: StoredJob): number {
   return a.seq - b.seq;
 }
@@ -116,6 +138,15 @@ export function createFileJobStore(dir: string, options: { logger?: JobStoreLogg
   const memory = createMemoryJobStore();
 
   for (const name of fs.readdirSync(dir).sort()) {
+    if (LEFTOVER_TEMP.test(name)) {
+      // A write that never reached its rename (the process stopped mid-save).
+      try {
+        fs.rmSync(path.join(dir, name), { force: true });
+      } catch {
+        logger?.warn('job store: could not remove a leftover temp file');
+      }
+      continue;
+    }
     if (!name.endsWith('.json')) continue;
     const expectedId = name.slice(0, -'.json'.length);
     if (!isId(expectedId, 'job')) {
@@ -157,6 +188,7 @@ export function createFileJobStore(dir: string, options: { logger?: JobStoreLogg
       fs.rmSync(temp, { force: true });
       throw err;
     }
+    syncDirectory(dir);
   }
 
   return {
