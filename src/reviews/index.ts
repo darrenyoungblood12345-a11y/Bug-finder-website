@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { CONTRACT_VERSION } from '../lab/contract.ts';
+import { CONTRACT_VERSION, checkRefKey } from '../lab/contract.ts';
 import type { CheckRef, JobRequestV1, JobStatusV1 } from '../lab/contract.ts';
 import { CHECK_CATALOG } from '../checks/catalog.ts';
 import { systemClock } from '../core/clock.ts';
@@ -7,15 +7,16 @@ import type { Clock } from '../core/clock.ts';
 import {
   AccessRevokedError,
   GitHubAuthRequiredError,
+  LabRejectedError,
   LabUnavailableError,
   NotFoundError,
   RepoNotApprovedError,
   ValidationError,
 } from '../core/errors.ts';
-import type { CatalogEntry, GitHubProvider, LabAdapter, ReviewService, StartReviewInput, Store } from '../core/ports.ts';
+import type { CatalogEntry, GitHubProvider, LabAdapter, ReviewService, RunPatch, StartReviewInput, Store } from '../core/ports.ts';
 import type { CommitRelation, Mode, Project, Run, User } from '../core/types.ts';
 import { compareReports } from './compare.ts';
-import { reconcileCompletedRun, reconcileFailedRun } from './reconcile.ts';
+import { observedCommitsSinceResolved, reconcileCompletedRun, reconcileFailedRun } from './reconcile.ts';
 
 export interface ReviewLogger {
   info(msg: string): void;
@@ -35,6 +36,8 @@ export interface ReviewServiceDeps {
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
 const REQUEST_TOKEN_PATTERN = /^[A-Za-z0-9_-]{16,100}$/;
 const MAX_RELATED_COMMITS = 20;
+/** Recent run commits plus every commit an open finding was seen on, at most this many. */
+const MAX_RELATION_COMMITS = 60;
 const RUNS_SCANNED_FOR_RELATIONS = 200;
 
 const silentLogger: ReviewLogger = { info() {}, warn() {}, error() {} };
@@ -89,12 +92,29 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     }
   }
 
-  async function commitRelations(user: User, project: Project, repo: Parameters<GitHubProvider['compareCommits']>[1], sha: string) {
+  /**
+   * The commits a new run needs relations for: the most recent distinct run commits, plus
+   * every commit on which a currently open finding was observed since it was last resolved
+   * (reconciliation needs the new commit to be ahead of all of them).
+   */
+  function relationCommits(user: User, project: Project): string[] {
     const shas: string[] = [];
     for (const run of store.listRuns(user.id, project.id, { limit: RUNS_SCANNED_FOR_RELATIONS })) {
       if (!shas.includes(run.commitSha)) shas.push(run.commitSha);
       if (shas.length >= MAX_RELATED_COMMITS) break;
     }
+    for (const finding of store.listFindingsForProject(project.id)) {
+      if (finding.status !== 'open') continue;
+      for (const sha of observedCommitsSinceResolved(store, user.id, finding)) {
+        if (shas.length >= MAX_RELATION_COMMITS) return shas;
+        if (!shas.includes(sha)) shas.push(sha);
+      }
+    }
+    return shas;
+  }
+
+  async function commitRelations(user: User, project: Project, repo: Parameters<GitHubProvider['compareCommits']>[1], sha: string) {
+    const shas = relationCommits(user, project);
     const entries = await Promise.all(
       shas.map(async (other): Promise<[string, CommitRelation]> => {
         if (other === sha) return [other, 'identical'];
@@ -108,6 +128,9 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     );
     return Object.fromEntries(entries) as Record<string, CommitRelation>;
   }
+
+  /** Concurrent requests with the same key in this process share one submission. */
+  const inFlight = new Map<string, Promise<Run>>();
 
   async function startReview(user: User, projectId: string, input: StartReviewInput): Promise<Run> {
     const project = store.getProject(user.id, projectId);
@@ -124,7 +147,19 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       if (existing.userId === user.id && existing.projectId === project.id) return existing;
       throw new ValidationError('The request token was already used');
     }
+    // The key is derived from the user and project, so a pending request with it is theirs.
+    const pending = inFlight.get(idempotencyKey);
+    if (pending) return pending;
+    const started = submitReview(user, project, commitSha, checks, idempotencyKey);
+    inFlight.set(idempotencyKey, started);
+    try {
+      return await started;
+    } finally {
+      if (inFlight.get(idempotencyKey) === started) inFlight.delete(idempotencyKey);
+    }
+  }
 
+  async function submitReview(user: User, project: Project, commitSha: string, checks: CheckRef[], idempotencyKey: string): Promise<Run> {
     const repo = await github.checkRepoAccess(user.id, project.repoId);
     if (!repo) {
       store.setProjectAccess(project.id, 'revoked', now());
@@ -171,13 +206,55 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
         commitRelations: relations,
       });
     } catch (err) {
-      const raced = store.getRunByIdempotencyKey(idempotencyKey);
-      if (raced && raced.userId === user.id && raced.projectId === project.id) return raced;
+      let raced: Run | null = null;
+      try {
+        raced = store.getRunByIdempotencyKey(idempotencyKey);
+      } catch {
+        raced = null;
+      }
+      if (raced && raced.userId === user.id && raced.projectId === project.id) {
+        // Another process won the race; keep its snapshot, drop ours if it is a different one.
+        if (raced.snapshotId !== snapshotId) await discardSnapshot(snapshotId);
+        return raced;
+      }
+      // No run records this submission, so nothing will ever discard the snapshot later.
+      await discardSnapshot(snapshotId);
       throw err;
     }
     // A terminal state is left for syncRun, which stores results and reconciles findings.
     const state = accepted.state === 'running' ? 'running' : 'queued';
     return store.updateRun(run.id, { labJobId: accepted.job_id, state });
+  }
+
+  /** Writes a patch only while the stored run is still active and not reconciled. */
+  function patchActive(runId: string, patch: RunPatch): Run | null {
+    return store.transaction(() => {
+      const current = store.getRunUnscoped(runId);
+      if (!current || current.state === 'complete' || current.state === 'failed' || current.reconciled) return null;
+      return store.updateRun(runId, patch);
+    });
+  }
+
+  function markUnreachable(run: Run): Run | null {
+    return store.transaction(() => {
+      const current = store.getRunUnscoped(run.id);
+      if (!current || current.state === 'complete' || current.state === 'failed' || current.reconciled) return null;
+      if (current.labUnreachableSince) return current;
+      return store.updateRun(run.id, { labUnreachableSince: now() });
+    });
+  }
+
+  /** Why a lab status cannot be about this run, or null when it matches. */
+  function statusMismatch(run: Run, status: JobStatusV1): string | null {
+    if (status.source.commit_sha !== run.commitSha) return 'it describes a different commit';
+    if (status.idempotency_key !== run.idempotencyKey) return 'it describes a different request';
+    if (status.mode !== run.mode) return 'it describes a different mode';
+    const want = run.checksRequested.map(checkRefKey).join(',');
+    if (status.checks_requested.map(checkRefKey).join(',') !== want) return 'it lists a different set of checks';
+    if (status.state === 'complete' && (status.results ?? []).map((r) => checkRefKey(r.check)).join(',') !== want) {
+      return 'its results do not match the requested checks';
+    }
+    return null;
   }
 
   function failRun(run: Run, failure: { code: string; message: string }, finishedAt: string): Run | null {
@@ -219,19 +296,23 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       try {
         status = await lab.status(run.labJobId);
       } catch (err) {
-        if (!(err instanceof LabUnavailableError)) throw err;
-        if (run.labUnreachableSince) return run;
-        return store.updateRun(run.id, { labUnreachableSince: now() });
+        if (err instanceof LabRejectedError) {
+          logger.warn(`reviews: the lab gave an unusable answer for run ${run.id}: ${errorLabel(err)} (${err.labCode})`);
+        } else if (!(err instanceof LabUnavailableError)) {
+          throw err;
+        }
+        return markUnreachable(run) ?? store.getRunUnscoped(run.id) ?? run;
       }
     }
 
     let finished: Run | null;
+    const mismatch = status === null ? null : statusMismatch(run, status);
     if (status === null) {
       finished = failRun(run, { code: 'lab_lost_job', message: 'The lab no longer knows this job, so the run did not finish.' }, now());
-    } else if (status.source.commit_sha !== run.commitSha) {
-      finished = failRun(run, { code: 'lab_mismatch', message: 'The lab reported on a different commit than this run, so its results were not used.' }, now());
+    } else if (mismatch !== null) {
+      finished = failRun(run, { code: 'lab_mismatch', message: `The lab's answer does not match this run (${mismatch}), so its results were not used.` }, now());
     } else if (status.state === 'queued' || status.state === 'running') {
-      return store.updateRun(run.id, {
+      const updated = patchActive(run.id, {
         state: status.state,
         attempt: status.attempt,
         progress: status.progress,
@@ -240,6 +321,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
         labWorkerId: status.lab.worker_id,
         labUnreachableSince: null,
       });
+      return updated ?? store.getRunUnscoped(run.id) ?? run;
     } else if (status.state === 'failed') {
       const failure = status.failure ?? { code: 'internal', message: 'The lab reported a failure without details.' };
       finished = failRun(run, { code: failure.code, message: failure.message }, status.finished_at ?? now());

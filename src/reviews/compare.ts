@@ -1,7 +1,8 @@
 import { NON_VERDICT_OUTCOMES, checkRefKey } from '../lab/contract.ts';
 import { CHECK_CATALOG, catalogTitle } from '../checks/catalog.ts';
 import type { CheckComparison, ObservationChange, RunComparison, Store } from '../core/ports.ts';
-import type { CheckRef, CheckResultWithObservations, CommitRelation, ObservationWithEvidence, Run, RunReport } from '../core/types.ts';
+import type { CheckRef, CheckResultWithObservations, CommitRelation, Finding, ObservationWithEvidence, Run, RunReport } from '../core/types.ts';
+import { observedCommitsSinceResolved, resolutionBlocker } from './reconcile.ts';
 import { clause, outcomeWords, relationWords, shortSha } from './text.ts';
 
 /**
@@ -117,10 +118,31 @@ function judge(
       explanation: `Not flagged on commit ${headShort}, but this does not count as resolved because ${relationWords(relation)}.`,
     };
   }
+  // An assertion that failed on other items without reporting this key never evaluated it.
+  const unreported = [base, head].filter((side, i) => {
+    const result = side.result as CheckResultWithObservations;
+    return result.kind === 'assertion' && !passedFor(result, i === 0 ? bObs : hObs);
+  });
+  if (unreported.length > 0) {
+    const reasons = unreported.map((s) => `in the ${s.label} run (commit ${shortSha(s.run.commitSha)}) the check failed on other items without reporting on this one`);
+    return {
+      change: 'not_evaluated',
+      explanation: `Not evaluated because ${reasons.join(', and ')}; this is not a pass and not a fix.`,
+    };
+  }
   if (passedFor(baseResult, bObs) && passedFor(headResult, hObs)) {
     return { change: 'unchanged_ok', explanation: `Satisfied on both commit ${baseShort} and commit ${headShort}.` };
   }
   return { change: 'unchanged_ok', explanation: `Not reported as a problem on commit ${baseShort} or commit ${headShort}.` };
+}
+
+/** A pairwise fix whose finding is still open: say so instead of implying it is closed. */
+function stillOpenExplanation(store: Store, head: Run, finding: Finding, change: 'fixed' | 'no_longer_flagged'): string {
+  const observed = observedCommitsSinceResolved(store, head.userId, finding);
+  const blocker = resolutionBlocker(head, observed);
+  const where = shortSha(blocker?.sha ?? finding.lastSeenCommitSha);
+  const verb = change === 'fixed' ? 'Passed' : 'Not flagged';
+  return `${verb} on a newer commit than the base run's, but the finding is still open because it was also seen on ${where}.`;
 }
 
 function findResult(report: RunReport, ref: CheckRef): CheckResultWithObservations | null {
@@ -165,14 +187,19 @@ export function compareReports(store: Store, baseReport: RunReport, headReport: 
     const observations = keys.map((key) => {
       const bObs = baseSide.result?.observations.find((o) => o.key === key) ?? null;
       const hObs = headSide.result?.observations.find((o) => o.key === key) ?? null;
-      const { change, explanation } = judge(baseSide, headSide, bObs, hObs, relation);
+      const judged = judge(baseSide, headSide, bObs, hObs, relation);
+      const finding = store.findFinding(base.projectId, ref.id, key);
+      let explanation = judged.explanation;
+      if (finding && finding.status === 'open' && (judged.change === 'fixed' || judged.change === 'no_longer_flagged')) {
+        explanation = stillOpenExplanation(store, head, finding, judged.change);
+      }
       return {
         key,
         title: titles.get(key) ?? key,
-        change,
+        change: judged.change,
         base: bObs,
         head: hObs,
-        findingId: store.findFinding(base.projectId, ref.id, key)?.id ?? null,
+        findingId: finding?.id ?? null,
         explanation,
       };
     });

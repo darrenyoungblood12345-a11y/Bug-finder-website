@@ -370,9 +370,10 @@ export interface ReviewService {
    */
   refreshAccess(user: User, projectId: string): Promise<Project | null>;
   /**
-   * Starts a review. In order: validate the checks against the catalog, recheck access
-   * (AccessRevokedError), resolve the commit (ValidationError if unknown), return the
-   * existing run for a repeated requestToken, prepare the snapshot, submit the job
+   * Starts a review. In order: check the project is the user's (NotFoundError), validate
+   * the input against the catalog (ValidationError), return the existing run for a
+   * repeated requestToken, recheck access (AccessRevokedError), resolve the commit
+   * (ValidationError if unknown), prepare the snapshot, submit the job
    * (LabUnavailableError leaves no run behind), record the run.
    * Throws NotFoundError when the project is not the user's.
    */

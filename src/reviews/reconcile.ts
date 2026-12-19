@@ -1,12 +1,53 @@
-import { NON_VERDICT_OUTCOMES } from '../lab/contract.ts';
+import { NON_VERDICT_OUTCOMES, checkRefKey } from '../lab/contract.ts';
 import { catalogTitle } from '../checks/catalog.ts';
 import type { Store } from '../core/ports.ts';
-import type { CheckResultWithObservations, CommitRelation, Finding, FindingKind, ObservationWithEvidence, Run } from '../core/types.ts';
+import type { CheckResultWithObservations, CommitRelation, Finding, FindingEventType, FindingKind, ObservationWithEvidence, Run } from '../core/types.ts';
 import { clause, outcomeWords, shortSha } from './text.ts';
 
 export function relationTo(run: Run, sha: string): CommitRelation {
   if (sha === run.commitSha) return 'identical';
   return run.commitRelations[sha] ?? 'unknown';
+}
+
+const OBSERVED_EVENTS: ReadonlySet<FindingEventType> = new Set<FindingEventType>(['opened', 'observed_again', 'reopened']);
+const RESOLVED_EVENTS: ReadonlySet<FindingEventType> = new Set<FindingEventType>(['verified_fixed', 'no_longer_flagged']);
+
+/**
+ * Every distinct commit on which the finding was observed since it was last resolved (or
+ * ever, if it never was), oldest observation first. `userId` is the project owner.
+ */
+export function observedCommitsSinceResolved(store: Store, userId: string, finding: Finding): string[] {
+  const events = store.getFinding(userId, finding.id)?.events ?? [];
+  let start = 0;
+  events.forEach((event, index) => {
+    if (RESOLVED_EVENTS.has(event.type)) start = index + 1;
+  });
+  const shas: string[] = [];
+  const runShas = new Map<string, string | null>();
+  for (const event of events.slice(start)) {
+    if (!OBSERVED_EVENTS.has(event.type)) continue;
+    if (!runShas.has(event.runId)) runShas.set(event.runId, store.getRunUnscoped(event.runId)?.commitSha ?? null);
+    const sha = runShas.get(event.runId);
+    if (sha && !shas.includes(sha)) shas.push(sha);
+  }
+  // The most recent observation is always part of the set, even if its event were missing.
+  if (!shas.includes(finding.lastSeenCommitSha)) shas.push(finding.lastSeenCommitSha);
+  return shas;
+}
+
+/**
+ * The commit that stops `run` from resolving a finding observed on `observed`: one that is
+ * identical first, otherwise the first that `run` is not known to be ahead of. Null when the
+ * run's commit is ahead of every one of them.
+ */
+export function resolutionBlocker(run: Run, observed: string[]): { sha: string; relation: CommitRelation } | null {
+  const identical = observed.find((sha) => relationTo(run, sha) === 'identical');
+  if (identical) return { sha: identical, relation: 'identical' };
+  for (const sha of observed) {
+    const relation = relationTo(run, sha);
+    if (relation !== 'ahead') return { sha, relation };
+  }
+  return null;
 }
 
 function isProblem(observation: ObservationWithEvidence): boolean {
@@ -25,8 +66,11 @@ export function reconcileCompletedRun(store: Store, run: Run): void {
   const report = store.getRunReportUnscoped(run.id);
   if (!report) return;
   const short = shortSha(run.commitSha);
+  const requested = new Set(run.checksRequested.map(checkRefKey));
 
   for (const result of report.checks) {
+    // A result for a check this run never asked for is never evidence of anything.
+    if (!requested.has(checkRefKey({ id: result.checkId, version: result.checkVersion }))) continue;
     const title = catalogTitle(result.checkId);
     if (NON_VERDICT_OUTCOMES.includes(result.outcome)) {
       for (const finding of openFindingsOf(store, run.projectId, result.checkId)) {
@@ -103,21 +147,22 @@ function reconcileVerdict(store: Store, run: Run, result: CheckResultWithObserva
   for (const finding of openFindingsOf(store, run.projectId, result.checkId)) {
     if (seenKeys.has(finding.key)) continue;
     const satisfied = result.observations.find((o) => o.key === finding.key && o.status === 'satisfied') ?? null;
-    const rel = relationTo(run, finding.lastSeenCommitSha);
-    const lastShort = shortSha(finding.lastSeenCommitSha);
+    const observed = observedCommitsSinceResolved(store, run.userId, finding);
+    const blocker = resolutionBlocker(run, observed);
+    const seenOn = observed.map(shortSha).join(', ');
     const base = { findingId: finding.id, projectId: run.projectId, runId: run.id, observationId: satisfied?.id ?? null };
 
     if (finding.kind === 'failed_assertion') {
       const passed = result.outcome === 'pass' || satisfied !== null;
       if (!passed) continue;
-      if (rel === 'ahead') {
+      if (blocker === null) {
         store.updateFinding(finding.id, { status: 'verified_fixed', resolvedRunId: run.id });
         store.addFindingEvent({
           ...base,
           type: 'verified_fixed',
-          detail: `The check "${title}" passed on commit ${short}, a descendant of commit ${lastShort} where it last failed, so this is verified fixed.`,
+          detail: `The check "${title}" passed on commit ${short}, a descendant of every commit where it failed (${seenOn}), so this is verified fixed.`,
         });
-      } else if (rel === 'identical') {
+      } else if (blocker.relation === 'identical') {
         store.addFindingEvent({
           ...base,
           type: 'passed_same_commit',
@@ -127,21 +172,21 @@ function reconcileVerdict(store: Store, run: Run, result: CheckResultWithObserva
         store.addFindingEvent({
           ...base,
           type: 'passed_unrelated_commit',
-          detail: `The check "${title}" passed on commit ${short}, which is not a known descendant of commit ${lastShort} (${rel}), so this does not count as a fix and the finding stays open.`,
+          detail: `The check "${title}" passed on commit ${short}, but it also failed on commit ${shortSha(blocker.sha)} and commit ${short} is not a known descendant of it (${blocker.relation}), so this does not count as a fix and the finding stays open.`,
         });
       }
       continue;
     }
 
     if (result.outcome !== 'flagged' && result.outcome !== 'nothing_flagged') continue;
-    if (rel === 'ahead') {
+    if (blocker === null) {
       store.updateFinding(finding.id, { status: 'no_longer_flagged', resolvedRunId: run.id });
       store.addFindingEvent({
         ...base,
         type: 'no_longer_flagged',
-        detail: `The check "${title}" did not flag this on commit ${short}, a descendant of commit ${lastShort}; it is no longer flagged, which does not prove the problem is gone.`,
+        detail: `The check "${title}" did not flag this on commit ${short}, a descendant of every commit where it was flagged (${seenOn}); it is no longer flagged, which does not prove the problem is gone.`,
       });
-    } else if (rel === 'identical') {
+    } else if (blocker.relation === 'identical') {
       store.addFindingEvent({
         ...base,
         type: 'passed_same_commit',
@@ -151,7 +196,7 @@ function reconcileVerdict(store: Store, run: Run, result: CheckResultWithObserva
       store.addFindingEvent({
         ...base,
         type: 'passed_unrelated_commit',
-        detail: `The check "${title}" did not flag this on commit ${short}, which is not a known descendant of commit ${lastShort} (${rel}), so the finding stays open.`,
+        detail: `The check "${title}" did not flag this on commit ${short}, but it was also flagged on commit ${shortSha(blocker.sha)} and commit ${short} is not a known descendant of it (${blocker.relation}), so the finding stays open.`,
       });
     }
   }
