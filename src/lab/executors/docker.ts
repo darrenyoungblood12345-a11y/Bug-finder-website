@@ -1,0 +1,259 @@
+import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { chmod, mkdir, mkdtemp, rm } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { CHECK_COOKIE_FLAGS_SOURCE, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../../checks/catalog.ts';
+import type { WorkerConfig } from '../../config.ts';
+import { checkRefKey, checkResultSchema } from '../contract.ts';
+import type { CheckRef, CheckResultV1, JobRequestV1 } from '../contract.ts';
+import { JobFailure } from '../ports.ts';
+import type { ExecutionContext, JobExecutor, SourceReviewer } from '../ports.ts';
+import { clipTail, elapsedMs, noVerdictResult } from '../checks/common.ts';
+import { cookieFlagsSourceResult } from '../checks/cookie-flags-source.ts';
+import { parseProbeOutput, sessionCookieResult } from '../checks/session-cookie.ts';
+import { detectStack } from '../checks/stack.ts';
+import { extractSnapshot, readSourceFiles } from '../snapshots.ts';
+import { ALL_LAB_CHECKS, abortError, runChecksInOrder } from './common.ts';
+import type { CheckHandler } from './common.ts';
+
+export interface DockerRunResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
+/** Runs the container CLI with an argument list. Never through a shell. */
+export type DockerRun = (args: string[], opts: { timeoutMs: number; signal?: AbortSignal }) => Promise<DockerRunResult>;
+
+export interface DockerExecutorOptions {
+  docker: WorkerConfig['docker'];
+  /** Directory holding `<sha256>.tar.gz` snapshots, prepared by the trusted side. */
+  snapshotDir: string;
+  /** Scratch space for per-job extraction. */
+  workDir: string;
+  /** Directory with probe.mjs, mounted read-only into the probe container. */
+  probeDir?: string;
+  sourceReviewer: SourceReviewer | null;
+  run?: DockerRun;
+}
+
+const OUTPUT_CAP = 256 * 1024;
+const CLI_TIMEOUT_MS = 30_000;
+const APP_PORT = 8080;
+const CONTAINER_USER = '10001:10001';
+const DEFAULT_PROBE_DIR = fileURLToPath(new URL('../../../lab-probe/', import.meta.url));
+
+function capOutput(value: unknown): string {
+  const text = typeof value === 'string' ? value : Buffer.isBuffer(value) ? value.toString('utf8') : '';
+  return text.length > OUTPUT_CAP ? text.slice(0, OUTPUT_CAP) : text;
+}
+
+export function defaultDockerRun(bin: string): DockerRun {
+  return (args, opts) =>
+    new Promise((resolve, reject) => {
+      execFile(
+        bin,
+        args,
+        { timeout: opts.timeoutMs, signal: opts.signal, maxBuffer: OUTPUT_CAP, encoding: 'utf8', windowsHide: true, shell: false },
+        (error, stdout, stderr) => {
+          if (!error) return resolve({ code: 0, stdout: capOutput(stdout), stderr: capOutput(stderr) });
+          if (opts.signal?.aborted) return reject(abortError(opts.signal));
+          const err = error as NodeJS.ErrnoException & { code?: unknown; killed?: boolean };
+          if (err.code === 'ENOENT') return resolve({ code: 127, stdout: '', stderr: 'container CLI not found' });
+          const code: number = typeof err.code === 'number' && err.code !== 0 ? err.code : 1;
+          const note = err.killed ? '\n[stopped: time limit or output limit reached]' : '';
+          resolve({ code, stdout: capOutput(stdout), stderr: capOutput(stderr) + note });
+        },
+      );
+    });
+}
+
+function hardeningFlags(docker: WorkerConfig['docker']): string[] {
+  return [
+    '--read-only',
+    '--tmpfs',
+    '/tmp:rw,noexec,nosuid,nodev,size=64m',
+    '--cap-drop',
+    'ALL',
+    '--security-opt',
+    'no-new-privileges:true',
+    '--memory',
+    docker.memory,
+    '--memory-swap',
+    docker.memory,
+    '--cpus',
+    docker.cpus,
+    '--pids-limit',
+    String(docker.pidsLimit),
+    '--user',
+    CONTAINER_USER,
+  ];
+}
+
+export function createDockerExecutor(options: DockerExecutorOptions): JobExecutor {
+  const { docker, snapshotDir, workDir, sourceReviewer } = options;
+  const probeDir = path.resolve(options.probeDir ?? DEFAULT_PROBE_DIR);
+  const run = options.run ?? defaultDockerRun(docker.bin);
+
+  async function cli(args: string[], signal?: AbortSignal, timeoutMs = CLI_TIMEOUT_MS): Promise<DockerRunResult> {
+    return run(args, signal ? { timeoutMs, signal } : { timeoutMs });
+  }
+
+  async function ensureRuntime(needImage: boolean, signal: AbortSignal): Promise<void> {
+    let version: DockerRunResult;
+    try {
+      version = await cli(['version', '--format', '{{.Server.Version}}'], signal);
+    } catch (err) {
+      if (signal.aborted) throw abortError(signal);
+      throw new JobFailure('runtime_unavailable', 'The container runtime could not be reached.', { cause: err });
+    }
+    if (version.code !== 0) throw new JobFailure('runtime_unavailable', 'The container runtime is not available on the lab worker.');
+    if (!needImage) return;
+    let image: DockerRunResult;
+    try {
+      image = await cli(['image', 'inspect', '--format', '{{.Id}}', docker.runtimeImage], signal);
+    } catch (err) {
+      if (signal.aborted) throw abortError(signal);
+      throw new JobFailure('runtime_unavailable', 'The container runtime could not be reached.', { cause: err });
+    }
+    if (image.code !== 0) {
+      throw new JobFailure('runtime_unavailable', 'The lab runtime image is not present. The operator must load it; the lab never pulls images.');
+    }
+  }
+
+  async function sessionCookieCheck(check: CheckRef, appDir: string, signal: AbortSignal): Promise<CheckResultV1> {
+    const started = performance.now();
+    const stack = await detectStack(appDir);
+    if (!stack.supported) {
+      return noVerdictResult(check, 'assertion', 'unsupported', 'The app was not started because its stack is not supported.', stack.reason, elapsedMs(started));
+    }
+
+    const suffix = randomBytes(6).toString('hex');
+    const network = `bf-${suffix}-net`;
+    const app = `bf-${suffix}-app`;
+    const probe = `bf-${suffix}-probe`;
+    const username = `synthetic-${randomBytes(4).toString('hex')}`;
+    const password = randomBytes(18).toString('base64url');
+    const hardening = hardeningFlags(docker);
+    const fail = (summary: string, reason: string) => noVerdictResult(check, 'assertion', 'error', summary, reason, elapsedMs(started));
+
+    try {
+      const net = await cli(['network', 'create', '--internal', network], signal);
+      if (net.code !== 0) return fail('The lab could not prepare an isolated network, so the check did not run.', 'Creating the isolated lab network failed.');
+
+      const appRun = await cli(
+        [
+          'run', '-d', '--pull', 'never',
+          '--name', app,
+          '--network', network,
+          '--network-alias', 'app',
+          ...hardening,
+          '-v', `${appDir}:/app:ro`,
+          '-w', '/app',
+          '-e', `PORT=${APP_PORT}`,
+          '-e', `LAB_SYNTHETIC_USER=${username}`,
+          '-e', `LAB_SYNTHETIC_PASSWORD=${password}`,
+          '-e', 'NODE_ENV=production',
+          docker.runtimeImage,
+          'node', 'server.js',
+        ],
+        signal,
+      );
+      if (appRun.code !== 0) return fail('The app container could not be created, so the check did not run.', 'The container runtime refused to start the app container.');
+
+      const probeRun = await cli(
+        [
+          'run', '--rm', '--pull', 'never',
+          '--name', probe,
+          '--network', network,
+          ...hardening,
+          '-v', `${probeDir}:/probe:ro`,
+          '-e', `LAB_SYNTHETIC_USER=${username}`,
+          '-e', `LAB_SYNTHETIC_PASSWORD=${password}`,
+          '-e', `LAB_PROBE_STARTUP_TIMEOUT_MS=${docker.startupTimeoutMs}`,
+          docker.runtimeImage,
+          'node', '/probe/probe.mjs', `http://app:${APP_PORT}`,
+        ],
+        signal,
+        docker.startupTimeoutMs + CLI_TIMEOUT_MS,
+      );
+      const result = probeRun.code === 0 ? parseProbeOutput(probeRun.stdout) : null;
+      if (!result) {
+        return fail('The sign-in probe did not return a readable result, so the check did not run.', 'The probe container did not print a valid result, so the cookie attribute could not be checked.');
+      }
+
+      let exitCode: number | null = null;
+      let logTail: string | null = null;
+      if (!result.reachable) {
+        const state = await cli(['inspect', '--format', '{{.State.Status}} {{.State.ExitCode}}', app], signal);
+        const match = /^(\w+) (-?\d+)\s*$/.exec(state.stdout.trim());
+        if (match && match[1] === 'exited') exitCode = Number(match[2]);
+        const logs = await cli(['logs', '--tail', '20', app], signal);
+        const text = `${logs.stdout}\n${logs.stderr}`.trim();
+        logTail = text ? clipTail(text, 500) : null;
+      }
+      return sessionCookieResult({ probe: result, startupTimeoutMs: docker.startupTimeoutMs, exitCode, logTail, durationMs: elapsedMs(started) });
+    } finally {
+      // Cleanup runs without the job signal, so an abort cannot skip it.
+      for (const args of [['rm', '-f', app], ['rm', '-f', probe], ['network', 'rm', network]]) {
+        try {
+          await cli(args);
+        } catch {
+          // Best effort: anything left behind carries the bf- name prefix.
+        }
+      }
+    }
+  }
+
+  async function modelReview(check: CheckRef, sources: Awaited<ReturnType<typeof readSourceFiles>>, signal: AbortSignal): Promise<CheckResultV1> {
+    const started = performance.now();
+    if (!sourceReviewer) {
+      return noVerdictResult(check, 'source_review', 'error', 'The model source review did not run.', 'No local model is configured for the lab, so this check did not run.', 0);
+    }
+    try {
+      const result = await sourceReviewer({ check: { ...check }, files: sources.files, omitted: sources.omitted, signal });
+      const parsed = checkResultSchema.safeParse(result);
+      if (parsed.success && checkRefKey(parsed.data.check) === checkRefKey(check)) return parsed.data;
+      return noVerdictResult(check, 'source_review', 'error', 'The model source review did not finish.', 'The model source review returned a result the lab could not accept.', elapsedMs(started));
+    } catch {
+      if (signal.aborted) throw abortError(signal);
+      return noVerdictResult(check, 'source_review', 'error', 'The model source review did not finish.', 'The model source review failed before it produced a result.', elapsedMs(started));
+    }
+  }
+
+  return {
+    runner: 'docker',
+    modes: ['live'],
+    supportedChecks: (): CheckRef[] => ALL_LAB_CHECKS.map((check) => ({ ...check })),
+
+    async execute(job: JobRequestV1, ctx: ExecutionContext): Promise<CheckResultV1[]> {
+      const { signal } = ctx;
+      if (signal.aborted) throw abortError(signal);
+      ctx.onProgress({ phase: 'preparing', checks_done: 0, checks_total: job.checks.length });
+
+      const wantsApp = job.checks.some((check) => checkRefKey(check) === checkRefKey(CHECK_SESSION_COOKIE_HTTPONLY));
+      await ensureRuntime(wantsApp, signal);
+
+      await mkdir(workDir, { recursive: true, mode: 0o700 });
+      const jobDir = await mkdtemp(path.join(workDir, 'job-'));
+      try {
+        const appDir = path.join(jobDir, 'src');
+        await mkdir(appDir, { mode: 0o755 });
+        await chmod(appDir, 0o755);
+        await extractSnapshot({ snapshotDir, snapshotId: job.source.snapshot_id, destDir: appDir });
+        if (signal.aborted) throw abortError(signal);
+        const sources = await readSourceFiles(appDir);
+
+        const handlers = new Map<string, CheckHandler>([
+          [checkRefKey(CHECK_SESSION_COOKIE_HTTPONLY), (check) => sessionCookieCheck(check, appDir, signal)],
+          [checkRefKey(CHECK_COOKIE_FLAGS_SOURCE), async () => cookieFlagsSourceResult(sources.files)],
+          [checkRefKey(CHECK_MODEL_SOURCE_REVIEW), (check) => modelReview(check, sources, signal)],
+        ]);
+        return await runChecksInOrder(job, ctx, handlers);
+      } finally {
+        await rm(jobDir, { recursive: true, force: true });
+      }
+    },
+  };
+}

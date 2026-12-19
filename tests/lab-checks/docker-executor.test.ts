@@ -1,0 +1,317 @@
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { create, WriteEntry } from 'tar';
+import { afterEach, describe, expect, it } from 'vitest';
+import { FIXTURE_REPOS_DIR } from '../../fixtures/manifest.ts';
+import { CHECK_COOKIE_FLAGS_SOURCE, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../../src/checks/catalog.ts';
+import type { WorkerConfig } from '../../src/config.ts';
+import type { CheckRef, CheckResultV1 } from '../../src/lab/contract.ts';
+import { JobFailure } from '../../src/lab/ports.ts';
+import type { SourceReviewInput } from '../../src/lab/ports.ts';
+import { createDockerExecutor } from '../../src/lab/executors/docker.ts';
+import type { DockerRun, DockerRunResult } from '../../src/lab/executors/docker.ts';
+import { expectValidResult, makeContext, makeJob } from './helpers.ts';
+
+const ALL: CheckRef[] = [CHECK_SESSION_COOKIE_HTTPONLY, CHECK_COOKIE_FLAGS_SOURCE, CHECK_MODEL_SOURCE_REVIEW];
+const REPOSITORY = 'example-org/shop-app';
+const COMMIT = '0123456789abcdef0123456789abcdef01234567';
+
+const DOCKER: WorkerConfig['docker'] = {
+  bin: 'docker',
+  runtimeImage: 'lab-runtime:test',
+  memory: '256m',
+  cpus: '0.5',
+  pidsLimit: 64,
+  startupTimeoutMs: 4000,
+};
+
+const temps: string[] = [];
+function tempDir(): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'bf-lab-docker-'));
+  temps.push(dir);
+  return dir;
+}
+afterEach(() => {
+  for (const dir of temps.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+async function snapshotOf(snapshotDir: string, revisionDir: string): Promise<string> {
+  const src = path.join(FIXTURE_REPOS_DIR, revisionDir);
+  const top = 'example-org-shop-app-0123456/';
+  const entries = [new WriteEntry({ path: top, type: 'Directory', mode: 0o755 })];
+  for (const name of readdirSync(src).sort()) {
+    entries.push(new WriteEntry({ path: `${top}${name}`, mode: 0o644 }, readFileSync(path.join(src, name))));
+  }
+  const tmp = path.join(snapshotDir, 'tmp.tgz');
+  await create({ file: tmp, gzip: true }, entries);
+  const bytes = readFileSync(tmp);
+  rmSync(tmp);
+  const id = createHash('sha256').update(bytes).digest('hex');
+  writeFileSync(path.join(snapshotDir, `${id}.tar.gz`), bytes);
+  return id;
+}
+
+const probeLine = (httpOnly: boolean) =>
+  JSON.stringify({
+    reachable: true,
+    signIn: {
+      status: 302,
+      cookies: [{ name: 'sid', valueLength: 43, attributes: httpOnly ? ['Path=/', 'HttpOnly', 'SameSite=Lax'] : ['Path=/', 'SameSite=Lax'], httpOnly, secure: false, sameSite: 'Lax' }],
+    },
+    error: null,
+  });
+
+interface Call {
+  args: string[];
+  timeoutMs: number;
+  hadSignal: boolean;
+}
+
+interface FakeOptions {
+  version?: DockerRunResult | 'throw';
+  image?: DockerRunResult;
+  probe?: DockerRunResult | 'hang';
+  onProbe?: () => void;
+}
+
+function fakeDocker(options: FakeOptions = {}) {
+  const calls: Call[] = [];
+  const ok = (stdout = ''): DockerRunResult => ({ code: 0, stdout, stderr: '' });
+  const run: DockerRun = async (args, opts) => {
+    calls.push({ args: [...args], timeoutMs: opts.timeoutMs, hadSignal: Boolean(opts.signal) });
+    if (opts.signal?.aborted) throw opts.signal.reason;
+    const [cmd, sub] = args;
+    if (cmd === 'version') {
+      if (options.version === 'throw') throw new Error('spawn docker ENOENT');
+      return options.version ?? ok('27.0.0\n');
+    }
+    if (cmd === 'image' && sub === 'inspect') return options.image ?? ok('sha256:abc\n');
+    if (cmd === 'run' && args.includes('-d')) return ok('containerid\n');
+    if (cmd === 'run') {
+      options.onProbe?.();
+      if (options.probe === 'hang') {
+        return new Promise((_, reject) => {
+          opts.signal?.addEventListener('abort', () => reject(opts.signal!.reason), { once: true });
+        });
+      }
+      return options.probe ?? ok(`${probeLine(false)}\n`);
+    }
+    if (cmd === 'inspect') return ok('exited 1\n');
+    if (cmd === 'logs') return { code: 0, stdout: '', stderr: 'Cannot start: could not read config/settings.json (ENOENT)\n' };
+    return ok();
+  };
+  return { run, calls };
+}
+
+async function setup(revisionDir = 'demo-shop/rev-1-missing-httponly', fake = fakeDocker(), reviewer: ((input: SourceReviewInput) => Promise<CheckResultV1>) | null = null) {
+  const snapshotDir = tempDir();
+  const workDir = path.join(tempDir(), 'work');
+  const snapshotId = await snapshotOf(snapshotDir, revisionDir);
+  const executor = createDockerExecutor({ docker: DOCKER, snapshotDir, workDir, probeDir: '/opt/lab-probe', sourceReviewer: reviewer, run: fake.run });
+  const job = makeJob({ repository: REPOSITORY, commitSha: COMMIT, snapshotId, checks: ALL });
+  job.mode = 'live';
+  return { executor, job, workDir, fake, snapshotId };
+}
+
+const HARDENING: string[][] = [
+  ['--read-only'],
+  ['--tmpfs', '/tmp:rw,noexec,nosuid,nodev,size=64m'],
+  ['--cap-drop', 'ALL'],
+  ['--security-opt', 'no-new-privileges:true'],
+  ['--memory', '256m'],
+  ['--memory-swap', '256m'],
+  ['--cpus', '0.5'],
+  ['--pids-limit', '64'],
+  ['--user', '10001:10001'],
+  ['--pull', 'never'],
+];
+
+function hasSequence(args: string[], seq: string[]): boolean {
+  return args.some((_, i) => seq.every((value, j) => args[i + j] === value));
+}
+
+const runCalls = (calls: Call[]) => calls.filter((c) => c.args[0] === 'run');
+const names = (calls: Call[]) => {
+  const app = runCalls(calls).find((c) => c.args.includes('-d'))!;
+  const appName = app.args[app.args.indexOf('--name') + 1]!;
+  const network = app.args[app.args.indexOf('--network') + 1]!;
+  const probe = runCalls(calls).find((c) => c.args.includes('--rm'))!;
+  const probeName = probe.args[probe.args.indexOf('--name') + 1]!;
+  return { appName, network, probeName };
+};
+
+function expectCleanup(calls: Call[]): void {
+  const { appName, network, probeName } = names(calls);
+  const cleanup = calls.filter((c) => c.args[0] === 'rm' || (c.args[0] === 'network' && c.args[1] === 'rm'));
+  expect(cleanup.map((c) => c.args)).toEqual([
+    ['rm', '-f', appName],
+    ['rm', '-f', probeName],
+    ['network', 'rm', network],
+  ]);
+  for (const call of cleanup) expect(call.hadSignal).toBe(false);
+}
+
+describe('docker executor', () => {
+  it('declares itself', async () => {
+    const { executor } = await setup();
+    expect(executor.runner).toBe('docker');
+    expect(executor.modes).toEqual(['live']);
+    expect(executor.supportedChecks()).toEqual(ALL);
+  });
+
+  it('hardens both containers, uses an internal network and read-only mounts, and cleans up on success', async () => {
+    const { executor, job, workDir, fake, snapshotId } = await setup();
+    const results = await executor.execute(job, makeContext().ctx);
+    results.forEach(expectValidResult);
+    expect(results.map((r) => r.check.id)).toEqual(ALL.map((c) => c.id));
+
+    const runs = runCalls(fake.calls);
+    expect(runs).toHaveLength(2);
+    for (const call of runs) {
+      for (const seq of HARDENING) expect(hasSequence(call.args, seq), `${seq.join(' ')} in ${call.args.join(' ')}`).toBe(true);
+      expect(call.args).toContain(DOCKER.runtimeImage);
+    }
+    const [app, probe] = [runs.find((c) => c.args.includes('-d'))!, runs.find((c) => c.args.includes('--rm'))!];
+    const { appName, network, probeName } = names(fake.calls);
+    expect(appName).toMatch(/^bf-[0-9a-f]{12}-app$/);
+    expect(probeName).toMatch(/^bf-[0-9a-f]{12}-probe$/);
+    expect(network).toMatch(/^bf-[0-9a-f]{12}-net$/);
+    expect(fake.calls.find((c) => c.args[0] === 'network' && c.args[1] === 'create')?.args).toEqual(['network', 'create', '--internal', network]);
+    expect(hasSequence(probe.args, ['--network', network])).toBe(true);
+    expect(hasSequence(app.args, ['--network-alias', 'app'])).toBe(true);
+
+    const appMount = app.args[app.args.indexOf('-v') + 1]!;
+    expect(appMount).toMatch(/:\/app:ro$/);
+    expect(appMount.startsWith(workDir)).toBe(true);
+    expect(app.args.slice(-3)).toEqual([DOCKER.runtimeImage, 'node', 'server.js']);
+    expect(hasSequence(probe.args, ['-v', '/opt/lab-probe:/probe:ro'])).toBe(true);
+    expect(probe.args.slice(-4)).toEqual([DOCKER.runtimeImage, 'node', '/probe/probe.mjs', 'http://app:8080']);
+
+    for (const call of fake.calls) {
+      const joined = call.args.join(' ');
+      expect(joined).not.toContain('shop-app');
+      expect(joined).not.toContain('example-org');
+      expect(joined).not.toContain(COMMIT);
+      expect(joined).not.toContain(COMMIT.slice(0, 7));
+      expect(joined).not.toContain(snapshotId);
+    }
+    expectCleanup(fake.calls);
+    expect(readdirSync(workDir)).toEqual([]);
+  });
+
+  it('maps fake probe output to fail and pass', async () => {
+    const failing = await setup();
+    const failed = await failing.executor.execute(failing.job, makeContext().ctx);
+    expect(failed[0]?.outcome).toBe('fail');
+    expect(failed[1]?.outcome).toBe('flagged');
+
+    const passing = await setup('demo-shop/rev-2-httponly-set', fakeDocker({ probe: { code: 0, stdout: `${probeLine(true)}\n`, stderr: '' } }));
+    const passed = await passing.executor.execute(passing.job, makeContext().ctx);
+    expect(passed[0]?.outcome).toBe('pass');
+    expect(passed[1]?.outcome).toBe('nothing_flagged');
+  });
+
+  it('probe garbage -> error, with cleanup', async () => {
+    const { executor, job, fake, workDir } = await setup('demo-shop/rev-1-missing-httponly', fakeDocker({ probe: { code: 0, stdout: 'Set-Cookie: sid=abc\n{"reachable":', stderr: '' } }));
+    const results = await executor.execute(job, makeContext().ctx);
+    results.forEach(expectValidResult);
+    expect(results[0]?.outcome).toBe('error');
+    expect(results[0]?.reason).not.toContain('sid=abc');
+    expectCleanup(fake.calls);
+    expect(readdirSync(workDir)).toEqual([]);
+  });
+
+  it('probe says unreachable -> error with exit code and log tail, with cleanup', async () => {
+    const unreachable = JSON.stringify({ reachable: false, signIn: null, error: 'no HTTP response within 4000 ms' });
+    const { executor, job, fake } = await setup('demo-shop/rev-3-does-not-start', fakeDocker({ probe: { code: 0, stdout: `${unreachable}\n`, stderr: '' } }));
+    const results = await executor.execute(job, makeContext().ctx);
+    results.forEach(expectValidResult);
+    expect(results[0]?.outcome).toBe('error');
+    expect(results[0]?.reason).toContain('exited with code 1');
+    expect(results[0]?.reason).toContain('config/settings.json');
+    expect(results[0]?.reason).toContain('within 4 seconds');
+    expectCleanup(fake.calls);
+  });
+
+  it('abort during the probe -> rejects, and cleanup still happens', async () => {
+    const controller = new AbortController();
+    const fake = fakeDocker({ probe: 'hang', onProbe: () => setTimeout(() => controller.abort(new Error('stopped')), 10) });
+    const { executor, job, workDir } = await setup('demo-shop/rev-1-missing-httponly', fake);
+    await expect(executor.execute(job, makeContext(controller.signal).ctx)).rejects.toThrow('stopped');
+    expectCleanup(fake.calls);
+    expect(readdirSync(workDir)).toEqual([]);
+  });
+
+  it('docker version failing -> runtime_unavailable', async () => {
+    for (const version of [{ code: 1, stdout: '', stderr: 'Cannot connect to the daemon' }, 'throw' as const]) {
+      const { executor, job, fake } = await setup('demo-shop/rev-1-missing-httponly', fakeDocker({ version }));
+      const err = await executor.execute(job, makeContext().ctx).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(JobFailure);
+      expect((err as JobFailure).code).toBe('runtime_unavailable');
+      expect(runCalls(fake.calls)).toEqual([]);
+    }
+  });
+
+  it('missing runtime image -> runtime_unavailable naming the operator', async () => {
+    const { executor, job } = await setup('demo-shop/rev-1-missing-httponly', fakeDocker({ image: { code: 1, stdout: '', stderr: 'No such image' } }));
+    const err = await executor.execute(job, makeContext().ctx).catch((e: unknown) => e);
+    expect((err as JobFailure).code).toBe('runtime_unavailable');
+    expect((err as JobFailure).message).toContain('operator');
+  });
+
+  it('missing snapshot -> snapshot_missing, nothing started', async () => {
+    const { executor, job, fake } = await setup();
+    job.source = { ...job.source, snapshot_id: 'e'.repeat(64) };
+    const err = await executor.execute(job, makeContext().ctx).catch((e: unknown) => e);
+    expect((err as JobFailure).code).toBe('snapshot_missing');
+    expect(runCalls(fake.calls)).toEqual([]);
+  });
+
+  it('unsupported stack -> unsupported, no container started', async () => {
+    const { executor, job, fake } = await setup('demo-notes/rev-1-python');
+    const results = await executor.execute(job, makeContext().ctx);
+    results.forEach(expectValidResult);
+    expect(results[0]?.outcome).toBe('unsupported');
+    expect(results[1]?.outcome).toBe('unsupported');
+    expect(runCalls(fake.calls)).toEqual([]);
+  });
+
+  it('reviewer null -> error with the configured reason', async () => {
+    const { executor, job } = await setup();
+    const results = await executor.execute(job, makeContext().ctx);
+    expect(results[2]).toMatchObject({ outcome: 'error', reason: 'No local model is configured for the lab, so this check did not run.' });
+  });
+
+  it('passes the reviewer result through, with files and omissions', async () => {
+    let seen: SourceReviewInput | null = null;
+    const reviewed: CheckResultV1 = {
+      check: CHECK_MODEL_SOURCE_REVIEW,
+      kind: 'source_review',
+      outcome: 'nothing_flagged',
+      summary: 'Nothing flagged by the local model.',
+      reason: null,
+      observations: [],
+      duration_ms: 5,
+    };
+    const { executor, job } = await setup('demo-shop/rev-1-missing-httponly', fakeDocker(), async (input) => {
+      seen = input;
+      return reviewed;
+    });
+    const results = await executor.execute(job, makeContext().ctx);
+    expect(results[2]).toEqual(reviewed);
+    expect(seen!.files.map((f) => f.path)).toEqual(['README.md', 'package.json', 'server.js']);
+    expect(seen!.check).toEqual(CHECK_MODEL_SOURCE_REVIEW);
+  });
+
+  it('a reviewer that throws -> error with a generic reason', async () => {
+    const { executor, job } = await setup('demo-shop/rev-1-missing-httponly', fakeDocker(), async () => {
+      throw new Error('model said something secret');
+    });
+    const results = await executor.execute(job, makeContext().ctx);
+    expectValidResult(results[2]!);
+    expect(results[2]?.outcome).toBe('error');
+    expect(results[2]?.reason).not.toContain('secret');
+  });
+});

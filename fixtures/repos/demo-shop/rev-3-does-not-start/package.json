@@ -1,0 +1,10 @@
+{
+  "name": "demo-shop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A made-up shop used as synthetic test material.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  }
+}
