@@ -1,0 +1,187 @@
+import { NON_VERDICT_OUTCOMES, checkRefKey } from '../lab/contract.ts';
+import { CHECK_CATALOG, catalogTitle } from '../checks/catalog.ts';
+import type { CheckComparison, ObservationChange, RunComparison, Store } from '../core/ports.ts';
+import type { CheckRef, CheckResultWithObservations, CommitRelation, ObservationWithEvidence, Run, RunReport } from '../core/types.ts';
+import { clause, outcomeWords, relationWords, shortSha } from './text.ts';
+
+/**
+ * Stands in for the whole check when one side has no verdict and there are no observation
+ * keys to compare, so the reason is still shown. Cannot collide with a lab key.
+ */
+export const WHOLE_CHECK_KEY = '(check)';
+
+const INVERSE:Record<CommitRelation, CommitRelation> = {
+  ahead: 'behind',
+  behind: 'ahead',
+  identical: 'identical',
+  diverged: 'diverged',
+  unknown: 'unknown',
+};
+
+export function relationBetween(base: Run, head: Run): CommitRelation {
+  const direct = head.commitRelations[base.commitSha];
+  if (direct) return direct;
+  if (head.commitSha === base.commitSha) return 'identical';
+  const inverse = base.commitRelations[head.commitSha];
+  if (inverse) return INVERSE[inverse];
+  return 'unknown';
+}
+
+function orderedChecks(base: Run, head: Run): CheckRef[] {
+  const byKey = new Map<string, CheckRef>();
+  for (const ref of [...base.checksRequested, ...head.checksRequested]) byKey.set(checkRefKey(ref), ref);
+  const rank = (ref: CheckRef): number => {
+    const index = CHECK_CATALOG.findIndex((e) => checkRefKey(e.ref) === checkRefKey(ref));
+    return index === -1 ? CHECK_CATALOG.length : index;
+  };
+  return [...byKey.values()].sort((a, b) => rank(a) - rank(b) || checkRefKey(a).localeCompare(checkRefKey(b)));
+}
+
+interface Side {
+  label: 'base' | 'head';
+  run: Run;
+  requested: boolean;
+  result: CheckResultWithObservations | null;
+}
+
+function hasVerdict(side: Side): boolean {
+  return side.result !== null && !NON_VERDICT_OUTCOMES.includes(side.result.outcome);
+}
+
+function whyNoVerdict(side: Side): string {
+  const where = `the ${side.label} run (commit ${shortSha(side.run.commitSha)})`;
+  if (!side.requested) return `${where} did not request this check`;
+  if (side.result) return `in ${where} the check ${outcomeWords(side.result.outcome)}: ${clause(side.result.reason) || 'no reason given'}`;
+  if (side.run.state === 'failed') return `${where} did not finish (${side.run.failure?.code ?? 'failed'})`;
+  if (side.run.state !== 'complete') return `${where} has not finished yet`;
+  return `${where} has no stored result for this check`;
+}
+
+function isProblem(o: ObservationWithEvidence | null): boolean {
+  return o !== null && (o.status === 'violated' || o.status === 'suspected');
+}
+
+function passedFor(result: CheckResultWithObservations, o: ObservationWithEvidence | null): boolean {
+  return result.outcome === 'pass' || o?.status === 'satisfied';
+}
+
+function judge(
+  base: Side,
+  head: Side,
+  bObs: ObservationWithEvidence | null,
+  hObs: ObservationWithEvidence | null,
+  relation: CommitRelation,
+): { change: ObservationChange; explanation: string } {
+  if (!hasVerdict(base) || !hasVerdict(head)) {
+    const reasons = [base, head].filter((s) => !hasVerdict(s)).map(whyNoVerdict);
+    return {
+      change: 'not_evaluated',
+      explanation: `Not evaluated because ${reasons.join(', and ')}; this is not a pass and not a fix.`,
+    };
+  }
+  const baseResult = base.result as CheckResultWithObservations;
+  const headResult = head.result as CheckResultWithObservations;
+  const headShort = shortSha(head.run.commitSha);
+  const baseShort = shortSha(base.run.commitSha);
+
+  if (isProblem(bObs) && isProblem(hObs)) {
+    return { change: 'still_present', explanation: `Reported on commit ${baseShort} and still reported on commit ${headShort}.` };
+  }
+  if (isProblem(hObs)) {
+    return { change: 'new', explanation: `Reported on commit ${headShort} but not in the base run on commit ${baseShort}.` };
+  }
+  if (bObs?.status === 'violated') {
+    if (!passedFor(headResult, hObs)) {
+      return {
+        change: 'not_evaluated',
+        explanation: `The head run on commit ${headShort} did not report on this item, so it is not a pass and not a fix.`,
+      };
+    }
+    if (relation === 'ahead') {
+      return { change: 'fixed', explanation: `Failed on commit ${baseShort} and passed on commit ${headShort}, a newer descendant commit.` };
+    }
+    return {
+      change: 'passed_not_newer',
+      explanation: `Passed on commit ${headShort}, but this does not count as a fix because ${relationWords(relation)}.`,
+    };
+  }
+  if (bObs?.status === 'suspected') {
+    if (relation === 'ahead') {
+      return {
+        change: 'no_longer_flagged',
+        explanation: `Flagged on commit ${baseShort} and not flagged on commit ${headShort}, a newer commit; not flagged is not proof of a fix.`,
+      };
+    }
+    return {
+      change: 'not_flagged_not_newer',
+      explanation: `Not flagged on commit ${headShort}, but this does not count as resolved because ${relationWords(relation)}.`,
+    };
+  }
+  if (passedFor(baseResult, bObs) && passedFor(headResult, hObs)) {
+    return { change: 'unchanged_ok', explanation: `Satisfied on both commit ${baseShort} and commit ${headShort}.` };
+  }
+  return { change: 'unchanged_ok', explanation: `Not reported as a problem on commit ${baseShort} or commit ${headShort}.` };
+}
+
+function findResult(report: RunReport, ref: CheckRef): CheckResultWithObservations | null {
+  return report.checks.find((c) => c.checkId === ref.id && c.checkVersion === ref.version) ?? null;
+}
+
+export function compareReports(store: Store, baseReport: RunReport, headReport: RunReport): RunComparison {
+  const base = baseReport.run;
+  const head = headReport.run;
+  const relation = relationBetween(base, head);
+  const requestedIn = (run: Run, ref: CheckRef) => run.checksRequested.some((c) => checkRefKey(c) === checkRefKey(ref));
+
+  const checks: CheckComparison[] = orderedChecks(base, head).map((ref) => {
+    const baseSide: Side = { label: 'base', run: base, requested: requestedIn(base, ref), result: null };
+    const headSide: Side = { label: 'head', run: head, requested: requestedIn(head, ref), result: null };
+    if (baseSide.requested) baseSide.result = findResult(baseReport, ref);
+    if (headSide.requested) headSide.result = findResult(headReport, ref);
+
+    const keys: string[] = [];
+    const titles = new Map<string, string>();
+    for (const o of [...(baseSide.result?.observations ?? []), ...(headSide.result?.observations ?? [])]) {
+      if (!titles.has(o.key)) {
+        keys.push(o.key);
+        titles.set(o.key, o.title);
+      }
+    }
+    if (!hasVerdict(baseSide) || !hasVerdict(headSide)) {
+      const runIds = new Set([base.id, head.id]);
+      for (const f of store.listFindingsForProject(base.projectId)) {
+        if (f.checkId !== ref.id || titles.has(f.key)) continue;
+        const related = f.status === 'open' || runIds.has(f.firstRunId) || runIds.has(f.lastSeenRunId) || (f.resolvedRunId !== null && runIds.has(f.resolvedRunId));
+        if (!related) continue;
+        keys.push(f.key);
+        titles.set(f.key, f.title);
+      }
+      if (keys.length === 0) {
+        keys.push(WHOLE_CHECK_KEY);
+        titles.set(WHOLE_CHECK_KEY, 'Whole check (no individual observations)');
+      }
+    }
+
+    const observations = keys.map((key) => {
+      const bObs = baseSide.result?.observations.find((o) => o.key === key) ?? null;
+      const hObs = headSide.result?.observations.find((o) => o.key === key) ?? null;
+      const { change, explanation } = judge(baseSide, headSide, bObs, hObs, relation);
+      return {
+        key,
+        title: titles.get(key) ?? key,
+        change,
+        base: bObs,
+        head: hObs,
+        findingId: store.findFinding(base.projectId, ref.id, key)?.id ?? null,
+        explanation,
+      };
+    });
+
+    const summarize = (side: Side) =>
+      side.result ? { outcome: side.result.outcome, summary: side.result.summary, reason: side.result.reason } : null;
+
+    return { check: { id: ref.id, version: ref.version }, title: catalogTitle(ref.id), base: summarize(baseSide), head: summarize(headSide), observations };
+  });
+
+  return { base, head, relation, checks };
+}
