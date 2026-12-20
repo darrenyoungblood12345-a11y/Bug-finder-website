@@ -55,13 +55,13 @@ describe('fixture provider', () => {
     expect(createGitHubProvider({ config: testConfig({ mode: 'live' }), store }).mode).toBe('live');
   });
 
-  it('lists both repos as approved', async () => {
+  it('lists every fixture repo as approved', async () => {
     const gh = createFixtureGitHubProvider();
     expect(gh.installUrl()).toBeNull();
     const repos = await gh.listAuthorizedRepos('usr_any');
     expect(repos.installationCount).toBe(1);
     expect(repos.notApproved).toEqual([]);
-    expect(repos.repos.map((r) => r.fullName)).toEqual(['fixture-lab/demo-shop', 'fixture-lab/demo-notes']);
+    expect(repos.repos.map((r) => r.fullName)).toEqual(['fixture-lab/demo-shop', 'fixture-lab/demo-notes', 'fixture-lab/team-notes']);
     expect(repos.repos.every((r) => r.installationId === null && r.private === false)).toBe(true);
   });
 

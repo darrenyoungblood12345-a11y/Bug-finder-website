@@ -45,7 +45,16 @@ export interface AppConfig {
     pollIntervalMs: number;
   };
   model: ModelConfig;
+  traffic: TrafficConfig;
   hermes: HermesConfig;
+}
+
+/**
+ * Local models that write user input for the input-logging check. Every name is served by the
+ * model server at MODEL_BASE_URL. Empty means the check is skipped.
+ */
+export interface TrafficConfig {
+  models: string[];
 }
 
 /**
@@ -112,6 +121,7 @@ export interface WorkerConfig {
     startupTimeoutMs: number;
   };
   model: ModelConfig;
+  traffic: TrafficConfig;
 }
 
 export class ConfigError extends Error {
@@ -180,6 +190,24 @@ export function loadModelConfig(env: Env): ModelConfig {
   };
 }
 
+export const MAX_TRAFFIC_MODELS = 6;
+const TRAFFIC_MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:\/@+-]{0,199}$/;
+
+export function loadTrafficConfig(env: Env, model: ModelConfig): TrafficConfig {
+  const models = (str(env, 'TRAFFIC_MODELS') ?? '')
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  if (models.length === 0) return { models: [] };
+  if (model.baseUrl === null) throw new ConfigError('TRAFFIC_MODELS needs MODEL_BASE_URL: the models are served by that model server');
+  if (models.length > MAX_TRAFFIC_MODELS) throw new ConfigError(`TRAFFIC_MODELS can name at most ${MAX_TRAFFIC_MODELS} models`);
+  for (const name of models) {
+    if (!TRAFFIC_MODEL_NAME.test(name)) throw new ConfigError(`TRAFFIC_MODELS entry "${name}" is not a model name`);
+  }
+  if (new Set(models).size !== models.length) throw new ConfigError('TRAFFIC_MODELS names a model more than once');
+  return { models };
+}
+
 function loadMode(env: Env): Mode {
   const mode = str(env, 'APP_MODE') ?? 'fixture';
   if (mode !== 'fixture' && mode !== 'live') throw new ConfigError('APP_MODE must be "fixture" or "live"');
@@ -231,6 +259,8 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
     throw new ConfigError('APPROVED_REPOS="*" needs an invite list: set ALLOWED_GITHUB_LOGINS');
   }
 
+  const model = loadModelConfig(env);
+
   return {
     mode,
     host,
@@ -259,7 +289,8 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
       requestTimeoutMs: int(env, 'LAB_REQUEST_TIMEOUT_MS', 10_000, 100, 120_000),
       pollIntervalMs: int(env, 'LAB_POLL_INTERVAL_MS', 2000, 50, 60_000),
     },
-    model: loadModelConfig(env),
+    model,
+    traffic: loadTrafficConfig(env, model),
     hermes: loadHermesConfig(env, live),
   };
 }
@@ -335,6 +366,7 @@ export function loadWorkerConfig(env: Env = process.env): WorkerConfig {
   const dataDir = path.resolve(str(env, 'DATA_DIR') ?? './data');
   const sharedSecret = required(env, 'LAB_SHARED_SECRET', 'for the lab worker');
   if (sharedSecret.length < 32) throw new ConfigError('LAB_SHARED_SECRET must be at least 32 characters');
+  const model = loadModelConfig(env);
   return {
     host: str(env, 'LAB_HOST') ?? '127.0.0.1',
     port: int(env, 'LAB_PORT', 3100, 1, 65535),
@@ -353,6 +385,7 @@ export function loadWorkerConfig(env: Env = process.env): WorkerConfig {
       pidsLimit: int(env, 'LAB_APP_PIDS', 128, 16, 4096),
       startupTimeoutMs: int(env, 'LAB_APP_STARTUP_TIMEOUT_MS', 20_000, 1000, 300_000),
     },
-    model: loadModelConfig(env),
+    model,
+    traffic: loadTrafficConfig(env, model),
   };
 }

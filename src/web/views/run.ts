@@ -23,7 +23,48 @@ export interface RunView {
   previousRunId: string | null;
 }
 
+function textField(e: EvidenceRecord, key: string): string | null {
+  const value = e.data[key];
+  return typeof value === 'string' ? value : null;
+}
+
+/** Text a local model wrote for the input-logging check, shown as the text itself. */
+function writingBlock(e: EvidenceRecord): SafeHtml | null {
+  const model = textField(e, 'model');
+  const userType = textField(e, 'user_type');
+  const field = textField(e, 'field');
+  const text = textField(e, 'text');
+  if (e.type !== 'note' || model === null || userType === null || field === null || text === null) return null;
+  const input = textField(e, 'input');
+  const inLogs = e.data.in_logs;
+  return html`<div class="evidence evidence--writing">
+    <p>
+      <strong>Written by ${model} as ${userType}</strong>
+      <span class="muted">for ${input ? `${input} \u203a ` : ''}${field}</span>
+      ${inLogs === true
+        ? html`<span class="badge badge--fail">Found in the logs</span>`
+        : inLogs === false
+          ? html`<span class="badge badge--pass">Not in the logs</span>`
+          : ''}
+    </p>
+    <blockquote class="writing" dir="auto">${text}</blockquote>
+  </div>`;
+}
+
+/** Lines of app output, already masked by the lab. */
+function logLinesBlock(e: EvidenceRecord): SafeHtml | null {
+  const lines = e.data.lines;
+  if (e.type !== 'process_log' || !Array.isArray(lines) || !lines.every((line) => typeof line === 'string')) return null;
+  return html`<div class="evidence">
+    <p><strong>Evidence (${e.type}):</strong> ${e.summary}</p>
+    ${e.redactions.length ? html`<ul class="redactions">${e.redactions.map((r) => html`<li>${r}</li>`)}</ul>` : ''}
+    <pre class="json log-lines">${lines.join('\n')}</pre>
+  </div>`;
+}
+
 export function evidenceBlock(e: EvidenceRecord): SafeHtml {
+  const special = writingBlock(e) ?? logLinesBlock(e);
+  if (special) return special;
   return html`<div class="evidence">
     <p><strong>Evidence (${e.type}):</strong> ${e.summary}</p>
     ${e.redactions.length

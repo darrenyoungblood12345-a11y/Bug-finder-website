@@ -80,6 +80,34 @@ export const FIXTURE_REPOS: readonly FixtureRepo[] = [
       },
     ],
   },
+  {
+    id: 900003,
+    fullName: 'fixture-lab/team-notes',
+    defaultBranch: 'main',
+    commits: [
+      {
+        sha: 'e5f7a9b1c3d5e7f9a1b3c5d7e9f1a3b5c7d9e1f3',
+        summary: 'Add sign-in and a form for new notes',
+        authorName: 'Fixture Author',
+        committedAt: '2026-12-08T10:00:00.000Z',
+        revisionDir: 'team-notes/rev-1-logs-input',
+      },
+      {
+        sha: 'f6a8b0c2d4e6f8a0b2c4d6e8f0a2b4c6d8e0f2a4',
+        summary: 'Stop logging request bodies',
+        authorName: 'Fixture Author',
+        committedAt: '2026-12-10T10:00:00.000Z',
+        revisionDir: 'team-notes/rev-2-quiet-logs',
+      },
+      {
+        sha: '0a7c9e1b3d5f7a9c1e3b5d7f9a1c3e5b7d9f1a3c',
+        summary: 'Move note storage into its own module',
+        authorName: 'Fixture Author',
+        committedAt: '2026-12-12T10:00:00.000Z',
+        revisionDir: 'team-notes/rev-3-does-not-start',
+      },
+    ],
+  },
 ];
 
 /** Absolute path of fixtures/repos/. */

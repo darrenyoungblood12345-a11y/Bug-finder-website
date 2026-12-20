@@ -5,11 +5,12 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { FIXTURE_REPOS, FIXTURE_REPOS_DIR, fixtureSnapshotId } from '../../fixtures/manifest.ts';
-import { CHECK_COOKIE_FLAGS_SOURCE, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../../src/checks/catalog.ts';
+import { CHECK_COOKIE_FLAGS_SOURCE, CHECK_INPUT_NOT_LOGGED, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../../src/checks/catalog.ts';
 import type { CheckRef } from '../../src/lab/contract.ts';
 import { JobFailure } from '../../src/lab/ports.ts';
 import { createFixtureExecutor, fixtureAppEnv } from '../../src/lab/executors/fixture.ts';
 import { expectValidResult, liveChildPids, makeContext, makeJob } from './helpers.ts';
+import { fakeWriters } from './traffic-helpers.ts';
 
 const ALL: CheckRef[] = [CHECK_SESSION_COOKIE_HTTPONLY, CHECK_COOKIE_FLAGS_SOURCE, CHECK_MODEL_SOURCE_REVIEW];
 
@@ -33,7 +34,7 @@ describe('fixture executor', () => {
   it('declares itself', () => {
     expect(executor.runner).toBe('fixture');
     expect(executor.modes).toEqual(['fixture']);
-    expect(executor.supportedChecks()).toEqual(ALL);
+    expect(executor.supportedChecks()).toEqual([CHECK_SESSION_COOKIE_HTTPONLY, CHECK_INPUT_NOT_LOGGED, CHECK_COOKIE_FLAGS_SOURCE, CHECK_MODEL_SOURCE_REVIEW]);
   });
 
   it('rev-1: fail with a violated session-cookie observation and no cookie value in evidence', async () => {
@@ -145,6 +146,80 @@ describe('fixture executor', () => {
     expect(liveChildPids()).toContain(child.pid);
     child.kill('SIGKILL');
     await new Promise((resolve) => child.once('exit', resolve));
+    expectNoNewChildren(before);
+  });
+});
+
+describe('fixture executor: user input stays out of logs', () => {
+  const INPUT = [CHECK_INPUT_NOT_LOGGED];
+
+  it('team-notes rev-1: fails both note fields and the sign-in password, with nothing raw in the result', async () => {
+    const before = liveChildPids();
+    const { writers, calls } = fakeWriters();
+    const executor = createFixtureExecutor({ startupTimeoutMs: 5000, trafficWriters: writers });
+    const [result] = await executor.execute(jobFor('team-notes/rev-1-logs-input', INPUT), makeContext().ctx);
+    expectValidResult(result!);
+    expect(result?.outcome).toBe('fail');
+    expect(result?.observations.map((o) => [o.key, o.status])).toEqual([
+      ['input:/notes:title', 'violated'],
+      ['input:/notes:body', 'violated'],
+      ['sign-in-password', 'violated'],
+    ]);
+    expect(calls).toHaveLength(8);
+    const text = JSON.stringify(result);
+    expect(text).toContain('[marker]');
+    expect(text).toContain('[password]');
+    expect(text).not.toMatch(/bfm-[0-9a-f]{16}/);
+    expectNoNewChildren(before);
+  });
+
+  it('team-notes rev-2: passes once the app logs lengths instead of text', async () => {
+    const { writers } = fakeWriters();
+    const executor = createFixtureExecutor({ startupTimeoutMs: 5000, trafficWriters: writers });
+    const [result] = await executor.execute(jobFor('team-notes/rev-2-quiet-logs', INPUT), makeContext().ctx);
+    expectValidResult(result!);
+    expect(result?.outcome).toBe('pass');
+    expect(result?.observations.every((o) => o.status === 'satisfied')).toBe(true);
+  });
+
+  it('team-notes rev-3: an app that does not start is an error, not a pass', async () => {
+    const { writers } = fakeWriters();
+    const executor = createFixtureExecutor({ startupTimeoutMs: 5000, trafficWriters: writers });
+    const [result] = await executor.execute(jobFor('team-notes/rev-3-does-not-start', INPUT), makeContext().ctx);
+    expectValidResult(result!);
+    expect(result?.outcome).toBe('error');
+    expect(result?.reason).toContain('exited with code 1');
+    expect(result?.reason).toContain('note-store');
+  });
+
+  it('is skipped without models, before anything is started', async () => {
+    const executor = createFixtureExecutor({ startupTimeoutMs: 5000 });
+    const [result] = await executor.execute(jobFor('team-notes/rev-1-logs-input', INPUT), makeContext().ctx);
+    expectValidResult(result!);
+    expect(result?.outcome).toBe('skipped');
+    expect(result?.reason).toContain('TRAFFIC_MODELS');
+  });
+
+  it('is unsupported for an app without bugfinder.json, and asks no model', async () => {
+    const { writers, calls } = fakeWriters();
+    const executor = createFixtureExecutor({ startupTimeoutMs: 5000, trafficWriters: writers });
+    const [result] = await executor.execute(jobFor('demo-shop/rev-2-httponly-set', INPUT), makeContext().ctx);
+    expectValidResult(result!);
+    expect(result?.outcome).toBe('unsupported');
+    expect(result?.reason).toContain('There is no bugfinder.json');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('is an error when a model fails, and the app is never started', async () => {
+    const before = liveChildPids();
+    const { writers } = fakeWriters(['example-model-a'], () => {
+      throw new Error('connection refused');
+    });
+    const executor = createFixtureExecutor({ startupTimeoutMs: 5000, trafficWriters: writers });
+    const [result] = await executor.execute(jobFor('team-notes/rev-1-logs-input', INPUT), makeContext().ctx);
+    expectValidResult(result!);
+    expect(result?.outcome).toBe('error');
+    expect(result?.reason).toContain('"example-model-a" did not write');
     expectNoNewChildren(before);
   });
 });

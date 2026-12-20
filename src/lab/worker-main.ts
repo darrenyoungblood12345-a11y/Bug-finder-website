@@ -11,6 +11,7 @@ import { createDockerExecutor, defaultDockerRun, sweepLabLeftovers } from './exe
 import { createFileJobStore } from './job-store.ts';
 import { createLabEngine } from './engine.ts';
 import { createWorkerServer } from './worker-server.ts';
+import { createTrafficWriters } from './traffic.ts';
 
 const logger = {
   info: (msg: string) => console.log(`[lab] ${msg}`),
@@ -25,6 +26,9 @@ async function main(): Promise<void> {
   const model = createModelClient(config.model);
   const sourceReviewer = model.describe().configured ? createModelSourceReviewer({ model }) : null;
   if (!sourceReviewer) logger.warn('No local model configured: the model source review will report an error instead of running.');
+  const trafficWriters = createTrafficWriters(config.model, config.traffic.models);
+  if (trafficWriters.length === 0) logger.warn('TRAFFIC_MODELS is empty: the input-logging check will be skipped.');
+  else logger.info(`input-logging check writes with ${trafficWriters.length} local model(s)`);
 
   // Containers and networks a crashed or killed worker left behind are removed before any new job runs.
   const swept = await sweepLabLeftovers(defaultDockerRun(config.docker.bin));
@@ -35,6 +39,7 @@ async function main(): Promise<void> {
     snapshotDir: config.snapshotDir,
     workDir: config.workDir,
     sourceReviewer,
+    trafficWriters,
   });
   const engine = createLabEngine({
     executor,

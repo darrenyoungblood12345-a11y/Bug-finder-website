@@ -5,7 +5,7 @@ import path from 'node:path';
 import { create, WriteEntry } from 'tar';
 import { afterEach, describe, expect, it } from 'vitest';
 import { FIXTURE_REPOS_DIR } from '../../fixtures/manifest.ts';
-import { CHECK_COOKIE_FLAGS_SOURCE, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../../src/checks/catalog.ts';
+import { CHECK_COOKIE_FLAGS_SOURCE, CHECK_INPUT_NOT_LOGGED, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../../src/checks/catalog.ts';
 import type { WorkerConfig } from '../../src/config.ts';
 import type { CheckRef, CheckResultV1 } from '../../src/lab/contract.ts';
 import { JobFailure } from '../../src/lab/ports.ts';
@@ -13,6 +13,7 @@ import type { SourceReviewInput } from '../../src/lab/ports.ts';
 import { createDockerExecutor, sweepLabLeftovers } from '../../src/lab/executors/docker.ts';
 import type { DockerRun, DockerRunResult } from '../../src/lab/executors/docker.ts';
 import { expectValidResult, makeContext, makeJob } from './helpers.ts';
+import { fakeWriters } from './traffic-helpers.ts';
 
 const ALL: CheckRef[] = [CHECK_SESSION_COOKIE_HTTPONLY, CHECK_COOKIE_FLAGS_SOURCE, CHECK_MODEL_SOURCE_REVIEW];
 const REPOSITORY = 'example-org/shop-app';
@@ -170,7 +171,7 @@ describe('docker executor', () => {
     const { executor } = await setup();
     expect(executor.runner).toBe('docker');
     expect(executor.modes).toEqual(['live']);
-    expect(executor.supportedChecks()).toEqual(ALL);
+    expect(executor.supportedChecks()).toEqual([CHECK_SESSION_COOKIE_HTTPONLY, CHECK_INPUT_NOT_LOGGED, CHECK_COOKIE_FLAGS_SOURCE, CHECK_MODEL_SOURCE_REVIEW]);
   });
 
   it('hardens both containers, uses an internal network and read-only mounts, and cleans up on success', async () => {
@@ -523,5 +524,104 @@ describe('docker executor', () => {
         throw new Error('daemon down');
       }),
     ).resolves.toEqual({ containers: 0, networks: 0 });
+  });
+});
+
+describe('docker executor: user input stays out of logs', () => {
+  interface Plan {
+    signIn: { path: string; usernameField: string; passwordField: string } | null;
+    submissions: Array<{ path: string; fields: Record<string, string> }>;
+  }
+
+  /** A container CLI whose probe reads the plan the lab wrote, and whose app "printed" `appOutput(plan)`. */
+  function inputDocker(appOutput: (plan: Plan, password: string) => string, probeStatus = 303) {
+    let plan: Plan | null = null;
+    let password = '';
+    const fake = fakeDocker({
+      other: (args) => {
+        if (args[0] === 'run' && args.includes('-d')) {
+          password = args.find((a) => a.startsWith('LAB_SYNTHETIC_PASSWORD='))!.slice('LAB_SYNTHETIC_PASSWORD='.length);
+          return undefined;
+        }
+        if (args[0] === 'run' && args.includes('--rm')) {
+          const dir = args[args.indexOf('-v') + 1]!.replace(/:\/probe:ro$/, '');
+          plan = JSON.parse(readFileSync(path.join(dir, 'inputs.json'), 'utf8')) as Plan;
+          const line = { reachable: true, signIn: { status: 302, cookieCount: 1 }, submissions: plan.submissions.map(() => ({ status: probeStatus })), error: null };
+          return { code: 0, stdout: `${JSON.stringify(line)}\n`, stderr: '' };
+        }
+        if (args[0] === 'logs') return { code: 0, stdout: appOutput(plan!, password), stderr: '' };
+        return undefined;
+      },
+    });
+    return { ...fake, plan: () => plan };
+  }
+
+  async function setupInputs(revisionDir: string, fake: ReturnType<typeof fakeDocker>, writers = fakeWriters().writers) {
+    const snapshotDir = tempDir();
+    const workDir = path.join(tempDir(), 'work');
+    const snapshotId = await snapshotOf(snapshotDir, revisionDir);
+    const probeDir = path.join(tempDir(), 'lab-probe');
+    mkdirSync(probeDir);
+    writeFileSync(path.join(probeDir, 'probe.mjs'), PROBE_SOURCE);
+    const executor = createDockerExecutor({ docker: DOCKER, snapshotDir, workDir, probeDir, sourceReviewer: null, trafficWriters: writers, run: fake.run });
+    const job = makeJob({ repository: REPOSITORY, commitSha: COMMIT, snapshotId, checks: [CHECK_INPUT_NOT_LOGGED] });
+    job.mode = 'live';
+    return { executor, job, workDir };
+  }
+
+  it('hands the probe the plan, reads the app output, fails what leaked, and cleans up', async () => {
+    const fake = inputDocker((plan, password) =>
+      [`POST /login username=u&password=${password}`, ...plan.submissions.map((s) => `saved ${JSON.stringify(s.fields)}`)].join('\n'),
+    );
+    const { executor, job, workDir } = await setupInputs('team-notes/rev-1-logs-input', fake);
+    const [result] = await executor.execute(job, makeContext().ctx);
+    expectValidResult(result!);
+    expect(result?.outcome).toBe('fail');
+    expect(result?.observations.map((o) => o.status)).toEqual(['violated', 'violated', 'violated']);
+
+    const plan = fake.plan()!;
+    expect(plan.signIn).toEqual({ path: '/login', usernameField: 'username', passwordField: 'password' });
+    expect(plan.submissions).toHaveLength(4);
+    const probe = runCalls(fake.calls).find((c) => c.args.includes('--rm'))!;
+    expect(probe.args.slice(-6)).toEqual([DOCKER.runtimeImage, 'node', '/probe/probe.mjs', 'http://app:8080', '--inputs', '/probe/inputs.json']);
+    for (const call of runCalls(fake.calls)) {
+      for (const seq of HARDENING) expect(hasSequence(call.args, seq), `${seq.join(' ')} in ${call.args.join(' ')}`).toBe(true);
+    }
+    const { appName } = names(fake.calls);
+    expect(fake.calls.some((c) => c.args.join(' ') === `logs ${appName}`)).toBe(true);
+    expectCleanup(fake.calls);
+    expect(readdirSync(workDir)).toEqual([]);
+    expect(JSON.stringify(result)).not.toMatch(/bfm-[0-9a-f]{16}/);
+  });
+
+  it('passes when the app output holds none of it', async () => {
+    const fake = inputDocker(() => 'listening\nsaved note { id: 1, bodyLength: 30 }\n');
+    const { executor, job } = await setupInputs('team-notes/rev-2-quiet-logs', fake);
+    const [result] = await executor.execute(job, makeContext().ctx);
+    expectValidResult(result!);
+    expect(result?.outcome).toBe('pass');
+  });
+
+  it('has no verdict when the declared route refuses the posts', async () => {
+    const fake = inputDocker(() => 'listening\n', 404);
+    const { executor, job } = await setupInputs('team-notes/rev-2-quiet-logs', fake);
+    const [result] = await executor.execute(job, makeContext().ctx);
+    expect(result?.outcome).toBe('error');
+    expect(result?.reason).toContain('answered HTTP 404');
+    expectCleanup(fake.calls);
+  });
+
+  it('starts no container when the repository declares no inputs, or no model is configured', async () => {
+    const noManifest = fakeDocker();
+    const first = await setupInputs('demo-shop/rev-2-httponly-set', noManifest);
+    const [unsupported] = await first.executor.execute(first.job, makeContext().ctx);
+    expect(unsupported?.outcome).toBe('unsupported');
+    expect(runCalls(noManifest.calls)).toHaveLength(0);
+
+    const noModels = fakeDocker();
+    const second = await setupInputs('team-notes/rev-1-logs-input', noModels, []);
+    const [skipped] = await second.executor.execute(second.job, makeContext().ctx);
+    expect(skipped?.outcome).toBe('skipped');
+    expect(runCalls(noModels.calls)).toHaveLength(0);
   });
 });

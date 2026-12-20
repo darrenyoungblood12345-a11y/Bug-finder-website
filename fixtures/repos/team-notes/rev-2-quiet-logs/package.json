@@ -1,0 +1,10 @@
+{
+  "name": "team-notes",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A made-up shared notes app used as synthetic test material.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  }
+}

@@ -1,10 +1,21 @@
-import { CHECK_COOKIE_FLAGS_SOURCE, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY, findCatalogEntry } from '../../checks/catalog.ts';
+import {
+  CHECK_COOKIE_FLAGS_SOURCE,
+  CHECK_INPUT_NOT_LOGGED,
+  CHECK_MODEL_SOURCE_REVIEW,
+  CHECK_SESSION_COOKIE_HTTPONLY,
+  findCatalogEntry,
+} from '../../checks/catalog.ts';
 import { checkRefKey } from '../contract.ts';
 import type { CheckRef, CheckResultV1, JobRequestV1 } from '../contract.ts';
 import type { ExecutionContext } from '../ports.ts';
 import { noVerdictResult } from '../checks/common.ts';
 
-export const ALL_LAB_CHECKS: readonly CheckRef[] = [CHECK_SESSION_COOKIE_HTTPONLY, CHECK_COOKIE_FLAGS_SOURCE, CHECK_MODEL_SOURCE_REVIEW];
+export const ALL_LAB_CHECKS: readonly CheckRef[] = [
+  CHECK_SESSION_COOKIE_HTTPONLY,
+  CHECK_INPUT_NOT_LOGGED,
+  CHECK_COOKIE_FLAGS_SOURCE,
+  CHECK_MODEL_SOURCE_REVIEW,
+];
 
 export type CheckHandler = (check: CheckRef) => Promise<CheckResultV1>;
 

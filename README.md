@@ -15,10 +15,10 @@ The styling in `public/style.css` is a deliberate placeholder.
 
 | | |
 |---|---|
-| Works today, tested here | Fixture mode end to end: sign-in, projects, reviews, findings, comparison, assistant answers from records, JSON API. 562 automated tests. The demo path below was also clicked through in headless Chrome. |
-| Built and unit tested, not yet run for real | Live mode: GitHub App sign-in and snapshots (tested against a fake GitHub), the HTTP lab worker (tested over real local HTTP), the Docker executor (tested with a fake `docker` command; no Docker daemon was available), the local model client and model source review (tested against a local fake server). |
+| Works today, tested here | Fixture mode end to end: sign-in, projects, reviews, findings, comparison, assistant answers from records, JSON API. 628 automated tests. The demo path below was also clicked through in headless Chrome. |
+| Built and unit tested, not yet run for real | Live mode: GitHub App sign-in and snapshots (tested against a fake GitHub), the HTTP lab worker (tested over real local HTTP), the Docker executor (tested with a fake `docker` command; no Docker daemon was available), the local model client and model source review (tested against a local fake server). The input-logging check runs the real demo apps in tests, but with stand-in writers instead of local models. |
 | Built, and run against a real Hermes with a stand-in model | Personal agents: one Hermes agent per user and project, each with its own home and memory. Twelve more tests drive a real Hermes Agent 0.19.0 gateway (run them with `REAL_HERMES_BIN`). Not yet run against a real model. See [deploy/hermes](deploy/hermes/README.md). |
-| Not built | Deployment scripts, a reverse proxy or TLS setup, clean-up of old snapshots, any check beyond the three listed below. |
+| Not built | Deployment scripts, a reverse proxy or TLS setup, clean-up of old snapshots, any check beyond the four listed below. |
 
 ## Requirements
 
@@ -35,12 +35,13 @@ npm ci
 npm start            # http://127.0.0.1:3000, fixture mode, no configuration needed
 ```
 
-Fixture mode has two built-in users (Alex and Blake), two demo repositories, an in-process lab
-that really starts the demo apps as local processes, and no model. Every page carries a
+Fixture mode has two built-in users (Alex and Blake), three demo repositories, an in-process lab
+that really starts the demo apps as local processes, and no model unless you name local models
+for the input-logging check (see the last step of the demo path). Every page carries a
 "Fixture mode" banner, and fixture records are kept in their own database file.
 
 ```sh
-npm test             # 562 tests, about 8 seconds
+npm test             # 628 tests, about 8 seconds
 npm run typecheck
 ```
 
@@ -68,6 +69,27 @@ npm run typecheck
 8. Sign out and sign in as Blake. Alex's project, runs and findings answer 404, exactly like
    ids that do not exist.
 
+User input stays out of logs (needs local models): start the site with a model server and the
+models that should write the traffic, for example
+
+```sh
+MODEL_BASE_URL=http://127.0.0.1:8080/v1 TRAFFIC_MODELS=first-local-model,second-local-model npm start
+```
+
+then add `fixture-lab/team-notes` and review its commits with "User input stays out of logs".
+Without `TRAFFIC_MODELS` this check ends as **Skipped (did not run)**.
+
+- `e5f7a9b` ("Add sign-in and a form for new notes"): **Failed**. Three findings open: the note
+  title, the note body and the sign-in password all appear in the app's output. Each finding
+  shows what every model wrote, as which kind of user, and the log lines with the markers and
+  the password masked.
+- `f6a8b0c` ("Stop logging request bodies"): **Passed**. All three findings become
+  **Verified fixed**.
+- `0a7c9e1` ("Move note storage into its own module"): the app does not start, so the check
+  ends as **Error (no verdict)** and no finding changes.
+- `fixture-lab/demo-shop` has no `bugfinder.json`, so on that repository the check ends as
+  **Unsupported (did not run)** and no model is asked anything.
+
 ## How it fits together
 
 ```
@@ -87,6 +109,9 @@ browser ── website (src/server.ts) ──────────── GitH
   job. It takes no URLs, commands or free text from users.
 - The **model** is optional. Without it the assistant answers from the records and says so, and
   the model source review reports that it did not run. There is no cloud fallback.
+- **Traffic models** are optional too: one or more models on the same model server, named in
+  `TRAFFIC_MODELS`, that write the user input for the input-logging check. They only write
+  text. The lab decides the outcome from what the app printed.
 - **Personal agents** are optional. With a Hermes gateway and the agent manager configured,
   each user's assistant for a project is a Hermes agent with its own home and memory. It gets
   the project's records with every question, has no tool but its memory, and can explain a
@@ -101,13 +126,41 @@ More detail, including the rules the code is held to, is in
 | Id | Kind | What it does |
 |---|---|---|
 | `session-cookie-httponly@1` | assertion (runs the app) | Starts the app from the snapshot, signs in with a synthetic account, and checks that every cookie set by the sign-in response carries `HttpOnly`. Cookie values are never stored. |
+| `input-not-logged@1` | assertion (runs the app, needs local models) | Local models play four kinds of users (new user, power user, messy paste, other language) and write text for every form field declared in `bugfinder.json`. The lab signs in with a synthetic account, posts that text with a unique marker in each entry, and fails the check if a marker or the sign-in password appears in the app's stdout or stderr. |
 | `cookie-flags-source@1` | source review (rule based) | Reads JavaScript and TypeScript files and flags places where a cookie appears to be set without `HttpOnly`. |
 | `model-source-review@1` | source review (local model) | Asks the local model for concerns, and keeps only those whose file and line match the real source. |
 
 Only an assertion can pass or fail. A source review can only flag or not flag.
 
-Supported stack for the assertion: `node-server-js@1`, a `server.js` at the repository root
+Supported stack for the assertions: `node-server-js@1`, a `server.js` at the repository root
 with no dependencies to install. Anything else is reported as unsupported.
+
+### Declaring inputs: `bugfinder.json`
+
+The input-logging check only submits routes a repository declares in `bugfinder.json` at its
+root. It never guesses routes. Without the file, or with an invalid one, the check is
+unsupported.
+
+```json
+{
+  "version": 1,
+  "signIn": { "path": "/login", "usernameField": "username", "passwordField": "password" },
+  "inputs": [{ "path": "/notes", "label": "New note", "fields": ["title", "body"] }]
+}
+```
+
+- `signIn` is `null` for an app without sign-in. Otherwise the app must accept the synthetic
+  account it gets in `LAB_SYNTHETIC_USER` and `LAB_SYNTHETIC_PASSWORD`.
+- Paths are same-origin paths such as `/notes`: no host, query, `.` or `..`. At most 5 inputs
+  and 8 fields in all. Every input is posted as a form (`application/x-www-form-urlencoded`)
+  with the session cookies from the sign-in, once per kind of user.
+- Every declared route must answer with a success or a redirect. If one does not and nothing
+  leaked, the check has no verdict. A model that fails or writes nothing also ends the check
+  with no verdict, instead of testing with less traffic.
+
+The models are dealt the kinds of users in turn, so two models share the four kinds two each.
+Each entry is the model's text followed by `ref bfm-<16 hex digits>`. Only the marker and the
+password are searched for, so the result does not depend on how the app formats its logs.
 
 ## Job contract v1 (website ↔ lab)
 
@@ -193,6 +246,7 @@ Every value in `.env.example` is a placeholder.
 | `LAB_DOCKER_BIN`, `LAB_RUNTIME_IMAGE` | worker | Docker command and the image apps run in |
 | `LAB_APP_MEMORY`, `LAB_APP_CPUS`, `LAB_APP_PIDS`, `LAB_APP_STARTUP_TIMEOUT_MS` | worker | Limits for the app under test |
 | `MODEL_BASE_URL`, `MODEL_API_KEY`, `MODEL_NAME` | both | Optional local model, OpenAI-compatible, ending in `/v1` |
+| `TRAFFIC_MODELS` | both | Comma-separated names of up to 6 models on the `MODEL_BASE_URL` server that write the input for the input-logging check. Set it on the worker in live mode and on the website in fixture mode. Empty means that check is skipped |
 | `MODEL_CONTEXT_TOKENS` | both | Context window to budget prompts against. Default 1,048,576 |
 | `MODEL_MAX_OUTPUT_TOKENS` | both | Most tokens one reply may have: a whole number from 256 to 4,000,000, or `unlimited`. Unset means no limit, so a reply ends when the model stops, the context window fills or the request times out. With no limit, prompts leave a quarter of the context window free for the reply, at most 65,536 tokens |
 | `MODEL_TIMEOUT_MS` | both | Longest one request to the model may take, and the only limit on it: a reply that is slow to start is waited for until then. Default 600,000 (10 minutes) |
@@ -239,7 +293,10 @@ Every value in `.env.example` is a placeholder.
 - A finding that has been observed on more than about 60 different commits can no longer be
   resolved automatically, because commit relations are only computed for a bounded set.
 - Old snapshots are not cleaned up yet.
-- Only one application stack is supported by the assertion check.
+- Only one application stack is supported by the assertion checks.
+- The input-logging check reads only what the app prints to stdout and stderr, at most 256 KB.
+  Log files written to disk, logs sent to other services and stored data are not examined, and
+  an app that prints more than that ends with no verdict unless an entry was already found.
 - Personal agents: agent homes are never cleaned up, a change to the template does not reach
   existing agents, and the whole path has only been run with a stand-in model. More in
   [deploy/hermes/README.md](deploy/hermes/README.md).
@@ -259,6 +316,6 @@ src/hermes/      personal agents: naming, Hermes client, agent manager
 deploy/hermes/   template and set-up notes for the agent host
 src/web/         pages, JSON API
 fixtures/        demo repositories and fixture users
-lab-probe/       the synthetic sign-in probe that runs next to the app under test
+lab-probe/       the probe that signs in and submits input next to the app under test
 tests/           one directory per part
 ```

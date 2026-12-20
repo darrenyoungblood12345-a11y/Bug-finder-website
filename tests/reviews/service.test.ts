@@ -329,8 +329,11 @@ describe('startReview', () => {
       source: { repository: SHOP.fullName, commit_sha: C1, snapshot_id: fixtureSnapshotId(SHOP.fullName, C1) },
       submitted_at: '2026-12-19T12:00:00.000Z',
     });
-    expect(req.checks).toEqual(CHECK_CATALOG.map((e) => e.ref));
-    expect(started.checksRequested).toEqual(CHECK_CATALOG.map((e) => e.ref));
+    // Catalog order, whatever order they were asked in.
+    const inCatalogOrder = CHECK_CATALOG.map((e) => e.ref).filter((ref) => [MODEL, COOKIE, SOURCE].some((c) => c.id === ref.id));
+    expect(inCatalogOrder).toHaveLength(3);
+    expect(req.checks).toEqual(inCatalogOrder);
+    expect(started.checksRequested).toEqual(inCatalogOrder);
     expect(started.commitSummary).toBe(SHOP.commits[0]!.summary);
     expect(ctx.w.store.getProject(ctx.w.alex.id, ctx.w.shop.id)?.accessState).toBe('ok');
   });

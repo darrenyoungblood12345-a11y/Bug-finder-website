@@ -1,15 +1,17 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:net';
-import { CHECK_COOKIE_FLAGS_SOURCE, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../../checks/catalog.ts';
+import { CHECK_COOKIE_FLAGS_SOURCE, CHECK_INPUT_NOT_LOGGED, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../../checks/catalog.ts';
 import { resolveFixtureSnapshot } from '../../../fixtures/manifest.ts';
 import { checkRefKey } from '../contract.ts';
 import type { CheckRef, CheckResultV1, JobRequestV1 } from '../contract.ts';
 import { JobFailure } from '../ports.ts';
 import type { ExecutionContext, JobExecutor } from '../ports.ts';
-import { runSignInProbe } from '../../../lab-probe/probe.mjs';
+import { runInputProbe, runSignInProbe } from '../../../lab-probe/probe.mjs';
 import { clipTail, elapsedMs, noVerdictResult } from '../checks/common.ts';
 import { cookieFlagsSourceResult } from '../checks/cookie-flags-source.ts';
+import { inputLoggingResult, planInputLogging } from '../checks/input-logging.ts';
+import type { TrafficWriter } from '../traffic.ts';
 import { sessionCookieResult } from '../checks/session-cookie.ts';
 import { detectStack } from '../checks/stack.ts';
 import { readSourceFiles } from '../snapshots.ts';
@@ -19,10 +21,14 @@ import type { CheckHandler } from './common.ts';
 
 export interface FixtureExecutorOptions {
   startupTimeoutMs?: number;
+  /** Local models for the input-logging check. None, and that check is skipped. */
+  trafficWriters?: readonly TrafficWriter[];
 }
 
 const REQUEST_TIMEOUT_MS = 3_000;
 const STDERR_KEEP = 4 * 1024;
+const OUTPUT_KEEP = 256 * 1024;
+const LOG_SETTLE_MS = 250;
 
 function reservePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -48,8 +54,21 @@ export function fixtureAppEnv(port: number, username: string, password: string):
   };
 }
 
-async function runFixtureApp(dir: string, startupTimeoutMs: number, signal: AbortSignal): Promise<CheckResultV1> {
-  const started = performance.now();
+interface FixtureApp {
+  baseUrl: string;
+  username: string;
+  password: string;
+  /** Aborts when the app exits or the job is aborted. */
+  stopWaiting: AbortSignal;
+  exitCode(): number | null;
+  /** The last bytes the app wrote to stderr. */
+  stderrTail(): string;
+  /** Everything the app printed to stdout and stderr, in arrival order, up to OUTPUT_KEEP. */
+  output(): { text: string; complete: boolean };
+  stop(): Promise<void>;
+}
+
+async function startFixtureApp(dir: string, signal: AbortSignal): Promise<FixtureApp> {
   const port = await reservePort();
   if (signal.aborted) throw abortError(signal);
   const username = `synthetic-${randomBytes(4).toString('hex')}`;
@@ -58,13 +77,27 @@ async function runFixtureApp(dir: string, startupTimeoutMs: number, signal: Abor
   const child = spawn(process.execPath, ['server.js'], {
     cwd: dir,
     env: fixtureAppEnv(port, username, password),
-    stdio: ['ignore', 'ignore', 'pipe'],
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
 
   let stderr = '';
+  let output = '';
+  let complete = true;
+  const keep = (chunk: string) => {
+    output += chunk;
+    if (output.length > OUTPUT_KEEP) {
+      output = output.slice(0, OUTPUT_KEEP);
+      complete = false;
+    }
+  };
+  child.stdout?.setEncoding('utf8');
+  child.stdout?.on('data', (chunk: string) => {
+    if (complete) keep(chunk);
+  });
   child.stderr?.setEncoding('utf8');
   child.stderr?.on('data', (chunk: string) => {
     stderr = (stderr + chunk).slice(-STDERR_KEEP);
+    if (complete) keep(chunk);
   });
 
   const stopWaiting = new AbortController();
@@ -86,34 +119,91 @@ async function runFixtureApp(dir: string, startupTimeoutMs: number, signal: Abor
   signal.addEventListener('abort', onAbort, { once: true });
   if (signal.aborted) stopWaiting.abort();
 
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    username,
+    password,
+    stopWaiting: stopWaiting.signal,
+    exitCode: () => (exited ? exitCode : null),
+    stderrTail: () => stderr,
+    output: () => ({ text: output, complete }),
+    async stop() {
+      signal.removeEventListener('abort', onAbort);
+      if (!exited) child.kill('SIGKILL');
+      await exitedPromise;
+    },
+  };
+}
+
+async function runFixtureApp(dir: string, startupTimeoutMs: number, signal: AbortSignal): Promise<CheckResultV1> {
+  const started = performance.now();
+  const app = await startFixtureApp(dir, signal);
   try {
     const probe = await runSignInProbe({
-      baseUrl: `http://127.0.0.1:${port}`,
-      username,
-      password,
+      baseUrl: app.baseUrl,
+      username: app.username,
+      password: app.password,
       startupTimeoutMs,
       requestTimeoutMs: REQUEST_TIMEOUT_MS,
-      signal: stopWaiting.signal,
+      signal: app.stopWaiting,
     });
     if (signal.aborted) throw abortError(signal);
+    const stderr = app.stderrTail();
     const logTail = !probe.reachable && stderr.trim() ? clipTail(stderr.trim(), 500) : null;
     return sessionCookieResult({
       probe,
       startupTimeoutMs,
-      exitCode: exited ? exitCode : null,
+      exitCode: app.exitCode(),
       logTail,
       durationMs: elapsedMs(started),
     });
   } finally {
-    signal.removeEventListener('abort', onAbort);
-    if (!exited) child.kill('SIGKILL');
-    await exitedPromise;
+    await app.stop();
+  }
+}
+
+async function runFixtureInputs(dir: string, writers: readonly TrafficWriter[], startupTimeoutMs: number, signal: AbortSignal): Promise<CheckResultV1> {
+  const started = performance.now();
+  const planned = await planInputLogging(dir, writers, signal, started);
+  if ('result' in planned) return planned.result;
+  const { plan } = planned;
+
+  const app = await startFixtureApp(dir, signal);
+  try {
+    const probe = await runInputProbe({
+      baseUrl: app.baseUrl,
+      username: app.username,
+      password: app.password,
+      signIn: plan.manifest.signIn,
+      submissions: plan.submissions,
+      startupTimeoutMs,
+      requestTimeoutMs: REQUEST_TIMEOUT_MS,
+      signal: app.stopWaiting,
+    });
+    if (signal.aborted) throw abortError(signal);
+    // Output written while handling the last request can arrive just after its response.
+    if (probe.reachable) await new Promise((resolve) => setTimeout(resolve, LOG_SETTLE_MS));
+    if (signal.aborted) throw abortError(signal);
+    const output = app.output();
+    return inputLoggingResult({
+      ...plan,
+      probe,
+      output: output.text,
+      outputComplete: output.complete,
+      password: app.password,
+      startupTimeoutMs,
+      exitCode: app.exitCode(),
+      durationMs: elapsedMs(started),
+    });
+  } finally {
+    await app.stop();
   }
 }
 
 /** Runs the bundled demo apps in fixtures/repos/. It never runs anything else. */
 export function createFixtureExecutor(options: FixtureExecutorOptions = {}): JobExecutor {
   const startupTimeoutMs = options.startupTimeoutMs ?? 10_000;
+  const trafficWriters = options.trafficWriters ?? [];
 
   return {
     runner: 'fixture',
@@ -145,6 +235,7 @@ export function createFixtureExecutor(options: FixtureExecutorOptions = {}): Job
             return runFixtureApp(dir, startupTimeoutMs, ctx.signal);
           },
         ],
+        [checkRefKey(CHECK_INPUT_NOT_LOGGED), async () => runFixtureInputs(dir, trafficWriters, startupTimeoutMs, ctx.signal)],
         [
           checkRefKey(CHECK_COOKIE_FLAGS_SOURCE),
           async () => {

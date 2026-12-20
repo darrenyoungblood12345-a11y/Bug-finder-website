@@ -159,6 +159,17 @@ h1, h2, h3, h4, h5 { line-height: 1.25; margin: 0 0 0.5rem; }
   margin-top: 0.5rem;
 }
 
+.evidence--writing p { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.5rem; margin: 0 0 0.5rem; }
+
+.writing {
+  margin: 0;
+  padding: 0.5rem 0.75rem;
+  background: var(--color-surface);
+  border-left: 3px solid var(--color-border);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .json {
   background: var(--color-surface);
   border: 1px solid var(--color-border);

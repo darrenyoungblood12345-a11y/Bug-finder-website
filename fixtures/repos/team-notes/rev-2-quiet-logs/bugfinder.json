@@ -1,0 +1,5 @@
+{
+  "version": 1,
+  "signIn": { "path": "/login", "usernameField": "username", "passwordField": "password" },
+  "inputs": [{ "path": "/notes", "label": "New note", "fields": ["title", "body"] }]
+}

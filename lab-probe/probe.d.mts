@@ -36,6 +36,41 @@ export interface SignInProbeOptions {
   signal?: AbortSignal;
 }
 
+export interface InputSignIn {
+  path: string;
+  usernameField: string;
+  passwordField: string;
+}
+
+export interface InputSubmission {
+  path: string;
+  fields: Record<string, string>;
+}
+
+export interface InputProbeResult {
+  reachable: boolean;
+  /** Null when the app declares no sign-in or the sign-in request got no response. */
+  signIn: { status: number; cookieCount: number } | null;
+  /** One entry per submission made, in order. Status 0 means no response. Empty when sign-in failed. */
+  submissions: Array<{ status: number }>;
+  error: string | null;
+}
+
+export interface InputProbeOptions {
+  baseUrl: string;
+  username: string;
+  password: string;
+  signIn: InputSignIn | null;
+  submissions: InputSubmission[];
+  startupTimeoutMs?: number;
+  requestTimeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export function inputPlanProblem(plan: unknown): string | null;
+
+export function runInputProbe(options: InputProbeOptions): Promise<InputProbeResult>;
+
 export function describeSetCookie(header: string): ProbeCookie;
 
 export function summarizeSetCookies(headers: Iterable<string>): Pick<ProbeSignIn, 'cookieCount' | 'withoutHttpOnly' | 'cookies'>;

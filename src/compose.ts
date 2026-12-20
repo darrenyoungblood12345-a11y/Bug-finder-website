@@ -16,6 +16,7 @@ import { createLabEngine } from './lab/engine.ts';
 import { createFileJobStore } from './lab/job-store.ts';
 import { createHttpLabAdapter, createInProcessLabAdapter } from './lab/adapters.ts';
 import { createFixtureExecutor } from './lab/executors/fixture.ts';
+import { createTrafficWriters, type TrafficWriter } from './lab/traffic.ts';
 import { createModelClient } from './model/client.ts';
 import { createReviewService } from './reviews/index.ts';
 import { createAssistantService } from './assistant/index.ts';
@@ -65,6 +66,8 @@ export interface ServiceOverrides {
   lab?: LabAdapter;
   model?: ModelClient;
   agents?: AgentDirectory | null;
+  /** Models for the input-logging check in fixture mode. */
+  trafficWriters?: TrafficWriter[];
 }
 
 export function composeServices(config: AppConfig, overrides: ServiceOverrides = {}): Services {
@@ -84,12 +87,14 @@ export function composeServices(config: AppConfig, overrides: ServiceOverrides =
     lab = overrides.lab;
   } else if (config.mode === 'fixture') {
     // Fixture mode: the same engine and contract as the worker, run in process with the fixture executor.
+    const trafficWriters = overrides.trafficWriters ?? createTrafficWriters(config.model, config.traffic.models, { fetch: overrides.fetch });
     labEngine = createLabEngine({
-      executor: createFixtureExecutor(),
+      executor: createFixtureExecutor({ trafficWriters }),
       jobs: createFileJobStore(path.join(config.dataDir, 'fixture-lab-jobs'), { logger }),
       workerId: 'fixture-lab',
       maxAttempts: 2,
-      jobTimeoutMs: 120_000,
+      // Local models write the input one request at a time, which takes far longer than the demo apps.
+      jobTimeoutMs: trafficWriters.length > 0 ? 900_000 : 120_000,
       clock,
       logger,
     });

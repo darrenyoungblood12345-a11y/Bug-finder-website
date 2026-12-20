@@ -22,7 +22,7 @@ questions about the project's history from the stored records.
 | Sign-in | `src/auth/` | Sessions, CSRF, GitHub sign-in, fixture sign-in. Implements `AuthService`. |
 | GitHub | `src/github/` | Read-only: repositories, commits, snapshots, access rechecks. Implements `GitHubProvider`. |
 | Lab engine | `src/lab/` (engine, job store, adapters, worker server) | Job states, duplicates, restart recovery, HTTP binding of the contract. Implements `LabEngine` and `LabAdapter`. |
-| Lab checks | `src/lab/checks/`, `src/lab/executors/`, `lab-probe/`, `fixtures/repos/` | The checks themselves and the two ways to run them (fixture, Docker). Implements `JobExecutor`. |
+| Lab checks | `src/lab/checks/`, `src/lab/executors/`, `src/lab/traffic.ts`, `lab-probe/`, `fixtures/repos/` | The checks themselves and the two ways to run them (fixture, Docker), plus the traffic models that write input for the input-logging check. Implements `JobExecutor`. |
 | Reviews | `src/reviews/` | Start a review, sync results, finding lifecycle, run comparison. Implements `ReviewService`. |
 | Assistant | `src/assistant/`, `src/model/` | Record-based summaries, local model client, citations, notes. Implements `AssistantService`, `ModelClient`, `SourceReviewer`. |
 | Personal agents | `src/hermes/`, `deploy/hermes/` | Optional. One Hermes agent per user and project: naming, the gateway client, and the agent manager that creates homes. Implements `AgentDirectory`. |
@@ -32,7 +32,8 @@ questions about the project's history from the stored records.
 ## Two modes
 
 - **fixture**: built-in users and demo repositories (`fixtures/manifest.ts`), the lab engine
-  runs in process with the fixture executor, and there is no model. It uses the same job
+  runs in process with the fixture executor, and there is no model except the optional
+  traffic models of the input-logging check (`TRAFFIC_MODELS`). It uses the same job
   contract and the same record types as live mode. Every page says "fixture", and fixture
   records are stored with `mode = "fixture"` in a separate database file.
 - **live**: GitHub App sign-in, a separate lab worker process reached over HTTP, and an
@@ -53,8 +54,11 @@ questions about the project's history from the stored records.
    values, passwords or tokens.
 5. **The lab decides nothing from user input** beyond the commit and the list of approved
    check ids. No request carries a command, a path, a mount, a network or a URL to probe.
+   The input-logging check takes its routes from `bugfinder.json` inside the snapshot, accepts
+   only same-origin paths, and posts them only to the app container on the internal network.
 6. **Text from repositories and from models is data.** It is never treated as instructions,
-   and it is always escaped when rendered.
+   and it is always escaped when rendered. Traffic models only write the values that are
+   submitted; whether a check passes is decided by the lab from markers it adds itself.
 7. **No cloud inference.** If the local model is unavailable, the chat says so and reports
    stay readable.
 8. **Assistant memory is scoped by user and project**, both, on every read and write.

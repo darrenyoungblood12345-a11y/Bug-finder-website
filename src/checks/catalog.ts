@@ -8,9 +8,13 @@ import type { CatalogEntry } from '../core/ports.ts';
 export const CHECK_SESSION_COOKIE_HTTPONLY: CheckRef = { id: 'session-cookie-httponly', version: '1' };
 export const CHECK_COOKIE_FLAGS_SOURCE: CheckRef = { id: 'cookie-flags-source', version: '1' };
 export const CHECK_MODEL_SOURCE_REVIEW: CheckRef = { id: 'model-source-review', version: '1' };
+export const CHECK_INPUT_NOT_LOGGED: CheckRef = { id: 'input-not-logged', version: '1' };
 
 /** The scenario the session-cookie check runs. Shown in reports as the location of the observation. */
 export const SCENARIO_SYNTHETIC_SIGN_IN = 'synthetic-sign-in@1';
+
+/** The scenario the input-logging check runs: the routes the repository declares in bugfinder.json. */
+export const SCENARIO_DECLARED_INPUT = 'declared-input@1';
 
 /** The only application stack version 1 of the lab will start. */
 export const SUPPORTED_STACK = 'node-server-js@1';
@@ -26,6 +30,17 @@ export const CHECK_CATALOG: readonly CatalogEntry[] = [
       'Only the sign-in response is examined. Other cookies, the Secure and SameSite attributes, and how the session is used afterwards are not covered. A pass does not mean the app is secure.',
     supportedStacks: 'Node apps with a server.js at the repository root and no install step.',
     needsModel: false,
+  },
+  {
+    ref: CHECK_INPUT_NOT_LOGGED,
+    title: 'User input stays out of logs',
+    kind: 'assertion',
+    description:
+      'Local models play four kinds of users (new, power user, messy paste, other language) and write text for every form field the repository declares in bugfinder.json. The lab starts the app, signs in with a synthetic account, submits that text with a unique marker in each entry, and then reads everything the app printed. A marker or the sign-in password found in that output fails the check.',
+    notTested:
+      'Only the routes and fields listed in bugfinder.json are submitted, once per kind of user. Log files the app writes to disk, logs sent to other services, and what the app stores are not examined. A pass means none of these entries appeared in the app output on this commit.',
+    supportedStacks: 'Node apps with a server.js at the repository root, no install step, and a bugfinder.json at the root.',
+    needsModel: true,
   },
   {
     ref: CHECK_COOKIE_FLAGS_SOURCE,

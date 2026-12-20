@@ -1,9 +1,10 @@
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmod, copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { setTimeout as sleepFor } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { CHECK_COOKIE_FLAGS_SOURCE, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../../checks/catalog.ts';
+import { CHECK_COOKIE_FLAGS_SOURCE, CHECK_INPUT_NOT_LOGGED, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../../checks/catalog.ts';
 import type { WorkerConfig } from '../../config.ts';
 import { checkRefKey, checkResultSchema } from '../contract.ts';
 import type { CheckKind, CheckRef, CheckResultV1, JobRequestV1 } from '../contract.ts';
@@ -11,9 +12,11 @@ import { JobFailure } from '../ports.ts';
 import type { ExecutionContext, JobExecutor, SourceReviewer } from '../ports.ts';
 import { clipTail, elapsedMs, noVerdictResult } from '../checks/common.ts';
 import { cookieFlagsSourceResult } from '../checks/cookie-flags-source.ts';
+import { inputLoggingResult, parseInputProbeOutput, planInputLogging } from '../checks/input-logging.ts';
 import { parseProbeOutput, sessionCookieResult } from '../checks/session-cookie.ts';
 import { detectStack } from '../checks/stack.ts';
 import { extractSnapshot, readSourceFiles } from '../snapshots.ts';
+import type { TrafficWriter } from '../traffic.ts';
 import { ALL_LAB_CHECKS, abortError, runChecksInOrder, untilAborted } from './common.ts';
 import type { CheckHandler } from './common.ts';
 
@@ -35,11 +38,16 @@ export interface DockerExecutorOptions {
   /** Directory with probe.mjs. Each job gets its own copy, mounted read-only into the probe container. */
   probeDir?: string;
   sourceReviewer: SourceReviewer | null;
+  /** Local models for the input-logging check. None, and that check is skipped. */
+  trafficWriters?: readonly TrafficWriter[];
   run?: DockerRun;
 }
 
 const OUTPUT_CAP = 256 * 1024;
 const CLI_TIMEOUT_MS = 30_000;
+const PROBE_REQUEST_TIMEOUT_MS = 5_000;
+const LOG_SETTLE_MS = 500;
+const INPUT_PLAN_FILE = 'inputs.json';
 const APP_PORT = 8080;
 const CONTAINER_USER = '10001:10001';
 const REVIEWER_OUTCOMES: ReadonlySet<string> = new Set(['flagged', 'nothing_flagged', 'error']);
@@ -127,6 +135,14 @@ export async function sweepLabLeftovers(run: DockerRun): Promise<{ containers: n
   return removeLabelled(run, LAB_LABEL);
 }
 
+async function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  try {
+    await sleepFor(ms, undefined, { signal });
+  } catch {
+    throw abortError(signal);
+  }
+}
+
 function hardeningFlags(docker: WorkerConfig['docker']): string[] {
   return [
     '--read-only',
@@ -151,6 +167,7 @@ function hardeningFlags(docker: WorkerConfig['docker']): string[] {
 
 export function createDockerExecutor(options: DockerExecutorOptions): JobExecutor {
   const { docker, snapshotDir, workDir, sourceReviewer } = options;
+  const trafficWriters = options.trafficWriters ?? [];
   const probeDir = path.resolve(options.probeDir ?? DEFAULT_PROBE_DIR);
   const run = options.run ?? defaultDockerRun(docker.bin);
 
@@ -265,6 +282,102 @@ export function createDockerExecutor(options: DockerExecutorOptions): JobExecuto
     }
   }
 
+  async function inputLoggingCheck(check: CheckRef, appDir: string, probeMount: string, signal: AbortSignal): Promise<CheckResultV1> {
+    const started = performance.now();
+    const planned = await planInputLogging(appDir, trafficWriters, signal, started);
+    if ('result' in planned) return planned.result;
+    const { plan } = planned;
+
+    const suffix = randomBytes(6).toString('hex');
+    const network = `bf-${suffix}-net`;
+    const app = `bf-${suffix}-app`;
+    const probe = `bf-${suffix}-probe`;
+    const username = `synthetic-${randomBytes(4).toString('hex')}`;
+    const password = randomBytes(18).toString('base64url');
+    const hardening = hardeningFlags(docker);
+    const labels = labelFlags(suffix);
+    const fail = (summary: string, reason: string) => noVerdictResult(check, 'assertion', 'error', summary, reason, elapsedMs(started));
+
+    try {
+      await writeFile(path.join(probeMount, INPUT_PLAN_FILE), JSON.stringify({ signIn: plan.manifest.signIn, submissions: plan.submissions }), { mode: 0o644 });
+      await chmod(path.join(probeMount, INPUT_PLAN_FILE), 0o644);
+
+      const net = await cli(['network', 'create', '--internal', ...labels, network], signal);
+      if (net.code !== 0) return fail('The lab could not prepare an isolated network, so the check did not run.', 'Creating the isolated lab network failed.');
+
+      const appRun = await cli(
+        [
+          'run', '-d', '--pull', 'never',
+          '--name', app,
+          '--network', network,
+          '--network-alias', 'app',
+          ...labels,
+          ...hardening,
+          '-v', `${appDir}:/app:ro`,
+          '-w', '/app',
+          '-e', `PORT=${APP_PORT}`,
+          '-e', `LAB_SYNTHETIC_USER=${username}`,
+          '-e', `LAB_SYNTHETIC_PASSWORD=${password}`,
+          '-e', 'NODE_ENV=production',
+          docker.runtimeImage,
+          'node', 'server.js',
+        ],
+        signal,
+      );
+      if (appRun.code !== 0) return fail('The app container could not be created, so the check did not run.', 'The container runtime refused to start the app container.');
+
+      const probeRun = await cli(
+        [
+          'run', '--rm', '--pull', 'never',
+          '--name', probe,
+          '--network', network,
+          ...labels,
+          ...hardening,
+          '-v', `${probeMount}:/probe:ro`,
+          '-e', `LAB_SYNTHETIC_USER=${username}`,
+          '-e', `LAB_SYNTHETIC_PASSWORD=${password}`,
+          '-e', `LAB_PROBE_STARTUP_TIMEOUT_MS=${docker.startupTimeoutMs}`,
+          '-e', `LAB_PROBE_REQUEST_TIMEOUT_MS=${PROBE_REQUEST_TIMEOUT_MS}`,
+          docker.runtimeImage,
+          'node', `/probe/${PROBE_FILE}`, `http://app:${APP_PORT}`, '--inputs', `/probe/${INPUT_PLAN_FILE}`,
+        ],
+        signal,
+        docker.startupTimeoutMs + CLI_TIMEOUT_MS + (plan.submissions.length + 1) * PROBE_REQUEST_TIMEOUT_MS,
+      );
+      const result = probeRun.code === 0 ? parseInputProbeOutput(probeRun.stdout) : null;
+      if (!result) {
+        return fail('The input probe did not return a readable result, so the check did not run.', 'The probe container did not print a valid result, so the app logs were not checked.');
+      }
+
+      let exitCode: number | null = null;
+      if (!result.reachable) {
+        const state = await cli(['inspect', '--format', '{{.State.Status}} {{.State.ExitCode}}', app], signal);
+        const match = /^(\w+) (-?\d+)\s*$/.exec(state.stdout.trim());
+        if (match && match[1] === 'exited') exitCode = Number(match[2]);
+      } else {
+        // Output written while handling the last request can arrive just after its response.
+        await sleep(LOG_SETTLE_MS, signal);
+      }
+      const logs = await cli(['logs', app], signal);
+      const cutOff = logs.stdout.length >= OUTPUT_CAP || logs.stderr.length >= OUTPUT_CAP || logs.stderr.includes('[stopped:');
+      if (logs.code !== 0 && !cutOff) return fail('The app logs could not be read, so the check has no verdict.', 'Reading the app container output failed.');
+      const outputComplete = logs.code === 0 && !cutOff;
+      return inputLoggingResult({
+        ...plan,
+        probe: result,
+        output: `${logs.stdout}\n${logs.stderr}`,
+        outputComplete,
+        password,
+        startupTimeoutMs: docker.startupTimeoutMs,
+        exitCode,
+        durationMs: elapsedMs(started),
+      });
+    } finally {
+      for (const args of [['rm', '-f', app], ['rm', '-f', probe], ['network', 'rm', network]]) await tryRun(run, args);
+      await removeLabelled(run, `${JOB_LABEL_KEY}=${suffix}`);
+    }
+  }
+
   async function modelReview(check: CheckRef, sources: Awaited<ReturnType<typeof readSourceFiles>>, signal: AbortSignal): Promise<CheckResultV1> {
     const started = performance.now();
     if (!sourceReviewer) {
@@ -299,7 +412,8 @@ export function createDockerExecutor(options: DockerExecutorOptions): JobExecuto
       if (signal.aborted) throw abortError(signal);
       ctx.onProgress({ phase: 'preparing', checks_done: 0, checks_total: job.checks.length });
 
-      const wantsApp = job.checks.some((check) => checkRefKey(check) === checkRefKey(CHECK_SESSION_COOKIE_HTTPONLY));
+      const appChecks = new Set([checkRefKey(CHECK_SESSION_COOKIE_HTTPONLY), checkRefKey(CHECK_INPUT_NOT_LOGGED)]);
+      const wantsApp = job.checks.some((check) => appChecks.has(checkRefKey(check)));
       await ensureRuntime(wantsApp, signal);
 
       await mkdir(workDir, { recursive: true, mode: 0o700 });
@@ -341,6 +455,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): JobExecuto
 
         const handlers = new Map<string, CheckHandler>([
           [checkRefKey(CHECK_SESSION_COOKIE_HTTPONLY), guarded('assertion', (check) => sessionCookieCheck(check, appDir, probeMount, signal))],
+          [checkRefKey(CHECK_INPUT_NOT_LOGGED), guarded('assertion', (check) => inputLoggingCheck(check, appDir, probeMount, signal))],
           [checkRefKey(CHECK_COOKIE_FLAGS_SOURCE), guarded('source_review', async () => {
             const read = await readSources();
             return cookieFlagsSourceResult(read.files, { signal, omitted: read.omitted });

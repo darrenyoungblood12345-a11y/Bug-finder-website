@@ -1,0 +1,156 @@
+import { describe, expect, it } from 'vitest';
+import { inputLoggingResult, type InputLoggingInput, type InputProbeResult } from '../../src/lab/checks/input-logging.ts';
+import type { InputManifest } from '../../src/lab/checks/input-manifest.ts';
+import { submissionsFrom, writeTraffic, type Writing } from '../../src/lab/traffic.ts';
+import { expectValidResult } from './helpers.ts';
+import { fakeWriters } from './traffic-helpers.ts';
+
+const PASSWORD = 'SyntheticPassword-0123456789abcd';
+const MANIFEST: InputManifest = {
+  signIn: { path: '/login', usernameField: 'username', passwordField: 'password' },
+  inputs: [{ path: '/notes', label: 'New note', fields: ['title', 'body'] }],
+};
+
+async function planFor(manifest: InputManifest = MANIFEST) {
+  const { writers } = fakeWriters(['example-model-a', 'example-model-b'], (r, model) => `${r.userType.title} <b>${r.field}</b> by ${model}`);
+  const outcome = await writeTraffic(writers, manifest.inputs, new AbortController().signal);
+  if (!outcome.ok) throw new Error(outcome.reason);
+  return { manifest, writings: outcome.writings, submissions: submissionsFrom(outcome.writings) };
+}
+
+function allAccepted(count: number, signIn: InputProbeResult['signIn'] = { status: 302, cookieCount: 1 }): InputProbeResult {
+  return { reachable: true, signIn, submissions: Array.from({ length: count }, () => ({ status: 303 })), error: null };
+}
+
+function input(plan: Awaited<ReturnType<typeof planFor>>, over: Partial<InputLoggingInput> = {}): InputLoggingInput {
+  return {
+    ...plan,
+    probe: allAccepted(plan.submissions.length, plan.manifest.signIn ? { status: 302, cookieCount: 1 } : null),
+    output: 'Team Notes listening on port 8080\n',
+    outputComplete: true,
+    password: PASSWORD,
+    startupTimeoutMs: 5000,
+    durationMs: 1234.4,
+    ...over,
+  };
+}
+
+const logLine = (w: Writing) => `POST /notes title=${encodeURIComponent(w.value)}`;
+
+describe('input-logging result', () => {
+  it('passes when nothing submitted, nor the password, shows up in the output', async () => {
+    const plan = await planFor();
+    const result = inputLoggingResult(input(plan, { output: 'listening\nsign-in ok for synthetic-1234\nsaved note { id: 1, bodyLength: 40 }\n' }));
+    expectValidResult(result);
+    expect(result.outcome).toBe('pass');
+    expect(result.observations.map((o) => [o.key, o.status])).toEqual([
+      ['input:/notes:title', 'satisfied'],
+      ['input:/notes:body', 'satisfied'],
+      ['sign-in-password', 'satisfied'],
+    ]);
+    expect(result.summary).toBe('None of the 8 entries written by 2 local models for 2 declared fields, nor the sign-in password, appeared in the app output.');
+    expect(result.duration_ms).toBe(1234);
+    const notes = result.observations[0]!.evidence;
+    expect(notes).toHaveLength(4);
+    expect(notes[0]).toMatchObject({ type: 'note', summary: 'Written by example-model-a as New user', data: { model: 'example-model-a', user_type: 'New user', field: 'title', in_logs: false } });
+    expect(notes[1]?.summary).toBe('Written by example-model-b as Power user');
+  });
+
+  it('fails a field whose entries show up, masking markers and the password in the log lines', async () => {
+    const plan = await planFor();
+    const titles = plan.writings.filter((w) => w.field === 'title');
+    const output = `listening\nPOST /login username=synthetic&password=${PASSWORD}\n${titles.slice(0, 2).map(logLine).join('\n')}\n`;
+    const result = inputLoggingResult(input(plan, { output }));
+    expectValidResult(result);
+    expect(result.outcome).toBe('fail');
+    expect(result.summary).toBe('The app printed text from 1 of 2 declared fields and the sign-in password to its logs.');
+    const [title, body, password] = result.observations;
+    expect(title).toMatchObject({ status: 'violated', title: 'Input "New note \u203a title" written to the logs', severity: 'medium', observed: '2 of 4 test entries submitted in this field appeared in the app output.' });
+    expect(title?.remediation).toContain('Do not print request bodies');
+    expect(title?.location).toEqual({ type: 'scenario', scenario: 'declared-input@1', step: 'POST /notes field title' });
+    expect(body?.status).toBe('satisfied');
+    expect(password).toMatchObject({ key: 'sign-in-password', status: 'violated', severity: 'high' });
+
+    const lines = title!.evidence.find((e) => e.type === 'process_log')!;
+    expect(lines.data.lines).toHaveLength(2);
+    expect(String((lines.data.lines as string[])[0])).toContain('[marker]');
+    expect(title!.evidence.filter((e) => e.type === 'note').map((e) => e.data.in_logs)).toEqual([true, true, false, false]);
+    const passwordLines = password!.evidence[0]!;
+    expect(passwordLines.data.lines).toEqual(['POST /login username=synthetic&password=[password]']);
+
+    const everything = JSON.stringify(result);
+    expect(everything).not.toContain(PASSWORD);
+    for (const w of plan.writings) expect(everything).not.toContain(w.marker);
+  });
+
+  it('fails on the password alone', async () => {
+    const plan = await planFor();
+    const result = inputLoggingResult(input(plan, { output: `login ${PASSWORD}\n` }));
+    expectValidResult(result);
+    expect(result.outcome).toBe('fail');
+    expect(result.summary).toBe('The app printed the sign-in password to its logs.');
+    expect(result.observations.filter((o) => o.status === 'violated').map((o) => o.key)).toEqual(['sign-in-password']);
+  });
+
+  it('has no password observation when the app declares no sign-in', async () => {
+    const plan = await planFor({ signIn: null, inputs: [{ path: '/feedback', label: 'Feedback', fields: ['message'] }] });
+    const result = inputLoggingResult(input(plan, { output: `started with ${PASSWORD}\n` }));
+    expectValidResult(result);
+    expect(result.outcome).toBe('pass');
+    expect(result.observations.map((o) => o.key)).toEqual(['input:/feedback:message']);
+  });
+
+  it('has no verdict when a declared route refuses the posts and nothing leaked', async () => {
+    const plan = await planFor();
+    const probe = { ...allAccepted(plan.submissions.length), submissions: plan.submissions.map(() => ({ status: 404 })) };
+    const result = inputLoggingResult(input(plan, { probe }));
+    expectValidResult(result);
+    expect(result.outcome).toBe('error');
+    expect(result.summary).toBe('The app did not accept every declared input, so the check has no verdict.');
+    expect(result.reason).toContain('4 submissions of 4 were not accepted: POST /notes answered HTTP 404');
+  });
+
+  it('still fails when some posts were refused but an entry leaked, counting only what it can confirm', async () => {
+    const plan = await planFor({ signIn: null, inputs: [{ path: '/a', label: 'A', fields: ['x'] }, { path: '/b', label: 'B', fields: ['y'] }] });
+    const statuses = plan.submissions.map((s) => ({ status: s.path === '/a' ? 200 : 500 }));
+    const leaked = plan.writings.find((w) => w.path === '/a')!;
+    const result = inputLoggingResult(input(plan, { probe: { reachable: true, signIn: null, submissions: statuses, error: null }, output: logLine(leaked) }));
+    expectValidResult(result);
+    expect(result.outcome).toBe('fail');
+    expect(result.observations.map((o) => o.key)).toEqual(['input:/a:x']);
+    expect(result.summary).toContain('1 field could not be confirmed because the app did not accept the submission.');
+  });
+
+  it('has no verdict when the app did not start, and masks the password in its last output', async () => {
+    const plan = await planFor();
+    const result = inputLoggingResult(
+      input(plan, { probe: { reachable: false, signIn: null, submissions: [], error: 'no HTTP response within 5000 ms' }, output: `config ${PASSWORD}\nError: Cannot find module './lib/note-store'\n`, exitCode: 1 }),
+    );
+    expectValidResult(result);
+    expect(result.outcome).toBe('error');
+    expect(result.reason).toContain('The app did not start within 5 seconds (it exited with code 1).');
+    expect(result.reason).toContain("Cannot find module './lib/note-store'");
+    expect(result.reason).toContain('[password]');
+    expect(result.reason).not.toContain(PASSWORD);
+  });
+
+  it('has no verdict when the declared sign-in fails or gets no answer', async () => {
+    const plan = await planFor();
+    const refused = inputLoggingResult(input(plan, { probe: { reachable: true, signIn: { status: 401, cookieCount: 0 }, submissions: [], error: null } }));
+    expectValidResult(refused);
+    expect(refused.outcome).toBe('error');
+    expect(refused.reason).toContain('(POST /login) answered HTTP 401');
+    const silent = inputLoggingResult(input(plan, { probe: { reachable: true, signIn: null, submissions: [], error: 'sign-in request failed: request timed out' } }));
+    expect(silent.outcome).toBe('error');
+    expect(silent.reason).toContain('got no response (sign-in request failed: request timed out)');
+  });
+
+  it('has no verdict when the output was cut off and nothing was found in the kept part', async () => {
+    const plan = await planFor();
+    const result = inputLoggingResult(input(plan, { outputComplete: false }));
+    expectValidResult(result);
+    expect(result.outcome).toBe('error');
+    const leaked = inputLoggingResult(input(plan, { outputComplete: false, output: logLine(plan.writings[0]!) }));
+    expect(leaked.outcome).toBe('fail');
+  });
+});

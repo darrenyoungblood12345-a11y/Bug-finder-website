@@ -1,6 +1,8 @@
 // Synthetic sign-in probe. Zero dependencies: runs imported by the lab, or alone inside a
 // container as `node probe.mjs <baseUrl>` with the credentials in the environment.
 // It reports facts about the sign-in response. Cookie values never leave this module.
+// With `--inputs <plan.json>` it signs in as the repository declared and posts the lab's
+// submissions instead, reporting status codes only.
 import { pathToFileURL } from 'node:url';
 
 const MAX_COOKIES = 20;
@@ -163,15 +165,167 @@ export async function runSignInProbe({ baseUrl, username, password, startupTimeo
   }
 }
 
+const ROUTE_PATH = /^\/(?:[A-Za-z0-9_-][A-Za-z0-9._-]*\/?)*$/;
+const FIELD_NAME = /^[A-Za-z_][A-Za-z0-9_.-]{0,39}$/;
+const MAX_SUBMISSIONS = 40;
+const MAX_FIELDS = 5;
+const MAX_VALUE = 1000;
+
+function isRoute(value) {
+  return typeof value === 'string' && value.length <= 64 && ROUTE_PATH.test(value);
+}
+
+function isField(value) {
+  return typeof value === 'string' && FIELD_NAME.test(value);
+}
+
+/** Checks the plan the lab wrote. Returns a description of the first problem, or null. */
+export function inputPlanProblem(plan) {
+  if (!plan || typeof plan !== 'object') return 'the input plan is not an object';
+  const { signIn, submissions } = plan;
+  if (signIn !== null) {
+    if (!signIn || typeof signIn !== 'object') return 'signIn must be an object or null';
+    if (!isRoute(signIn.path) || !isField(signIn.usernameField) || !isField(signIn.passwordField)) return 'signIn has an invalid path or field name';
+  }
+  if (!Array.isArray(submissions) || submissions.length === 0 || submissions.length > MAX_SUBMISSIONS) return 'submissions must be a non-empty list';
+  for (const submission of submissions) {
+    if (!submission || typeof submission !== 'object' || !isRoute(submission.path)) return 'a submission has an invalid path';
+    const fields = submission.fields;
+    if (!fields || typeof fields !== 'object' || Array.isArray(fields)) return 'a submission has no fields';
+    const entries = Object.entries(fields);
+    if (entries.length === 0 || entries.length > MAX_FIELDS) return 'a submission has too few or too many fields';
+    for (const [name, value] of entries) {
+      if (!isField(name) || typeof value !== 'string' || value.length > MAX_VALUE) return 'a submission has an invalid field';
+    }
+  }
+  return null;
+}
+
+/** Name and value of a Set-Cookie header, to send back on later requests. Never reported. */
+function cookiePair(header) {
+  const text = String(header);
+  const semicolon = text.indexOf(';');
+  const pair = semicolon === -1 ? text : text.slice(0, semicolon);
+  const equals = pair.indexOf('=');
+  if (equals <= 0) return null;
+  return { name: pair.slice(0, equals).trim(), value: pair.slice(equals + 1).trim() };
+}
+
+function keepCookies(jar, response) {
+  for (const header of response.headers.getSetCookie()) {
+    const cookie = cookiePair(header);
+    if (!cookie) continue;
+    if (cookie.value === '') jar.delete(cookie.name);
+    else jar.set(cookie.name, cookie.value);
+  }
+}
+
+function cookieHeader(jar) {
+  return Array.from(jar, ([name, value]) => `${name}=${value}`).join('; ');
+}
+
+async function postForm(base, routePath, fields, jar, requestTimeoutMs, signal) {
+  const headers = { 'Content-Type': 'application/x-www-form-urlencoded' };
+  if (jar.size > 0) headers.Cookie = cookieHeader(jar);
+  const response = await fetch(new URL(routePath, base), {
+    method: 'POST',
+    redirect: 'manual',
+    headers,
+    body: new URLSearchParams(fields).toString(),
+    signal: requestSignal(requestTimeoutMs, signal),
+  });
+  keepCookies(jar, response);
+  await discardBody(response);
+  return response.status;
+}
+
+function accepted(status) {
+  return status >= 200 && status <= 399;
+}
+
+/**
+ * Signs in as declared (when the app has a sign-in), then posts every submission as a form with
+ * the session cookies the app set. Reports status codes only: no cookie, body or value text.
+ *
+ * @param {{ baseUrl: string, username: string, password: string,
+ *   signIn: { path: string, usernameField: string, passwordField: string } | null,
+ *   submissions: Array<{ path: string, fields: Record<string, string> }>,
+ *   startupTimeoutMs?: number, requestTimeoutMs?: number, signal?: AbortSignal }} options
+ */
+export async function runInputProbe({ baseUrl, username, password, signIn, submissions, startupTimeoutMs = 20_000, requestTimeoutMs = 5_000, signal }) {
+  let base;
+  try {
+    base = new URL(baseUrl);
+    if (base.protocol !== 'http:' && base.protocol !== 'https:') throw new Error('unsupported protocol');
+  } catch {
+    return { reachable: false, signIn: null, submissions: [], error: 'invalid base URL' };
+  }
+  const problem = inputPlanProblem({ signIn, submissions });
+  if (problem) return { reachable: false, signIn: null, submissions: [], error: clip(problem, MAX_ERROR) };
+
+  const reachable = await waitUntilReachable(base, startupTimeoutMs, requestTimeoutMs, signal);
+  if (!reachable) {
+    const error = signal?.aborted ? 'probe stopped before the app answered' : `no HTTP response within ${startupTimeoutMs} ms`;
+    return { reachable: false, signIn: null, submissions: [], error };
+  }
+
+  const jar = new Map();
+  let signedIn = null;
+  if (signIn) {
+    try {
+      const fields = { [signIn.usernameField]: String(username ?? ''), [signIn.passwordField]: String(password ?? '') };
+      signedIn = { status: await postForm(base, signIn.path, fields, jar, requestTimeoutMs, signal), cookieCount: jar.size };
+    } catch (err) {
+      return { reachable: true, signIn: null, submissions: [], error: `sign-in request failed: ${describeError(err)}` };
+    }
+    if (!accepted(signedIn.status)) return { reachable: true, signIn: signedIn, submissions: [], error: null };
+  }
+
+  const results = [];
+  let error = null;
+  for (const submission of submissions) {
+    if (signal?.aborted) break;
+    try {
+      results.push({ status: await postForm(base, submission.path, submission.fields, jar, requestTimeoutMs, signal) });
+    } catch (err) {
+      results.push({ status: 0 });
+      error ??= `a submission to ${submission.path} failed: ${describeError(err)}`;
+    }
+  }
+  return { reachable: true, signIn: signedIn, submissions: results, error: error && clip(error, MAX_ERROR) };
+}
+
 function positiveInt(raw, fallback) {
   return raw && /^\d{1,7}$/.test(raw) && Number(raw) > 0 ? Number(raw) : fallback;
 }
 
 async function main() {
   const baseUrl = process.argv[2];
-  if (!baseUrl) {
-    process.stderr.write('usage: node probe.mjs <baseUrl>\n');
+  const mode = process.argv[3];
+  if (!baseUrl || (mode !== undefined && (mode !== '--inputs' || !process.argv[4]))) {
+    process.stderr.write('usage: node probe.mjs <baseUrl> [--inputs <plan.json>]\n');
     process.exitCode = 2;
+    return;
+  }
+  if (mode === '--inputs') {
+    const { readFile } = await import('node:fs/promises');
+    let plan;
+    try {
+      plan = JSON.parse(await readFile(process.argv[4], 'utf8'));
+    } catch {
+      plan = null;
+    }
+    const result = await runInputProbe({
+      baseUrl,
+      username: process.env.LAB_SYNTHETIC_USER ?? '',
+      password: process.env.LAB_SYNTHETIC_PASSWORD ?? '',
+      signIn: plan?.signIn ?? null,
+      submissions: plan?.submissions,
+      startupTimeoutMs: positiveInt(process.env.LAB_PROBE_STARTUP_TIMEOUT_MS, 20_000),
+      requestTimeoutMs: positiveInt(process.env.LAB_PROBE_REQUEST_TIMEOUT_MS, 5_000),
+    });
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    process.exitCode = 0;
     return;
   }
   const result = await runSignInProbe({

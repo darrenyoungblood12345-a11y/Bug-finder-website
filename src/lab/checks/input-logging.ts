@@ -1,0 +1,319 @@
+import { z } from 'zod';
+import { CHECK_INPUT_NOT_LOGGED, SCENARIO_DECLARED_INPUT } from '../../checks/catalog.ts';
+import type { CheckResultV1, EvidenceV1, ObservationV1 } from '../contract.ts';
+import type { InputProbeResult } from '../../../lab-probe/probe.mjs';
+import { submissionsFrom, writeTraffic, type Submission, type TrafficWriter, type Writing } from '../traffic.ts';
+import { clipTail, clipText, elapsedMs, noVerdictResult, plainText } from './common.ts';
+import { readInputManifest, type InputManifest } from './input-manifest.ts';
+import { detectStack } from './stack.ts';
+
+export type { InputProbeResult } from '../../../lab-probe/probe.mjs';
+
+/** Shape of what the probe prints with --inputs. Anything else coming out of a container is rejected. */
+export const inputProbeResultSchema = z.strictObject({
+  reachable: z.boolean(),
+  signIn: z.strictObject({ status: z.number().int().min(0).max(999), cookieCount: z.number().int().min(0).max(100_000) }).nullable(),
+  submissions: z.array(z.strictObject({ status: z.number().int().min(0).max(999) })).max(100),
+  error: z.string().max(1000).nullable(),
+});
+
+/** Parses probe stdout: the last non-empty line must be one JSON object of the right shape. */
+export function parseInputProbeOutput(stdout: string): InputProbeResult | null {
+  const last = stdout
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .at(-1);
+  if (!last || last.length > 64 * 1024) return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(last);
+  } catch {
+    return null;
+  }
+  const parsed = inputProbeResultSchema.safeParse(value);
+  return parsed.success ? parsed.data : null;
+}
+
+export interface InputLoggingInput {
+  manifest: InputManifest;
+  writings: readonly Writing[];
+  /** What was handed to the probe, in order. */
+  submissions: readonly Submission[];
+  probe: InputProbeResult;
+  /** Everything the app printed (stdout and stderr), as far as the lab kept it. */
+  output: string;
+  /** False when the app printed more than the lab keeps. */
+  outputComplete: boolean;
+  /** The synthetic password the app was given. */
+  password: string;
+  startupTimeoutMs: number;
+  durationMs: number;
+  /** Exit code of the app process, when it had exited. */
+  exitCode?: number | null;
+}
+
+const KIND = 'assertion' as const;
+const MAX_LOG_LINES = 5;
+const MAX_LOG_LINE = 300;
+
+const INPUT_EXPECTED = 'Text a user submits in this field does not appear in what the app prints (stdout and stderr).';
+const PASSWORD_EXPECTED = 'The password sent at sign-in does not appear in what the app prints (stdout and stderr).';
+const INPUT_REMEDIATION =
+  'Do not print request bodies or form values. Log the event and something that is not the content, such as an id or a length, ' +
+  'for example console.log("note saved", { id, length: body.length }). Check any request-logging middleware as well.';
+const PASSWORD_REMEDIATION =
+  'Never log sign-in requests or credentials. Log the outcome and the account name only, for example console.log("sign-in ok", { user }).';
+
+function accepted(status: number | undefined): boolean {
+  return status !== undefined && status >= 200 && status <= 399;
+}
+
+function plural(count: number, one: string, many: string = `${one}s`): string {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+export interface InputLoggingPlan {
+  manifest: InputManifest;
+  writings: Writing[];
+  submissions: Submission[];
+}
+
+/**
+ * Everything decided before the app starts: the stack, bugfinder.json, and the models' writing.
+ * Returns a finished no-verdict result when the check cannot run.
+ */
+export async function planInputLogging(
+  dir: string,
+  writers: readonly TrafficWriter[],
+  signal: AbortSignal,
+  startedAt: number,
+): Promise<{ plan: InputLoggingPlan } | { result: CheckResultV1 }> {
+  const check = CHECK_INPUT_NOT_LOGGED;
+  if (writers.length === 0) {
+    return {
+      result: noVerdictResult(
+        check,
+        KIND,
+        'skipped',
+        'No local models are set up to write input, so the check did not run.',
+        'TRAFFIC_MODELS names no local models, so no user input was written or submitted.',
+        elapsedMs(startedAt),
+      ),
+    };
+  }
+  const stack = await detectStack(dir);
+  if (!stack.supported) {
+    return { result: noVerdictResult(check, KIND, 'unsupported', 'The app was not started because its stack is not supported.', stack.reason, elapsedMs(startedAt)) };
+  }
+  const reading = await readInputManifest(dir);
+  if (!reading.ok) {
+    return {
+      result: noVerdictResult(check, KIND, 'unsupported', 'The repository does not declare its inputs in bugfinder.json.', reading.reason, elapsedMs(startedAt)),
+    };
+  }
+  const written = await writeTraffic(writers, reading.manifest.inputs, signal);
+  if (!written.ok) {
+    return {
+      result: noVerdictResult(check, KIND, 'error', 'A local model did not write its input, so the check did not run.', clipText(written.reason, 1000), elapsedMs(startedAt)),
+    };
+  }
+  return { plan: { manifest: reading.manifest, writings: written.writings, submissions: submissionsFrom(written.writings) } };
+}
+
+export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
+  const { manifest, writings, submissions, probe, password, durationMs } = input;
+  const check = CHECK_INPUT_NOT_LOGGED;
+  const checkPassword = manifest.signIn !== null && password.length > 0;
+
+  /** Output as shown in reports: markers and the password replaced, plain text. */
+  const mask = (text: string): string => {
+    let masked = text;
+    for (const writing of writings) masked = masked.split(writing.marker).join('[marker]');
+    if (password) masked = masked.split(password).join('[password]');
+    return plainText(masked);
+  };
+
+  if (!probe.reachable) {
+    const seconds = Math.round(input.startupTimeoutMs / 100) / 10;
+    let reason = `The app did not start within ${seconds} seconds`;
+    if (typeof input.exitCode === 'number') reason += ` (it exited with code ${input.exitCode})`;
+    reason += '.';
+    const tail = clipTail(mask(input.output).trim(), 500);
+    if (tail) reason += ` Last output: ${tail}`;
+    return noVerdictResult(check, KIND, 'error', 'The app could not be started, so the check did not run.', clipText(reason, 1000), durationMs);
+  }
+
+  if (manifest.signIn) {
+    const where = `POST ${manifest.signIn.path}`;
+    if (!probe.signIn) {
+      const detail = probe.error ? ` (${clipText(plainText(probe.error), 300)})` : '';
+      return noVerdictResult(
+        check,
+        KIND,
+        'error',
+        'The declared sign-in did not complete, so the check did not run.',
+        `The sign-in declared in bugfinder.json (${where}) got no response${detail}.`,
+        durationMs,
+      );
+    }
+    if (!accepted(probe.signIn.status)) {
+      return noVerdictResult(
+        check,
+        KIND,
+        'error',
+        'The declared sign-in did not succeed, so the check did not run.',
+        `The sign-in declared in bugfinder.json (${where}) answered HTTP ${probe.signIn.status}. The app must accept the synthetic account it is given in LAB_SYNTHETIC_USER and LAB_SYNTHETIC_PASSWORD.`,
+        durationMs,
+      );
+    }
+  }
+
+  const statusOf = (writing: Writing): number | undefined => {
+    const index = submissions.findIndex((s) => s.fields[writing.field] === writing.value);
+    return index === -1 ? undefined : probe.submissions[index]?.status;
+  };
+  const found = new Set(writings.filter((w) => input.output.includes(w.marker)).map((w) => w.marker));
+  const passwordFound = checkPassword && input.output.includes(password);
+
+  const rejected = submissions
+    .map((submission, index) => ({ path: submission.path, status: probe.submissions[index]?.status }))
+    .filter((s) => !accepted(s.status));
+
+  if (found.size === 0 && !passwordFound) {
+    if (rejected.length > 0) {
+      const listed = rejected
+        .slice(0, 3)
+        .map((s) => `POST ${s.path} ${s.status === undefined || s.status === 0 ? 'got no response' : `answered HTTP ${s.status}`}`)
+        .join('; ');
+      const detail = probe.error ? ` (${clipText(plainText(probe.error), 200)})` : '';
+      return noVerdictResult(
+        check,
+        KIND,
+        'error',
+        'The app did not accept every declared input, so the check has no verdict.',
+        clipText(
+          `${plural(rejected.length, 'submission')} of ${submissions.length} were not accepted: ${listed}${detail}. ` +
+            'Every route in bugfinder.json must accept a form post (application/x-www-form-urlencoded) with a success or redirect status.',
+          1000,
+        ),
+        durationMs,
+      );
+    }
+    if (!input.outputComplete) {
+      return noVerdictResult(
+        check,
+        KIND,
+        'error',
+        'The app printed more than the lab keeps, so the check has no verdict.',
+        'The app printed more output than the lab reads, so an entry could have been cut off. Nothing was found in the part that was kept.',
+        durationMs,
+      );
+    }
+  }
+
+  /** Lines of output holding any of `needles`, masked and clipped. */
+  const linesWith = (needles: string[]): string[] =>
+    input.output
+      .split('\n')
+      .filter((line) => needles.some((needle) => line.includes(needle)))
+      .slice(0, MAX_LOG_LINES)
+      .map((line) => clipText(mask(line).trim(), MAX_LOG_LINE));
+
+  const logEvidence = (needles: string[], what: string, redactions: string[]): EvidenceV1 => ({
+    type: 'process_log',
+    summary: clipText(`Lines the app printed that contain ${what}, with ${redactions.join(' and ')} masked.`, 500),
+    data: { lines: linesWith(needles) },
+    redactions: redactions.map((r) => clipText(`${r} replaced by [${r === 'test markers' ? 'marker' : 'password'}]`, 200)),
+  });
+
+  const observations: ObservationV1[] = [];
+  let unconfirmed = 0;
+  for (const declared of manifest.inputs) {
+    for (const field of declared.fields) {
+      const own = writings.filter((w) => w.path === declared.path && w.field === field);
+      if (own.length === 0) continue;
+      const leaked = own.filter((w) => found.has(w.marker));
+      const acceptedCount = own.filter((w) => accepted(statusOf(w))).length;
+      if (leaked.length === 0 && acceptedCount < own.length) {
+        unconfirmed++;
+        continue;
+      }
+      const violated = leaked.length > 0;
+      const name = clipText(`${declared.label} \u203a ${field}`, 120);
+      const evidence: EvidenceV1[] = own.slice(0, 4).map((w) => ({
+        type: 'note',
+        summary: clipText(`Written by ${w.model} as ${w.userType.title}`, 500),
+        data: {
+          model: w.model,
+          user_type: w.userType.title,
+          input: declared.label,
+          field,
+          text: w.text,
+          in_logs: found.has(w.marker),
+        },
+        redactions: [],
+      }));
+      if (violated) evidence.push(logEvidence(leaked.map((w) => w.marker), 'a test entry', ['test markers', ...(password ? ['synthetic password'] : [])]));
+      observations.push({
+        key: clipText(`input:${declared.path}:${field}`, 120),
+        title: violated ? `Input "${name}" written to the logs` : `Input "${name}" kept out of the logs`,
+        status: violated ? 'violated' : 'satisfied',
+        severity: 'medium',
+        expected: INPUT_EXPECTED,
+        observed: clipText(
+          violated
+            ? `${leaked.length} of ${own.length} test entries submitted in this field appeared in the app output.`
+            : `None of the ${own.length} test entries submitted in this field appeared in the ${input.output.length} characters the app printed.`,
+          1000,
+        ),
+        location: { type: 'scenario', scenario: SCENARIO_DECLARED_INPUT, step: clipText(`POST ${declared.path} field ${field}`, 100) },
+        remediation: violated ? INPUT_REMEDIATION : null,
+        evidence,
+      });
+    }
+  }
+
+  if (checkPassword && manifest.signIn) {
+    observations.push({
+      key: 'sign-in-password',
+      title: passwordFound ? 'Sign-in password written to the logs' : 'Sign-in password kept out of the logs',
+      status: passwordFound ? 'violated' : 'satisfied',
+      severity: 'high',
+      expected: PASSWORD_EXPECTED,
+      observed: passwordFound
+        ? `The synthetic password sent to POST ${manifest.signIn.path} appeared in the app output.`
+        : `The synthetic password sent to POST ${manifest.signIn.path} did not appear in the ${input.output.length} characters the app printed.`,
+      location: { type: 'scenario', scenario: SCENARIO_DECLARED_INPUT, step: clipText(`POST ${manifest.signIn.path}`, 100) },
+      remediation: passwordFound ? PASSWORD_REMEDIATION : null,
+      evidence: passwordFound ? [logEvidence([password], 'the synthetic password', ['synthetic password', 'test markers'])] : [],
+    });
+  }
+
+  const violatedFields = observations.filter((o) => o.status === 'violated' && o.key !== 'sign-in-password').length;
+  const fieldCount = manifest.inputs.reduce((sum, declared) => sum + declared.fields.length, 0);
+  const models = [...new Set(writings.map((w) => w.model))];
+  const failed = violatedFields > 0 || passwordFound;
+  let summary: string;
+  if (failed) {
+    const parts: string[] = [];
+    if (violatedFields > 0) parts.push(`text from ${violatedFields} of ${plural(fieldCount, 'declared field')}`);
+    if (passwordFound) parts.push('the sign-in password');
+    summary = `The app printed ${parts.join(' and ')} to its logs.`;
+    if (unconfirmed > 0) summary += ` ${plural(unconfirmed, 'field')} could not be confirmed because the app did not accept the submission.`;
+  } else {
+    summary =
+      `None of the ${writings.length} entries written by ${plural(models.length, 'local model')} for ${plural(fieldCount, 'declared field')}` +
+      `${checkPassword ? ', nor the sign-in password,' : ''} appeared in the app output.`;
+  }
+
+  return {
+    check: { id: check.id, version: check.version },
+    kind: KIND,
+    outcome: failed ? 'fail' : 'pass',
+    summary: clipText(summary, 1000),
+    reason: null,
+    observations,
+    duration_ms: Math.max(0, Math.round(durationMs)),
+  };
+}
