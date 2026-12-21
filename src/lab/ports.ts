@@ -55,6 +55,14 @@ export interface JobExecutor {
    * (snapshot missing, runtime unavailable). Always cleans up what it started.
    */
   execute(job: JobRequestV1, ctx: ExecutionContext): Promise<CheckResultV1[]>;
+  /**
+   * Whether the executor can safely take another job. An executor that could not confirm
+   * its own cleanup (a container that may still be running, a runtime that stopped
+   * answering) reports `ok: false` with a short reason; the engine then reports the worker
+   * as not ready and starts no new job until this is ok again. Optional: an executor
+   * without it is always ready.
+   */
+  readiness?(): { ok: boolean; detail: string | null };
 }
 
 export interface LabEngine {

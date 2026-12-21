@@ -169,6 +169,19 @@ export const observationSchema = z.strictObject({
 });
 export type ObservationV1 = z.infer<typeof observationSchema>;
 
+export const sourceCoverageSchema = z.strictObject({
+  /** True only when every in-scope file was read in full and no cap cut the review or its report. */
+  complete: z.boolean(),
+  /** When not complete: in-scope files that were not reviewed, or only reviewed in part. */
+  unreviewed_paths: z.array(z.string().min(1).max(500)).max(200),
+  /**
+   * True when the list above is itself cut short, or the gap is not tied to particular files
+   * (a report cap was reached, a model reply was cut off). Then no absence proves anything.
+   */
+  indeterminate: z.boolean(),
+});
+export type SourceCoverageV1 = z.infer<typeof sourceCoverageSchema>;
+
 export const checkResultSchema = z
   .strictObject({
     check: checkRefSchema,
@@ -179,6 +192,13 @@ export const checkResultSchema = z
     reason: z.string().min(1).max(1000).nullable(),
     observations: z.array(observationSchema).max(50),
     duration_ms: z.number().int().min(0),
+    /**
+     * How much of the source a source review's verdict covers. A key that is absent from
+     * the observations only says "no longer flagged" when the file it was seen in was
+     * actually reviewed. Absent on assertions and on results written before this field
+     * existed: treat an absent value as unknown coverage, never as complete.
+     */
+    coverage: sourceCoverageSchema.optional(),
   })
   .superRefine((result, ctx) => {
     const problem = checkResultProblem(result);
