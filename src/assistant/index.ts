@@ -3,7 +3,7 @@ import { newId } from '../core/ids.ts';
 import { InferenceUnavailableError, NotFoundError, ValidationError } from '../core/errors.ts';
 import type { AgentDirectory, AssistantService, ModelChatResponse, ModelClient, ReviewService, Store } from '../core/ports.ts';
 import type { AssistantMessage, Citation, Mode, Project, RunReport, User } from '../core/types.ts';
-import { checkModelCitations, checkOutcomeClaims, markUnverified, withoutUnverifiedNote } from './citations.ts';
+import { checkModelCitations, checkOutcomeClaims, markUnverified, withoutCopiedNotes, withoutUnverifiedNote } from './citations.ts';
 import { buildAssistantPrompt, DEFAULT_PROMPT_RUNS, MAX_HISTORY_PAIRS } from './prompt.ts';
 import { buildChangeSummary, openFindingLine, runOutcomeLine } from './summary.ts';
 import type { SummaryLine } from './summary.ts';
@@ -24,17 +24,20 @@ export const TOO_LARGE_TEXT = "The question and the records it needs are too lar
 export const AGENT_TOO_LARGE_TEXT = "The question and the records it needs are too large for your agent's context window, so it was not asked. This answer comes straight from the records.";
 export const CONTRADICTED_TEXT = "The local model's answer stated a verdict or a resolution that the records it cited do not show, so it is not shown. This answer comes straight from the records.";
 export const AGENT_CONTRADICTED_TEXT = "Your agent's answer stated a verdict or a resolution that the records it cited do not show, so it is not shown. This answer comes straight from the records.";
-const NAMED_RUN = /(?<![A-Za-z0-9_])run_[0-9a-z]{8,40}(?![A-Za-z0-9_])/g;
+export const NAMED_RUN = /(?<![A-Za-z0-9_])run_[0-9a-z]{8,40}(?![A-Za-z0-9_])/g;
 
 const CHANGE_INTENT = /\b(chang\w*|since|differ\w*|compar\w*|fix\w*)\b/i;
 const FINDING_INTENT = /\b(open\w*|findings?|bugs?|issues?|problems?)\b/i;
 
-function requireText(value: unknown, what: string): string {
+export function requireText(value: unknown, what: string): string {
   if (typeof value !== 'string') throw new ValidationError(`${what} must be text`);
   const text = value.trim();
   if (text.length < 1 || text.length > MAX_TEXT) throw new ValidationError(`${what} must be between 1 and ${MAX_TEXT} characters`);
   return text;
 }
+
+/** What pairing questions with answers needs to know of a message, in either kind of conversation. */
+type TurnMessage = Pick<AssistantMessage, 'role' | 'source' | 'turnId'>;
 
 /**
  * Earlier conversation as complete exchanges only: a user question and the model or agent
@@ -45,11 +48,11 @@ function requireText(value: unknown, what: string): string {
  * out, so the chat strictly alternates user/assistant. Keeps the last MAX_HISTORY_PAIRS
  * exchanges, oldest first.
  */
-export function completePairs(messages: AssistantMessage[]): AssistantMessage[] {
-  const answered = (m: AssistantMessage) => m.role === 'assistant' && (m.source === 'model' || m.source === 'agent');
-  const answers = new Map<string, AssistantMessage>();
+export function completePairs<T extends TurnMessage>(messages: T[]): T[] {
+  const answered = (m: T) => m.role === 'assistant' && (m.source === 'model' || m.source === 'agent');
+  const answers = new Map<string, T>();
   for (const m of messages) if (m.turnId && answered(m) && !answers.has(m.turnId)) answers.set(m.turnId, m);
-  const out: AssistantMessage[] = [];
+  const out: T[] = [];
   for (let i = 0; i < messages.length; i++) {
     const question = messages[i]!;
     if (question.role !== 'user') continue;
@@ -72,14 +75,14 @@ export function completePairs(messages: AssistantMessage[]): AssistantMessage[] 
  * the answers were stored in. Messages without a turn id (stored before turns existed), and
  * answers whose question is not in the list, stay where they are.
  */
-export function transcript(messages: AssistantMessage[]): AssistantMessage[] {
+export function transcript<T extends TurnMessage>(messages: T[]): T[] {
   const questions = new Set(messages.filter((m) => m.role === 'user' && m.turnId).map((m) => m.turnId as string));
-  const answersOf = new Map<string, AssistantMessage[]>();
+  const answersOf = new Map<string, T[]>();
   for (const m of messages) {
     if (m.role !== 'assistant' || !m.turnId || !questions.has(m.turnId)) continue;
     answersOf.set(m.turnId, [...(answersOf.get(m.turnId) ?? []), m]);
   }
-  const out: AssistantMessage[] = [];
+  const out: T[] = [];
   for (const m of messages) {
     if (m.role === 'assistant' && m.turnId && questions.has(m.turnId)) continue;
     out.push(m);
@@ -88,7 +91,7 @@ export function transcript(messages: AssistantMessage[]): AssistantMessage[] {
   return out;
 }
 
-function mergeCitations(lines: SummaryLine[]): Citation[] {
+export function mergeCitations(lines: SummaryLine[]): Citation[] {
   const seen = new Set<string>();
   const out: Citation[] = [];
   for (const line of lines) {
@@ -100,6 +103,38 @@ function mergeCitations(lines: SummaryLine[]): Citation[] {
     }
   }
   return out;
+}
+
+function findingsLines(store: Store, userId: string, projectId: string): SummaryLine[] {
+  const open = store.listFindings(userId, projectId, { status: 'open' });
+  if (open.length === 0) return [{ text: 'There are no open findings for this project.', citations: [] }];
+  return [{ text: `There ${open.length === 1 ? 'is 1 open finding' : `are ${open.length} open findings`}:`, citations: [] }, ...open.map(openFindingLine)];
+}
+
+function overviewLines(store: Store, userId: string, projectId: string, changes: SummaryLine[]): SummaryLine[] {
+  const latest = store.listRuns(userId, projectId, { limit: 1 })[0];
+  const lines: SummaryLine[] = [];
+  if (latest) {
+    lines.push(
+      latest.state === 'complete'
+        ? runOutcomeLine(store, userId, latest, 'The latest review is')
+        : {
+            text: `The latest review is run [${latest.id}] on commit ${shortSha(latest.commitSha)}, which is ${latest.state}${latest.failure ? ` (${latest.failure.code}: ${latest.failure.message})` : ''}.`,
+            citations: [{ type: 'run', id: latest.id }],
+          },
+    );
+  }
+  const findings = store.listFindings(userId, projectId);
+  const open = findings.filter((f) => f.status === 'open').length;
+  lines.push({ text: `Findings: ${open} open, ${findings.length - open} resolved.`, citations: [] });
+  return [...lines, ...changes];
+}
+
+/** The answer to a question about one project, straight from its stored records. */
+export function recordsLines(store: Store, reviews: Pick<ReviewService, 'compareRuns'>, userId: string, projectId: string, question: string): SummaryLine[] {
+  if (!CHANGE_INTENT.test(question) && FINDING_INTENT.test(question)) return findingsLines(store, userId, projectId);
+  const changes = buildChangeSummary(store, reviews, userId, projectId).lines;
+  return CHANGE_INTENT.test(question) ? changes : overviewLines(store, userId, projectId, changes);
 }
 
 export function createAssistantService(deps: {
@@ -125,37 +160,8 @@ export function createAssistantService(deps: {
     return buildChangeSummary(store, reviews, userId, projectId);
   }
 
-  function findingsLines(userId: string, projectId: string): SummaryLine[] {
-    const open = store.listFindings(userId, projectId, { status: 'open' });
-    if (open.length === 0) return [{ text: 'There are no open findings for this project.', citations: [] }];
-    return [{ text: `There ${open.length === 1 ? 'is 1 open finding' : `are ${open.length} open findings`}:`, citations: [] }, ...open.map(openFindingLine)];
-  }
-
-  function overviewLines(userId: string, projectId: string, changes: SummaryLine[]): SummaryLine[] {
-    const latest = store.listRuns(userId, projectId, { limit: 1 })[0];
-    const lines: SummaryLine[] = [];
-    if (latest) {
-      lines.push(
-        latest.state === 'complete'
-          ? runOutcomeLine(store, userId, latest, 'The latest review is')
-          : {
-              text: `The latest review is run [${latest.id}] on commit ${shortSha(latest.commitSha)}, which is ${latest.state}${latest.failure ? ` (${latest.failure.code}: ${latest.failure.message})` : ''}.`,
-              citations: [{ type: 'run', id: latest.id }],
-            },
-      );
-    }
-    const findings = store.listFindings(userId, projectId);
-    const open = findings.filter((f) => f.status === 'open').length;
-    lines.push({ text: `Findings: ${open} open, ${findings.length - open} resolved.`, citations: [] });
-    return [...lines, ...changes];
-  }
-
   function recordsAnswer(userId: string, projectId: string, question: string): { text: string; citations: Citation[] } {
-    const changes = buildChangeSummary(store, reviews, userId, projectId).lines;
-    let lines: SummaryLine[];
-    if (CHANGE_INTENT.test(question)) lines = changes;
-    else if (FINDING_INTENT.test(question)) lines = findingsLines(userId, projectId);
-    else lines = overviewLines(userId, projectId, changes);
+    const lines = recordsLines(store, reviews, userId, projectId, question);
     return { text: lines.map((l) => l.text).join('\n'), citations: mergeCitations(lines) };
   }
 
@@ -232,13 +238,7 @@ export function createAssistantService(deps: {
       if (!(error instanceof InferenceUnavailableError)) throw error;
       return outageAnswer();
     }
-    // A copy of the "not checked" note in the reply itself is the model's, not the checker's:
-    // it is taken off, so the stored reply carries the note only when the checker adds it.
-    let reply = response.content.trim();
-    for (let before = ''; before !== reply; ) {
-      before = reply;
-      reply = withoutUnverifiedNote(reply).trimEnd();
-    }
+    const reply = withoutCopiedNotes(response.content);
 
     // A blank reply, or one the server says stopped at its output limit, is not an answer: a
     // cut-off one can stop before its qualifications. It is not stored as the model's words

@@ -12,9 +12,10 @@ const WORD_CHAR = /[A-Za-z0-9_]/;
 const ELLIPSIS = '...';
 export const MAX_REPLY_CHARS = 8000;
 
-function isValid(store: Store, userId: string, projectId: string, id: string): boolean {
-  if (id.startsWith('run_')) return store.getRun(userId, id)?.projectId === projectId;
-  return store.getFinding(userId, id)?.finding.projectId === projectId;
+/** The project of the user's run or finding with this id. Null when there is none, or it is someone else's. */
+export function projectOfRecord(store: Store, userId: string, id: string): string | null {
+  if (id.startsWith('run_')) return store.getRun(userId, id)?.projectId ?? null;
+  return store.getFinding(userId, id)?.finding.projectId ?? null;
 }
 
 /**
@@ -34,15 +35,26 @@ function idsIn(text: string): string[] {
 }
 
 /**
- * Keeps only references to this user's records in this project. Others are removed from
- * the text and counted in a closing note. The reply is clipped to MAX_REPLY_CHARS first,
- * and `citations` lists only the valid ids that remain in the stored text.
+ * Keeps only references to this user's records in this project (or, given a set, in these
+ * projects). Others are removed from the text and counted in a closing note, which calls the
+ * records `recordsName`. The reply is clipped to MAX_REPLY_CHARS first, and `citations` lists
+ * only the valid ids that remain in the stored text.
  */
-export function checkModelCitations(store: Store, userId: string, projectId: string, reply: string): { content: string; citations: Citation[] } {
+export function checkModelCitations(
+  store: Store,
+  userId: string,
+  projects: string | ReadonlySet<string>,
+  reply: string,
+  recordsName = "this project's records",
+): { content: string; citations: Citation[] } {
+  const allowed = typeof projects === 'string' ? new Set([projects]) : projects;
   const clipped = clip(reply.trim(), MAX_REPLY_CHARS);
 
   const validity = new Map<string, boolean>();
-  for (const id of idsIn(clipped)) validity.set(id, isValid(store, userId, projectId, id));
+  for (const id of idsIn(clipped)) {
+    const projectId = projectOfRecord(store, userId, id);
+    validity.set(id, projectId !== null && allowed.has(projectId));
+  }
   let removed = 0;
   for (const ok of validity.values()) if (!ok) removed += 1;
 
@@ -56,7 +68,7 @@ export function checkModelCitations(store: Store, userId: string, projectId: str
       .trim();
   }
 
-  const note = removed > 0 ? `(${removed} reference(s) removed: not found in this project's records.)` : '';
+  const note = removed > 0 ? `(${removed} reference(s) removed: not found in ${recordsName}.)` : '';
   const room = MAX_REPLY_CHARS - (note ? note.length + 2 : 0);
   content = clip(content, room);
   if (note) content = content ? `${content}\n\n${note}` : note;
@@ -149,7 +161,8 @@ const STATUS_SUPPORTS: Record<string, readonly Claim[]> = {
 export interface SuppliedRecords {
   /** Newest first. */
   reports: RunReport[];
-  findings: Array<{ id: string; status: string; resolvedRunId: string | null; check?: string; title?: string }>;
+  /** `projectId` is needed only when the records are of more than one project. */
+  findings: Array<{ id: string; status: string; resolvedRunId: string | null; check?: string; title?: string; projectId?: string }>;
 }
 
 type SuppliedFinding = SuppliedRecords['findings'][number];
@@ -259,8 +272,12 @@ export function checkOutcomeClaims(text: string, supplied: SuppliedRecords): Cla
   const findings = new Map(supplied.findings.map((f) => [f.id, f]));
   const result: ClaimCheck = { contradicted: 0, unverified: 0 };
 
-  let newest: RunReport | undefined;
-  for (const r of supplied.reports) if (!newest || r.run.createdAt > newest.run.createdAt) newest = r;
+  // Per project: "since [run]" is about the newest run of that run's own project.
+  const newest = new Map<string, RunReport>();
+  for (const r of supplied.reports) {
+    const known = newest.get(r.run.projectId);
+    if (!known || r.run.createdAt > known.run.createdAt) newest.set(r.run.projectId, r);
+  }
 
   const checkIds = new Set<string>(CHECK_CATALOG.map((e) => e.ref.id));
   for (const r of supplied.reports) for (const c of r.checks) checkIds.add(c.checkId);
@@ -325,12 +342,14 @@ export function checkOutcomeClaims(text: string, supplied: SuppliedRecords): Cla
   };
 
   const runResolution = (report: RunReport, c: ClaimAt, said: Set<string>, before: SuppliedFinding[]): Verdict => {
-    const here = supplied.findings.filter((f) => f.resolvedRunId === report.run.id && STATUS_SUPPORTS[f.status]?.includes(c.claim));
+    // Findings of another project say nothing about what this run resolved.
+    const ofProject = supplied.findings.filter((f) => f.projectId === undefined || f.projectId === report.run.projectId);
+    const here = ofProject.filter((f) => f.resolvedRunId === report.run.id && STATUS_SUPPORTS[f.status]?.includes(c.claim));
     if (here.length === 0) return 'contradicts';
-    const named = supplied.findings.filter((f) => [...problemWords.get(f)!].some((w) => said.has(w)));
+    const named = ofProject.filter((f) => [...problemWords.get(f)!].some((w) => said.has(w)));
     if (named.length > 0) return named.some((f) => here.includes(f)) ? 'supports' : 'unknown';
     // "Every finding was fixed in [run]": so must every finding sent be.
-    if (c.every) return supplied.findings.every((f) => here.includes(f)) ? 'supports' : supplied.findings.some((f) => f.status === 'open') ? 'contradicts' : 'unknown';
+    if (c.every) return ofProject.every((f) => here.includes(f)) ? 'supports' : ofProject.some((f) => f.status === 'open') ? 'contradicts' : 'unknown';
     if (before.length > 0) return before.every((f) => here.includes(f)) ? 'supports' : 'unknown';
     return 'supports';
   };
@@ -392,7 +411,7 @@ export function checkOutcomeClaims(text: string, supplied: SuppliedRecords): Cla
       if (x.role === 'compared') continue;
       const report = runs.get(x.id);
       if (report) {
-        const about = x.role === 'since' ? (newest ?? report) : report;
+        const about = x.role === 'since' ? (newest.get(report.run.projectId) ?? report) : report;
         if (!aboutRuns.includes(about)) aboutRuns.push(about);
         if (x.role === 'about' && !inRuns.includes(x.id)) inRuns.push(x.id);
         continue;
@@ -480,6 +499,20 @@ const UNVERIFIED_NOTE = /\n*\(Not checked against the records: \d+ statement\(s\
 /** The reply as the model or agent wrote it, without the note markUnverified added for the reader. */
 export function withoutUnverifiedNote(content: string): string {
   return content.replace(UNVERIFIED_NOTE, '');
+}
+
+/**
+ * A reply as it came from the model or agent, trimmed, with any copy of the "not checked" note
+ * taken off. Such a copy is the model's, not the checker's: the stored reply carries the note
+ * only when the checker adds it.
+ */
+export function withoutCopiedNotes(content: string): string {
+  let reply = content.trim();
+  for (let before = ''; before !== reply; ) {
+    before = reply;
+    reply = withoutUnverifiedNote(reply).trimEnd();
+  }
+  return reply;
 }
 
 /**
