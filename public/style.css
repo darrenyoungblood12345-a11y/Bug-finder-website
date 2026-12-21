@@ -62,12 +62,21 @@ h1, h2, h3, h4, h5 { line-height: 1.25; margin: 0 0 0.5rem; }
   text-decoration: none;
 }
 
+.site-nav { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; margin-right: auto; }
+.site-nav__link { padding: 0.25rem 0; text-decoration: none; border-bottom: 2px solid transparent; }
+.site-nav__link:hover { text-decoration: underline; }
+.site-nav__link--current { color: var(--color-text); font-weight: 600; border-bottom-color: var(--color-link); }
+
 .site-header__account {
   display: flex;
   align-items: center;
   gap: 0.75rem;
+  min-width: 0;
   color: var(--color-muted);
 }
+/* A login or name can be one long word: it breaks rather than widen the page. */
+.site-header__user { min-width: 0; overflow-wrap: anywhere; }
+.site-header__account .button { white-space: nowrap; }
 
 .banner { padding: 0.6rem var(--space); font-weight: 600; text-align: center; }
 .banner--fixture { background: var(--color-flag-bg); color: var(--color-flag-text); border-bottom: 1px solid var(--color-border); }
@@ -201,6 +210,27 @@ h1, h2, h3, h4, h5 { line-height: 1.25; margin: 0 0 0.5rem; }
 .repo-list__item--disabled { color: var(--color-muted); }
 .message { padding: 0.5rem 0; border-bottom: 1px solid var(--color-border); }
 .message--user .message__meta { color: var(--color-muted); }
+
+/* Personal agent: the conversation reads as a chat, the person's questions set in from the left */
+
+.conversation { list-style: none; padding: 0; margin: 0 0 var(--space); }
+
+.conversation__message {
+  width: fit-content;
+  max-width: 90%;
+  margin-bottom: 0.75rem;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background: var(--color-bg);
+  overflow-wrap: anywhere;
+  /* After a question the page opens at the newest message; this keeps the end of the one before it in view. */
+  scroll-margin-top: 6rem;
+}
+.conversation__message--user { margin-left: auto; background: var(--color-active-bg); }
+.conversation__message--outage { background: var(--color-flag-bg); }
+.conversation__meta { margin: 0 0 0.25rem; font-size: 0.875rem; }
+.agent-projects__item { overflow-wrap: anywhere; }
 
 /* Forms */
 

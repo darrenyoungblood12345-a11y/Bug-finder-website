@@ -17,7 +17,8 @@ The styling in `public/style.css` is a deliberate placeholder.
 |---|---|
 | Works today, tested here | Fixture mode end to end: sign-in, projects, reviews, findings, comparison, assistant answers from records, JSON API. 628 automated tests. The demo path below was also clicked through in headless Chrome. |
 | Built and unit tested, not yet run for real | Live mode: GitHub App sign-in and snapshots (tested against a fake GitHub), the HTTP lab worker (tested over real local HTTP), the Docker executor (tested with a fake `docker` command; no Docker daemon was available), the local model client and model source review (tested against a local fake server). The input-logging check runs the real demo apps in tests, but with stand-in writers instead of local models. |
-| Built, and run against a real Hermes with a stand-in model | Personal agents: one Hermes agent per user and project, each with its own home and memory. Twelve more tests drive a real Hermes Agent 0.19.0 gateway (run them with `REAL_HERMES_BIN`). Not yet run against a real model. See [deploy/hermes](deploy/hermes/README.md). |
+| Built and unit tested, never run against a real Hermes or a real model | The Personal agent section: one personal agent per user, a Hermes agent about all of their projects. The section also works without an agent, with answers from the records. |
+| Built, and run against a real Hermes with a stand-in model | Project agents, behind the per-project assistant: one Hermes agent per user and project, each with its own home and memory. Twelve more tests drive a real Hermes Agent 0.19.0 gateway (run them with `REAL_HERMES_BIN`). Not yet run against a real model. See [deploy/hermes](deploy/hermes/README.md). |
 | Not built | Deployment scripts, a reverse proxy or TLS setup, clean-up of old snapshots, any check beyond the four listed below. |
 
 ## Requirements
@@ -88,8 +89,11 @@ npm run typecheck
    **Unsupported (did not run)**.
 7. Open the assistant and ask "What changed since my last run?". The answer comes from the
    stored records and cites run and finding ids.
-8. Sign out and sign in as Blake. Alex's project, runs and findings answer 404, exactly like
-   ids that do not exist.
+8. Open "Personal agent" in the header and ask "What changed?". The answer comes from the
+   stored records of every project you added and cites run and finding ids. The page says that
+   fixture mode has no personal agent.
+9. Sign out and sign in as Blake. Alex's project, runs and findings answer 404, exactly like
+   ids that do not exist, and Blake's "Personal agent" page shows none of Alex's conversation.
 
 User input stays out of logs (needs local models): start the site with a model server and the
 models that should write the traffic, for example
@@ -122,7 +126,8 @@ browser ── website (src/server.ts) ──────────── GitH
               │
            local model (optional, OpenAI-compatible, your own hardware)
               ▲
-           Hermes gateway + agent manager (optional): one agent per user and project
+           Hermes gateway + agent manager (optional): one project agent per user and project,
+                                                         and one personal agent per user
 ```
 
 - The **website** holds every record and makes every decision about findings. It prepares a
@@ -134,14 +139,45 @@ browser ── website (src/server.ts) ──────────── GitH
 - **Traffic models** are optional too: one or more models on the same model server, named in
   `TRAFFIC_MODELS`, that write the user input for the input-logging check. They only write
   text. The lab decides the outcome from what the app printed.
-- **Personal agents** are optional. With a Hermes gateway and the agent manager configured,
-  each user's assistant for a project is a Hermes agent with its own home and memory. It gets
-  the project's records with every question, has no tool but its memory, and can explain a
-  result but never decide one. Set-up and limits are in
-  [deploy/hermes/README.md](deploy/hermes/README.md).
+- **Hermes agents** are optional. With a Hermes gateway and the agent manager configured,
+  each user's assistant for a project is answered by a project agent: a Hermes agent for that
+  user and project, with its own home and memory. It gets the project's records with every
+  question, has no tool but its memory, and can explain a result but never decide one. Each
+  user also gets one personal agent for all of their projects (see below), held to the same
+  rules. Set-up and limits are in [deploy/hermes/README.md](deploy/hermes/README.md).
 
 More detail, including the rules the code is held to, is in
 [docs/architecture.md](docs/architecture.md).
+
+## The personal agent
+
+The site has two places to ask questions. Both answer from the stored records, and neither can
+change a result.
+
+| | Assistant | Personal agent |
+|---|---|---|
+| Where | On each project (`/projects/<id>/assistant`) | "Personal agent" in the header (`/agent`) |
+| About | That project only | All of the user's projects in the site's current mode |
+| Who answers in live mode | The user's project agent, else the local model, else the records | The user's personal agent, else the records |
+| Memory and conversation | Kept per user and project | Kept per user, across their projects |
+
+- The personal agent is a separate Hermes agent with its own home and memory. It does not share
+  either with the user's project agents or with any other user.
+- Each question is sent with the records of every project the user owns, as far as they fit in
+  the agent's context budget. Run and finding ids in an answer become links only after the same
+  citation check the assistant uses.
+- In fixture mode, and in live mode without an agent host, the page says that no personal agent
+  answers, and answers come straight from the records. The bare local model never answers here.
+- When the agent gives no reply, the conversation shows an outage notice and then an answer from
+  the records. This is the case when the agent cannot be reached or set up, is busy, does not
+  pass the checks made before a question, or when its run fails, times out or ends without an
+  answer.
+- When a reply came back but cannot be shown (it was empty, cut off, or contradicted by the
+  records it cited), or the question was too large to send, there is no outage notice. The
+  answer comes from the records and begins with the reason.
+
+This section is new. It is covered by unit tests with stand-ins only and has never been run
+against a real Hermes or a real model.
 
 ## Checks
 
@@ -281,8 +317,9 @@ Every request carries `Authorization: Bearer <shared secret>`.
    accounts. Restart both services after changing group membership. On a shared mount the
    two accounts must see the same group id.
 
-6. Optional: personal agents. Follow [deploy/hermes/README.md](deploy/hermes/README.md) on the
-   agent host, then set the `HERMES_` and `AGENT_MANAGER_` variables on the website.
+6. Optional: Hermes agents (project agents and personal agents). Follow
+   [deploy/hermes/README.md](deploy/hermes/README.md) on the agent host, then set the
+   `HERMES_` and `AGENT_MANAGER_` variables on the website.
 
 The npm scripts only read `.env` from the checkout they run in, and start without it when it
 is missing. To run the entry points directly, or from a service manager, name the file:
@@ -351,7 +388,7 @@ Every value in `.env.example` is a placeholder.
 | `MODEL_CONTEXT_TOKENS` | both | Context window to budget prompts against. Default 1,048,576 |
 | `MODEL_MAX_OUTPUT_TOKENS` | both | Most tokens one reply may have: a whole number from 256 to 4,000,000, or `unlimited`. Unset means no limit, so a reply ends when the model stops, the context window fills or the request times out. With no limit, prompts leave a quarter of the context window free for the reply, at most 65,536 tokens |
 | `MODEL_TIMEOUT_MS` | both | Longest one request to the model may take, and the only limit on it: a reply that is slow to start is waited for until then. Default 600,000 (10 minutes) |
-| `HERMES_BASE_URL` | website | Address of the Hermes gateway, without `/v1`. Setting it turns personal agents on (live mode only) |
+| `HERMES_BASE_URL` | website | Address of the Hermes gateway, without `/v1`. Setting it turns project agents and personal agents on (live mode only) |
 | `HERMES_API_KEY` | website | The gateway's `API_SERVER_KEY` |
 | `HERMES_AGENT_KEY_SECRET` | website, agent manager | Instead of `HERMES_API_KEY`, for Hermes versions with one key per agent. At least 32 characters. Not yet run for real |
 | `AGENT_MANAGER_URL` | website | Base URL of the agent manager. Required with `HERMES_BASE_URL` |
@@ -389,8 +426,8 @@ Every value in `.env.example` is a placeholder.
   URLs, authorization values, cookie values, tokens in known formats, long token-like strings
   and email addresses. It is conservative but pattern based: a secret in an unusual shape can
   still get through, so checks prefer a file and line or a count to raw text.
-- A personal agent is named by the website from ids it has already authorized, never from
-  anything a user sent. The agent manager can only create a home with such a name from the
+- A project agent or personal agent is named by the website from ids it has already
+  authorized, never from anything a user sent. The agent manager can only create a home with such a name from the
   operator's template; neither the browser nor an agent can choose a path, a command, a
   template or a tool. Before every question the website checks that the agent host keeps
   agents apart and that Hermes reports no tool but memory for the agent, and it deletes the
@@ -428,8 +465,9 @@ Every value in `.env.example` is a placeholder.
 - The input-logging check reads the output once it has stayed the same for half a second, at
   most three seconds after the last response. Logs an app writes later than that (a batch
   flushed every minute, for example) are not seen, and the app passes.
-- Personal agents: agent homes are never cleaned up, a change to the template does not reach
-  existing agents, and the whole path has only been run with a stand-in model. More in
+- Hermes agents: agent homes are never cleaned up, and a change to the template does not reach
+  existing agents. Project agents have only been run with a stand-in model, and personal agents
+  have never been run against a real Hermes. More in
   [deploy/hermes/README.md](deploy/hermes/README.md).
 
 ## Layout
@@ -443,7 +481,8 @@ src/lab/         job contract, engine, worker server, checks, executors
 src/reviews/     starting reviews, findings lifecycle, comparison
 src/assistant/   record-based answers, prompts, citations
 src/model/       local model client
-src/hermes/      personal agents: naming, Hermes client, agent manager
+src/personal-agent/  the personal agent section: one conversation per user, all projects
+src/hermes/      Hermes agents: naming, Hermes client, agent manager
 deploy/hermes/   template and set-up notes for the agent host
 src/web/         pages, JSON API
 fixtures/        demo repositories and fixture users

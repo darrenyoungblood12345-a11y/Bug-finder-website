@@ -54,6 +54,7 @@ describe('CSRF', () => {
       [`/projects/${projectId}/assistant/ask`, { question: 'What changed?' }],
       [`/projects/${projectId}/notes`, { body: 'should not be stored' }],
       [`/projects/${projectId}/notes/${noteId}/delete`, {}],
+      ['/agent/ask', { question: 'What changed?' }],
       ['/auth/logout', {}],
     ];
     const snapshot = () => ({
@@ -61,6 +62,7 @@ describe('CSRF', () => {
       projects: services.store.listProjects(userId, 'fixture').length,
       messages: services.store.listAssistantMessages(userId, projectId).length,
       notes: services.store.listProjectNotes(userId, projectId).length,
+      personalMessages: services.store.listPersonalAgentMessages(userId).length,
     });
     const before = snapshot();
     for (const [url, body] of posts) {
@@ -142,7 +144,7 @@ describe('unauthenticated access, headers and static files', () => {
   it('redirects pages, answers 401 on the API and serves health and the stylesheet', async () => {
     const world = makeWorld();
     const client = new Client(world.app);
-    for (const url of ['/projects', '/projects/prj_doesnotexist0000', '/runs/run_doesnotexist0000', '/findings/fnd_doesnotexist0000', '/projects/prj_doesnotexist0000/assistant']) {
+    for (const url of ['/projects', '/projects/prj_doesnotexist0000', '/runs/run_doesnotexist0000', '/findings/fnd_doesnotexist0000', '/projects/prj_doesnotexist0000/assistant', '/agent']) {
       const res = await client.get(url);
       expect(res.status, url).toBe(303);
       expect(res.location, url).toBe('/');

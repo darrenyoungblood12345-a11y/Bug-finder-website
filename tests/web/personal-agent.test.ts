@@ -1,0 +1,280 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { ValidationError } from '../../src/core/errors.ts';
+import type { PersonalAgentProject, PersonalAgentService, PersonalAgentStatus } from '../../src/core/ports.ts';
+import type { PersonalAgentMessage, Project, Run } from '../../src/core/types.ts';
+import { personalStatusLine } from '../../src/web/views/personal-agent.ts';
+import { C1, Client, SHOP, addProject, closeWorlds, finishRun, formValue, makeWorld, signIn, startReview, userIdOf } from './helpers.ts';
+import type { World } from './helpers.ts';
+
+afterEach(closeWorlds);
+
+const FIXTURE: PersonalAgentStatus = { mode: 'fixture', backend: 'none', configured: false, available: false };
+const READY: PersonalAgentStatus = { mode: 'live', backend: 'agent', configured: true, available: true, agent: 'ready', gateway: true };
+const RUN_ID = 'run_00000000aaaa';
+const FINDING_ID = 'fnd_00000000bbbb';
+const TIME = '2026-12-19T12:00:00.000Z';
+
+function message(source: PersonalAgentMessage['source'], content: string, citations: PersonalAgentMessage['citations'] = []): PersonalAgentMessage {
+  return { id: 'msg_00000000cccc', userId: 'usr_view0000', role: source === 'user' ? 'user' : 'assistant', content, citations, source, createdAt: TIME, turnId: null };
+}
+
+interface Fake extends PersonalAgentService {
+  asked: Array<{ userId: string; question: unknown }>;
+  conversations: Map<string, PersonalAgentMessage[]>;
+  listed: Map<string, PersonalAgentProject[]>;
+  current: PersonalAgentStatus;
+}
+
+/** Everything is keyed by user id, as in the real service. Installed after the routes are registered. */
+function install(world: World): Fake {
+  const fake: Fake = {
+    asked: [],
+    conversations: new Map(),
+    listed: new Map(),
+    current: FIXTURE,
+    status: async () => fake.current,
+    async ask(user, question) {
+      if (typeof question !== 'string' || question.trim() === '' || question.length > 2000) throw new ValidationError('The question must be between 1 and 2000 characters');
+      fake.asked.push({ userId: user.id, question });
+      const answer = message('records', `Answer to ${question}`);
+      fake.conversations.set(user.id, [...fake.history(user.id), message('user', question), answer]);
+      return [answer];
+    },
+    history: (userId) => fake.conversations.get(userId) ?? [],
+    projects: (userId) => fake.listed.get(userId) ?? [],
+  };
+  world.services.personalAgent = fake;
+  return fake;
+}
+
+const NAV_CURRENT = /<a class="[^"]*site-nav__link--current" href="([^"]*)" aria-current="page">/g;
+const currentLinks = (body: string) => [...body.matchAll(NAV_CURRENT)].map((m) => m[1]);
+
+describe('personal agent: access', () => {
+  it('sends a signed-out visitor to the start for the page and for a question', async () => {
+    const world = makeWorld();
+    const fake = install(world);
+    const visitor = new Client(world.app);
+    for (const res of [await visitor.get('/agent'), await visitor.post('/agent/ask', { question: 'What changed?' })]) {
+      expect(res.status).toBe(303);
+      expect(res.location).toBe('/');
+      expect(res.body).not.toContain('Personal agent');
+    }
+    expect(fake.asked).toEqual([]);
+  });
+
+  it('needs the CSRF token, then asks for the signed-in user and returns to the newest message', async () => {
+    const world = makeWorld();
+    const fake = install(world);
+    const alex = await signIn(world.app);
+    expect((await alex.post('/agent/ask', { question: 'What changed?' })).status).toBe(403);
+    expect(fake.asked).toEqual([]);
+
+    const page = await alex.get('/agent');
+    expect(page.body).toContain('No questions yet.');
+    expect(page.body).toMatch(/<textarea name="question"[^>]*maxlength="2000"[^>]*required>/);
+    const res = await alex.post('/agent/ask', { _csrf: formValue(page.body, '_csrf'), question: 'What changed?\r\nAnd why?' });
+    expect(res.status).toBe(303);
+    expect(res.location).toBe('/agent#newest');
+    expect(fake.asked).toEqual([{ userId: userIdOf(world, alex), question: 'What changed?\nAnd why?' }]);
+
+    const after = (await alex.get('/agent')).body;
+    expect(after.match(/id="newest"/g)).toHaveLength(1);
+    expect(after.indexOf('id="newest"')).toBeGreaterThan(after.indexOf('<strong>You</strong>'));
+    expect(after).toMatch(/id="newest">\s*<p[^>]*><strong>From the records<\/strong>/);
+  });
+
+  it("never shows one user another user's conversation or projects", async () => {
+    const world = makeWorld();
+    const fake = install(world);
+    const alex = await signIn(world.app, 'fixture-alex');
+    const blake = await signIn(world.app, 'fixture-blake');
+    await alex.post('/agent/ask', { _csrf: await alex.csrf(), question: 'A question only Alex asked' });
+    fake.listed.set(userIdOf(world, alex), [listed('example-org/alex-repo')]);
+    expect((await alex.get('/agent')).body).toContain('A question only Alex asked');
+    const other = (await blake.get('/agent')).body;
+    expect(other).not.toContain('only Alex asked');
+    expect(other).not.toContain('alex-repo');
+    expect(other).toContain('No questions yet.');
+  });
+
+  it('carries the same security headers as the other pages', async () => {
+    const world = makeWorld();
+    install(world);
+    const alex = await signIn(world.app);
+    const agent = await alex.get('/agent');
+    const projects = await alex.get('/projects');
+    expect(agent.status).toBe(200);
+    for (const name of ['content-security-policy', 'x-content-type-options', 'referrer-policy', 'x-frame-options', 'cache-control']) {
+      expect(agent.headers[name], name).toBeDefined();
+      expect(agent.headers[name], name).toBe(projects.headers[name]);
+    }
+    expect(agent.body).not.toContain('<script');
+    expect(agent.body).not.toContain('style="');
+  });
+});
+
+describe('personal agent: a refused question', () => {
+  it('is reported on the page with the reason, and what was typed is kept and escaped', async () => {
+    const world = makeWorld();
+    const fake = install(world);
+    const alex = await signIn(world.app);
+    const typed = `</textarea><script>alert(1)</script>${'x'.repeat(2000)}`;
+    const res = await alex.post('/agent/ask', { _csrf: await alex.csrf(), question: typed });
+    expect(res.status).toBe(400);
+    expect(res.body).toContain('Your question was not sent. The question must be between 1 and 2000 characters.');
+    expect(res.body).toContain('&lt;/textarea&gt;&lt;script&gt;alert(1)&lt;/script&gt;xxx');
+    expect(res.body).not.toContain('<script>');
+
+    const missing = await alex.post('/agent/ask', { _csrf: await alex.csrf() });
+    expect(missing.status).toBe(400);
+    expect(missing.body).toContain('Your question was not sent. The question is missing.');
+    expect(fake.asked).toEqual([]);
+  });
+
+  it('is told apart from a failure of the site, which gives the usual error page and no internal text', async () => {
+    const world = makeWorld();
+    const fake = install(world);
+    const alex = await signIn(world.app);
+    fake.ask = async () => {
+      throw new Error('SQLITE_FULL: internal detail');
+    };
+    const res = await alex.post('/agent/ask', { _csrf: await alex.csrf(), question: 'What changed?' });
+    expect(res.status).toBe(500);
+    expect(res.body).toContain('Something went wrong on our side. Please try again later.');
+    expect(res.body).not.toMatch(/SQLITE|internal detail|Your question was not sent/);
+  });
+});
+
+describe('personal agent: the conversation', () => {
+  it('escapes messages, says who wrote each one, and links only cited ids', async () => {
+    const world = makeWorld();
+    const fake = install(world);
+    const alex = await signIn(world.app);
+    fake.conversations.set(userIdOf(world, alex), [
+      message('user', 'Why <img src=x onerror=1>?'),
+      message('agent', `<script>alert(1)</script>\nSee [${RUN_ID}] and [${FINDING_ID}], not [run_00000000dddd].`, [
+        { type: 'run', id: RUN_ID },
+        { type: 'finding', id: FINDING_ID },
+      ]),
+      message('outage', 'The agent could not be reached.'),
+      message('records', `From the records: [${RUN_ID}].`),
+    ]);
+    const { body } = await alex.get('/agent');
+    expect([...body.matchAll(/<p class="conversation__meta"><strong>([^<]*)<\/strong>/g)].map((m) => m[1])).toEqual(['You', 'Your agent', 'Outage notice', 'From the records']);
+    expect(body).toContain('2026-12-19 12:00:00 UTC');
+    expect(body).toContain('Why &lt;img src=x onerror=1&gt;?');
+    expect(body).toContain('<div class="prewrap">&lt;script&gt;alert(1)&lt;/script&gt;\nSee ');
+    expect(body).not.toContain('<script');
+    expect(body).not.toContain('<img');
+    expect(body.split(`href="/runs/${RUN_ID}"`)).toHaveLength(2); // the second mention has no citation
+    expect(body).toContain(`href="/findings/${FINDING_ID}"`);
+    expect(body).toContain('not [run_00000000dddd].');
+  });
+});
+
+const STILL_TRIED = 'Each question is still tried with your agent first, and is answered from the records if your agent cannot answer it. Reports are unaffected.';
+
+/** Every other sentence on the page about who answers, by what the status lets it expect. */
+const SENTENCES = {
+  records: ['<h2>What the answers cover</h2>', 'Answers come from the records of these projects.'],
+  doubtful: ['Whether your agent or the records answer, the answer is about these projects.', 'An answer may take a while, because your agent is tried first.'],
+  agent: ['Each question is sent to your agent with the records of these projects, as far as they fit.', 'Your agent may take a while to answer.'],
+};
+type Expected = keyof typeof SENTENCES;
+
+describe('personal agent: who answers', () => {
+  const cases: Array<[string, PersonalAgentStatus, string, Expected]> = [
+    ['fixture mode', FIXTURE, 'Fixture mode has no personal agent: answers come straight from the records', 'records'],
+    ['no agent host', { ...FIXTURE, mode: 'live' }, 'Personal agents are not set up on this site: answers come straight from the records', 'records'],
+    ['ready', READY, 'Your own personal agent is available. It covers all of your projects and keeps its memory for you alone.', 'agent'],
+    ['pending', { ...READY, agent: 'pending' }, 'Your own personal agent will be set up when you ask your first question. It covers all of your projects', 'agent'],
+    ['agent unavailable', { ...READY, available: false, agent: 'unavailable' }, `The agent host is reachable, but your personal agent is not ready. ${STILL_TRIED}`, 'doubtful'],
+    ['gateway unavailable', { ...READY, available: false, agent: 'unavailable', gateway: false }, `Your personal agent looks unavailable right now. ${STILL_TRIED}`, 'doubtful'],
+    ['pending behind an unavailable gateway', { ...READY, available: false, agent: 'pending', gateway: false }, `Your personal agent looks unavailable right now. ${STILL_TRIED}`, 'doubtful'],
+    ['available, readiness unknown', { mode: 'live', backend: 'agent', configured: true, available: true }, 'which is set up on the first question if it does not exist yet', 'agent'],
+    ['unavailable, readiness unknown', { mode: 'live', backend: 'agent', configured: true, available: false }, `Your personal agent looks unavailable right now. ${STILL_TRIED}`, 'doubtful'],
+  ];
+  it.each(cases)('%s', async (_name, status, line, expected) => {
+    expect(personalStatusLine(status)).toContain(line);
+    const world = makeWorld();
+    const fake = install(world);
+    fake.current = status;
+    const alex = await signIn(world.app);
+    fake.listed.set(userIdOf(world, alex), [listed('example-org/one')]);
+    const { body } = await alex.get('/agent');
+    expect(body).toContain(line);
+    for (const [kind, sentences] of Object.entries(SENTENCES)) {
+      for (const sentence of sentences) expect(body.includes(sentence), sentence).toBe(kind === expected);
+    }
+    expect(body.includes('<h2>What your agent can see</h2>')).toBe(expected !== 'records');
+    // While the agent looks unavailable, nothing says for certain who will answer.
+    if (expected === 'doubtful') expect(body).not.toMatch(/so questions are answered|come straight from|is sent to your agent/);
+  });
+});
+
+function listed(repoFullName: string, latestRun: Partial<Run> | null = null, openFindings = 0): PersonalAgentProject {
+  return { project: { id: 'prj_00000000eeee', repoFullName } as Project, latestRun: latestRun as Run | null, openFindings };
+}
+
+describe('personal agent: the projects it can see', () => {
+  it('lists each project with its latest run and open findings', async () => {
+    const world = makeWorld();
+    const fake = install(world);
+    const alex = await signIn(world.app);
+    fake.listed.set(userIdOf(world, alex), [listed('example-org/<b>one</b>', { id: RUN_ID, commitSha: C1, state: 'failed' }, 1), listed('example-org/two')]);
+    const { body } = await alex.get('/agent');
+    expect(body).toContain('<a href="/projects/prj_00000000eeee">example-org/&lt;b&gt;one&lt;/b&gt;</a>');
+    expect(body).toContain(`<a href="/runs/${RUN_ID}">${C1.slice(0, 7)}</a> <span class="badge badge--error">Incomplete</span>`);
+    expect(body).toContain('1 open finding<');
+    expect(body).toContain('no runs yet');
+    expect(body).toContain('0 open findings');
+  });
+
+  it('points to the projects page when there are none', async () => {
+    const world = makeWorld();
+    install(world);
+    const { body } = await (await signIn(world.app)).get('/agent');
+    expect(body).toContain('You have no projects yet');
+    expect(body).toContain('<a href="/projects">Add a repository on the projects page</a>');
+  });
+});
+
+describe('navigation', () => {
+  it('marks the current section on every page of a signed-in user, and is absent when signed out', async () => {
+    const world = makeWorld();
+    install(world);
+    expect((await new Client(world.app).get('/')).body).not.toContain('<nav');
+    expect((await new Client(world.app).get('/no-such-page')).body).not.toContain('<nav');
+
+    const alex = await signIn(world.app);
+    const projectId = await addProject(alex, SHOP.id);
+    const runId = await startReview(alex, projectId, C1);
+    await finishRun(world, alex, runId);
+    const findingId = world.services.store.listFindings(userIdOf(world, alex), projectId)[0]!.id;
+    const pages = ['/projects', `/projects/${projectId}`, `/runs/${runId}`, `/findings/${findingId}`, `/projects/${projectId}/compare?base=${runId}&head=${runId}`, `/projects/${projectId}/assistant`];
+    for (const url of pages) {
+      const res = await alex.get(url);
+      expect(res.status, url).toBe(200);
+      expect(currentLinks(res.body), url).toEqual(['/projects']);
+      expect(res.body, url).toContain('<a class="site-nav__link" href="/agent">Personal agent</a>');
+    }
+    const agent = await alex.get('/agent');
+    expect(currentLinks(agent.body)).toEqual(['/agent']);
+    expect(agent.body).toContain('<a class="site-nav__link" href="/projects">Projects</a>');
+
+    const missing = await alex.get('/no-such-page');
+    expect(missing.body).toContain('<nav');
+    expect(currentLinks(missing.body)).toEqual([]);
+  });
+
+  it('points from the projects page and the per-project assistant to the personal agent', async () => {
+    const world = makeWorld();
+    install(world);
+    const alex = await signIn(world.app);
+    const projectId = await addProject(alex, SHOP.id);
+    const pointer = 'To ask about all of your projects together, open the <a href="/agent">Personal agent</a> page.';
+    expect((await alex.get('/projects')).body).toContain(pointer);
+    expect((await alex.get(`/projects/${projectId}/assistant`)).body).toContain(`This assistant is about this project only. ${pointer}`);
+  });
+});

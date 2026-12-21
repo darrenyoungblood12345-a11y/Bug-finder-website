@@ -149,6 +149,7 @@ export function renderProject(ctx: PageContext, view: ProjectView): string {
   const last = view.latestRun;
   const access = project.accessState === 'ok' ? 'Confirmed' : project.accessState === 'revoked' ? 'Revoked' : 'Not checked yet';
   return layout(ctx, {
+    section: 'projects',
     title: project.repoFullName,
     body: html`<h1>${project.repoFullName}</h1>
       ${view.message ? notice(view.message.kind, view.message.text) : ''}

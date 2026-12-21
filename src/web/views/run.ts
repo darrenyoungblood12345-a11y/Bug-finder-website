@@ -147,6 +147,7 @@ export function renderRun(ctx: PageContext, view: RunView): string {
     : html`<p class="muted">${finished ? 'This run did not change any findings.' : 'Findings are updated when the run finishes.'}</p>`;
 
   return layout(ctx, {
+    section: 'projects',
     title: `Run on ${run.commitSha.slice(0, 7)}`,
     refreshSeconds: active ? 3 : undefined,
     body: html`<h1>Review of ${project.repoFullName}</h1>

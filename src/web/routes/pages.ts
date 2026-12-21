@@ -21,6 +21,7 @@ import { formatTime } from '../labels.ts';
 import { renderAssistant } from '../views/assistant.ts';
 import { renderCompare } from '../views/compare.ts';
 import { renderFinding } from '../views/finding.ts';
+import { NEWEST_MESSAGE_ID, renderPersonalAgent } from '../views/personal-agent.ts';
 import { renderProject } from '../views/project.ts';
 import type { CommitListState, ProjectView, ReviewSelection } from '../views/project.ts';
 import { renderProjects } from '../views/projects.ts';
@@ -173,6 +174,21 @@ async function sendProjectPage(
 ) {
   const project = ownedProject(services, user.id, projectId);
   return sendHtml(reply, renderProject(pageContext(services, request), await projectView(services, user, project, message, runsBefore, selection)), status);
+}
+
+/** `refused` is a question that was not accepted: the reason is shown and what the person typed is kept. */
+async function sendPersonalAgentPage(services: Services, request: FastifyRequest, reply: FastifyReply, user: User, refused: { reason: string; question: string } | null = null) {
+  const { personalAgent } = services;
+  return sendHtml(
+    reply,
+    renderPersonalAgent(pageContext(services, request), {
+      status: await personalAgent.status(user.id),
+      projects: personalAgent.projects(user.id),
+      messages: personalAgent.history(user.id),
+      refused,
+    }),
+    refused ? 400 : 200,
+  );
 }
 
 export function registerPageRoutes(app: FastifyInstance, services: Services): void {
@@ -334,5 +350,24 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
     if (!services.assistant.listNotes(user.id, project.id).some((n) => n.id === noteId)) throw new NotFoundError();
     services.assistant.deleteNote(user.id, noteId);
     return reply.redirect(`/projects/${project.id}/assistant`, 303);
+  });
+
+  app.get('/agent', async (request, reply) => {
+    const { user } = requireAuth(services, request);
+    return sendPersonalAgentPage(services, request, reply, user);
+  });
+
+  app.post('/agent/ask', async (request, reply) => {
+    const { user } = requirePost(services, request);
+    try {
+      // A browser sends each line break as two characters but counts it as one against the form's limit.
+      const question = textField(request.body, 'question', 'The question').replace(/\r\n/g, '\n');
+      await services.personalAgent.ask(user, question);
+    } catch (err) {
+      if (!(err instanceof ValidationError)) throw err;
+      const typed = formField(request.body, 'question');
+      return sendPersonalAgentPage(services, request, reply, user, { reason: err.message, question: typeof typed === 'string' ? typed : '' });
+    }
+    return reply.redirect(`/agent#${NEWEST_MESSAGE_ID}`, 303);
   });
 }

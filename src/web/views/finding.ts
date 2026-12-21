@@ -8,6 +8,7 @@ import type { PageContext } from '../layout.ts';
 export function renderFinding(ctx: PageContext, data: FindingWithEvents): string {
   const { finding, events } = data;
   return layout(ctx, {
+    section: 'projects',
     title: finding.title,
     body: html`<h1>${finding.title}</h1>
       <section class="card">
