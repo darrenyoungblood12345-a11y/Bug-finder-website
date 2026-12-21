@@ -131,6 +131,19 @@ describe('personal agent: a refused question', () => {
     expect(missing.body).toContain('Your question was not sent. The question is missing.');
     expect(fake.asked).toEqual([]);
   });
+
+  it('is told apart from a failure of the site, which gives the usual error page and no internal text', async () => {
+    const world = makeWorld();
+    const fake = install(world);
+    const alex = await signIn(world.app);
+    fake.ask = async () => {
+      throw new Error('SQLITE_FULL: internal detail');
+    };
+    const res = await alex.post('/agent/ask', { _csrf: await alex.csrf(), question: 'What changed?' });
+    expect(res.status).toBe(500);
+    expect(res.body).toContain('Something went wrong on our side. Please try again later.');
+    expect(res.body).not.toMatch(/SQLITE|internal detail|Your question was not sent/);
+  });
 });
 
 describe('personal agent: the conversation', () => {
@@ -160,24 +173,43 @@ describe('personal agent: the conversation', () => {
   });
 });
 
-describe('personal agent: status line', () => {
-  const cases: Array<[string, PersonalAgentStatus, string]> = [
-    ['fixture mode', FIXTURE, 'Fixture mode has no personal agent: answers come straight from the records'],
-    ['no agent host', { ...FIXTURE, mode: 'live' }, 'Personal agents are not set up on this site: answers come straight from the records'],
-    ['ready', READY, 'Your own personal agent is available. It covers all of your projects and keeps its memory for you alone.'],
-    ['pending', { ...READY, agent: 'pending' }, 'Your own personal agent will be set up when you ask your first question. It covers all of your projects'],
-    ['agent unavailable', { ...READY, available: false, agent: 'unavailable' }, 'The agent host is reachable, but your personal agent is not ready, so questions are answered from the records. Reports are unaffected.'],
-    ['gateway unavailable', { ...READY, available: false, agent: 'unavailable', gateway: false }, 'Your personal agent is unavailable, so questions are answered from the records. Reports are unaffected.'],
-    ['pending behind an unavailable gateway', { ...READY, available: false, agent: 'pending', gateway: false }, 'Your personal agent is unavailable, so questions'],
-    ['available, readiness unknown', { mode: 'live', backend: 'agent', configured: true, available: true }, 'which is set up on the first question if it does not exist yet'],
-    ['unavailable, readiness unknown', { mode: 'live', backend: 'agent', configured: true, available: false }, 'Your personal agent is unavailable, so questions'],
+const STILL_TRIED = 'Each question is still tried with your agent first, and is answered from the records if your agent cannot answer it. Reports are unaffected.';
+
+/** Every other sentence on the page about who answers, by what the status lets it expect. */
+const SENTENCES = {
+  records: ['<h2>What the answers cover</h2>', 'Answers come from the records of these projects.'],
+  doubtful: ['Whether your agent or the records answer, the answer is about these projects.', 'An answer may take a while, because your agent is tried first.'],
+  agent: ['Each question is sent to your agent with the records of these projects, as far as they fit.', 'Your agent may take a while to answer.'],
+};
+type Expected = keyof typeof SENTENCES;
+
+describe('personal agent: who answers', () => {
+  const cases: Array<[string, PersonalAgentStatus, string, Expected]> = [
+    ['fixture mode', FIXTURE, 'Fixture mode has no personal agent: answers come straight from the records', 'records'],
+    ['no agent host', { ...FIXTURE, mode: 'live' }, 'Personal agents are not set up on this site: answers come straight from the records', 'records'],
+    ['ready', READY, 'Your own personal agent is available. It covers all of your projects and keeps its memory for you alone.', 'agent'],
+    ['pending', { ...READY, agent: 'pending' }, 'Your own personal agent will be set up when you ask your first question. It covers all of your projects', 'agent'],
+    ['agent unavailable', { ...READY, available: false, agent: 'unavailable' }, `The agent host is reachable, but your personal agent is not ready. ${STILL_TRIED}`, 'doubtful'],
+    ['gateway unavailable', { ...READY, available: false, agent: 'unavailable', gateway: false }, `Your personal agent looks unavailable right now. ${STILL_TRIED}`, 'doubtful'],
+    ['pending behind an unavailable gateway', { ...READY, available: false, agent: 'pending', gateway: false }, `Your personal agent looks unavailable right now. ${STILL_TRIED}`, 'doubtful'],
+    ['available, readiness unknown', { mode: 'live', backend: 'agent', configured: true, available: true }, 'which is set up on the first question if it does not exist yet', 'agent'],
+    ['unavailable, readiness unknown', { mode: 'live', backend: 'agent', configured: true, available: false }, `Your personal agent looks unavailable right now. ${STILL_TRIED}`, 'doubtful'],
   ];
-  it.each(cases)('%s', async (_name, status, line) => {
+  it.each(cases)('%s', async (_name, status, line, expected) => {
     expect(personalStatusLine(status)).toContain(line);
     const world = makeWorld();
-    install(world).current = status;
-    const { body } = await (await signIn(world.app)).get('/agent');
+    const fake = install(world);
+    fake.current = status;
+    const alex = await signIn(world.app);
+    fake.listed.set(userIdOf(world, alex), [listed('example-org/one')]);
+    const { body } = await alex.get('/agent');
     expect(body).toContain(line);
+    for (const [kind, sentences] of Object.entries(SENTENCES)) {
+      for (const sentence of sentences) expect(body.includes(sentence), sentence).toBe(kind === expected);
+    }
+    expect(body.includes('<h2>What your agent can see</h2>')).toBe(expected !== 'records');
+    // While the agent looks unavailable, nothing says for certain who will answer.
+    if (expected === 'doubtful') expect(body).not.toMatch(/so questions are answered|come straight from|is sent to your agent/);
   });
 });
 

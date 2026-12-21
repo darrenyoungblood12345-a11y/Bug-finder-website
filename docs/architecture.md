@@ -27,7 +27,7 @@ personal agent, answers questions about all of the user's projects together.
 | Reviews | `src/reviews/` | Start a review, sync results, finding lifecycle, run comparison. Implements `ReviewService`. |
 | Assistant | `src/assistant/`, `src/model/` | Record-based summaries, local model client, citations, notes. Implements `AssistantService`, `ModelClient`, `SourceReviewer`. |
 | Personal agent section | `src/personal-agent/` | One conversation per user about all of their projects, answered by the user's personal agent or from the records. Implements `PersonalAgentService`. |
-| Hermes agents | `src/hermes/`, `deploy/hermes/` | Optional. One agent per user and project for the assistant, and one personal agent per user: naming, the gateway client, and the agent manager that creates homes. Implements `AgentDirectory`. |
+| Hermes agents | `src/hermes/`, `deploy/hermes/` | Optional. One project agent per user and project, behind the per-project assistant, and one personal agent per user: naming, the gateway client, and the agent manager that creates homes. Implements `AgentDirectory`. |
 | Web | `src/web/`, `public/` | Fastify pages and JSON API. No business rules of its own. |
 | Composition | `src/compose.ts`, `src/server.ts` | Wires real implementations together from `AppConfig`. |
 
@@ -78,7 +78,7 @@ personal agent, answers questions about all of the user's projects together.
 `GET /agent` shows the page and `POST /agent/ask` takes a question. It sits beside the
 per-project assistant (`/projects/:projectId/assistant`) and does not change it.
 
-- **Its own agent.** Each user has one personal agent, separate from all of their per-project
+- **Its own agent.** Each user has one personal agent, separate from all of their project
   agents, with its own home and memory. `AgentDirectory.personalClientFor` returns its client.
 - **What it is given.** Every question goes out with the records of every project the user owns
   in the site's current mode, inside the agent's context budget. Citations are checked as the
@@ -87,7 +87,12 @@ per-project assistant (`/projects/:projectId/assistant`) and does not change it.
 - **No agent.** In fixture mode, and in live mode without an agent host, answers come straight
   from the records and the page says so. There is no fallback to the bare model, because the
   section is about the person's own agent.
-- **Outage.** Any agent failure gives an outage notice followed by an answer from the records.
+- **No reply.** When the agent cannot be reached or set up, is busy, does not pass the checks
+  made before a question, or its run fails, times out or ends without an answer, the user gets
+  an outage notice followed by an answer from the records.
+- **A reply that is not shown.** A reply that is empty, cut off, or contradicted by the records
+  it cited is not shown, and a question too large for the agent's context window is not sent.
+  There is no outage notice then: the answer comes from the records and begins with the reason.
 - **State.** Unit tested with stand-ins. Never run against a real Hermes or a real model.
 
 ## Coding conventions

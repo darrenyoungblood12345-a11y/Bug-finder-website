@@ -21,14 +21,26 @@ export const NEWEST_MESSAGE_ID = 'newest';
 
 const SCOPE = 'It covers all of your projects and keeps its memory for you alone.';
 
+/**
+ * Who can be expected to answer, decided once so that every sentence on the page agrees.
+ * "records": there is no agent to ask. "doubtful": the agent looks unavailable, but the service
+ * still tries it with each question, so the page promises neither outcome. "agent": the
+ * question goes to the agent.
+ */
+export function expectedAnswer(status: PersonalAgentStatus): 'records' | 'doubtful' | 'agent' {
+  if (status.mode === 'fixture' || status.backend === 'none') return 'records';
+  return !status.available || status.agent === 'unavailable' || status.gateway === false ? 'doubtful' : 'agent';
+}
+
+const STILL_TRIED = 'Each question is still tried with your agent first, and is answered from the records if your agent cannot answer it. Reports are unaffected.';
+
 export function personalStatusLine(status: PersonalAgentStatus): string {
   if (status.mode === 'fixture') return 'Fixture mode has no personal agent: answers come straight from the records of all of your projects.';
-  if (status.backend === 'none') return 'Personal agents are not set up on this site: answers come straight from the records of all of your projects.';
-  if (status.agent === 'unavailable' && status.gateway) {
-    return 'The agent host is reachable, but your personal agent is not ready, so questions are answered from the records. Reports are unaffected.';
-  }
-  if (!status.available || status.agent === 'unavailable' || status.gateway === false) {
-    return 'Your personal agent is unavailable, so questions are answered from the records. Reports are unaffected.';
+  const expected = expectedAnswer(status);
+  if (expected === 'records') return 'Personal agents are not set up on this site: answers come straight from the records of all of your projects.';
+  if (expected === 'doubtful') {
+    const state = status.agent === 'unavailable' && status.gateway ? 'The agent host is reachable, but your personal agent is not ready.' : 'Your personal agent looks unavailable right now.';
+    return `${state} ${STILL_TRIED}`;
   }
   if (status.agent === 'pending') return `Your own personal agent will be set up when you ask your first question. ${SCOPE}`;
   if (status.agent === 'ready') return `Your own personal agent is available. ${SCOPE}`;
@@ -36,13 +48,27 @@ export function personalStatusLine(status: PersonalAgentStatus): string {
   return `Your questions go to your own personal agent, which is set up on the first question if it does not exist yet. ${SCOPE}`;
 }
 
+const PROJECTS_HEADING = {
+  records: 'What the answers cover',
+  doubtful: 'What your agent can see',
+  agent: 'What your agent can see',
+};
+
+const PROJECTS_NOTE = {
+  records: 'Answers come from the records of these projects.',
+  doubtful: 'Whether your agent or the records answer, the answer is about these projects. If your agent answers, it was given their records as far as they fit.',
+  agent: 'Each question is sent to your agent with the records of these projects, as far as they fit.',
+};
+
+const WAIT_NOTE = {
+  records: null,
+  doubtful: 'An answer may take a while, because your agent is tried first. This page stays as it is until the answer is ready.',
+  agent: 'Your agent may take a while to answer. This page stays as it is until the answer is ready.',
+};
+
 function projectList(view: PersonalAgentView): SafeHtml {
   if (view.projects.length === 0) return html`<p>You have no projects yet, so there are no records to ask about. <a href="/projects">Add a repository on the projects page</a>.</p>`;
-  return html`<p class="muted">${
-    view.status.backend === 'agent'
-      ? 'Each question is sent to your agent with the records of these projects, as far as they fit.'
-      : 'Answers come from the records of these projects.'
-  }</p>
+  return html`<p class="muted">${PROJECTS_NOTE[expectedAnswer(view.status)]}</p>
     <ul class="plain-list agent-projects">
       ${view.projects.map(
         ({ project, latestRun, openFindings }) => html`<li class="agent-projects__item"><a href="/projects/${project.id}">${project.repoFullName}</a>:
@@ -61,6 +87,8 @@ function messageItem(message: PersonalAgentMessage, newest: boolean): SafeHtml {
 
 export function renderPersonalAgent(ctx: PageContext, view: PersonalAgentView): string {
   const { messages, refused } = view;
+  const expected = expectedAnswer(view.status);
+  const waitNote = WAIT_NOTE[expected];
   return layout(ctx, {
     section: 'agent',
     title: 'Personal agent',
@@ -69,7 +97,7 @@ export function renderPersonalAgent(ctx: PageContext, view: PersonalAgentView): 
       ${refused ? notice('error', `Your question was not sent. ${refused.reason}${refused.reason.endsWith('.') ? '' : '.'}`) : ''}
       ${notice('info', personalStatusLine(view.status))}
       <section class="card">
-        <h2>What your agent can see</h2>
+        <h2>${PROJECTS_HEADING[expected]}</h2>
         ${projectList(view)}
       </section>
       <section class="card">
@@ -81,7 +109,7 @@ export function renderPersonalAgent(ctx: PageContext, view: PersonalAgentView): 
           ${csrfField(ctx)}
           <label class="field">Question about any of your projects <textarea name="question" rows="3" maxlength="2000" required>
 ${refused?.question ?? ''}</textarea></label>
-          ${view.status.backend === 'agent' ? html`<p class="muted">Your agent may take a while to answer. This page stays as it is until the answer is ready.</p>` : ''}
+          ${waitNote ? html`<p class="muted">${waitNote}</p>` : ''}
           <button type="submit" class="button button--primary">Ask</button>
         </form>
       </section>`,

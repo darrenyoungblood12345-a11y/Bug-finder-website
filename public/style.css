@@ -71,8 +71,11 @@ h1, h2, h3, h4, h5 { line-height: 1.25; margin: 0 0 0.5rem; }
   display: flex;
   align-items: center;
   gap: 0.75rem;
+  min-width: 0;
   color: var(--color-muted);
 }
+/* A login or name can be one long word: it breaks rather than widen the page. */
+.site-header__user { min-width: 0; overflow-wrap: anywhere; }
 .site-header__account .button { white-space: nowrap; }
 
 .banner { padding: 0.6rem var(--space); font-weight: 600; text-align: center; }
