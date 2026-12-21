@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,10 +16,24 @@ const PERSONAL_SOUL = Buffer.from([...Buffer.from('personal instructions\r\n'), 
 const PROJECT = agentNameFor('usr_alice', 'prj_shop');
 const PERSONAL = personalAgentNameFor('usr_alice');
 
+/** So that the read-only directories a test makes can be cleaned up. */
+function unlock(dir: string): void {
+  fs.chmodSync(dir, 0o700);
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) if (entry.isDirectory()) unlock(path.join(dir, entry.name));
+}
+
 const dirs: string[] = [];
 afterEach(() => {
-  for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+  for (const dir of dirs.splice(0)) {
+    unlock(dir);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
+
+/** Copies everything as it is, links and modes included. (`fs.cpSync` ends the process on a link to itself.) */
+function clone(from: string, to: string): void {
+  execFileSync('cp', ['-a', from, to]);
+}
 
 function home(options: { personal?: boolean; agentKeySecret?: string } = {}) {
   const hermesHome = fs.mkdtempSync(path.join(os.tmpdir(), 'bf-personal-'));
@@ -34,7 +49,7 @@ function home(options: { personal?: boolean; agentKeySecret?: string } = {}) {
   const warnings: string[] = [];
   const run: HermesRun = async (args) => {
     runs.push(args);
-    fs.cpSync(template, path.join(profiles, args[2] as string), { recursive: true });
+    clone(template, path.join(profiles, args[2] as string));
     return { code: 0, stdout: '', stderr: '' };
   };
   const provisioner = createAgentProvisioner({ hermesHome, templateProfile: TEMPLATE, run, agentKeySecret: options.agentKeySecret, logger: { info: () => undefined, warn: (m) => warnings.push(m) } });
@@ -84,6 +99,41 @@ describe('agent manager: standing instructions by kind of agent', () => {
     fs.writeFileSync(path.join(h.template, PERSONAL_INSTRUCTIONS_FILE), PERSONAL_SOUL);
     expect(await h.provisioner.ensure(PERSONAL)).toEqual({ created: false });
     expect(h.read(PERSONAL, 'SOUL.md').equals(PERSONAL_SOUL)).toBe(true);
+  });
+
+  const oddities: Array<[string, (target: string, elsewhere: string) => void]> = [
+    ['a directory with content', (target) => {
+      fs.mkdirSync(path.join(target, 'nested'), { recursive: true });
+      fs.writeFileSync(path.join(target, 'nested', 'notes.md'), 'left over\n');
+      // The clone keeps these modes, and a read-only directory does not let go of its content.
+      fs.chmodSync(path.join(target, 'nested'), 0o500);
+      fs.chmodSync(target, 0o500);
+    }],
+    ['a link to a directory', (target, elsewhere) => fs.symlinkSync(elsewhere, target)],
+    ['a link to nothing', (target, elsewhere) => fs.symlinkSync(path.join(elsewhere, 'missing'), target)],
+    ['a link to itself', (target) => fs.symlinkSync(target, target)],
+  ];
+  it.each(oddities)('creates a project agent, and only that, when the personal instructions are %s', async (_what, put) => {
+    // In the template from where it is cloned, and in a home left behind by an earlier attempt.
+    for (const leftBehind of [false, true]) {
+      const h = home({ personal: false });
+      const elsewhere = path.join(h.profiles, '..', 'elsewhere');
+      fs.mkdirSync(elsewhere);
+      fs.writeFileSync(path.join(elsewhere, 'kept.md'), 'kept\n');
+      if (leftBehind) {
+        clone(h.template, path.join(h.profiles, PROJECT));
+        put(path.join(h.profiles, PROJECT, PERSONAL_INSTRUCTIONS_FILE), elsewhere);
+      }
+      put(path.join(h.template, PERSONAL_INSTRUCTIONS_FILE), elsewhere);
+
+      expect(h.provisioner.templatePresent()).toBe(true);
+      expect(h.provisioner.templatePresent('personal')).toBe(false);
+      expect(await h.provisioner.ensure(PROJECT)).toEqual({ created: !leftBehind });
+      expect(fs.readdirSync(path.join(h.profiles, PROJECT)).sort()).toEqual([AGENT_MARKER_FILE, '.env', 'SOUL.md', 'config.yaml', 'memories'].sort());
+      expect(h.read(PROJECT, 'SOUL.md').toString()).toBe(PROJECT_SOUL);
+      expect(fs.readFileSync(path.join(elsewhere, 'kept.md'), 'utf8')).toBe('kept\n');
+      await expect(h.provisioner.ensure(PERSONAL)).rejects.toMatchObject({ code: 'personal_instructions_missing' });
+    }
   });
 
   it('keeps an existing personal agent as it is when the template changes', async () => {

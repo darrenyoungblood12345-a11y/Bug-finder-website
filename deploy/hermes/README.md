@@ -98,16 +98,18 @@ personal agent: in the "Personal agent" section), and it starts with an empty me
 
 ### Adding personal agents to an existing install
 
-1. On the agent host, copy `SOUL.personal.md` into the template profile, as the Hermes account
-   and next to the `SOUL.md` that is there already:
+1. On the agent host, update the checkout the agent manager runs from. It then contains
+   `deploy/hermes/SOUL.personal.md`.
+2. From the root of that checkout and as the Hermes account, copy the file into the template
+   profile, next to the `SOUL.md` that is there already:
    ```
    cp deploy/hermes/SOUL.personal.md "${HERMES_HOME:-$HOME/.hermes}/profiles/bugfinder-template/"
    ```
-2. Update the checkout the agent manager runs from and restart the manager. An older manager
-   does not know personal agents and refuses their names. The gateway needs no change.
-3. Update and restart the website.
+3. Restart the agent manager. Until then the older version keeps running, which does not know
+   personal agents and refuses their names. The gateway needs no change.
+4. Update and restart the website.
 
-Existing project agents, their names and their memory are not touched. Until steps 1 and 2 are
+Existing project agents, their names and their memory are not touched. Until steps 1 to 3 are
 done, project agents keep working and a user without a personal agent is told that theirs is
 not available. The manager logs a warning at start when the file is missing. With the manager
 secret, `GET /v1/health/personal` on the manager answers `{"ok":true}` once personal agents can

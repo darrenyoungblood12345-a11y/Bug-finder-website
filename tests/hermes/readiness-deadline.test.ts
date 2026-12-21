@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createHermesAgents } from '../../src/hermes/agents.ts';
-import { agentNameFor } from '../../src/hermes/names.ts';
-import { MODEL_LIMITS, fakeHost, hermesConfig } from './helpers.ts';
+import { agentNameFor, personalAgentNameFor } from '../../src/hermes/names.ts';
+import { MANAGER, MODEL_LIMITS, fakeHost, hermesConfig } from './helpers.ts';
 import type { FakeHost } from './helpers.ts';
 
 const NAME = agentNameFor('usr_alice', 'prj_shop');
@@ -50,5 +50,27 @@ describe('agent readiness time bound', () => {
     const started = Date.now();
     expect((await agents.readiness!('usr_alice', 'prj_shop')).agent).toBe('unavailable');
     expect(Date.now() - started).toBeLessThan(600);
+  });
+
+  it('holds for a personal agent too, whichever side of the host is stuck', async () => {
+    const stuck = async (fetch: typeof globalThis.fetch) => {
+      const started = Date.now();
+      const answer = await directory(fetch, 200).personalReadiness!('usr_alice');
+      expect(Date.now() - started).toBeLessThan(600);
+      return answer;
+    };
+    expect(await stuck(slow(fakeHost(), null))).toEqual({ gateway: false, agent: 'unavailable' });
+
+    // The gateway answers, with and without the agent, but the manager never does.
+    for (const exists of [false, true]) {
+      const host = fakeHost();
+      if (exists) {
+        host.homes.add(personalAgentNameFor('usr_alice'));
+        host.served.add(personalAgentNameFor('usr_alice'));
+      }
+      const hang = (async (input: string | URL | Request, init?: RequestInit) =>
+        String(input).startsWith(MANAGER) ? new Promise<Response>(() => undefined) : host.fetch(input, init)) as typeof fetch;
+      expect(await stuck(hang)).toEqual({ gateway: true, agent: 'unavailable' });
+    }
   });
 });

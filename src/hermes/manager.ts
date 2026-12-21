@@ -109,6 +109,20 @@ export function defaultHermesRun(bin: string, hermesHome: string, source: NodeJS
     });
 }
 
+/**
+ * Removes whatever is at a path: a file, a link (never what it points to), or a directory with
+ * everything in it, also one that was copied together with a read-only mode. It goes by what
+ * the entry itself is, so a link that leads nowhere or to itself is no obstacle.
+ */
+function removeEntry(target: string): void {
+  const entry = fs.lstatSync(target, { throwIfNoEntry: false });
+  if (!entry) return;
+  if (!entry.isDirectory()) return fs.unlinkSync(target);
+  fs.chmodSync(target, 0o700);
+  for (const name of fs.readdirSync(target)) removeEntry(path.join(target, name));
+  fs.rmdirSync(target);
+}
+
 export function createAgentProvisioner(options: ProvisionerOptions): AgentProvisioner {
   const profilesDir = path.join(options.hermesHome, 'profiles');
   const templateDir = path.join(profilesDir, options.templateProfile);
@@ -172,9 +186,9 @@ export function createAgentProvisioner(options: ProvisionerOptions): AgentProvis
       fs.chmodSync(staged, 0o600);
       fs.renameSync(staged, target);
     }
-    // A home has one set of instructions, its SOUL.md. A copy of the template's other file
-    // that the clone may have brought along has no use there.
-    fs.rmSync(path.join(agentDir, PERSONAL_INSTRUCTIONS_FILE), { force: true });
+    // A home has one set of instructions, its SOUL.md. Whatever the clone brought along under
+    // the name of the template's other file (it need not be a file) has no use there.
+    removeEntry(path.join(agentDir, PERSONAL_INSTRUCTIONS_FILE));
   }
 
   /** A new agent starts with no memory of its own, whatever the template's memory holds. */
@@ -183,7 +197,12 @@ export function createAgentProvisioner(options: ProvisionerOptions): AgentProvis
   }
 
   function inTemplate(file: string): boolean {
-    return fs.statSync(path.join(templateDir, file), { throwIfNoEntry: false })?.isFile() === true;
+    try {
+      return fs.statSync(path.join(templateDir, file), { throwIfNoEntry: false })?.isFile() === true;
+    } catch {
+      // Something is there that cannot be read as a file, such as a link that leads to itself.
+      return false;
+    }
   }
 
   function templatePresent(kind: AgentKind = 'project'): boolean {
