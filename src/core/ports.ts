@@ -90,6 +90,9 @@ export interface StoredCheckResult {
  * The fields of a stored observation the finding ledger needs (see listItemObservations).
  * `path`: the file of a source location (without a leading "./"), null for other locations.
  */
+/** A stored commit relation: `head` is `relation` of `base` (never unknown or identical). */
+export type StoredCommitRelation = [baseSha: string, headSha: string, relation: 'ahead' | 'behind' | 'diverged'];
+
 export type ItemObservation = Pick<import('./types.ts').ObservationRecord, 'id' | 'checkResultId' | 'key' | 'status'> & { path: string | null };
 
 export interface NewFindingEvent {
@@ -215,6 +218,8 @@ export interface Store {
   getCommitRelation(projectId: string, baseSha: string, headSha: string): CommitRelation;
   /** Records a relation confirmed by GitHub. `unknown` is never stored, so it never masks a confirmed one. */
   putCommitRelation(projectId: string, baseSha: string, headSha: string, relation: CommitRelation): void;
+  /** Every relation stored for the project, as [base, head, relation], in one read (the ledger chains them). */
+  listCommitRelations(projectId: string): StoredCommitRelation[];
 
   // ---- evidence for findings (system use, reconciler) ----------------------------------
   /**

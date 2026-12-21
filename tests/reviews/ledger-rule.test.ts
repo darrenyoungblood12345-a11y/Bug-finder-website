@@ -191,7 +191,8 @@ describe('a finding is resolved by one run ahead of every commit where it was ob
   });
 
   it('an unknown relation between the candidate and any problem commit resolves nothing', () => {
-    const s: Scenario = { dag: { A: [], X: ['A'], B: ['X'] }, runs: [['A', 'fail'], ['X', 'fail'], ['B', 'pass']], hidden: [['A', 'B']] };
+    // A -> B is neither stored nor provable through X (A -> X is not known either).
+    const s: Scenario = { dag: { A: [], X: ['A'], B: ['X'] }, runs: [['A', 'fail'], ['X', 'fail'], ['B', 'pass']], hidden: [['A', 'B'], ['A', 'X']] };
     expect(everyOrder(s).resolvedBy).toBeNull();
   });
 
@@ -252,8 +253,8 @@ describe('reconciling stays fast for a project with many runs and findings', () 
     const resultOn = (i: number): CheckResultV1 => {
       const base = cookieResult('fail');
       const template = base.observations[0]!;
-      // Every item fails on the first run, then on two runs out of three; the oldest failures
-      // have no stored relation to the last commit, so every finding stays open to the end.
+      // Every item fails on the first run, then on two runs out of three. The oldest failures
+      // have no direct relation to the last commit, only a chain of them.
       const observations = keys.map((key, k) => ({ ...template, key, title: `Item ${k}`, status: i > 0 && (i + k) % 3 === 0 ? ('satisfied' as const) : ('violated' as const) }));
       return { ...base, observations };
     };
@@ -282,7 +283,9 @@ describe('reconciling stays fast for a project with many runs and findings', () 
     const elapsed = performance.now() - started;
     // Target: well under 100 ms. The bound is generous so a busy machine does not fail it.
     expect(elapsed).toBeLessThan(1500);
-    expect(h.w.store.listFindingsForProject(h.w.shop.id).filter((f) => f.status === 'open')).toHaveLength(60);
+    // The last run satisfies one item in three; it descends from every earlier commit through
+    // the stored chain, so those 20 are verified fixed and the other 40 stay open.
+    expect(h.w.store.listFindingsForProject(h.w.shop.id).filter((f) => f.status === 'open')).toHaveLength(40);
   });
 });
 

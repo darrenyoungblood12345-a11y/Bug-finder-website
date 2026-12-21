@@ -12,8 +12,9 @@ import type { CheckResultRecord, CheckResultWithObservations, CommitRelation, Fi
  * The rule: a finding is resolved if and only if ONE stored result speaks for the item (a
  * pass or a satisfied observation for an assertion; for a source review, satisfied, or not
  * flagged with coverage showing the flagged file was reviewed) on a commit that is a proven
- * descendant of every commit on which the problem was observed. A result on one of those
- * commits, or on a commit whose relation to any of them is not confirmed, resolves nothing.
+ * descendant of every commit on which the problem was observed (proven by a relation GitHub
+ * confirmed, or by a chain of them: see relationLookup). A result on one of those commits, or
+ * on a commit whose relation to any of them is not confirmed, resolves nothing.
  * When several results qualify, the earliest run (by creation time, then id) resolves it.
  *
  * Evidence is read with targeted queries for one check and one item of a project, with no
@@ -26,8 +27,6 @@ export interface Sample {
   result: CheckResultRecord;
   observation: ItemObservation | null;
 }
-
-type Relation = (baseSha: string, headSha: string) => CommitRelation;
 
 export function isProblemObservation<T extends { status: string }>(o: T | null | undefined): o is T {
   return !!o && (o.status === 'violated' || o.status === 'suspected');
@@ -72,18 +71,125 @@ export function speaksFor(result: CheckResultWithObservations, key: string, path
   return speaksForItem(result, result.observations.find((o) => o.key === key) ?? null, path);
 }
 
-/** Relations between commits of one project, from the store, asked once each. */
+/**
+ * How `headSha` relates to `baseSha`. `frontier`, when present, answers for a set of commits
+ * which of them are not a proven ancestor of another one of the set.
+ */
+export type Relation = ((baseSha: string, headSha: string) => CommitRelation) & { frontier?(shas: string[]): string[] };
+
+/**
+ * Relations between commits of one project, read from the store in one query the first time
+ * one is asked, and kept for the lookup's lifetime (one reconciliation or comparison).
+ *
+ * "Descends from" is transitive, so a chain of confirmed relations proves it as well as a
+ * pair GitHub compared directly: if q descends from p and c from q, c descends from p. Only
+ * confirmed ancestry is chained: a pair stored as diverged answers diverged; otherwise a
+ * stored relation or a chain of them proving that one commit descends from the other answers
+ * ahead or behind, and anything else is unknown. Diverged is never inferred.
+ *
+ * Cost: one read of the project's relations (R rows), then, for the commits whose ancestry is
+ * asked, each commit's proven ancestors as a bit set over the C commits the relations
+ * mention, built once from its parents' sets: at most R set unions of C/32 words and C*C/8
+ * bytes, all in this lookup. Each answer after that is two map reads, a set read and a bit
+ * test. At 3,000 commits the sets take about 1 MB; they grow with the square of the number of
+ * commits, so a project with tens of thousands of reviewed commits would want a cheaper index.
+ */
 export function relationLookup(store: Store, projectId: string): Relation {
-  const cache = new Map<string, Map<string, CommitRelation>>();
-  return (baseSha, headSha) => {
-    let byHead = cache.get(baseSha);
-    if (!byHead) cache.set(baseSha, (byHead = new Map()));
-    let relation = byHead.get(headSha);
-    if (relation === undefined) {
-      relation = store.getCommitRelation(projectId, baseSha, headSha);
-      byHead.set(headSha, relation);
+  let graph: ReturnType<typeof relationGraph> | null = null;
+  const load = () => (graph ??= relationGraph(store.listCommitRelations(projectId)));
+  const relation: Relation = (baseSha, headSha) => (baseSha === headSha ? 'identical' : load().relation(baseSha, headSha));
+  relation.frontier = (shas) => load().frontier(shas);
+  return relation;
+}
+
+/** The ancestry proven by a project's stored relations (see relationLookup). */
+export function relationGraph(rows: ReadonlyArray<readonly [string, string, CommitRelation]>) {
+  const index = new Map<string, number>();
+  const id = (sha: string): number => {
+    let n = index.get(sha);
+    if (n === undefined) index.set(sha, (n = index.size));
+    return n;
+  };
+  /** Pairs stored as diverged, as `base * 2^26 + head` indexes, in both directions. */
+  const diverged = new Set<number>();
+  const pair = (a: number, b: number): number => a * 0x4000000 + b;
+  const parentLists: number[][] = [];
+  const link = (ancestor: number, descendant: number): void => {
+    (parentLists[descendant] ??= []).push(ancestor);
+  };
+  for (const [base, head, relation] of rows) {
+    if (base === head) continue;
+    const b = id(base);
+    const h = id(head);
+    if (relation === 'ahead') link(b, h);
+    else if (relation === 'behind') link(h, b);
+    else if (relation === 'diverged') diverged.add(pair(b, h)).add(pair(h, b));
+  }
+  const words = Math.ceil(index.size / 32);
+  const ancestorSets: Array<Uint32Array | undefined> = [];
+
+  /** The proven ancestors of commit `n`, built from its parents' sets without recursion. */
+  function ancestorsOf(n: number): Uint32Array {
+    const done = ancestorSets[n];
+    if (done) return done;
+    const stack: number[] = [n];
+    const entered = new Uint8Array(index.size);
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1]!;
+      if (ancestorSets[top]) {
+        stack.pop();
+        continue;
+      }
+      const parents = parentLists[top] ?? [];
+      if (!entered[top]) {
+        entered[top] = 1;
+        // A cycle (impossible for real commits) is cut where it closes: its sets only shrink.
+        for (const p of parents) if (!ancestorSets[p] && !entered[p]) stack.push(p);
+        continue;
+      }
+      stack.pop();
+      const set = new Uint32Array(words);
+      for (const p of parents) {
+        set[p >>> 5]! |= 1 << (p & 31);
+        const from = ancestorSets[p];
+        if (from) for (let w = 0; w < words; w++) set[w]! |= from[w]!;
+      }
+      ancestorSets[top] = set;
     }
-    return relation;
+    return ancestorSets[n]!;
+  }
+
+  const has = (set: Uint32Array, n: number): boolean => (set[n >>> 5]! & (1 << (n & 31))) !== 0;
+
+  return {
+    relation(baseSha: string, headSha: string): CommitRelation {
+      if (baseSha === headSha) return 'identical';
+      const b = index.get(baseSha);
+      const h = index.get(headSha);
+      if (b === undefined || h === undefined) return 'unknown';
+      // A pair GitHub answered as diverged stays diverged, whatever else is stored.
+      if (diverged.has(pair(b, h))) return 'diverged';
+      if (has(ancestorsOf(h), b)) return 'ahead';
+      if (has(ancestorsOf(b), h)) return 'behind';
+      return 'unknown';
+    },
+    /** The commits of `shas` that are not a proven ancestor of another one of them, in the given order. */
+    frontier(shas: string[]): string[] {
+      const distinct = [...new Set(shas)];
+      const covered = new Uint32Array(words);
+      for (const sha of distinct) {
+        const n = index.get(sha);
+        if (n === undefined) continue;
+        const set = ancestorsOf(n);
+        for (let w = 0; w < words; w++) covered[w]! |= set[w]!;
+      }
+      const frontier = distinct.filter((sha) => {
+        const n = index.get(sha);
+        return n === undefined || !has(covered, n);
+      });
+      // Only a cycle in the stored relations could cover every commit; then keep them all.
+      return frontier.length > 0 ? frontier : distinct;
+    },
   };
 }
 
@@ -191,6 +297,17 @@ export function problemCommits(p: Pick<Projection, 'problems'>): string[] {
   return [...new Set(p.problems.map((s) => s.run.commitSha))];
 }
 
+/**
+ * The problem commits a resolving commit must be proven to descend from for it to descend
+ * from all of them: those that are not a proven ancestor of another problem commit, oldest
+ * first. On one line of history that is the newest one, however many there are.
+ */
+export function problemFrontier(p: Pick<Projection, 'problems'>, relation: Relation): string[] {
+  const shas = problemCommits(p);
+  if (relation.frontier) return relation.frontier(shas);
+  return shas.filter((sha) => !shas.some((other) => other !== sha && relation(sha, other) === 'ahead'));
+}
+
 /** Distinct problem commits that `headSha` is not a proven descendant of, oldest first. */
 export function commitsNotBehind(p: Projection, headSha: string, relation: Relation): string[] {
   return problemCommits(p).filter((sha) => relation(sha, headSha) !== 'ahead');
@@ -216,6 +333,6 @@ export function blockerFor(p: Projection, head: Sample, relation: Relation): { s
 }
 
 /** Projects one stored finding, for comparison and the assistant. */
-export function projectFinding(store: Store, reader: EvidenceReader, finding: Finding): Projection {
-  return project(reader.samples(finding.checkId, finding.key), relationLookup(store, finding.projectId));
+export function projectFinding(store: Store, reader: EvidenceReader, finding: Finding, relation: Relation = relationLookup(store, finding.projectId)): Projection {
+  return project(reader.samples(finding.checkId, finding.key), relation);
 }

@@ -5,7 +5,7 @@ import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
 import { NotFoundError, ValidationError } from '../core/errors.ts';
 import { newId } from '../core/ids.ts';
-import type { FindingPatch, ItemObservation, NewFinding, NewFindingEvent, NewProject, NewRun, RunPatch, Store } from '../core/ports.ts';
+import type { FindingPatch, ItemObservation, NewFinding, NewFindingEvent, NewProject, NewRun, RunPatch, Store, StoredCommitRelation } from '../core/ports.ts';
 import type {
   CheckResultWithObservations,
   CommitRelation,
@@ -289,6 +289,7 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     findingEventById: db.prepare('SELECT * FROM finding_events WHERE id = ?'),
     eventsForFinding: db.prepare('SELECT * FROM finding_events WHERE finding_id = ? ORDER BY created_at, rowid'),
     commitRelation: db.prepare('SELECT relation FROM commit_relations WHERE project_id = ? AND base_sha = ? AND head_sha = ?'),
+    commitRelationsForProject: db.prepare('SELECT base_sha, head_sha, relation FROM commit_relations WHERE project_id = ?').raw(true),
     putCommitRelation: db.prepare(
       `INSERT INTO commit_relations (project_id, base_sha, head_sha, relation, checked_at) VALUES (?, ?, ?, ?, ?)
        ON CONFLICT (project_id, base_sha, head_sha) DO UPDATE SET relation = excluded.relation, checked_at = excluded.checked_at`,
@@ -829,6 +830,10 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     },
 
     putCommitRelation: (projectId, baseSha, headSha, relation) => putRelation(projectId, baseSha, headSha, relation),
+
+    listCommitRelations(projectId) {
+      return q.commitRelationsForProject.all(projectId) as StoredCommitRelation[];
+    },
 
     // ---- evidence for findings ---------------------------------------------------------
     listCheckResultsForProject(projectId, checkId) {
