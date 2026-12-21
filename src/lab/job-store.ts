@@ -194,7 +194,8 @@ export function createFileJobStore(dir: string, options: { logger?: JobStoreLogg
       if (twin) {
         // Only an uncertain save leaves two jobs for one key: the website was not told about the
         // first, then submitted again. Keep the later one, which is the one it was told about.
-        // The earlier one never ran: a job only runs once its save was acknowledged.
+        // The earlier one never ran: a job only runs once its save was acknowledged, and the
+        // store removes an unacknowledged new job's file again (this pair means that failed).
         logger?.warn(`job store: two jobs share an idempotency key; keeping the later one`);
         if (twin.seq > job.seq) continue;
       }
@@ -234,6 +235,18 @@ export function createFileJobStore(dir: string, options: { logger?: JobStoreLogg
     }
   }
 
+  /** Best effort: removes the file of a new job whose save was uncertain. */
+  function removeUnacknowledged(jobId: string): void {
+    try {
+      fs.unlinkSync(path.join(dir, `${jobId}.json`));
+      if (!syncDirectory(dir)) return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') return;
+      logger?.warn(`job store: job ${jobId} was not acknowledged, but its file could not be removed for certain, so a restart may run it`);
+    }
+  }
+
   return {
     list: memory.list,
     get: memory.get,
@@ -242,7 +255,15 @@ export function createFileJobStore(dir: string, options: { logger?: JobStoreLogg
     save: (job) => {
       assertJobId(job.job_id);
       if (job.seq > seqFloor) seqFloor = job.seq;
-      writeAtomically(job);
+      const isNew = memory.get(job.job_id) === null;
+      try {
+        writeAtomically(job);
+      } catch (err) {
+        // A new job that is not acknowledged must not be run by the next start, so its file goes
+        // again. An update keeps its file: the caller retries, and either record is valid to load.
+        if (isNew && err instanceof UncertainWriteError) removeUnacknowledged(job.job_id);
+        throw err;
+      }
       memory.save(job);
     },
   };

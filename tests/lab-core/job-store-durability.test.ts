@@ -109,8 +109,12 @@ describe('file job store: directory sync', () => {
     const dir = tempDir();
     const request = makeRequest();
     const store = createFileJobStore(dir, { logger: quietLogger });
-    // The first save renamed its file but could not sync, so it was not acknowledged.
+    // The first save renamed its file but could not sync, so it was not acknowledged, and
+    // removing the file again failed too.
     failDirectorySync('EIO');
+    vi.spyOn(fs, 'unlinkSync').mockImplementation(() => {
+      throw Object.assign(new Error('EIO: simulated'), { code: 'EIO' });
+    });
     const first = storedJob({ job_id: 'job_uncertain01', seq: store.nextSeq(), request });
     expect(() => store.save(first)).toThrow(UncertainWriteError);
     vi.restoreAllMocks();
