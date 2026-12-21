@@ -20,6 +20,7 @@ export const inputProbeResultSchema = z.strictObject({
   control: z.strictObject({ status: httpStatus, toSignIn: z.boolean() }).optional(),
   submissions: z.array(z.strictObject({ status: httpStatus, toSignIn: z.boolean().optional() })).max(100),
   error: z.string().max(1000).nullable(),
+  invalidPlan: z.literal(true).optional(),
 });
 
 /** Parses probe stdout: the last non-empty line must be one JSON object of the right shape. */
@@ -213,6 +214,21 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     for (const kind of redacted.redactions) removedKinds.add(kind.replace(/^\d+ /, ''));
     return plainText(redacted.text);
   };
+
+  if (probe.invalidPlan) {
+    return noVerdictResult(
+      check,
+      KIND,
+      'error',
+      'The lab could not use its own input plan, so the check did not run.',
+      clipText(
+        `The probe refused the plan the lab made from bugfinder.json (${plainText(probe.error ?? 'no detail')}), so nothing was sent to the app. ` +
+          'This is a problem with the plan, not a finding about the app.',
+        1000,
+      ),
+      durationMs,
+    );
+  }
 
   if (!probe.reachable) {
     const seconds = Math.round(input.startupTimeoutMs / 100) / 10;

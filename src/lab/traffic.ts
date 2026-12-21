@@ -176,7 +176,8 @@ export function submissionsFrom(writings: readonly Writing[]): Submission[] {
     const key = `${writing.userType.id}\u0000${writing.inputIndex}`;
     let submission = byKey.get(key);
     if (!submission) {
-      submission = { path: writing.path, fields: {} };
+      // No prototype: a field name is only ever a key of this map.
+      submission = { path: writing.path, fields: Object.create(null) as Record<string, string> };
       byKey.set(key, submission);
       submissions.push(submission);
     }

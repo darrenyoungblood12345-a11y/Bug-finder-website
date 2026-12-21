@@ -43,7 +43,13 @@ const routePath = z
   .string()
   .max(MAX_ROUTE_PATH)
   .refine(isRoutePath, 'must be a path such as "/notes", without a host, query, "." or ".." segments');
-const fieldName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_.-]{0,39}$/, 'must be a form field name such as "body" (letters, digits, "_", "." or "-")');
+/** Names that, as a key of an ordinary object, would set or shadow its prototype instead of naming a field. */
+export const RESERVED_FIELD_NAMES: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+
+const fieldName = z
+  .string()
+  .regex(/^[A-Za-z_][A-Za-z0-9_.-]{0,39}$/, 'must be a form field name such as "body" (letters, digits, "_", "." or "-")')
+  .refine((name) => !RESERVED_FIELD_NAMES.has(name), 'is a reserved name ("__proto__", "constructor" and "prototype" cannot be used); rename the field');
 
 const manifestSchema = z
   .strictObject({

@@ -76,6 +76,8 @@ export interface InputProbeResult {
    */
   submissions: Array<{ status: number; toSignIn?: boolean }>;
   error: string | null;
+  /** Set when the plan itself was refused (see inputPlanProblem): nothing was sent to the app. */
+  invalidPlan?: true;
 }
 
 export interface InputProbeOptions {

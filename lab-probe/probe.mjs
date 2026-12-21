@@ -229,8 +229,10 @@ function isRoute(value) {
   return segments.every((segment) => ROUTE_SEGMENT.test(segment));
 }
 
+const RESERVED_FIELDS = new Set(['__proto__', 'constructor', 'prototype']);
+
 function isField(value) {
-  return typeof value === 'string' && FIELD_NAME.test(value);
+  return typeof value === 'string' && FIELD_NAME.test(value) && !RESERVED_FIELDS.has(value);
 }
 
 /** Checks the plan the lab wrote. Returns a description of the first problem, or null. */
@@ -334,7 +336,8 @@ export async function runInputProbe({ baseUrl, username, password, signIn, submi
     return { reachable: false, signIn: null, submissions: [], error: 'invalid base URL' };
   }
   const problem = inputPlanProblem({ signIn, submissions });
-  if (problem) return { reachable: false, signIn: null, submissions: [], error: clip(problem, MAX_ERROR) };
+  // Said apart from an app that did not start: nothing was sent to the app.
+  if (problem) return { reachable: false, signIn: null, submissions: [], error: clip(problem, MAX_ERROR), invalidPlan: true };
 
   const reachable = await waitUntilReachable(base, startupTimeoutMs, requestTimeoutMs, signal);
   if (!reachable) {
