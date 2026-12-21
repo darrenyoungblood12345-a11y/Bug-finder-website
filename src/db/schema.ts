@@ -231,6 +231,11 @@ export const MIGRATIONS: readonly string[] = [
     PRIMARY KEY (instance, full_name)
   );
   `,
+  // The exact job request of a run, recorded before the lab is called, so that a submission
+  // whose answer was lost can be sent again with the same idempotency key. Older rows keep NULL.
+  `
+  ALTER TABLE runs ADD COLUMN lab_request TEXT;
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

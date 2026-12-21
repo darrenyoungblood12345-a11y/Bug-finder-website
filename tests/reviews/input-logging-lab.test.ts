@@ -34,7 +34,7 @@ function setup() {
   engines.push(engine);
   const reviews = service(w, createInProcessLabAdapter(engine));
   async function runOn(sha: string): Promise<Run> {
-    const run = await reviews.startReview(w.alex, project.id, { commitSha: sha, checks: [INPUT], requestToken: token() });
+    const run = (await reviews.startReview(w.alex, project.id, { commitSha: sha, checks: [INPUT], requestToken: token() })).run;
     await engine.idle();
     const synced = await reviews.syncRun(w.alex.id, run.id);
     expect(synced?.state).toBe('complete');

@@ -20,7 +20,7 @@ async function run(ctx: Ctx, sha: string, results: CheckResultV1[] | Script, che
   if (Array.isArray(results)) ctx.lab.nextResults = results;
   else ctx.lab.nextScript = results;
   const requested = checks ?? (Array.isArray(results) ? results.map((r) => r.check) : [COOKIE]);
-  const started = await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: sha, checks: requested, requestToken: token() });
+  const started = (await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: sha, checks: requested, requestToken: token() })).run;
   ctx.w.clock.advance(1000);
   return (await ctx.reviews.syncRun(ctx.w.alex.id, started.id)) as Run;
 }
@@ -122,7 +122,7 @@ describe('2. a stale status never overwrites a finished run', () => {
   async function interleave(heldScript: Script) {
     const ctx = setup();
     ctx.lab.nextResults = [cookieResult('fail')];
-    const started = await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() });
+    const started = (await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() })).run;
     const jobId = started.labJobId!;
     const final = ctx.lab.script.get(jobId)!;
     ctx.lab.script.set(jobId, heldScript);
@@ -150,10 +150,13 @@ describe('2. a stale status never overwrites a finished run', () => {
       return original(id);
     };
 
+    // Syncs of one run are serialized within a process, so sync B runs in a second website
+    // process on the same database: only the terminal guard keeps A's stale answer out.
+    const otherProcess = service(ctx.w, ctx.lab);
     const syncA = ctx.reviews.syncRun(ctx.w.alex.id, started.id);
     await answered.promise;
     ctx.lab.script.set(jobId, final);
-    const b = (await ctx.reviews.syncRun(ctx.w.alex.id, started.id))!;
+    const b = (await otherProcess.syncRun(ctx.w.alex.id, started.id))!;
     expect(b.state).toBe('complete');
     gate.resolve();
     const a = (await syncA)!;
@@ -317,7 +320,7 @@ describe('5. a rejected lab answer while syncing', () => {
       clock: ctx.w.clock,
       logger: { info() {}, warn: (m) => warnings.push(m), error() {} },
     });
-    const started = await reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() });
+    const started = (await reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() })).run;
     ctx.lab.status = async () => {
       throw new LabRejectedError('invalid_response', 'The lab answered with something unreadable.');
     };
@@ -338,13 +341,14 @@ describe('6. createRun failing after the lab accepted the job', () => {
       throw new Error('disk full');
     };
     await expect(ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() })).rejects.toThrow('disk full');
-    expect(ctx.lab.submits).toBe(1);
+    // The run is recorded before the lab is called, so a failed record never reaches the lab.
+    expect(ctx.lab.submits).toBe(0);
     expect(ctx.w.github.discarded).toHaveLength(1);
   });
 
   it('keeps the snapshot when another active run still uses it', async () => {
     const ctx = setup();
-    await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() });
+    (await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() })).run;
     ctx.w.store.createRun = () => {
       throw new Error('disk full');
     };
@@ -381,7 +385,7 @@ describe('7. remaining coverage', () => {
       ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, input),
       ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, input),
     ]);
-    expect(b.id).toBe(a.id);
+    expect(b.run.id).toBe(a.run.id);
     expect(ctx.lab.submits).toBe(1);
     expect(ctx.w.github.calls.prepareSnapshot).toBe(1);
     expect(ctx.w.store.listRuns(ctx.w.alex.id, ctx.w.shop.id)).toHaveLength(1);
@@ -390,7 +394,7 @@ describe('7. remaining coverage', () => {
 
   it('a lab that is unavailable while syncing still only marks the run', async () => {
     const ctx = setup();
-    const started = await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() });
+    const started = (await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() })).run;
     ctx.lab.status = async () => {
       throw new LabUnavailableError();
     };

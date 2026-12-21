@@ -57,6 +57,8 @@ export interface NewRun {
   idempotencyKey: string;
   snapshotId: string;
   commitRelations: Record<string, CommitRelation>;
+  /** The exact job request, recorded before the lab is called so a lost answer can be retried with it. */
+  labRequest?: JobRequestV1;
 }
 
 /** Fields the review service may change on a run after it is created. */
@@ -164,6 +166,13 @@ export interface Store {
   listActiveRuns(): Run[];
   /** System use. */
   getRunUnscoped(runId: string): Run | null;
+  /** System use: the job request recorded with the run, or null for runs recorded before requests were kept. */
+  getRunLabRequest(runId: string): JobRequestV1 | null;
+  /**
+   * System use: removes a run that the lab never accepted (no job id, nothing stored for it).
+   * Returns false, and keeps the row, when anything else already happened to it.
+   */
+  deleteUnsubmittedRun(runId: string): boolean;
   updateRun(runId: string, patch: RunPatch): Run;
   /** Stores the lab's results for a run (check results, observations, evidence). Replaces any earlier results for the run. */
   saveRunResults(runId: string, results: CheckResultV1[]): void;
@@ -367,6 +376,12 @@ export interface AgentDirectory {
 // Review service (src/reviews)
 // =======================================================================================
 
+/** A started review, and whether this call created it (false: it replays an earlier request with the same token). */
+export interface StartedReview {
+  run: Run;
+  created: boolean;
+}
+
 export interface StartReviewInput {
   commitSha: string;
   checks: CheckRef[];
@@ -447,12 +462,16 @@ export interface ReviewService {
   /**
    * Starts a review. In order: check the project is the user's (NotFoundError), validate
    * the input against the catalog (ValidationError), return the existing run for a
-   * repeated requestToken, recheck access (AccessRevokedError), resolve the commit
-   * (ValidationError if unknown), prepare the snapshot, submit the job
-   * (LabUnavailableError leaves no run behind), record the run.
+   * repeated requestToken with the same commit and checks (a different selection is a
+   * ValidationError), recheck access (AccessRevokedError), resolve the commit
+   * (ValidationError if unknown), check the lab is online (LabUnavailableError, nothing
+   * recorded), prepare the snapshot, record the run with its exact job request, submit the
+   * job and attach its id. A refusal by the lab removes the run and rethrows; an answer
+   * that was lost keeps the run, and syncing submits the same request again.
+   * `created` is false when an earlier or concurrent request with the token made the run.
    * Throws NotFoundError when the project is not the user's.
    */
-  startReview(user: User, projectId: string, input: StartReviewInput): Promise<Run>;
+  startReview(user: User, projectId: string, input: StartReviewInput): Promise<StartedReview>;
   /** Polls the lab once for this run and updates records and findings. Owner-scoped: null if not theirs. */
   syncRun(userId: string, runId: string): Promise<Run | null>;
   /** One poller tick: syncs every active run. Never throws. */

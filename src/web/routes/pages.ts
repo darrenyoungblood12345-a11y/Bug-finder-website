@@ -22,7 +22,7 @@ import { renderAssistant } from '../views/assistant.ts';
 import { renderCompare } from '../views/compare.ts';
 import { renderFinding } from '../views/finding.ts';
 import { renderProject } from '../views/project.ts';
-import type { CommitListState, ProjectView } from '../views/project.ts';
+import type { CommitListState, ProjectView, ReviewSelection } from '../views/project.ts';
 import { renderProjects } from '../views/projects.ts';
 import type { ProjectsView, RepoListState } from '../views/projects.ts';
 import { renderRun } from '../views/run.ts';
@@ -116,7 +116,7 @@ export function runsCursor(query: unknown): string | undefined {
   return value;
 }
 
-async function projectView(services: Services, user: User, stored: Project, message: Message | null, runsBefore?: string): Promise<ProjectView> {
+async function projectView(services: Services, user: User, stored: Project, message: Message | null, runsBefore?: string, selection: ReviewSelection | null = null): Promise<ProjectView> {
   let lab: ProjectView['lab'];
   try {
     lab = await services.reviews.labStatus();
@@ -156,6 +156,7 @@ async function projectView(services: Services, user: User, stored: Project, mess
     checks: services.reviews.listChecks(),
     requestToken: newRequestToken(),
     message,
+    selection,
   };
 }
 
@@ -168,9 +169,10 @@ async function sendProjectPage(
   message: Message | null,
   status = 200,
   runsBefore?: string,
+  selection: ReviewSelection | null = null,
 ) {
   const project = ownedProject(services, user.id, projectId);
-  return sendHtml(reply, renderProject(pageContext(services, request), await projectView(services, user, project, message, runsBefore)), status);
+  return sendHtml(reply, renderProject(pageContext(services, request), await projectView(services, user, project, message, runsBefore, selection)), status);
 }
 
 export function registerPageRoutes(app: FastifyInstance, services: Services): void {
@@ -216,18 +218,22 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
   app.post('/projects/:projectId/reviews', async (request, reply) => {
     const { user } = requirePost(services, request);
     const project = ownedProject(services, user.id, params(request)['projectId']);
+    // What the user chose stays chosen when the page comes back with an error (with a fresh token).
+    const selection: ReviewSelection = { commitSha: null, checks: null };
     try {
       const commitSha = formField(request.body, 'commitSha');
       if (typeof commitSha !== 'string' || !SHA_PATTERN.test(commitSha)) throw new ValidationError('Choose a commit from the list.');
+      selection.commitSha = commitSha;
       const checks = parseCheckRefs(formField(request.body, 'checks'));
+      selection.checks = checks.map((c) => `${c.id}@${c.version}`);
       const requestToken = formField(request.body, 'requestToken');
       if (typeof requestToken !== 'string') throw new ValidationError('The form is missing its request token. Reload the page and try again.');
-      const run = await services.reviews.startReview(user, project.id, { commitSha, checks, requestToken });
+      const run = (await services.reviews.startReview(user, project.id, { commitSha, checks, requestToken })).run;
       return reply.redirect(`/runs/${run.id}`, 303);
     } catch (err) {
       const known = reviewErrorMessage(err);
       if (!known) throw err;
-      return sendProjectPage(services, request, reply, user, project.id, { kind: 'error', text: known.text }, known.status);
+      return sendProjectPage(services, request, reply, user, project.id, { kind: 'error', text: known.text }, known.status, undefined, selection);
     }
   });
 

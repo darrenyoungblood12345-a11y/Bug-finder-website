@@ -31,7 +31,7 @@ function setup(): { w: World; engine: LabEngine; reviews: ReviewService } {
 }
 
 async function runOn(ctx: ReturnType<typeof setup>, sha: string): Promise<Run> {
-  const run = await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: sha, checks: ALL_CHECKS, requestToken: token() });
+  const run = (await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: sha, checks: ALL_CHECKS, requestToken: token() })).run;
   await ctx.engine.idle();
   const synced = await ctx.reviews.syncRun(ctx.w.alex.id, run.id);
   expect(synced?.state).toBe('complete');
