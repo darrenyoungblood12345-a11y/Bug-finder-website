@@ -156,16 +156,34 @@ describe('docker executor: the job network keeps the app away from the Docker ho
     expect(opts).toEqual(['com.docker.network.bridge.gateway_mode_ipv4=isolated', 'com.docker.network.bridge.gateway_mode_ipv6=isolated']);
   });
 
-  it('regression: refuses app checks on a Docker Engine too old for gateway mode isolated, before creating anything', async () => {
+  it('regression: on a Docker Engine too old for gateway mode isolated, app checks get no verdict and source reviews still run', async () => {
     for (const version of ['27.5.1', '20.10.24', 'garbage']) {
       const docker = stateDocker((args) => (args[0] === 'version' ? ok(`${version}\n`) : undefined));
-      const { executor, job } = await setup(docker.run);
-      const err = await executor.execute(job, makeContext().ctx).catch((e: unknown) => e);
-      expect(err).toBeInstanceOf(JobFailure);
-      expect((err as JobFailure).code).toBe('runtime_unavailable');
-      expect((err as JobFailure).message).toContain('Docker Engine 28.0');
-      expect(docker.calls.some((args) => args[0] === 'network' || args[0] === 'run')).toBe(false);
+      const { executor, job } = await setup(docker.run, { checks: [CHECK_SESSION_COOKIE_HTTPONLY, CHECK_COOKIE_FLAGS_SOURCE, CHECK_INPUT_NOT_LOGGED] });
+      const results = await executor.execute(job, makeContext().ctx);
+      expect(results.map((r) => [r.check.id, r.outcome])).toEqual([
+        [CHECK_SESSION_COOKIE_HTTPONLY.id, 'error'],
+        [CHECK_COOKIE_FLAGS_SOURCE.id, results[1]!.outcome],
+        [CHECK_INPUT_NOT_LOGGED.id, 'error'],
+      ]);
+      for (const result of results) expectValidResult(result);
+      expect(['flagged', 'nothing_flagged']).toContain(results[1]!.outcome);
+      for (const result of [results[0]!, results[2]!]) {
+        expect(result.reason).toContain('Docker Engine 28.0');
+        expect(result.reason).toContain('operator must upgrade');
+      }
+      // Nothing was created, and the image was not even looked at.
+      expect(docker.calls.some((args) => args[0] === 'network' || args[0] === 'run' || args[0] === 'image')).toBe(false);
+      expect(executor.readiness().ok).toBe(true);
     }
+  });
+
+  it('still fails the whole job when Docker does not answer the version question', async () => {
+    const docker = stateDocker((args) => (args[0] === 'version' ? { code: 1, stdout: '', stderr: 'Cannot connect to the Docker daemon' } : undefined));
+    const { executor, job } = await setup(docker.run, { checks: [CHECK_SESSION_COOKIE_HTTPONLY, CHECK_COOKIE_FLAGS_SOURCE] });
+    const err = await executor.execute(job, makeContext().ctx).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(JobFailure);
+    expect((err as JobFailure).code).toBe('runtime_unavailable');
   });
 
   it('still runs source-only jobs on an older engine, which start no container', async () => {

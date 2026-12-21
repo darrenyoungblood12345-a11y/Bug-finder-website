@@ -403,7 +403,13 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     return run(args, signal ? { timeoutMs, signal } : { timeoutMs });
   }
 
-  async function ensureRuntime(needImage: boolean, signal: AbortSignal): Promise<void> {
+  /**
+   * Checks that the container runtime answers and, when the job has app checks, that it can
+   * run them. Resolves to null when app checks can run, or to the reason they cannot: an
+   * engine too old to isolate the job network costs only the checks that need a container,
+   * not the job's source reviews. A runtime that does not answer at all fails the job.
+   */
+  async function ensureRuntime(needImage: boolean, signal: AbortSignal): Promise<string | null> {
     let version: DockerRunResult;
     try {
       version = await cli(['version', '--format', '{{.Server.Version}}'], signal);
@@ -412,12 +418,10 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
       throw new JobFailure('runtime_unavailable', 'The container runtime could not be reached.', { cause: err });
     }
     if (version.code !== 0) throw new JobFailure('runtime_unavailable', 'The container runtime is not available on the lab worker.');
-    if (!needImage) return;
+    if (!needImage) return null;
     if (!dockerVersionSupported(version.stdout)) {
-      throw new JobFailure(
-        'runtime_unavailable',
-        `The lab needs Docker Engine ${MIN_DOCKER_VERSION.join('.')} or later to keep the app under test away from the Docker host. The operator must upgrade Docker.`,
-      );
+      logger?.warn(`the lab's Docker Engine is older than ${MIN_DOCKER_VERSION.join('.')}: checks that start the app get no verdict until it is upgraded`);
+      return `The lab's Docker Engine is too old to keep the app under test away from the Docker host (it needs Docker Engine ${MIN_DOCKER_VERSION.join('.')} or later), so the app was not started. The operator must upgrade Docker.`;
     }
     let image: DockerRunResult;
     try {
@@ -429,6 +433,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     if (image.code !== 0) {
       throw new JobFailure('runtime_unavailable', 'The lab runtime image is not present. The operator must load it; the lab never pulls images.');
     }
+    return null;
   }
 
   async function sessionCookieCheck(check: CheckRef, appDir: string, probeMount: string, signal: AbortSignal): Promise<CheckResultV1> {
@@ -669,8 +674,10 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
       ctx.onProgress({ phase: 'preparing', checks_done: 0, checks_total: job.checks.length });
 
       const appChecks = new Set([checkRefKey(CHECK_SESSION_COOKIE_HTTPONLY), checkRefKey(CHECK_INPUT_NOT_LOGGED)]);
-      const wantsApp = job.checks.some((check) => appChecks.has(checkRefKey(check)));
-      await ensureRuntime(wantsApp, signal);
+      const needsApp = job.checks.some((check) => appChecks.has(checkRefKey(check)));
+      // On an engine too old to isolate the app, the app checks get no verdict and the rest still run.
+      const appBlocked = await ensureRuntime(needsApp, signal);
+      const wantsApp = needsApp && appBlocked === null;
 
       await mkdir(workDir, { recursive: true, mode: 0o700 });
       const jobDir = await mkdtemp(path.join(workDir, scratchPrefix));
@@ -709,9 +716,17 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
             }
           };
 
+        /** A check that needs a container, run only when the runtime can isolate it. */
+        const appCheck =
+          (handler: CheckHandler): CheckHandler =>
+          async (check) =>
+            appBlocked === null
+              ? handler(check)
+              : noVerdictResult(check, 'assertion', 'error', 'The lab could not start the app, so the check did not run.', appBlocked, 0);
+
         const handlers = new Map<string, CheckHandler>([
-          [checkRefKey(CHECK_SESSION_COOKIE_HTTPONLY), guarded('assertion', (check) => sessionCookieCheck(check, appDir, probeMount, signal))],
-          [checkRefKey(CHECK_INPUT_NOT_LOGGED), guarded('assertion', (check) => inputLoggingCheck(check, appDir, probeMount, signal))],
+          [checkRefKey(CHECK_SESSION_COOKIE_HTTPONLY), appCheck(guarded('assertion', (check) => sessionCookieCheck(check, appDir, probeMount, signal)))],
+          [checkRefKey(CHECK_INPUT_NOT_LOGGED), appCheck(guarded('assertion', (check) => inputLoggingCheck(check, appDir, probeMount, signal)))],
           [checkRefKey(CHECK_COOKIE_FLAGS_SOURCE), guarded('source_review', async () => {
             const read = await readSources();
             return cookieFlagsSourceResult(read.files, { signal, omitted: read.omitted });
