@@ -161,7 +161,8 @@ function safeProse(text: string, file: ReviewedFile, max: number): { text: strin
   // The reply has no length limit: only the part that is kept is scrubbed and redacted.
   const cut = cutForRedaction(text, max);
   const scrubbed = scrubValues(cut.text, file.secrets);
-  const redacted = redactText(scrubbed.text, 'source');
+  // Model prose is not code: an unquoted value in it (`token=abc123`) is the value itself.
+  const redacted = redactText(scrubbed.text, 'output');
   return { text: clip(cut.clipped ? `${redacted.text}...` : redacted.text, max), changed: scrubbed.count > 0 || redacted.removed.length > 0 };
 }
 
