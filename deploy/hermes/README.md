@@ -69,7 +69,8 @@ home private to it.
    `curl http://127.0.0.1:8642/health`.
 5. Start the agent manager from a checkout of this repository, as the same account and with
    the same `HERMES_HOME`: `npm run start:agents`. It needs `AGENT_MANAGER_SECRET` and reads
-   `HERMES_HOME`, `HERMES_BIN` and `HERMES_TEMPLATE_PROFILE` (see the main README).
+   `HERMES_HOME`, `HERMES_BIN` and `HERMES_TEMPLATE_PROFILE` (see the main README), from the
+   environment or from `.env` in the checkout.
 6. On the website, set `HERMES_BASE_URL`, `HERMES_API_KEY`, `AGENT_MANAGER_URL` and
    `AGENT_MANAGER_SECRET`, and restart it. The assistant page then says "Your own agent for
    this project is available".
