@@ -176,6 +176,13 @@ function httpUrl(env: Env, key: string): string | null {
   return raw.replace(/\/+$/, '');
 }
 
+/** The secret between the website and the lab worker. One rule for both, so neither accepts a value the other refuses. */
+function labSharedSecret(env: Env, why: string): string {
+  const secret = required(env, 'LAB_SHARED_SECRET', why);
+  if (secret.length < 32) throw new ConfigError('LAB_SHARED_SECRET must be at least 32 characters');
+  return secret;
+}
+
 /** The full context window of the first model the project uses (1,048,576 tokens). */
 export const DEFAULT_MODEL_CONTEXT_TOKENS = 1_048_576;
 
@@ -285,7 +292,7 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
     },
     lab: {
       url: live ? (httpUrl(env, 'LAB_URL') ?? required(env, 'LAB_URL', 'in live mode')) : null,
-      sharedSecret: live ? required(env, 'LAB_SHARED_SECRET', 'in live mode') : null,
+      sharedSecret: live ? labSharedSecret(env, 'in live mode') : null,
       requestTimeoutMs: int(env, 'LAB_REQUEST_TIMEOUT_MS', 10_000, 100, 120_000),
       pollIntervalMs: int(env, 'LAB_POLL_INTERVAL_MS', 2000, 50, 60_000),
     },
@@ -364,8 +371,7 @@ export function loadAgentManagerConfig(env: Env = process.env): AgentManagerConf
 
 export function loadWorkerConfig(env: Env = process.env): WorkerConfig {
   const dataDir = path.resolve(str(env, 'DATA_DIR') ?? './data');
-  const sharedSecret = required(env, 'LAB_SHARED_SECRET', 'for the lab worker');
-  if (sharedSecret.length < 32) throw new ConfigError('LAB_SHARED_SECRET must be at least 32 characters');
+  const sharedSecret = labSharedSecret(env, 'for the lab worker');
   const model = loadModelConfig(env);
   return {
     host: str(env, 'LAB_HOST') ?? '127.0.0.1',
