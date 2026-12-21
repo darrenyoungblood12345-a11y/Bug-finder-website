@@ -147,7 +147,7 @@ More detail, including the rules the code is held to, is in
 
 | Id | Kind | What it does |
 |---|---|---|
-| `session-cookie-httponly@1` | assertion (runs the app) | Starts the app from the snapshot, signs in with a synthetic account, and checks that every cookie set by the sign-in response carries `HttpOnly`. Cookie values are never stored. |
+| `session-cookie-httponly@1` | assertion (runs the app) | Starts the app from the snapshot, signs in with a synthetic account (`POST /login`), and checks that every cookie set by the sign-in response carries `HttpOnly`. It gives a verdict only when the sign-in is confirmed: the page the sign-in redirects to (else `/`) must accept the request with those cookies and turn it away (redirect, 401 or 403) without them. Otherwise the result is an error, never a pass. Cookie values are never stored. |
 | `input-not-logged@1` | assertion (runs the app, needs local models) | Local models play four kinds of users (new user, power user, messy paste, other language) and write text for every form field declared in `bugfinder.json`. The lab signs in with a synthetic account, posts that text with a unique marker in each entry, and fails the check if a marker or the sign-in password appears in the app's stdout or stderr. |
 | `cookie-flags-source@1` | source review (rule based) | Reads JavaScript and TypeScript files and flags places where a cookie appears to be set without `HttpOnly`. |
 | `model-source-review@1` | source review (local model) | Asks the local model for concerns, and keeps only those whose file and line match the real source. |
@@ -356,7 +356,12 @@ Every value in `.env.example` is a placeholder.
   engine the worker refuses checks that start the app. Container logs use Docker's `local`
   driver with a size limit (at most 64 MB per container, removed with it). Repository content
   and model output are treated as data and are escaped wherever they are shown.
-- Evidence is redacted before it is stored, and each record says what was removed.
+- Evidence is redacted before it is stored, and each record says what was removed. App output
+  (a startup log tail, logged lines) and source lines kept by a check go through one shared
+  redactor (`src/lab/redact.ts`) that removes values after secret-like names, credentials in
+  URLs, authorization values, cookie values, tokens in known formats, long token-like strings
+  and email addresses. It is conservative but pattern based: a secret in an unusual shape can
+  still get through, so checks prefer a file and line or a count to raw text.
 - A personal agent is named by the website from ids it has already authorized, never from
   anything a user sent. The agent manager can only create a home with such a name from the
   operator's template; neither the browser nor an agent can choose a path, a command, a
@@ -375,6 +380,9 @@ Every value in `.env.example` is a placeholder.
   resolved automatically, because commit relations are only computed for a bounded set.
 - Old snapshots are not cleaned up yet.
 - Only one application stack is supported by the assertion checks.
+- The session-cookie check gives a verdict only when the page the sign-in leads to (its
+  redirect target, else `/`) accepts the request with the sign-in's cookies and turns it away
+  without them. An app that signs in without such a page gets no verdict.
 - The input-logging check reads only what the app prints to stdout and stderr, at most 256 KB.
   Log files written to disk, logs sent to other services and stored data are not examined, and
   an app that prints more than that ends with no verdict unless an entry was already found.

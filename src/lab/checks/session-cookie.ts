@@ -1,10 +1,11 @@
 import { z } from 'zod';
 import { CHECK_SESSION_COOKIE_HTTPONLY, SCENARIO_SYNTHETIC_SIGN_IN } from '../../checks/catalog.ts';
 import type { CheckResultV1, EvidenceV1, JsonValue } from '../contract.ts';
-import type { ProbeResult } from '../../../lab-probe/probe.mjs';
+import type { ProbeResult, ProbeSession } from '../../../lab-probe/probe.mjs';
+import { redactText } from '../redact.ts';
 import { clipText, noVerdictResult, plainText } from './common.ts';
 
-export type { ProbeResult, ProbeCookie } from '../../../lab-probe/probe.mjs';
+export type { ProbeResult, ProbeCookie, ProbeSession } from '../../../lab-probe/probe.mjs';
 
 const MAX_LISTED_COOKIES = 20;
 
@@ -39,8 +40,40 @@ export const probeResultSchema = z.strictObject({
       'cookie listing does not match withoutHttpOnly',
     )
     .nullable(),
+  session: z
+    .strictObject({
+      target: z.enum(['redirect', 'root']),
+      withCookies: z.number().int().min(0).max(999),
+      withoutCookies: z.number().int().min(0).max(999),
+    })
+    .optional(),
   error: z.string().max(1000).nullable(),
 });
+
+/**
+ * A sign-in is taken as successful, and its cookies as carrying the session, only when the page
+ * it led to accepts the request with those cookies (2xx) and turns it away without them (a
+ * redirect, 401 or 403). Anything else, including no follow-up at all, establishes nothing.
+ */
+export function sessionEstablished(session: ProbeSession | undefined): boolean {
+  if (!session) return false;
+  const { withCookies, withoutCookies } = session;
+  const turnedAway = (withoutCookies >= 300 && withoutCookies <= 399) || withoutCookies === 401 || withoutCookies === 403;
+  return withCookies >= 200 && withCookies <= 299 && turnedAway;
+}
+
+/**
+ * App output for a reason: redacted, as plain text, and without a first line that clipping cut
+ * in two (its start, perhaps a name that marks a secret, is gone).
+ */
+function safeLogTail(tail: string): string {
+  let text = tail;
+  if (text.startsWith('...')) {
+    const newline = text.indexOf('\n');
+    text = newline === -1 ? '' : text.slice(newline + 1);
+  }
+  return plainText(redactText(text, 'output').text).trim();
+}
 
 /** Parses probe stdout: the last non-empty line must be one JSON object of the right shape. */
 export function parseProbeOutput(stdout: string): ProbeResult | null {
@@ -84,13 +117,17 @@ function quoteNames(names: string[], total: number = names.length, max: number =
   return shown.length > 0 ? `${shown.join(', ')} and ${more} more` : `${more} cookie(s)`;
 }
 
+function statusText(status: number): string {
+  return status === 0 ? 'nothing' : `HTTP ${status}`;
+}
+
 export function sessionCookieResult(input: SessionCookieInput): CheckResultV1 {
   const { durationMs } = input;
   const check = CHECK_SESSION_COOKIE_HTTPONLY;
   // Cookie names and attributes are chosen by the app under test: show them as plain text.
   const probe: ProbeResult = {
     ...input.probe,
-    error: input.probe.error === null ? null : plainText(input.probe.error),
+    error: input.probe.error === null ? null : plainText(redactText(input.probe.error, 'output').text),
     signIn: input.probe.signIn && {
       ...input.probe.signIn,
       cookies: input.probe.signIn.cookies.map((cookie) => ({
@@ -107,7 +144,8 @@ export function sessionCookieResult(input: SessionCookieInput): CheckResultV1 {
     let reason = `The app did not start within ${seconds} seconds`;
     if (typeof input.exitCode === 'number') reason += ` (it exited with code ${input.exitCode})`;
     reason += '.';
-    if (input.logTail) reason += ` Last output: ${clipText(input.logTail, 500)}`;
+    const tail = input.logTail ? safeLogTail(input.logTail) : '';
+    if (tail) reason += ` Last output (secret-like values removed): ${clipText(tail, 500)}`;
     return noVerdictResult(check, KIND, 'error', 'The app could not be started, so the check did not run.', reason, durationMs);
   }
 
@@ -141,6 +179,26 @@ export function sessionCookieResult(input: SessionCookieInput): CheckResultV1 {
     );
   }
 
+  // Cookie attributes alone say nothing about a session: a failed sign-in can redirect back to
+  // the form and set an HttpOnly flash cookie. Without a confirmed session there is no verdict,
+  // so a later run can never close a session-cookie finding on such a response.
+  const session = input.probe.session;
+  if (!sessionEstablished(session)) {
+    const followUp = session
+      ? `The ${session.target === 'redirect' ? 'page the sign-in redirected to' : 'root page'} answered ${statusText(session.withCookies)} with the cookies the sign-in set and ${statusText(session.withoutCookies)} without them, so they did not show a signed-in session.`
+      : 'No follow-up request could be made with the cookies it set.';
+    return noVerdictResult(
+      check,
+      KIND,
+      'error',
+      'The synthetic sign-in could not be confirmed, so the check has no verdict.',
+      `The sign-in response (HTTP ${signIn.status}) set ${total} cookie(s), but the lab could not confirm that the sign-in succeeded. ${followUp} ` +
+        'The check needs the page a successful sign-in leads to (its redirect target, else the root page) to accept the session cookie and turn away a request without it.',
+      durationMs,
+    );
+  }
+  const confirmed = session!;
+
   const missing = signIn.cookies.filter((cookie) => !cookie.httpOnly);
   const present = signIn.cookies.filter((cookie) => cookie.httpOnly);
   const violated = missingCount > 0;
@@ -154,7 +212,9 @@ export function sessionCookieResult(input: SessionCookieInput): CheckResultV1 {
   if (presentCount > 0) {
     parts.push(`${presentCount === 1 ? 'Cookie' : 'Cookies'} ${quoteNames(present.map((c) => c.name), presentCount, 10)}: HttpOnly attribute present.`);
   }
-  const observed = clipText(`The sign-in response (HTTP ${signIn.status}) set ${total} cookie(s).${listing} ${parts.join(' ')}`, 1000);
+  const where = confirmed.target === 'redirect' ? 'the page it redirected to' : 'the root page';
+  const sessionNote = `The session was confirmed: ${where} answered HTTP ${confirmed.withCookies} with these cookies and HTTP ${confirmed.withoutCookies} without them.`;
+  const observed = clipText(`The sign-in response (HTTP ${signIn.status}) set ${total} cookie(s).${listing} ${parts.join(' ')} ${sessionNote}`, 1000);
 
   const cookieData: JsonValue[] = signIn.cookies.map((cookie) => {
     const entry: { [key: string]: JsonValue } = { name: cookie.name, attributes: cookie.attributes, value: '[redacted]' };
@@ -168,7 +228,13 @@ export function sessionCookieResult(input: SessionCookieInput): CheckResultV1 {
         (listed < total ? `${listed} of ${total} cookies are listed; ${missingCount} lack HttpOnly.` : `All ${total} cookie(s) are listed.`),
       500,
     ),
-    data: { status: signIn.status, cookie_count: total, without_httponly: missingCount, cookies: cookieData },
+    data: {
+      status: signIn.status,
+      cookie_count: total,
+      without_httponly: missingCount,
+      cookies: cookieData,
+      session_check: { target: confirmed.target, with_cookies: confirmed.withCookies, without_cookies: confirmed.withoutCookies },
+    },
     redactions: signIn.cookies
       .slice(0, 20)
       .map((cookie) => clipText(`cookie "${cookie.name}" value (${cookie.valueLength} characters)`, 200)),

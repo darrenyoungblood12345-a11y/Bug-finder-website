@@ -20,9 +20,21 @@ export interface ProbeSignIn {
   cookies: ProbeCookie[];
 }
 
+/**
+ * The page the sign-in led to (its same-origin redirect target, else the root), requested once
+ * with the cookies the sign-in set and once without. Status 0 means no response.
+ */
+export interface ProbeSession {
+  target: 'redirect' | 'root';
+  withCookies: number;
+  withoutCookies: number;
+}
+
 export interface ProbeResult {
   reachable: boolean;
   signIn: ProbeSignIn | null;
+  /** Present only when the sign-in answered 2xx/3xx and set at least one cookie with a value. */
+  session?: ProbeSession;
   error: string | null;
 }
 

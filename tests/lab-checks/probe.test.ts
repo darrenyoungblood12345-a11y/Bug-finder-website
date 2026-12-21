@@ -18,6 +18,14 @@ async function serve(handler: (req: IncomingMessage, res: ServerResponse) => voi
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }
 
+/** Pages other than the sign-in turn away a request without cookies, so the sign-in's cookies count as a session. */
+function gate(req: IncomingMessage, res: ServerResponse): void {
+  if (req.url !== '/login' && !req.headers.cookie) {
+    res.statusCode = 302;
+    res.setHeader('Location', '/login');
+  }
+}
+
 afterEach(async () => {
   if (server) {
     server.closeAllConnections();
@@ -78,6 +86,7 @@ describe('runSignInProbe', () => {
         const cookies = Array.from({ length: 30 }, (_, i) => `${'n'.repeat(110)}${i}=v; Path=/${'a'.repeat(120)}; ${Array.from({ length: 30 }, () => 'Secure').join('; ')}`);
         res.setHeader('Set-Cookie', cookies);
       }
+      gate(req, res);
       res.end();
     });
     const result = await runSignInProbe({ baseUrl, username: 'u', password: 'p', startupTimeoutMs: 2000, requestTimeoutMs: 2000 });
@@ -104,6 +113,7 @@ describe('runSignInProbe', () => {
         res.statusCode = 302;
         res.setHeader('Set-Cookie', Array.from({ length: 25 }, (_, i) => `c${i}=${SECRET_VALUE}; Path=/${i < 20 ? '; HttpOnly' : ''}`));
       }
+      gate(req, res);
       res.end();
     });
     const result = await runSignInProbe({ baseUrl, username: 'u', password: 'p', startupTimeoutMs: 2000, requestTimeoutMs: 2000 });

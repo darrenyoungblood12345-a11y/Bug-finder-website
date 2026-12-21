@@ -5,7 +5,8 @@ import type { ModelClient } from '../../core/ports.ts';
 import { checkResultSchema, SEVERITIES } from '../contract.ts';
 import type { CheckRef, CheckResultV1, ObservationV1, Severity } from '../contract.ts';
 import type { SourceFile, SourceReviewer, SourceReviewInput } from '../ports.ts';
-import { clipText, elapsedMs, noVerdictResult } from './common.ts';
+import { clip, cutForRedaction, redactClipped, redactText, scrubValues } from '../redact.ts';
+import { clipText, elapsedMs, noVerdictResult, omittedCoverage, sourceCoverage } from './common.ts';
 
 const KIND = 'source_review' as const;
 const MAX_OBSERVATIONS = 25;
@@ -13,6 +14,40 @@ const MIN_QUOTE_LENGTH = 8;
 const PROMPT_MARGIN_TOKENS = 2000;
 const EXCERPT_MAX = 300;
 const EXPECTED = 'No security concern at this location.';
+
+/**
+ * Files that are clearly not source: images, fonts, archives, media, compiled files and PDFs. The
+ * reader leaves them out as binary or oversized and the model could not read them anyway, so they
+ * are out of scope for this review's coverage. Anything else the reader left out is listed.
+ */
+const ASSET_EXTENSIONS = new Set([
+  'png', 'jpg', 'jpeg', 'gif', 'bmp', 'ico', 'webp', 'avif', 'tif', 'tiff', 'psd', 'heic',
+  'woff', 'woff2', 'ttf', 'otf', 'eot',
+  'zip', 'gz', 'tgz', 'bz2', 'xz', 'zst', '7z', 'rar', 'tar', 'jar', 'war',
+  'mp3', 'mp4', 'm4a', 'aac', 'wav', 'flac', 'ogg', 'oga', 'ogv', 'webm', 'mov', 'avi', 'mkv',
+  'exe', 'dll', 'so', 'dylib', 'o', 'a', 'obj', 'lib', 'class', 'pyc', 'pyo', 'wasm', 'node',
+  'pdf',
+]);
+/** Names a symbolic link may have and still be taken for a source file rather than a directory. */
+const SOURCE_EXTENSIONS = new Set([
+  'js', 'mjs', 'cjs', 'ts', 'mts', 'cts', 'jsx', 'tsx', 'vue', 'svelte', 'html', 'htm', 'css', 'scss',
+  'py', 'rb', 'go', 'rs', 'java', 'kt', 'scala', 'swift', 'php', 'cs', 'c', 'h', 'cc', 'cpp', 'hpp', 'sh', 'sql',
+  'json', 'yml', 'yaml', 'toml', 'xml', 'md', 'txt',
+]);
+
+function extensionOf(filePath: string): string {
+  const name = filePath.split('/').at(-1) ?? '';
+  const dot = name.lastIndexOf('.');
+  return dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
+}
+
+function inReviewScope(filePath: string): boolean {
+  return !ASSET_EXTENSIONS.has(extensionOf(filePath));
+}
+
+function isSourceFileName(filePath: string): boolean {
+  return SOURCE_EXTENSIONS.has(extensionOf(filePath));
+}
 
 const REASON_NO_FILES = 'There were no readable source files to review.';
 const REASON_TOO_LARGE = "None of the source files fit in the local model's context window.";
@@ -147,6 +182,22 @@ interface ReviewedFile {
   lines: string[];
   /** Whitespace-normalized lines, computed once on first use for quote matching. */
   normalized: string[] | null;
+  /** Values the redactor removes from this file, computed once on first use. Never stored. */
+  secrets: string[] | null;
+}
+
+/**
+ * Model text about a file, with every value the redactor would remove from that file taken out:
+ * a model explaining a hard-coded secret tends to repeat it.
+ */
+function safeProse(text: string, file: ReviewedFile, max: number): { text: string; changed: boolean } {
+  file.secrets ??= redactText(file.lines.join('\n'), 'source').removed;
+  // The reply has no length limit: only the part that is kept is scrubbed and redacted.
+  const cut = cutForRedaction(text, max);
+  const scrubbed = scrubValues(cut.text, file.secrets);
+  // Model prose is not code: an unquoted value in it (`token=abc123`) is the value itself.
+  const redacted = redactText(scrubbed.text, 'output');
+  return { text: clip(cut.clipped ? `${redacted.text}...` : redacted.text, max), changed: scrubbed.count > 0 || redacted.removed.length > 0 };
 }
 
 function verifyClaim(claim: Claim, files: Map<string, ReviewedFile>): ObservationV1 | null {
@@ -167,10 +218,18 @@ function verifyClaim(claim: Claim, files: Map<string, ReviewedFile>): Observatio
   if (best === null) return null;
 
   const category = kebab(claim.category);
-  const realLine = lines[best - 1] ?? '';
-  const title = clipText(normalizeSpace(claim.title ?? '') || category, 200);
-  const observed = clipText((claim.explanation ?? '').trim() || title, 1000);
-  const remediation = (claim.remediation ?? '').trim();
+  // The cited line is repository text and the rest is model text about it: both may repeat a
+  // value hard-coded in the file, so both go through the shared redactor before they are kept.
+  const line = redactClipped(lines[best - 1] ?? '', EXCERPT_MAX, 'source');
+  let proseChanged = false;
+  const prose = (text: string, max: number): string => {
+    const safe = safeProse(text, file, max);
+    proseChanged ||= safe.changed;
+    return safe.text;
+  };
+  const title = clipText(prose(normalizeSpace(claim.title ?? ''), 200) || category, 200);
+  const observed = clipText(prose((claim.explanation ?? '').trim(), 1000) || title, 1000);
+  const remediation = prose((claim.remediation ?? '').trim(), 2000);
   return {
     key: observationKey(claim.path, category, claim.quote),
     title,
@@ -184,8 +243,8 @@ function verifyClaim(claim: Claim, files: Map<string, ReviewedFile>): Observatio
       {
         type: 'source_excerpt',
         summary: clipText(`${claim.path}, line ${best}`, 500),
-        data: { path: clipText(claim.path, 400), line: best, text: clipText(realLine, EXCERPT_MAX) },
-        redactions: [],
+        data: { path: clipText(claim.path, 400), line: best, text: clipText(line.text, EXCERPT_MAX) },
+        redactions: [...line.redactions, ...(proseChanged ? ["secret-like values in the model's text about this line"] : [])],
       },
     ],
   };
@@ -247,6 +306,7 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
         total -= prepared[index]!.tokens;
       }
       const included = prepared.filter((_, i) => !dropped.has(i));
+      const droppedPaths = [...dropped].map((i) => prepared[i]!.path);
       let ownOmitted = dropped.size;
       if (included.length === 0) return fail('The model source review did not run.', REASON_TOO_LARGE);
 
@@ -255,6 +315,7 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
       while (included.length > 0 && model.estimateTokens(SOURCE_REVIEW_SYSTEM_PROMPT) + model.estimateTokens(userText) > budget) {
         let largest = 0;
         for (let i = 1; i < included.length; i++) if (included[i]!.size > included[largest]!.size) largest = i;
+        droppedPaths.push(included[largest]!.path);
         included.splice(largest, 1);
         ownOmitted += 1;
         userText = joinPrompt(included.map((f) => f.block));
@@ -287,7 +348,7 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
       if (input.signal.aborted) return cancelled();
       if (claims === null) return fail('The model source review did not produce a result.', truncated ? REASON_TRUNCATED : REASON_UNREADABLE);
 
-      const fileLines = new Map<string, ReviewedFile>(included.map((f) => [f.path, { lines: f.lines, normalized: null }] as const));
+      const fileLines = new Map<string, ReviewedFile>(included.map((f) => [f.path, { lines: f.lines, normalized: null, secrets: null }] as const));
       const observations: ObservationV1[] = [];
       const seen = new Set<string>();
       let unmatched = 0;
@@ -306,6 +367,13 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
       }
 
       const omittedTotal = input.omitted.length + ownOmitted;
+      // Every file the reader passed in is in scope: unreadable, or dropped to fit the prompt, it
+      // was not reviewed. So is every file the reader left out, except binary assets named as
+      // such. A cut-off reply, or verified suspicions over the report cap, leave a gap that no
+      // file list describes.
+      const left = omittedCoverage(input.omitted, inReviewScope, isSourceFileName);
+      const unreadable = input.files.filter((f) => typeof f.content !== 'string').map((f) => f.path);
+      const coverage = sourceCoverage([...left.paths, ...unreadable, ...droppedPaths], left.indeterminate || truncated || overCap > 0);
       const summary = clipText(
         [
           `The local model raised ${plural(observations.length, 'suspicion', 'suspicions')}.`,
@@ -314,6 +382,7 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
             : []),
           `${plural(unmatched, 'model claim was', 'model claims were')} dropped because ${unmatched === 1 ? 'it' : 'they'} could not be matched to the source.`,
           `${plural(omittedTotal, 'file was', 'files were')} left out of the review.`,
+          ...(truncated ? ["The model's reply was cut off, so it may not cover every file it was given."] : []),
           'These are suspicions to confirm, not observed failures.',
         ].join(' '),
         1000,
@@ -327,6 +396,7 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
         reason: null,
         observations,
         duration_ms: elapsedMs(startedAt),
+        coverage,
       };
       return checkResultSchema.safeParse(result).success ? result : fail('The model source review did not produce a result.', REASON_INTERNAL);
     } catch {

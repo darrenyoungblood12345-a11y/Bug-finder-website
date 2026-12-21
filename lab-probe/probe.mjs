@@ -145,6 +145,9 @@ export async function runSignInProbe({ baseUrl, username, password, startupTimeo
     return { reachable: false, signIn: null, error };
   }
 
+  let signIn;
+  let jar;
+  let location;
   try {
     const response = await fetch(new URL('/login', base), {
       method: 'POST',
@@ -153,16 +156,58 @@ export async function runSignInProbe({ baseUrl, username, password, startupTimeo
       body: new URLSearchParams({ username: String(username ?? ''), password: String(password ?? '') }).toString(),
       signal: requestSignal(requestTimeoutMs, signal),
     });
-    const cookies = summarizeSetCookies(response.headers.getSetCookie());
+    const headers = response.headers.getSetCookie();
+    signIn = { status: response.status, ...summarizeSetCookies(headers) };
+    jar = new Map();
+    keepCookies(jar, response);
+    location = response.headers.get('location');
     await discardBody(response);
-    return {
-      reachable: true,
-      signIn: { status: response.status, ...cookies },
-      error: null,
-    };
   } catch (err) {
     return { reachable: true, signIn: null, error: `sign-in request failed: ${describeError(err)}` };
   }
+  if (!accepted(signIn.status) || jar.size === 0) return { reachable: true, signIn, error: null };
+  const session = await checkSession(base, signIn.status, location, jar, requestTimeoutMs, signal);
+  return { reachable: true, signIn, session, error: null };
+}
+
+/**
+ * The page a sign-in leads to: the same-origin redirect target, or the root. Only the path and
+ * query are used; another origin is never requested.
+ */
+function followUpTarget(base, status, location) {
+  if (status >= 300 && status <= 399 && location) {
+    try {
+      const url = new URL(location, base);
+      if (url.origin === base.origin) return { target: 'redirect', url: new URL(`${url.pathname}${url.search}`, base) };
+    } catch {
+      // An unusable Location: fall back to the root.
+    }
+  }
+  return { target: 'root', url: new URL('/', base) };
+}
+
+async function statusOf(url, cookie, requestTimeoutMs, signal) {
+  try {
+    const headers = cookie ? { Cookie: cookie } : {};
+    const response = await fetch(url, { method: 'GET', redirect: 'manual', headers, signal: requestSignal(requestTimeoutMs, signal) });
+    await discardBody(response);
+    return response.status;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Whether the cookies the sign-in set are what makes the app treat the next request as signed
+ * in: the page the sign-in led to is requested once with them and once without. Only the two
+ * status codes are reported. A sign-in that failed (a redirect back to the form with a flash
+ * cookie) answers the same both ways, so its cookies are never judged as a session.
+ */
+async function checkSession(base, status, location, jar, requestTimeoutMs, signal) {
+  const { target, url } = followUpTarget(base, status, location);
+  const withCookies = await statusOf(url, cookieHeader(jar), requestTimeoutMs, signal);
+  const withoutCookies = await statusOf(url, null, requestTimeoutMs, signal);
+  return { target, withCookies, withoutCookies };
 }
 
 const ROUTE_PATH = /^\/(?:[A-Za-z0-9_-][A-Za-z0-9._-]*\/?)*$/;
