@@ -1,0 +1,104 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { CHECK_INPUT_NOT_LOGGED } from '../../src/checks/catalog.ts';
+import { createDockerExecutor, defaultDockerRun } from '../../src/lab/executors/docker.ts';
+import type { DockerExecutor, DockerRunResult } from '../../src/lab/executors/docker.ts';
+import { expectValidResult, makeContext, makeJob } from './helpers.ts';
+import { fakeWriters } from './traffic-helpers.ts';
+import { makeTempDirs, ok, stateDocker, TEST_DOCKER, writeProbeDir, writeSnapshot } from './docker-fakes.ts';
+
+const CAP = 256 * 1024;
+const temps = makeTempDirs();
+const executors: DockerExecutor[] = [];
+afterEach(() => {
+  for (const executor of executors.splice(0)) executor.close();
+  temps.cleanup();
+});
+
+interface Plan {
+  submissions: Array<{ path: string; fields: Record<string, string> }>;
+}
+
+/**
+ * Runs the input-logging check on the team-notes demo with a container CLI whose probe reads the
+ * plan the lab wrote and reports every post processed, and whose `docker logs` answers `logs`.
+ */
+async function runCheck(logs: (args: string[], plan: Plan, password: string) => DockerRunResult, probeExtra: Record<string, unknown> = {}) {
+  let plan: Plan | null = null;
+  let password = '';
+  const docker = stateDocker((args) => {
+    if (args[0] === 'run' && args.includes('-d')) {
+      password = args.find((a) => a.startsWith('LAB_SYNTHETIC_PASSWORD='))!.slice('LAB_SYNTHETIC_PASSWORD='.length);
+      return undefined;
+    }
+    if (args[0] === 'run' && args.includes('--rm')) {
+      const dir = args[args.indexOf('-v') + 1]!.replace(/:\/probe:ro$/, '');
+      plan = JSON.parse(readFileSync(path.join(dir, 'inputs.json'), 'utf8')) as Plan;
+      const line = {
+        reachable: true,
+        signIn: { status: 302, cookieCount: 1 },
+        session: { target: 'redirect', withCookies: 200, withoutCookies: 302 },
+        submissions: plan.submissions.map(() => ({ status: 303, toSignIn: false })),
+        error: null,
+        ...probeExtra,
+      };
+      return ok(`${JSON.stringify(line)}\n`);
+    }
+    if (args[0] === 'logs') return logs(args, plan!, password);
+    return undefined;
+  });
+  const snapshotDir = temps.make();
+  const workDir = path.join(temps.make(), 'work');
+  const snapshotId = await writeSnapshot(snapshotDir, 'team-notes/rev-2-quiet-logs');
+  const executor = createDockerExecutor({
+    docker: TEST_DOCKER,
+    snapshotDir,
+    workDir,
+    probeDir: writeProbeDir(temps.make()),
+    sourceReviewer: null,
+    trafficWriters: fakeWriters().writers,
+    run: docker.run,
+    owner: 'ownerkey-tests',
+  });
+  executors.push(executor);
+  const job = makeJob({ repository: 'example-org/shop-app', commitSha: 'a'.repeat(40), snapshotId, checks: [CHECK_INPUT_NOT_LOGGED] });
+  job.mode = 'live';
+  const [result] = await executor.execute(job, makeContext().ctx);
+  expectValidResult(result!);
+  return { result: result!, calls: docker.calls, plan: () => plan! };
+}
+
+describe('docker executor: app output larger than the lab reads', () => {
+  it('regression: the runner marks an overflow of multibyte output, which Node reports by code alone', async () => {
+    const run = defaultDockerRun(process.execPath);
+    const result = await run(['-e', `process.stdout.write("é".repeat(${CAP * 2}))`], { timeoutMs: 20_000 });
+    expect(result.code).not.toBe(0);
+    expect(result.cutOff).toBe(true);
+    // Fewer characters than the cap: a character count alone would miss the overflow.
+    expect(result.stdout.length).toBeLessThan(CAP);
+    expect(Buffer.byteLength(result.stdout)).toBeGreaterThanOrEqual(CAP);
+    const quiet = await run(['-e', 'process.stdout.write("ok")'], { timeoutMs: 20_000 });
+    expect(quiet).toEqual({ code: 0, stdout: 'ok', stderr: '' });
+  });
+
+  it('fails on a leak found in the part that was kept when multibyte output overflowed', async () => {
+    const { result } = await runCheck((_args, plan) => {
+      const leak = `saved ${JSON.stringify(plan.submissions[0]!.fields)}\n`;
+      // What the runner returns after an overflow: the kept part, no character count at the cap.
+      return { code: 1, stdout: leak + 'é'.repeat(CAP / 2), stderr: '\n[stopped: time limit or output limit reached]', cutOff: true };
+    });
+    expect(result.outcome).toBe('fail');
+  });
+
+  it('takes output whose bytes reach the cap as cut off even without the flag', async () => {
+    const { result } = await runCheck(() => ({ code: 1, stdout: 'é'.repeat(CAP / 2), stderr: '' }));
+    expect(result.outcome).toBe('error');
+    expect(result.summary).toBe('The app printed more than the lab keeps, so the check has no verdict.');
+  });
+
+  it('does not let the app imitate the lab\'s "stopped" note to force a no-verdict', async () => {
+    const { result } = await runCheck(() => ({ code: 0, stdout: 'listening\n', stderr: '[stopped: time limit or output limit reached]\n' }));
+    expect(result.outcome).toBe('pass');
+  });
+});

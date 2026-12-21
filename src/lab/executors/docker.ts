@@ -25,6 +25,8 @@ export interface DockerRunResult {
   code: number;
   stdout: string;
   stderr: string;
+  /** Set by defaultDockerRun when it stopped the CLI (time limit) or its output passed the cap. */
+  cutOff?: boolean;
 }
 
 /** Runs the container CLI with an argument list. Never through a shell. */
@@ -107,8 +109,11 @@ export function defaultDockerRun(bin: string): DockerRun {
           const err = error as NodeJS.ErrnoException & { code?: unknown; killed?: boolean };
           if (err.code === 'ENOENT') return resolve({ code: 127, stdout: '', stderr: 'container CLI not found' });
           const code: number = typeof err.code === 'number' && err.code !== 0 ? err.code : 1;
-          const note = err.killed ? '\n[stopped: time limit or output limit reached]' : '';
-          resolve({ code, stdout: capOutput(stdout), stderr: capOutput(stderr) + note });
+          // On overflow Node sets this code and not `killed`; with multibyte text the kept part
+          // is also shorter than the cap in characters, so neither shows it otherwise.
+          const cutOff = err.killed === true || err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+          const note = cutOff ? '\n[stopped: time limit or output limit reached]' : '';
+          resolve({ code, stdout: capOutput(stdout), stderr: capOutput(stderr) + note, ...(cutOff ? { cutOff } : {}) });
         },
       );
     });
@@ -645,7 +650,9 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
         await sleep(LOG_SETTLE_MS, signal);
       }
       const logs = await cli(['logs', app], signal);
-      const cutOff = logs.stdout.length >= OUTPUT_CAP || logs.stderr.length >= OUTPUT_CAP || logs.stderr.includes('[stopped:');
+      // By the flag and by bytes, never by text: the app's own output could imitate the note
+      // the runner appends, and the cap counts bytes, not characters.
+      const cutOff = logs.cutOff === true || Buffer.byteLength(logs.stdout) >= OUTPUT_CAP || Buffer.byteLength(logs.stderr) >= OUTPUT_CAP;
       if (logs.code !== 0 && !cutOff) return fail('The app logs could not be read, so the check has no verdict.', 'Reading the app container output failed.');
       const outputComplete = logs.code === 0 && !cutOff;
       return inputLoggingResult({
