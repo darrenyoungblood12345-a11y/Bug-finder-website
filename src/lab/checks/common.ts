@@ -1,4 +1,4 @@
-import type { CheckKind, CheckRef, CheckResultV1 } from '../contract.ts';
+import type { CheckKind, CheckRef, CheckResultV1, SourceCoverageV1 } from '../contract.ts';
 
 export function clipText(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, Math.max(0, max - 3))}...` : text;
@@ -39,4 +39,45 @@ export function noVerdictResult(
     observations: [],
     duration_ms: Math.max(0, Math.round(durationMs)),
   };
+}
+
+const MAX_UNREVIEWED_PATHS = 200;
+const MAX_COVERAGE_PATH = 500;
+
+/**
+ * The coverage of a source review's verdict. Complete only when no in-scope file was left out or
+ * read in part and nothing else cut the review. A list too long for the contract, or a path too
+ * long to list, makes the coverage indeterminate: then an absent path proves nothing.
+ */
+export function sourceCoverage(unreviewed: Iterable<string>, indeterminate: boolean): SourceCoverageV1 {
+  const paths = [...new Set(unreviewed)].sort();
+  const listable = paths.filter((p) => p.length >= 1 && p.length <= MAX_COVERAGE_PATH);
+  const cut = listable.length < paths.length || listable.length > MAX_UNREVIEWED_PATHS;
+  const unreviewed_paths = listable.slice(0, MAX_UNREVIEWED_PATHS);
+  const unknown = indeterminate || cut;
+  return { complete: unreviewed_paths.length === 0 && !unknown, unreviewed_paths, indeterminate: unknown };
+}
+
+/**
+ * Which files the snapshot reader left out count against a review's coverage. Directories the
+ * reader always skips (.git, node_modules) and lock files are never reviewed by any check, so
+ * they are out of scope. Every other entry is in scope when `inScope` accepts its path. A
+ * symbolic link without a file extension may stand for a directory of unknown files, and a
+ * reader that stopped at its source budget did not list what came after: both make the
+ * coverage indeterminate.
+ */
+export function omittedCoverage(
+  omitted: ReadonlyArray<{ path: string; reason?: string }>,
+  inScope: (path: string) => boolean,
+): { paths: string[]; indeterminate: boolean } {
+  const paths: string[] = [];
+  let indeterminate = false;
+  for (const entry of omitted) {
+    const reason = entry.reason ?? '';
+    if (reason.endsWith('directory skipped') || reason === 'lock file') continue;
+    if (reason.startsWith('source budget reached')) indeterminate = true;
+    if (reason.startsWith('symbolic link') && !/\.[A-Za-z0-9]+$/.test(entry.path.split('/').at(-1) ?? '')) indeterminate = true;
+    if (inScope(entry.path)) paths.push(entry.path);
+  }
+  return { paths, indeterminate };
 }

@@ -6,7 +6,7 @@ import { checkResultSchema, SEVERITIES } from '../contract.ts';
 import type { CheckRef, CheckResultV1, ObservationV1, Severity } from '../contract.ts';
 import type { SourceFile, SourceReviewer, SourceReviewInput } from '../ports.ts';
 import { redactText, scrubValues } from '../redact.ts';
-import { clipText, elapsedMs, noVerdictResult } from './common.ts';
+import { clipText, elapsedMs, noVerdictResult, omittedCoverage, sourceCoverage } from './common.ts';
 
 const KIND = 'source_review' as const;
 const MAX_OBSERVATIONS = 25;
@@ -269,6 +269,7 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
         total -= prepared[index]!.tokens;
       }
       const included = prepared.filter((_, i) => !dropped.has(i));
+      const droppedPaths = [...dropped].map((i) => prepared[i]!.path);
       let ownOmitted = dropped.size;
       if (included.length === 0) return fail('The model source review did not run.', REASON_TOO_LARGE);
 
@@ -277,6 +278,7 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
       while (included.length > 0 && model.estimateTokens(SOURCE_REVIEW_SYSTEM_PROMPT) + model.estimateTokens(userText) > budget) {
         let largest = 0;
         for (let i = 1; i < included.length; i++) if (included[i]!.size > included[largest]!.size) largest = i;
+        droppedPaths.push(included[largest]!.path);
         included.splice(largest, 1);
         ownOmitted += 1;
         userText = joinPrompt(included.map((f) => f.block));
@@ -328,6 +330,12 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
       }
 
       const omittedTotal = input.omitted.length + ownOmitted;
+      // Every file the reader passed in is in scope: left out by the reader, unreadable, or
+      // dropped to fit the prompt, it was not reviewed. A cut-off reply, or verified suspicions
+      // over the report cap, leave a gap that no file list describes.
+      const left = omittedCoverage(input.omitted, () => true);
+      const unreadable = input.files.filter((f) => typeof f.content !== 'string').map((f) => f.path);
+      const coverage = sourceCoverage([...left.paths, ...unreadable, ...droppedPaths], left.indeterminate || truncated || overCap > 0);
       const summary = clipText(
         [
           `The local model raised ${plural(observations.length, 'suspicion', 'suspicions')}.`,
@@ -336,6 +344,7 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
             : []),
           `${plural(unmatched, 'model claim was', 'model claims were')} dropped because ${unmatched === 1 ? 'it' : 'they'} could not be matched to the source.`,
           `${plural(omittedTotal, 'file was', 'files were')} left out of the review.`,
+          ...(truncated ? ["The model's reply was cut off, so it may not cover every file it was given."] : []),
           'These are suspicions to confirm, not observed failures.',
         ].join(' '),
         1000,
@@ -349,6 +358,7 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
         reason: null,
         observations,
         duration_ms: elapsedMs(startedAt),
+        coverage,
       };
       return checkResultSchema.safeParse(result).success ? result : fail('The model source review did not produce a result.', REASON_INTERNAL);
     } catch {
