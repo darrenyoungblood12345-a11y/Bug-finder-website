@@ -1,0 +1,535 @@
+/**
+ * One conservative redactor for every piece of application output or repository source that a
+ * check copies into a result (reasons, summaries, observation text, evidence). Results are stored
+ * by the website for as long as the project exists, so a secret that a private app prints or a
+ * repository hard-codes must not travel with them.
+ *
+ * It errs towards removing too much: a removed value is replaced by a bracketed marker and the
+ * kind of thing removed is counted, never shown. It is a safety net, not a guarantee: checks
+ * still prefer a file and line, or a count, to raw text wherever the text adds nothing.
+ *
+ * Three modes:
+ *  - `output` (application output): any value after a secret-like name is removed, and after a
+ *    colon the rest of the line with it.
+ *  - `prose` (a model's explanation): a word after a secret-like name and `:` or `=` is removed
+ *    only when it looks like a value (a digit or a symbol in it, long, or quoted), so that
+ *    `secret: The session secret is hard-coded` stays readable. Prose about a file is also
+ *    scrubbed of every value removed from the file itself, which is its main protection.
+ *  - `source` (a line of code): only literal values (strings, numbers) after a secret-like name
+ *    are removed, because an unquoted value there is an expression such as
+ *    `process.env.SECRET` or `req.body.password`, not the secret itself.
+ */
+
+export type RedactionMode = 'output' | 'source' | 'prose';
+
+export interface Redacted {
+  text: string;
+  /** What was removed, by kind, e.g. "2 values of secret-like names". Never the removed text. */
+  redactions: string[];
+  /** The removed values themselves, so other text derived from the same input can be scrubbed. Never stored. */
+  removed: string[];
+}
+
+const MARK = '[redacted]';
+
+type Kind = 'private_key' | 'url_credentials' | 'auth_scheme' | 'known_token' | 'named_value' | 'cookie_value' | 'token_like' | 'email';
+
+const KIND_TEXT: Record<Kind, [string, string]> = {
+  private_key: ['private key block', 'private key blocks'],
+  url_credentials: ['credential in a URL', 'credentials in URLs'],
+  auth_scheme: ['authorization value', 'authorization values'],
+  known_token: ['token in a known format', 'tokens in a known format'],
+  named_value: ['value of a secret-like name', 'values of secret-like names'],
+  cookie_value: ['cookie value', 'cookie values'],
+  token_like: ['long token-like string', 'long token-like strings'],
+  email: ['email address', 'email addresses'],
+};
+
+/*
+ * Every pattern here must run in linear time on any input: an app under review controls its own
+ * output, and a check may redact a whole line or file of 256 KB. Two rules keep them linear:
+ *  - a pattern that can fail after a long run of characters starts only where that run starts
+ *    (a lookbehind for a character of the run), so no run is scanned once per position in it;
+ *  - repetitions that cannot be anchored that way are bounded.
+ * String literals are found by a scanner rather than a regex, because a quote with no closing
+ * quote would otherwise be rescanned from every later quote. tests/lab-checks/redaction-linear
+ * times each pattern on about 1 MB of input shaped against it.
+ */
+const PRIVATE_KEY = /-----BEGIN [A-Z0-9 ]{0,64}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,64}PRIVATE KEY-----|$)/g;
+/** `scheme://userinfo@`: whatever is before the `@` is a user name, a password or a token. */
+const URL_CREDENTIALS = /\b([a-z][a-z0-9+.-]{0,20}:\/\/)([^\s/@'"`]+)@/gi;
+const AUTH_SCHEME = /\b(Bearer|Basic|Digest|Token)(\s{1,20})([A-Za-z0-9._~+/-]{6,}=*)/g;
+const KNOWN_TOKENS: RegExp[] = [
+  /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}/g,
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
+  /\bxox[abposr]-[A-Za-z0-9-]{10,}/g,
+  /\b[rs]k_(?:live|test)_[A-Za-z0-9]{10,}/g,
+  /\bsk-[A-Za-z0-9_-]{20,}/g,
+  /\bAIza[0-9A-Za-z_-]{30,}/g,
+  /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}/g,
+];
+/** Characters of a name. A name is always a whole run of them, so a run is tried once. */
+const NAME_CH = 'A-Za-z0-9_.-';
+/**
+ * Names whose value is treated as a secret. The long words count anywhere in a name: `dbPassword`,
+ * `API_KEY`, `x-auth-token`. The short ones (`pass`, `pw`, `passwd`) only as a whole part of a
+ * name, so `DB_PASS` and `--pass` count but `bypass` and `passed` do not.
+ */
+const SECRET_WORD =
+  '(?:passw(?:or)?d|passphrase|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|auth|session|signature|salt|dsn|conn(?:ection)?[_-]?str' +
+  '|(?<![A-Za-z0-9])(?:pass(?:wd)?|pw)(?![A-Za-z0-9]))';
+const SECRET_NAME = `(?<![${NAME_CH}])(?=[${NAME_CH}]{0,80}?${SECRET_WORD})[${NAME_CH}]{1,120}(?![${NAME_CH}])`;
+/** A quoted literal, possibly cut off at the end of the text. It always matches, so it never backtracks. */
+const QUOTED = '"(?:\\\\[\\s\\S]|[^"\\\\])*(?:"|$)|\'(?:\\\\[\\s\\S]|[^\'\\\\])*(?:\'|$)|`(?:\\\\[\\s\\S]|[^`\\\\])*(?:`|$)';
+const BARE = '[^\\s,;&)}\\]\'"`]+';
+/**
+ * A value in output: a quoted literal or a bare word. After a colon (`secret: two words`) an
+ * unquoted value runs to the end of the line, since output has no syntax that says where it ends;
+ * the redactor extends it there once it has decided the first word is a value to remove.
+ */
+const VALUE = `${QUOTED}|${BARE}`;
+const REST_OF_LINE = /[^\r\n]*/y;
+const NAMED_VALUE = new RegExp(`(?<![${NAME_CH}])(["'\`]?)(${SECRET_NAME})\\1(\\s{0,20}(?:=>|=|:)\\s{0,20})(${VALUE})`, 'gi');
+/** `--password value` on a command line, in output or in code. */
+const FLAG_VALUE = new RegExp(`(?=--)(${SECRET_NAME})([ \\t]{1,20})(${QUOTED}|(?!-)${BARE})`, 'gi');
+/** A secret-like name assigned in code, with the rest of its statement on the line. */
+const SOURCE_ASSIGNMENT = new RegExp(`((?<![${NAME_CH}])(["'\`]?)${SECRET_NAME}\\2\\s{0,20}(?:=>|=|:)(?!=))([^;\\n]*)`, 'gi');
+/** `Cookie:` and `Set-Cookie:` headers, in logs or as an object key in code. */
+const COOKIE_HEADER = /\b((?:set-)?cookie)(['"]?\s{0,20}:\s{0,20})([^\r\n]*)/gi;
+const COOKIE_NAME_CH = 'A-Za-z0-9_.!#$%&*+^|~-';
+/**
+ * `name=value` in a cookie list. The name starts where a run of name characters starts. A value
+ * is plain characters and `${...}` placeholders; `$` is also a plain character, and nothing after
+ * the value can fail, so the first way it matches is the only one tried.
+ */
+const COOKIE_LIST_PAIR = new RegExp(
+  `(?<![${COOKIE_NAME_CH}])([${COOKIE_NAME_CH}]{1,256})(\\s{0,20}=\\s{0,20})((?:\\$\\{[^{}\\r\\n]{0,256}\\}|[^;,\\s'"\`])*)`,
+  'g',
+);
+const COOKIE_PAIR_IN_LITERAL = /^(\s*[A-Za-z0-9_.!#$%&*+^|~{}-]+=)([^;]*)(?=;\s*(?:path|domain|expires|max-age|samesite|secure|httponly|partitioned|priority)\b)/i;
+/** `.cookie(name, `: the string literal that follows is a cookie value written into the code. */
+const COOKIE_CALL_HEAD = /\.cookie\s{0,20}\(\s{0,20}(?:"[^"\n]{0,200}"|'[^'\n]{0,200}'|`[^`\n]{0,200}`|[A-Za-z0-9_.$]{1,200})\s{0,20},\s{0,20}(?=["'`])/g;
+const COOKIE_ATTRIBUTES = new Set(['path', 'domain', 'expires', 'max-age', 'samesite', 'secure', 'httponly', 'partitioned', 'priority']);
+/** A run that may be a token. `/` and `.` end a run, so file paths and dotted names are read part by part. */
+const TOKEN_LIKE = /[A-Za-z0-9+_=-]{24,}/g;
+// Bounded repetitions keep these linear on long runs of name characters.
+const EMAIL = /\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,6}\.[A-Za-z]{2,24}\b/g;
+/** `SessionGuard.ts:41`: a file name and a line number in a stack trace or a compiler message, not a name and its value. */
+const FILE_LINE_NAME = /\.(?:[cm]?[jt]sx?|json|ya?ml|py|rb|go|rs|java|kt|php|cs|c|h|cc|cpp|hpp|sh|vue|svelte|html?|css|scss|sql|md|txt|log)$/i;
+const KEPT_WORDS = new Set(['true', 'false', 'null', 'undefined', 'none', 'nil', '']);
+const QUOTES = new Set(['"', "'", '`']);
+
+/** A template literal made only of `${...}` placeholders and spaces carries no literal value. */
+function onlyPlaceholders(text: string): boolean {
+  return text.replace(/\$\{[^{}]*\}/g, '').trim() === '';
+}
+
+/**
+ * Random tokens mix cases and digits in short pieces. Identifiers made of words (`UserProfilePanel2`,
+ * `HTTPServerError`) split wholly into capitalized words, acronyms and short numbers; a token
+ * almost never does. A long hex value counts too, except one of exactly 40 digits: that is how
+ * git names a commit, and a reader needs it.
+ */
+function isTokenLike(text: string): boolean {
+  if (/^[0-9a-f]+$/i.test(text)) return text.length >= 32 && text.length !== 40 && /[0-9]/.test(text) && /[a-f]/i.test(text);
+  if (!(/[a-z]/.test(text) && /[A-Z]/.test(text) && /[0-9]/.test(text))) return false;
+  return text.replace(/[A-Z]?[a-z]{2,}|[A-Z]{2,}|[0-9]{1,4}|[+_=-]/g, '') !== '';
+}
+
+/** A quoted string whose whole content is a hex or token-like value: data, not a word. */
+function isSecretShapedLiteral(inner: string): boolean {
+  if (inner.length < 16 || inner.length > 4096) return false;
+  if (/^[0-9a-f]+$/i.test(inner)) return /[0-9]/.test(inner) && /[a-f]/i.test(inner);
+  return inner.length >= 24 && /^[A-Za-z0-9+_=-]+$/.test(inner) && isTokenLike(inner);
+}
+
+/**
+ * Where the string literal opening at `start` closes: the index of its closing quote, or -1 when
+ * it does not close. A backslash escapes the next character, whatever it is.
+ */
+function literalEnd(text: string, start: number): number {
+  const q = text[start];
+  for (let j = start + 1; j < text.length; j++) {
+    const c = text[j];
+    if (c === '\\') j++;
+    else if (c === q) return j;
+  }
+  return -1;
+}
+
+/**
+ * Calls `fn` on each string literal in `text`, left to right, and puts its answer (or the literal
+ * unchanged, for null) in its place. With `openEnd`, a literal that does not close runs to the end
+ * of the text. Otherwise its quote is ordinary text and the scan moves on; once a quote of one
+ * kind has no closing quote, no later quote of that kind has one either, so it is not looked for
+ * again. That keeps the scan linear.
+ */
+function mapLiterals(text: string, openEnd: boolean, fn: (q: string, inner: string, closed: boolean) => string | null): string {
+  const dead = new Set<string>();
+  let out = '';
+  let from = 0;
+  for (let i = 0; i < text.length; i++) {
+    const q = text[i] as string;
+    if (!QUOTES.has(q) || dead.has(q)) continue;
+    const end = literalEnd(text, i);
+    if (end === -1 && !openEnd) {
+      dead.add(q);
+      continue;
+    }
+    const closed = end !== -1;
+    const stop = closed ? end + 1 : text.length;
+    const whole = text.slice(i, stop);
+    const replaced = fn(q, text.slice(i + 1, closed ? end : text.length), closed);
+    out += text.slice(from, i) + (replaced ?? whole);
+    from = stop;
+    i = stop - 1;
+  }
+  return out + text.slice(from);
+}
+
+/** Removes cookie values from a `name=value; attr=x` list, keeping names, attributes and placeholders. */
+function redactCookieList(list: string, found: (value: string) => void): string {
+  return list.replace(COOKIE_LIST_PAIR, (whole, name: string, eq: string, value: string) => {
+    if (!value || value === MARK || COOKIE_ATTRIBUTES.has(name.toLowerCase()) || onlyPlaceholders(value)) return whole;
+    found(value);
+    return `${name}${eq}${MARK}`;
+  });
+}
+
+/**
+ * In prose, whether the word after a secret-like name looks like a value rather than a word of
+ * the sentence: it has a digit or a symbol in it (sentence punctuation at its end aside), or it is
+ * too long to be an ordinary word.
+ */
+function looksLikeValue(word: string): boolean {
+  const bare = word.replace(/[.,!?:]+$/, '');
+  return /[^A-Za-z]/.test(bare) || bare.length >= 16;
+}
+
+/** A value that is a marker put there by the redactor or by a check (`[redacted]`, `[password]`): nothing left to remove. */
+function isMarker(value: string): boolean {
+  return /^\[(?:redacted|marker|password)\b/.test(value);
+}
+
+export function redactText(input: string, mode: RedactionMode = 'output'): Redacted {
+  const counts = new Map<Kind, number>();
+  const removed: string[] = [];
+  const note = (kind: Kind, value: string) => {
+    counts.set(kind, (counts.get(kind) ?? 0) + 1);
+    if (value) removed.push(value);
+  };
+  let text = input;
+
+  text = text.replace(PRIVATE_KEY, (whole) => {
+    note('private_key', whole);
+    return '[redacted private key]';
+  });
+  text = text.replace(URL_CREDENTIALS, (_whole, scheme: string, userinfo: string) => {
+    note('url_credentials', userinfo);
+    return `${scheme}${MARK}@`;
+  });
+  text = text.replace(COOKIE_HEADER, (whole, name: string, sep: string, rest: string) => {
+    let changed = false;
+    const list = redactCookieList(rest, (value) => {
+      changed = true;
+      note('cookie_value', value);
+    });
+    return changed ? `${name}${sep}${list}` : whole;
+  });
+  text = text.replace(AUTH_SCHEME, (_whole, scheme: string, space: string, value: string) => {
+    note('auth_scheme', value);
+    return `${scheme}${space}${MARK}`;
+  });
+  for (const pattern of KNOWN_TOKENS) {
+    text = text.replace(pattern, (whole) => {
+      note('known_token', whole);
+      return MARK;
+    });
+  }
+  if (mode === 'source') {
+    // In code the value after a secret-like name is an expression. Any literal in it, up to the
+    // end of the statement, may be the secret: `SECRET = process.env.SECRET || 'dev-secret'`.
+    text = text.replace(SOURCE_ASSIGNMENT, (_whole, head: string, _quote: string, rest: string) => {
+      // A literal cut off at the end of the line (a clipped excerpt) is still a literal.
+      const literals = mapLiterals(rest, true, (q, inner, closed) => {
+        if (inner.startsWith('[') || KEPT_WORDS.has(inner.trim().toLowerCase()) || (q === '`' && onlyPlaceholders(inner))) return null;
+        note('named_value', inner);
+        return `${q}${MARK}${closed ? q : ''}`;
+      });
+      const numbers = literals.replace(/^(\s*)(-?[0-9][0-9A-Za-z_.]*)/, (_n, space: string, value: string) => {
+        note('named_value', value);
+        return `${space}${MARK}`;
+      });
+      return `${head}${numbers}`;
+    });
+  } else {
+    // Output and prose. A loop rather than a replace, so that a value after a colon can be extended to the end of
+    // its line while a kept one (`session: null`, `auth.js:12`) is passed over by itself.
+    let out = '';
+    let from = 0;
+    NAMED_VALUE.lastIndex = 0;
+    for (let m = NAMED_VALUE.exec(text); m !== null; m = NAMED_VALUE.exec(text)) {
+      const [whole, quote = '', name = '', sep = '', value = ''] = m;
+      const first = value[0] ?? '';
+      const quoted = first === '"' || first === "'" || first === '`';
+      const inner = quoted ? value.slice(1, value.length > 1 && value.endsWith(first) ? -1 : undefined) : value;
+      if (KEPT_WORDS.has(inner.trim().toLowerCase()) || isMarker(inner)) continue;
+      if (sep === ':' && /^[0-9]/.test(value) && FILE_LINE_NAME.test(name)) continue;
+      // `Authorization=Bearer [redacted]`: the scheme is not the secret, and its value is already gone.
+      if (!quoted && text.startsWith(` ${MARK}`, m.index + whole.length)) continue;
+      // In prose a plain word after the name is the writer's own words (`token: missing`), not a value.
+      if (mode === 'prose' && !quoted && !looksLikeValue(inner)) continue;
+      let end = m.index + whole.length;
+      let removedValue = inner;
+      if (mode === 'output' && !quoted && sep.trim() === ':') {
+        REST_OF_LINE.lastIndex = end;
+        end += REST_OF_LINE.exec(text)?.[0].length ?? 0;
+        removedValue = text.slice(m.index + whole.length - value.length, end);
+        NAMED_VALUE.lastIndex = end;
+      }
+      note('named_value', removedValue);
+      out += `${text.slice(from, m.index)}${quote}${name}${quote}${sep}${quoted ? `${first}${MARK}${first}` : MARK}`;
+      from = end;
+    }
+    text = out + text.slice(from);
+  }
+  text = text.replace(FLAG_VALUE, (whole, name: string, space: string, value: string) => {
+    const first = value[0] ?? '';
+    const quoted = first === '"' || first === "'" || first === '`';
+    const inner = quoted ? value.slice(1, value.length > 1 && value.endsWith(first) ? -1 : undefined) : value;
+    // A placeholder or a variable (`${pw}`, `$DB_PASS`) names the secret; it is not the secret.
+    if (inner.startsWith('[') || KEPT_WORDS.has(inner.trim().toLowerCase()) || onlyPlaceholders(inner) || /^\$[A-Za-z_][A-Za-z0-9_]*$/.test(inner)) return whole;
+    note('named_value', inner);
+    return `${name}${space}${quoted ? `${first}${MARK}${first}` : MARK}`;
+  });
+  // A string literal passed as the value to `.cookie(name, ...)`. Each head is found by a bounded
+  // pattern; its literal is scanned once, and a quote kind that did not close is not scanned again.
+  {
+    const dead = new Set<string>();
+    let out = '';
+    let from = 0;
+    COOKIE_CALL_HEAD.lastIndex = 0;
+    for (let head = COOKIE_CALL_HEAD.exec(text); head !== null; head = COOKIE_CALL_HEAD.exec(text)) {
+      const start = COOKIE_CALL_HEAD.lastIndex;
+      const q = text[start] as string;
+      if (dead.has(q)) continue;
+      const end = literalEnd(text, start);
+      if (end === -1) {
+        dead.add(q);
+        continue;
+      }
+      COOKIE_CALL_HEAD.lastIndex = end + 1;
+      const value = text.slice(start + 1, end);
+      if (!value || value === MARK || (q === '`' && onlyPlaceholders(value))) continue;
+      note('cookie_value', value);
+      out += `${text.slice(from, start)}${q}${MARK}${q}`;
+      from = end + 1;
+    }
+    text = out + text.slice(from);
+  }
+  text = mapLiterals(text, false, (q, inner) => {
+    if (inner === MARK) return null;
+    // A literal holding nothing but a hex or token-like value, as in `const key = "9f86d081..."`.
+    if (isSecretShapedLiteral(inner)) {
+      note('token_like', inner);
+      return `${q}${MARK}${q}`;
+    }
+    const match = COOKIE_PAIR_IN_LITERAL.exec(inner);
+    if (!match) return null;
+    const value = match[2] ?? '';
+    if (!value.trim() || value === MARK || onlyPlaceholders(value)) return null;
+    note('cookie_value', value);
+    return `${q}${match[1]}${MARK}${inner.slice((match[1] ?? '').length + value.length)}${q}`;
+  });
+  text = text.replace(TOKEN_LIKE, (whole) => {
+    if (!isTokenLike(whole)) return whole;
+    note('token_like', whole);
+    return MARK;
+  });
+  text = text.replace(EMAIL, (whole) => {
+    note('email', whole);
+    return '[redacted email]';
+  });
+
+  const redactions: string[] = [];
+  for (const [kind, count] of counts) {
+    const [one, many] = KIND_TEXT[kind];
+    redactions.push(`${count} ${count === 1 ? one : many}`);
+  }
+  return { text, redactions, removed };
+}
+
+/** The redacted text alone, for a caller that only needs safe text (for example a log tail). */
+export function redactedText(input: string, mode: RedactionMode = 'output'): string {
+  return redactText(input, mode).text;
+}
+
+/**
+ * How far past the clip `redactClipped` reads. A secret is often recognized by what follows it
+ * (the `@` after a URL's credentials, the domain after an email's local part, the rest of a
+ * token that is too short to recognize alone), so the text is redacted a little past where it
+ * will be cut, and only then cut. It is a fixed amount, so the cost stays bounded however long
+ * the text is.
+ */
+const LOOKAHEAD = 256;
+/**
+ * Characters a secret, or the context that marks one, can be made of. When the window ends inside
+ * a run of them, the run may be a secret whose context lies past the window, so it is dropped whole.
+ */
+const WINDOW_RUN_CH = /[A-Za-z0-9+/=_.~%$:@-]/;
+const MARKER_START = '[redacted';
+
+/**
+ * Redacts a text and clips the result to `max` characters, with `...` when anything was cut off.
+ * Only the first `max` characters and a fixed look-ahead are read, so redaction costs the same
+ * however long the text is, and clipping never shows what redacting the whole text would have
+ * removed: the text is redacted before it is clipped, with enough after the clip to recognize a
+ * secret by what follows it.
+ */
+export function redactClipped(input: string, max: number, mode: RedactionMode = 'output'): Redacted {
+  return redactWindow(input, max, (window) => redactText(window, mode));
+}
+
+/**
+ * `redactClipped` with the redaction supplied by the caller: `redact` gets the window of the text
+ * to redact, and its text is then clipped to `max`.
+ */
+export function redactWindow<T extends { text: string }>(input: string, max: number, redact: (window: string) => T): T {
+  let window = input;
+  if (input.length > max + LOOKAHEAD) {
+    let end = max + LOOKAHEAD;
+    // A run that the window's end cuts through is treated as removed to the end.
+    if (WINDOW_RUN_CH.test(input[end] ?? '')) {
+      while (end > 0 && WINDOW_RUN_CH.test(input[end - 1] ?? '')) end--;
+    }
+    window = input.slice(0, end);
+  }
+  const result = redact(window);
+  const cut = window.length < input.length;
+  return { ...result, text: clipMarked(result.text, max, cut) };
+}
+
+/**
+ * Clips redacted text to `max` characters. A marker the clip would cut in two is left out whole,
+ * so a clipped text never ends in half a marker.
+ */
+function clipMarked(text: string, max: number, cut: boolean): string {
+  if (text.length <= max && !cut) return text;
+  let end = Math.max(0, max - 3);
+  if (end < text.length) {
+    const marker = text.lastIndexOf(MARKER_START, end - 1);
+    if (marker >= 0 && end > marker) {
+      const close = text.indexOf(']', marker);
+      if (close === -1 || close >= end) end = marker;
+    }
+  }
+  return `${text.slice(0, Math.min(end, text.length))}...`;
+}
+
+export function clip(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, Math.max(0, max - 3))}...` : text;
+}
+
+/**
+ * Also removes, from text derived from the same source (a model's explanation of a line), every
+ * value the redactor removed from that source. Values shorter than 4 characters are too likely
+ * to match ordinary words, and are left to the redactor's own rules.
+ */
+export function scrubValues(input: string, values: readonly string[]): { text: string; count: number } {
+  return valueScrubber(values)(input);
+}
+
+export type Scrubber = (input: string) => { text: string; count: number };
+
+/**
+ * Prepares `scrubValues` for one list of values, to apply to many texts. A file can hold tens of
+ * thousands of removed values, so they are put once into one automaton (Aho-Corasick) and each
+ * text is then scrubbed in a single pass whose cost does not depend on how many values there are.
+ * Every character covered by some value is removed; overlapping or adjacent values become one
+ * marker. `count` is the number of markers put in.
+ */
+export function valueScrubber(values: readonly string[]): Scrubber {
+  const unique = new Set<string>();
+  for (const value of values) {
+    const v = value.trim();
+    if (v.length >= 4) unique.add(v);
+  }
+  if (unique.size === 0) return (input) => ({ text: input, count: 0 });
+
+  // goto[n]: transitions of node n; fail[n]: its failure link; longest[n]: the length of the
+  // longest value that ends at node n, itself or through its failure links (0 for none).
+  const goto: Array<Map<string, number>> = [new Map()];
+  const depth: number[] = [0];
+  const longest: number[] = [0];
+  for (const value of unique) {
+    let node = 0;
+    for (const ch of value) {
+      let next = goto[node]!.get(ch);
+      if (next === undefined) {
+        next = goto.length;
+        goto.push(new Map());
+        depth.push(depth[node]! + ch.length);
+        longest.push(0);
+        goto[node]!.set(ch, next);
+      }
+      node = next;
+    }
+    longest[node] = depth[node]!;
+  }
+  const fail = new Int32Array(goto.length);
+  const queue: number[] = [];
+  for (const child of goto[0]!.values()) queue.push(child);
+  for (let head = 0; head < queue.length; head++) {
+    const node = queue[head]!;
+    for (const [ch, child] of goto[node]!) {
+      let f = fail[node]!;
+      while (f !== 0 && !goto[f]!.has(ch)) f = fail[f]!;
+      const target = goto[f]!.get(ch);
+      fail[child] = target !== undefined && target !== child ? target : 0;
+      if (longest[child] === 0) longest[child] = longest[fail[child]!]!;
+      queue.push(child);
+    }
+  }
+
+  return (input) => {
+    // reach[i] > 0: some value covers position i. Built from the longest value ending at each position.
+    const cover = new Int32Array(input.length + 1);
+    let node = 0;
+    let any = false;
+    for (let i = 0; i < input.length; ) {
+      const code = input.codePointAt(i)!;
+      const ch = String.fromCodePoint(code);
+      i += ch.length;
+      while (node !== 0 && !goto[node]!.has(ch)) node = fail[node]!;
+      node = goto[node]!.get(ch) ?? 0;
+      const len = longest[node]!;
+      if (len > 0) {
+        cover[i - len] = cover[i - len]! + 1;
+        cover[i] = cover[i]! - 1;
+        any = true;
+      }
+    }
+    if (!any) return { text: input, count: 0 };
+    let text = '';
+    let count = 0;
+    let open = 0;
+    let from = 0;
+    for (let i = 0; i <= input.length; i++) {
+      const before = open;
+      open += cover[i]!;
+      if (before === 0 && open > 0) {
+        text += input.slice(from, i) + MARK;
+        count += 1;
+      } else if (before > 0 && open === 0) {
+        from = i;
+      }
+    }
+    return { text: text + input.slice(from), count };
+  };
+}
+
+/** Merges two redaction lists into at most `max` entries for an evidence record. */
+export function mergeRedactions(a: readonly string[], b: readonly string[], max = 20): string[] {
+  return [...a, ...b].slice(0, max).map((entry) => (entry.length > 200 ? `${entry.slice(0, 197)}...` : entry));
+}

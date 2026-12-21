@@ -69,10 +69,14 @@ home private to it.
    `curl http://127.0.0.1:8642/health`.
 5. Start the agent manager from a checkout of this repository, as the same account and with
    the same `HERMES_HOME`: `npm run start:agents`. It needs `AGENT_MANAGER_SECRET` and reads
-   `HERMES_HOME`, `HERMES_BIN` and `HERMES_TEMPLATE_PROFILE` (see the main README).
+   `HERMES_HOME`, `HERMES_BIN` and `HERMES_TEMPLATE_PROFILE` (see the main README), from the
+   environment or from `.env` in the checkout.
 6. On the website, set `HERMES_BASE_URL`, `HERMES_API_KEY`, `AGENT_MANAGER_URL` and
-   `AGENT_MANAGER_SECRET`, and restart it. The assistant page then says "Your own agent for
-   this project is available".
+   `AGENT_MANAGER_SECRET`, and restart it. The assistant page of a project then says that the
+   user's agent will be set up with the first question (or, once it exists, that it is
+   available). It checks the gateway, that project's agent and, for an agent that does not
+   exist yet, the agent manager's health route; it never creates an agent itself. If the page
+   says the agent host is reachable but the agent is not ready, check the agent manager.
 
 An agent's home is created the first time its user asks a question in that project, and it
 starts with an empty memory.
@@ -92,9 +96,15 @@ starts with an empty memory.
   in the address and every question would reach the default home and share one memory. The
   website checks for this before every question and shows the outage notice instead.
 - **The agent homes hold user data.** Each home keeps the notes its agent saved to memory.
-  Sessions are deleted after each question, but that delete is best effort: if the gateway
-  goes away at the wrong moment a session, with the records that were sent, stays in that
-  home's `state.db`. Protect and back up the Hermes home like the website's database. Nothing
+  Sessions are deleted after each question (also when the gateway has lost track of a run).
+  The website checks the answer to that delete and tries it three times; if the gateway still
+  does not confirm it, the session, with the records that were sent, stays in that home's
+  `state.db`, and the website's log says so with a warning that names only the agent and the
+  session: `hermes: agent <name>: session <id> could not be confirmed deleted (...)`. Look for
+  that line, and remove such a session once the gateway is back, for example with
+  `curl -X DELETE -H "Authorization: Bearer <key>" http://127.0.0.1:8642/p/<name>/api/sessions/<id>`
+  (the key the website uses for that agent). Nothing retries it later on its own.
+  Protect and back up the Hermes home like the website's database. Nothing
   removes an agent's home when its project goes away; remove it by hand with
   `hermes profile delete <name>` while the gateway is stopped.
 - **Changing the template does not change existing agents.** Each agent's settings are
@@ -131,6 +141,17 @@ starts with an empty memory.
   one for the gateway; for that, set `HERMES_AGENT_KEY_SECRET` (the same value on the website
   and the agent manager) and leave `HERMES_API_KEY` empty. That mode is covered by unit tests
   only and has not been run against a Hermes version that works this way.
+  To rotate the secret: stop the website; set the new `HERMES_AGENT_KEY_SECRET` for the agent
+  manager and the website; restart the agent manager, which writes each existing agent's new
+  key into that agent's `.env` (its memory is left alone) and logs
+  `agent key settings checked in N agent home(s), M brought up to date`; then restart the
+  gateway (`hermes gateway run`) so it reads the new keys, and start the website. The manager
+  also brings an agent's key up to date whenever the website first asks for that agent after
+  a restart. To confirm the gateway picked the keys up, open the assistant page of a project
+  that already has an agent: it says "Your own agent for this project is available" only when
+  the gateway accepted that agent's new key; "not ready" means it did not (restart the
+  gateway). Switching back to one shared key works the same way and removes the per-agent
+  keys.
 - **Who can tell that an agent exists.** Hermes answers 404 for an unknown agent before it
   checks the key, so anyone who can reach the gateway can test whether a given name exists.
   Names are 96 random-looking bits derived from internal ids, and the gateway should not be

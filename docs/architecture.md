@@ -47,8 +47,14 @@ questions about the project's history from the stored records.
 2. **No fake success.** Only an assertion can pass or fail. Source checks flag or do not
    flag. `skipped`, `unsupported`, `error` and a failed job are shown as such and never
    counted as a pass. A missing check is not a fix.
-3. **A finding is `verified_fixed` only** when the same check passes in a later run whose
-   commit is a descendant of the commit the finding was last seen on.
+3. **A finding is `verified_fixed` only** when one run of the same check passed (or reported
+   the item satisfied) on a commit that descends, as confirmed by GitHub, from every commit
+   where the problem was observed. A run on one of those commits, or on a commit whose
+   relation to any of them is unknown, resolves nothing. The status is projected from all
+   stored results, so it does not depend on the order runs finish in; when several runs
+   qualify, the earliest one is the resolving run. A source suspicion is `no_longer_flagged`
+   under the same rule, and only when that review's coverage shows that the flagged file was
+   read. A comparison never calls a pair "Verified fixed" while the finding itself is open.
 4. **Secrets stay on the trusted server.** GitHub tokens are encrypted at rest and never
    reach the browser, the lab, a model prompt or a log line. Evidence never contains cookie
    values, passwords or tokens.

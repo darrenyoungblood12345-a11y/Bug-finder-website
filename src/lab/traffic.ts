@@ -85,10 +85,21 @@ export const MAX_WRITING_CHARS = 300;
 
 /**
  * A marker is letters, digits and a dash, so it reads the same in a log line whether the app
- * printed the raw value, its URL encoding or its JSON escaping.
+ * printed the raw value, its URL encoding or its JSON escaping. Lowercase hex: the check
+ * matches it in any case, so an app that upper-cases what it logs is still caught.
  */
 export function newMarker(): string {
   return MARKER_PREFIX + randomBytes(8).toString('hex');
+}
+
+/** The short marker at the start of a value, so it survives an app that logs only the start. */
+export function newHeadMarker(): string {
+  return MARKER_PREFIX + randomBytes(4).toString('hex');
+}
+
+/** What is submitted for `text`: a short marker, the text, and the full marker at the end. */
+export function submittedValue(headMarker: string, text: string, marker: string): string {
+  return `${headMarker} ${text} ref ${marker}`;
 }
 
 /** One line of plain text, with no marker the model may have copied, or '' when nothing is left. */
@@ -101,46 +112,109 @@ export function cleanWriting(reply: string): string {
 export interface Writing {
   model: string;
   userType: UserType;
+  /** Which round of user types this entry belongs to: one form post per round and input. */
+  round: number;
   /** Position of the input in bugfinder.json. */
   inputIndex: number;
   path: string;
   inputLabel: string;
   field: string;
-  /** The model's text as written, without the marker. */
+  /** The model's text as written, without the markers. */
   text: string;
+  /** The full marker, at the end of the value. */
   marker: string;
-  /** What is submitted: the text followed by the marker. */
+  /** A short marker at the start of the value. */
+  headMarker: string;
+  /** What is submitted: see submittedValue. */
   value: string;
 }
 
-export type WritingOutcome = { ok: true; writings: Writing[] } | { ok: false; reason: string };
+export type WritingOutcome = { ok: true; writings: Writing[] } | { ok: false; reason: string; timedOut?: true };
+
+/** How long writing the traffic may take at most, all model calls together. */
+export const DEFAULT_TRAFFIC_DEADLINE_MS = 5 * 60_000;
 
 /**
- * Asks the models for one value per user type and declared field, one request at a time. User
- * types are dealt to the models in turn. Any model that fails or writes nothing ends the whole
- * batch: the check then has no verdict instead of testing with fewer kinds of traffic.
+ * The traffic deadline for a job time limit: at most a third of it, so a model that is slow but
+ * answers leaves the job time to run the app and its other checks, and never more than the default.
  */
-export async function writeTraffic(writers: readonly TrafficWriter[], inputs: readonly DeclaredInput[], signal: AbortSignal): Promise<WritingOutcome> {
+export function trafficDeadlineMs(jobTimeoutMs: number): number {
+  return Math.max(1000, Math.min(DEFAULT_TRAFFIC_DEADLINE_MS, Math.floor(jobTimeoutMs / 3)));
+}
+
+/** Settles like `promise`, or rejects as soon as `signal` aborts, for a writer that ignores its signal. */
+function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+    // Queued after the writer's own outcome when that is already settled, so that one wins.
+    if (signal.aborted) void Promise.resolve().then(onAbort);
+    else signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * Asks the models for one value per user type and declared field, one request at a time: one
+ * round per user type, and more rounds (user types again, in order) when there are fewer
+ * entries than models. Entries are dealt to the models field by field, so every configured
+ * model writes some of them and each field gets text from several models. Any model that fails
+ * or writes nothing ends the whole batch: the check then has no verdict instead of testing with
+ * fewer kinds of traffic. So does running past `deadlineMs` for all of it (`timedOut`); an abort
+ * of `signal` (the job's) rejects.
+ */
+export async function writeTraffic(
+  writers: readonly TrafficWriter[],
+  inputs: readonly DeclaredInput[],
+  signal: AbortSignal,
+  deadlineMs: number = DEFAULT_TRAFFIC_DEADLINE_MS,
+): Promise<WritingOutcome> {
   if (writers.length === 0) return { ok: false, reason: 'No local models are configured.' };
+  const deadline = AbortSignal.timeout(deadlineMs);
+  const callSignal = AbortSignal.any([signal, deadline]);
   const writings: Writing[] = [];
-  for (const [index, userType] of USER_TYPES.entries()) {
-    const writer = writers[index % writers.length]!;
+  const fieldCount = inputs.reduce((sum, input) => sum + input.fields.length, 0);
+  const rounds = Math.max(USER_TYPES.length, Math.ceil(writers.length / Math.max(1, fieldCount)));
+  const timedOut = (): WritingOutcome => ({
+    ok: false,
+    timedOut: true,
+    reason:
+      `The local models had not written all of the input after ${Math.round(deadlineMs / 1000)} seconds ` +
+      `(${writings.length} of ${rounds * fieldCount} entries were written), so the check stopped there and left the job time for its other checks. ` +
+      'A model that answers faster, or fewer declared fields, lets the check run.',
+  });
+  for (let round = 0; round < rounds; round++) {
+    const userType = USER_TYPES[round % USER_TYPES.length]!;
+    let fieldIndex = 0;
     for (const [inputIndex, input] of inputs.entries()) {
       for (const field of input.fields) {
+        const writer = writers[(fieldIndex++ * rounds + round) % writers.length]!;
         signal.throwIfAborted();
+        if (deadline.aborted) return timedOut();
         const where = `field "${field}" of ${input.path} as ${userType.title}`;
         let reply: string;
         try {
-          reply = await writer.write({ userType, inputLabel: input.label, field, signal });
+          reply = await untilAborted(writer.write({ userType, inputLabel: input.label, field, signal: callSignal }), callSignal);
         } catch (err) {
           if (signal.aborted) throw err;
+          if (deadline.aborted) return timedOut();
           const message = err instanceof Error ? err.message : String(err);
           return { ok: false, reason: `The local model "${writer.model}" did not write ${where}: ${clipText(plainText(message), 300)}` };
         }
         const text = cleanWriting(reply);
         if (!text) return { ok: false, reason: `The local model "${writer.model}" returned no usable text for ${where}.` };
         const marker = newMarker();
-        writings.push({ model: writer.model, userType, inputIndex, path: input.path, inputLabel: input.label, field, text, marker, value: `${text} ref ${marker}` });
+        const headMarker = newHeadMarker();
+        const value = submittedValue(headMarker, text, marker);
+        writings.push({ model: writer.model, userType, round, inputIndex, path: input.path, inputLabel: input.label, field, text, marker, headMarker, value });
       }
     }
   }
@@ -152,15 +226,16 @@ export interface Submission {
   fields: Record<string, string>;
 }
 
-/** One form post per user type and declared input, in the order the writings were made. */
+/** One form post per round (user type) and declared input, in the order the writings were made. */
 export function submissionsFrom(writings: readonly Writing[]): Submission[] {
   const submissions: Submission[] = [];
   const byKey = new Map<string, Submission>();
   for (const writing of writings) {
-    const key = `${writing.userType.id}\u0000${writing.inputIndex}`;
+    const key = `${writing.round}\u0000${writing.inputIndex}`;
     let submission = byKey.get(key);
     if (!submission) {
-      submission = { path: writing.path, fields: {} };
+      // No prototype: a field name is only ever a key of this map.
+      submission = { path: writing.path, fields: Object.create(null) as Record<string, string> };
       byKey.set(key, submission);
       submissions.push(submission);
     }

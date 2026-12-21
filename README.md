@@ -24,16 +24,38 @@ The styling in `public/style.css` is a deliberate placeholder.
 
 - Node.js 22.18 or newer in the 22 line (developed on 22.23). The code is TypeScript that Node
   runs directly; there is no build step.
-- A C++ toolchain is only needed if `better-sqlite3` has no prebuilt binary for your platform.
+- SQLite comes from `better-sqlite3` 13.2.0, which ships prebuilt binaries for Linux (glibc and
+  musl), macOS and Windows, each on x64 and arm64. The Linux glibc binaries need **glibc 2.34
+  or newer** and a `libstdc++` from GCC 11 or newer (`GLIBCXX_3.4.29`). Older hosts, such as
+  RHEL 8 with glibc 2.28, need the native build below.
 - Live mode only: a GitHub App, Docker on the lab machine, and optionally an OpenAI-compatible
   model server on your own hardware.
 
 ## Quick start (fixture mode)
 
 ```sh
-npm ci
+npm ci --ignore-scripts
+npm run check:sqlite # prints "SQLite loads on this machine"
 npm start            # http://127.0.0.1:3000, fixture mode, no configuration needed
 ```
+
+`--ignore-scripts` is deliberate. npm runs an implicit `node-gyp rebuild` for `better-sqlite3`
+even when a prebuilt binary is present. On a host with Python and a compiler that step builds
+nothing, but without Python it fails and stops the install. The only other package with an
+install script is `fsevents`, an optional macOS file watcher used by development tools in
+watch mode; neither the site nor `npm test` uses it.
+
+If `npm run check:sqlite` fails (for example `GLIBC_2.34' not found` on an older Linux), build
+SQLite on the machine instead. This needs Python 3, `make` and a C++ compiler that accepts
+`-std=c++20` (GCC 10 or newer), and takes a few minutes:
+
+```sh
+npm run build:sqlite # compiles node_modules/better-sqlite3/build/Release/better_sqlite3.node
+npm run check:sqlite
+```
+
+A compiled binary is used in place of the prebuilt one. Run `npm run build:sqlite` again after
+every `npm ci`, which removes it.
 
 Fixture mode has two built-in users (Alex and Blake), three demo repositories, an in-process lab
 that really starts the demo apps as local processes, and no model unless you name local models
@@ -125,7 +147,7 @@ More detail, including the rules the code is held to, is in
 
 | Id | Kind | What it does |
 |---|---|---|
-| `session-cookie-httponly@1` | assertion (runs the app) | Starts the app from the snapshot, signs in with a synthetic account, and checks that every cookie set by the sign-in response carries `HttpOnly`. Cookie values are never stored. |
+| `session-cookie-httponly@1` | assertion (runs the app) | Starts the app from the snapshot, signs in with a synthetic account (`POST /login`), and checks that every cookie set by the sign-in response carries `HttpOnly`. It gives a verdict only when the sign-in is confirmed: the page the sign-in redirects to (else `/`) must accept the request with those cookies and turn it away (redirect, 401 or 403) without them. Otherwise the result is an error, never a pass. Cookie values are never stored. |
 | `input-not-logged@1` | assertion (runs the app, needs local models) | Local models play four kinds of users (new user, power user, messy paste, other language) and write text for every form field declared in `bugfinder.json`. The lab signs in with a synthetic account, posts that text with a unique marker in each entry, and fails the check if a marker or the sign-in password appears in the app's stdout or stderr. |
 | `cookie-flags-source@1` | source review (rule based) | Reads JavaScript and TypeScript files and flags places where a cookie appears to be set without `HttpOnly`. |
 | `model-source-review@1` | source review (local model) | Asks the local model for concerns, and keeps only those whose file and line match the real source. |
@@ -150,17 +172,36 @@ unsupported.
 ```
 
 - `signIn` is `null` for an app without sign-in. Otherwise the app must accept the synthetic
-  account it gets in `LAB_SYNTHETIC_USER` and `LAB_SYNTHETIC_PASSWORD`.
+  account it gets in `LAB_SYNTHETIC_USER` and `LAB_SYNTHETIC_PASSWORD`, set a session cookie,
+  and let the lab confirm that the cookie signs it in: either the page the sign-in leads to
+  accepts the cookie and turns a request without it away (a redirect, 401 or 403), or the first
+  declared route turns away a post without it (a redirect to the sign-in path, a client error
+  such as 401, 403, 404 or 422, or a redirect where the signed-in post got a success status).
+  The lab always sends one such post, with the text `lab control request` in every field; a
+  route that takes posts from anyone will store it. Otherwise the check has no verdict, since
+  the posts may never have been processed.
 - Paths are same-origin paths such as `/notes`: no host, query, `.` or `..`. At most 5 inputs
-  and 8 fields in all. Every input is posted as a form (`application/x-www-form-urlencoded`)
-  with the session cookies from the sign-in, once per kind of user.
-- Every declared route must answer with a success or a redirect. If one does not and nothing
-  leaked, the check has no verdict. A model that fails or writes nothing also ends the check
-  with no verdict, instead of testing with less traffic.
+  and 8 fields in all. Field names `__proto__`, `constructor` and `prototype` are refused.
+  Every input is posted as a form (`application/x-www-form-urlencoded`) with the session
+  cookies from the sign-in, once per kind of user.
+- Every declared route must answer with a success or a redirect, other than a redirect to the
+  sign-in path. If one does not and nothing leaked, the check has no verdict. A model that
+  fails or writes nothing also ends the check with no verdict, instead of testing with less
+  traffic, and so does writing that takes longer than its own deadline (a third of the job's
+  time limit, at most five minutes); the job's other checks still run.
 
-The models are dealt the kinds of users in turn, so two models share the four kinds two each.
-Each entry is the model's text followed by `ref bfm-<16 hex digits>`. Only the marker and the
-password are searched for, so the result does not depend on how the app formats its logs.
+Entries are dealt to the models field by field, so every configured model writes some of them
+and each field gets text from several models; with fewer entries than models, the kinds of
+users come round again. Each entry is `bfm-<8 hex digits>`, the model's text, then
+`ref bfm-<16 hex digits>`: the short marker at the start survives an app that logs only the
+beginning of a value. Both markers are searched for in any case, and so are the first 24
+characters of a text at least that long (as typed, form-encoded, percent-encoded or
+JSON-escaped), as is the password. The result does not depend on how the app formats its logs.
+A password found in what the app printed before the lab sent the sign-in is reported as a
+secret the app printed from its environment at start-up, not as a logged sign-in. Log lines
+kept as evidence have the markers and the password removed, and cookie values and tokens
+where the lab can recognise them: after a `cookie` or `authorization` label, after the name
+of a cookie the sign-in set, or in a known token format.
 
 ## Job contract v1 (website ↔ lab)
 
@@ -186,37 +227,88 @@ Every request carries `Authorization: Bearer <shared secret>`.
 - **Worker interruption**: jobs are kept on disk. A job that was running when the worker
   stopped is retried up to `LAB_MAX_ATTEMPTS`, then fails as `worker_interrupted`. The website
   shows such a run as incomplete, with no result for any check.
+- **Health**: `ok` is `false`, with a `detail`, while the worker cannot safely take a job: a
+  timed-out job has not stopped, a job's result could not be saved to disk yet, or the executor
+  reports that it is not ready. Queued jobs wait meanwhile. A job's state only becomes
+  `complete` or `failed` once that state is saved, so a restart never changes an outcome the
+  website has seen. Restart the worker if `ok` stays `false`.
 - The website only uses an answer that matches the run it asked for (commit, key, mode, job,
   snapshot, checks in order, and each result's kind). Anything else fails the run as
   `lab_mismatch` and stores nothing.
+- The website records a run, with its exact job, before it calls the lab, then links the job
+  id the lab answers with. If that answer is lost (a timeout, a restart), the next sync sends
+  the same job again with the same key and links the job the lab already has. Only a refusal
+  fails such a run (`lab_refused`); a linked job the lab no longer knows fails as
+  `lab_lost_job`.
 
 ## Live mode
 
 1. Create a GitHub App with **Contents: read-only** and **Metadata: read-only**, user-to-server
    tokens that expire, and the callback `<PUBLIC_BASE_URL>/auth/github/callback`. Install it
    only on the repositories you want reviewed.
-2. Copy `.env.example` to `.env` on each machine and fill it in. Do not commit it.
+2. Copy `.env.example` to `.env` in the checkout on each machine and fill it in. Do not
+   commit it. `npm start`, `npm run start:worker` and `npm run start:agents` read that file
+   (`node --env-file-if-exists=.env`); a variable already set in the shell wins over the file.
 3. On the lab machine, pull the runtime image once (`docker pull node:22-slim` or your own
    `LAB_RUNTIME_IMAGE`). The lab never pulls images itself. Then `npm run start:worker`.
-4. On the website machine, `APP_MODE=live npm start`. Put a TLS-terminating reverse proxy in
-   front and set `PUBLIC_BASE_URL` to the `https://` address, which also makes the cookies
-   `Secure` and `__Host-` prefixed.
+4. On the website machine, set `APP_MODE=live` in `.env` (or start with `APP_MODE=live npm
+   start`) and run `npm start`. Put a TLS-terminating reverse proxy in front and set
+   `PUBLIC_BASE_URL` to the `https://` address, which also makes the cookies `Secure` and
+   `__Host-` prefixed.
 5. The website writes snapshots to `SNAPSHOT_DIR`; the worker must be able to read the same
-   directory.
+   directory. Snapshots hold private source. By default the directory is `0700` and each
+   archive `0600`, which works when the website and the worker run under the same account.
+   If the worker runs under its own account, share the directory through a group that only
+   the two service accounts are in, and set `SNAPSHOT_SHARED_GROUP=true` on the website:
+
+   ```sh
+   groupadd bugfinder-snapshots                      # once; any name will do
+   usermod -aG bugfinder-snapshots <website account>
+   usermod -aG bugfinder-snapshots <worker account>
+   install -d -o <website account> -g bugfinder-snapshots -m 2750 <SNAPSHOT_DIR>
+   ```
+
+   The setgid bit gives every archive the directory's group, and the website then writes
+   archives as `0640`: readable by the worker, never writable by it, and closed to other
+   accounts. Restart both services after changing group membership. On a shared mount the
+   two accounts must see the same group id.
 
 6. Optional: personal agents. Follow [deploy/hermes/README.md](deploy/hermes/README.md) on the
    agent host, then set the `HERMES_` and `AGENT_MANAGER_` variables on the website.
 
-Node does not read `.env` by itself. Use `node --env-file=.env src/server.ts`, or export the
-variables from your service manager.
+The npm scripts only read `.env` from the checkout they run in, and start without it when it
+is missing. To run the entry points directly, or from a service manager, name the file:
+
+```sh
+node --env-file=/path/to/.env src/server.ts            # website
+node --env-file=/path/to/.env src/lab/worker-main.ts   # lab worker
+node --env-file=/path/to/.env src/hermes/manager-main.ts # agent manager
+```
+
+or set the variables in the service manager itself (for systemd, `EnvironmentFile=`).
+`--env-file` stops with an error when the file is missing. When the website and the agent
+manager run from one checkout, they share its `.env`: the website then also needs
+`HERMES_BASE_URL`, because it refuses agent settings without it.
 
 Notes from a first install on a small Linux machine:
 
 - Use a Node build from nodejs.org. Some distribution packages of Node 22 are built without
   TypeScript support and fail with `ERR_UNKNOWN_FILE_EXTENSION` on `src/server.ts`.
 - Rootless Docker works for the lab worker. Run the worker as the account that owns the
-  Docker socket and set `DOCKER_HOST` to it.
-- Before inviting people, set `ALLOWED_GITHUB_LOGINS` and read [docs/testers.md](docs/testers.md).
+  Docker socket and set `DOCKER_HOST` to it. The worker needs Docker Engine 28.0 or later for
+  checks that start the app.
+- Only one worker may use a jobs directory. The worker holds `worker.lock` in `LAB_JOBS_DIR`
+  while it runs and refuses to start if another live worker holds it; a lock left by a crashed
+  worker is taken over. At start-up the worker removes only its own leftover containers
+  (label `bug-finder-worker`, plus unlabelled ones from versions before it) and its own stale
+  scratch directories in `LAB_WORK_DIR`. If Docker does not confirm a cleanup, the worker
+  reports itself not ready and retries until it can.
+- Live mode needs `ALLOWED_GITHUB_LOGINS`: the invite list, or `*` to let any GitHub account
+  sign in. Read [docs/testers.md](docs/testers.md) before inviting people.
+- A live database belongs to one GitHub instance. The first live start records
+  `GITHUB_API_BASE_URL` in it, and the website refuses to start if the setting later names
+  another instance, because GitHub account ids are only unique within one instance. Moving to
+  another instance needs a new `DATA_DIR`.
 
 ### Environment variables
 
@@ -229,16 +321,17 @@ Every value in `.env.example` is a placeholder.
 | `PUBLIC_BASE_URL` | website | Public origin of the site |
 | `DATA_DIR` | both | Database, job records, snapshots. Default `./data` |
 | `SNAPSHOT_DIR` | both | Where snapshots are written and read. Default inside `DATA_DIR` |
+| `SNAPSHOT_SHARED_GROUP` | website | `true` makes snapshots readable by the directory's group (directory `2750`, archives `0640`) for a worker under another account; see Live mode step 5. Default `false`: private to the website's account |
 | `SESSION_SECRET` | website | At least 32 characters. Required in live mode |
 | `SESSION_TTL_SECONDS` | website | Session lifetime |
 | `TOKEN_ENCRYPTION_KEY` | website | 32 random bytes, base64. Encrypts GitHub tokens at rest. Required in live mode |
 | `GITHUB_APP_SLUG`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | website | The GitHub App. Required in live mode |
-| `GITHUB_API_BASE_URL`, `GITHUB_WEB_BASE_URL` | website | Only for GitHub Enterprise |
-| `ALLOWED_GITHUB_LOGINS` | website | Invite list: comma-separated GitHub user names. When set, only these accounts can sign in, and the sessions of an account that is off the list are refused. Empty means any GitHub account |
-| `APPROVED_REPOS` | website | Comma-separated `owner/name` list. Only these can be reviewed. `*` on its own means any repository the GitHub App is installed on and the signed-in account can read; it needs `ALLOWED_GITHUB_LOGINS` to be set |
+| `GITHUB_API_BASE_URL`, `GITHUB_WEB_BASE_URL` | website | Only for GitHub Enterprise. Must be `https://`; plain `http://` is only accepted for a loopback address. The API address cannot change once a live database has used it |
+| `ALLOWED_GITHUB_LOGINS` | website | Invite list: comma-separated GitHub user names. Only these accounts can sign in, and the sessions of an account that is off the list are refused. `*` on its own lets any GitHub account sign in. Required in live mode: an empty list is refused, it never means everyone |
+| `APPROVED_REPOS` | website | Comma-separated `owner/name` list. Only these can be reviewed. `*` on its own means any repository the GitHub App is installed on and the signed-in account can read; it needs `ALLOWED_GITHUB_LOGINS` to be a list of names. On first sight a listed name is bound to the repository id of the oldest existing project with that name, or, if there is none, to the repository it is seen with. If the name later belongs to a different repository, that one is refused until you run `node --env-file=.env src/github/forget-approval.ts owner/name` |
 | `MAX_SNAPSHOT_BYTES` | website | Largest snapshot download accepted |
 | `LAB_URL` | website | Base URL of the lab worker. Required in live mode |
-| `LAB_SHARED_SECRET` | both | At least 32 characters |
+| `LAB_SHARED_SECRET` | both | At least 32 characters. Both the live website and the worker refuse to start with a shorter one. Not needed in fixture mode |
 | `LAB_REQUEST_TIMEOUT_MS`, `LAB_POLL_INTERVAL_MS` | website | Talking to the lab |
 | `LAB_HOST`, `LAB_PORT`, `LAB_WORKER_ID` | worker | Listen address and name |
 | `LAB_JOBS_DIR`, `LAB_WORK_DIR` | worker | Job records and scratch space |
@@ -269,13 +362,25 @@ Every value in `.env.example` is a placeholder.
   run, finding, evidence or note behaves exactly like one that does not exist.
 - GitHub tokens are encrypted at rest, stay on the website's server and are never sent to the
   browser, the lab or the model. A token is never resent after a redirect.
-- With `ALLOWED_GITHUB_LOGINS` set, a GitHub account that is not on the list is turned away at
-  sign-in and nothing about it is stored.
+- A GitHub account that is not on `ALLOWED_GITHUB_LOGINS` is turned away at sign-in and
+  nothing about it is stored. Unless the list is `*`, an account taken off it is signed out on
+  its next request.
+- GitHub client secrets and tokens are only sent over `https://` (or to a loopback address).
 - State-changing requests need a per-session CSRF token. Sessions are `HttpOnly` cookies.
 - The app under test runs in a container with no outside network, a read-only file system,
-  dropped capabilities, and memory, CPU and process limits. Repository content and model
-  output are treated as data and are escaped wherever they are shown.
-- Evidence is redacted before it is stored, and each record says what was removed.
+  dropped capabilities, and memory, CPU and process limits. Its network is an internal Docker
+  bridge created with gateway mode `isolated`, which gives the bridge no address on the Docker
+  host, so the app can reach the probe container and nothing else: not the Internet and not
+  services listening on the lab machine. This needs Docker Engine 28.0 or later; on an older
+  engine the worker refuses checks that start the app. Container logs use Docker's `local`
+  driver with a size limit (at most 64 MB per container, removed with it). Repository content
+  and model output are treated as data and are escaped wherever they are shown.
+- Evidence is redacted before it is stored, and each record says what was removed. App output
+  (a startup log tail, logged lines) and source lines kept by a check go through one shared
+  redactor (`src/lab/redact.ts`) that removes values after secret-like names, credentials in
+  URLs, authorization values, cookie values, tokens in known formats, long token-like strings
+  and email addresses. It is conservative but pattern based: a secret in an unusual shape can
+  still get through, so checks prefer a file and line or a count to raw text.
 - A personal agent is named by the website from ids it has already authorized, never from
   anything a user sent. The agent manager can only create a home with such a name from the
   operator's template; neither the browser nor an agent can choose a path, a command, a
@@ -294,9 +399,24 @@ Every value in `.env.example` is a placeholder.
   resolved automatically, because commit relations are only computed for a bounded set.
 - Old snapshots are not cleaned up yet.
 - Only one application stack is supported by the assertion checks.
+- The session-cookie check gives a verdict only when the page the sign-in leads to (its
+  redirect target, else `/`) accepts the request with the sign-in's cookies and turns it away
+  without them. An app that signs in without such a page gets no verdict.
 - The input-logging check reads only what the app prints to stdout and stderr, at most 256 KB.
   Log files written to disk, logs sent to other services and stored data are not examined, and
   an app that prints more than that ends with no verdict unless an entry was already found.
+- The input-logging check cannot detect an app that logs a hash, an encryption or another
+  encoding (base64, for example) of what users type, or only a piece of it that holds neither
+  marker and is shorter than 24 characters. Such an app passes.
+- The input-logging check gives no verdict for an app with a declared sign-in whose first
+  declared route takes posts from anyone and whose landing page is public, or which sends a
+  stranger to a page other than the declared sign-in path with the same kind of redirect a
+  signed-in post gets. A route that always redirects to the sign-in path (a sign-up form, for
+  example) counts as not accepted. Without a declared sign-in nothing is confirmed: a post
+  that is answered with a success or a redirect counts as processed.
+- The input-logging check reads the output once it has stayed the same for half a second, at
+  most three seconds after the last response. Logs an app writes later than that (a batch
+  flushed every minute, for example) are not seen, and the app passes.
 - Personal agents: agent homes are never cleaned up, a change to the template does not reach
   existing agents, and the whole path has only been run with a stand-in model. More in
   [deploy/hermes/README.md](deploy/hermes/README.md).

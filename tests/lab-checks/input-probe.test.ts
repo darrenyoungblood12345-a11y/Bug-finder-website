@@ -79,10 +79,23 @@ describe('runInputProbe', () => {
       startupTimeoutMs: 2000,
       requestTimeoutMs: 2000,
     });
-    expect(result).toEqual({ reachable: true, signIn: { status: 302, cookieCount: 2 }, submissions: [{ status: 303 }, { status: 404 }], error: null });
+    expect(result).toEqual({
+      reachable: true,
+      signIn: { status: 302, cookieCount: 2, cookieNames: expect.any(Array) },
+      signInSentAt: expect.any(Number),
+      session: { target: 'root', withCookies: 200, withoutCookies: 200 },
+      control: { status: 401, toSignIn: false },
+      submissions: [
+        { status: 303, toSignIn: false },
+        { status: 404, toSignIn: false },
+      ],
+      error: null,
+    });
     expect(seen[0]).toMatchObject({ url: '/login', body: 'user=synthetic-user&pass=synthetic-pass', contentType: 'application/x-www-form-urlencoded' });
-    expect(seen[1]?.cookie).toBe(`sid=${SESSION}; theme=dark`);
-    expect(new URLSearchParams(seen[1]!.body).get('body')).toBe('Café at 12 ref bfm-0123456789abcdef');
+    // The control post: the first route, without the cookies, with a fixed value and no marker.
+    expect(seen[1]).toMatchObject({ url: '/notes', cookie: null, body: 'title=lab+control+request&body=lab+control+request' });
+    expect(seen[2]?.cookie).toBe(`sid=${SESSION}; theme=dark`);
+    expect(new URLSearchParams(seen[2]!.body).get('body')).toBe('Café at 12 ref bfm-0123456789abcdef');
     expect(JSON.stringify(result)).not.toContain(SESSION);
   });
 
@@ -92,7 +105,7 @@ describe('runInputProbe', () => {
       res.end();
     });
     const result = await runInputProbe({ baseUrl, username: 'u', password: 'p', signIn: SIGN_IN, submissions: [{ path: '/notes', fields: { body: 'x' } }], startupTimeoutMs: 2000 });
-    expect(result).toEqual({ reachable: true, signIn: { status: 401, cookieCount: 0 }, submissions: [], error: null });
+    expect(result).toEqual({ reachable: true, signIn: { status: 401, cookieCount: 0, cookieNames: [] }, signInSentAt: expect.any(Number), submissions: [], error: null });
     expect(seen).toHaveLength(1);
   });
 
@@ -102,7 +115,7 @@ describe('runInputProbe', () => {
       res.end();
     });
     const result = await runInputProbe({ baseUrl, username: 'u', password: 'p', signIn: null, submissions: [{ path: '/feedback', fields: { message: 'hello' } }], startupTimeoutMs: 2000 });
-    expect(result).toEqual({ reachable: true, signIn: null, submissions: [{ status: 201 }], error: null });
+    expect(result).toEqual({ reachable: true, signIn: null, submissions: [{ status: 201, toSignIn: false }], error: null });
     expect(seen.map((s) => [s.url, s.cookie])).toEqual([['/feedback', null]]);
   });
 
@@ -143,7 +156,15 @@ describe('runInputProbe', () => {
       );
     });
     expect(code).toBe(0);
-    expect(parseInputProbeOutput(stdout)).toEqual({ reachable: true, signIn: { status: 302, cookieCount: 2 }, submissions: [{ status: 303 }], error: null });
+    expect(parseInputProbeOutput(stdout)).toEqual({
+      reachable: true,
+      signIn: { status: 302, cookieCount: 2, cookieNames: expect.any(Array) },
+      signInSentAt: expect.any(Number),
+      session: { target: 'root', withCookies: 200, withoutCookies: 200 },
+      control: { status: 401, toSignIn: false },
+      submissions: [{ status: 303, toSignIn: false }],
+      error: null,
+    });
     expect(seen[0]?.body).toBe('user=cli-user&pass=cli-pass');
     expect(stdout).not.toContain(SESSION);
   });

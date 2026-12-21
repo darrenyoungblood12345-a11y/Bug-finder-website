@@ -30,7 +30,7 @@ import type {
   StoredGitHubToken,
   User,
 } from '../core/types.ts';
-import type { JobProgress } from '../lab/contract.ts';
+import type { JobProgress, SourceCoverageV1 } from '../lab/contract.ts';
 
 export interface UserRow {
   id: string;
@@ -109,6 +109,8 @@ export interface CheckResultRow {
   reason: string | null;
   duration_ms: number;
   position: number;
+  /** JSON, or NULL when the result reported no coverage (and for results stored before it existed). */
+  coverage: string | null;
 }
 
 export interface ObservationRow {
@@ -177,6 +179,7 @@ export interface AssistantMessageRow {
   citations: string;
   source: string;
   created_at: string;
+  turn_id: string | null;
 }
 
 export interface ProjectNoteRow {
@@ -292,6 +295,7 @@ export function toCheckResult(row: CheckResultRow): CheckResultRecord {
     reason: row.reason,
     durationMs: row.duration_ms,
     position: row.position,
+    coverage: parseJsonOrNull<SourceCoverageV1>(row.coverage),
   };
 }
 
@@ -370,6 +374,7 @@ export function toAssistantMessage(row: AssistantMessageRow): AssistantMessage {
     citations: parseJson<Citation[]>(row.citations),
     source: row.source as AssistantSource,
     createdAt: row.created_at,
+    turnId: row.turn_id ?? null,
   };
 }
 

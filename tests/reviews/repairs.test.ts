@@ -20,7 +20,7 @@ async function run(ctx: Ctx, sha: string, results: CheckResultV1[] | Script, che
   if (Array.isArray(results)) ctx.lab.nextResults = results;
   else ctx.lab.nextScript = results;
   const requested = checks ?? (Array.isArray(results) ? results.map((r) => r.check) : [COOKIE]);
-  const started = await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: sha, checks: requested, requestToken: token() });
+  const started = (await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: sha, checks: requested, requestToken: token() })).run;
   ctx.w.clock.advance(1000);
   return (await ctx.reviews.syncRun(ctx.w.alex.id, started.id)) as Run;
 }
@@ -122,7 +122,7 @@ describe('2. a stale status never overwrites a finished run', () => {
   async function interleave(heldScript: Script) {
     const ctx = setup();
     ctx.lab.nextResults = [cookieResult('fail')];
-    const started = await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() });
+    const started = (await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() })).run;
     const jobId = started.labJobId!;
     const final = ctx.lab.script.get(jobId)!;
     ctx.lab.script.set(jobId, heldScript);
@@ -150,10 +150,13 @@ describe('2. a stale status never overwrites a finished run', () => {
       return original(id);
     };
 
+    // Syncs of one run are serialized within a process, so sync B runs in a second website
+    // process on the same database: only the terminal guard keeps A's stale answer out.
+    const otherProcess = service(ctx.w, ctx.lab);
     const syncA = ctx.reviews.syncRun(ctx.w.alex.id, started.id);
     await answered.promise;
     ctx.lab.script.set(jobId, final);
-    const b = (await ctx.reviews.syncRun(ctx.w.alex.id, started.id))!;
+    const b = (await otherProcess.syncRun(ctx.w.alex.id, started.id))!;
     expect(b.state).toBe('complete');
     gate.resolve();
     const a = (await syncA)!;
@@ -193,10 +196,11 @@ describe('3. verified fixed must be ahead of every commit where the problem was 
     expect(detail).toContain(C3.slice(0, 7));
     expect(detail).toContain('behind');
 
-    // Pairwise C1 -> C2 is labelled fixed, but the explanation says the finding is still open.
+    // Pairwise C1 -> C2 passed on a newer commit, but the finding is still open, so it is not "fixed".
     const cmp = ctx.reviews.compareRuns(ctx.w.alex.id, onC1.id, onC2.id)!;
     const obs = cmp.checks[0]!.observations.find((o) => o.key === COOKIE_KEY)!;
-    expect(obs.change).toBe('fixed');
+    expect(obs.change).toBe('passed_finding_open');
+    expect(obs.findingStatus).toBe('open');
     expect(obs.findingId).toBe(f.id);
     expect(obs.explanation).toMatch(/still open/);
     expect(obs.explanation).toContain(C3.slice(0, 7));
@@ -226,9 +230,15 @@ describe('3. verified fixed must be ahead of every commit where the problem was 
     expect(types(ctx, f.id)).toEqual(['opened', 'observed_again', 'passed_same_commit']);
   });
 
-  it('only observations since the last resolution count', async () => {
+  // Changed deliberately: every observation counts, whenever it was stored (one resolving run
+  // must descend from all of them), so a pass on a commit not known to descend from C1 does
+  // not resolve it even though C1 was settled once before.
+  // C3 is on another branch than C1 and C2 (a C3 descending from C2 would descend from C1 too:
+  // ancestry is chained). The pass on C3 is blocked by C1, observed before the resolution.
+  it('every observation counts, also those before an earlier resolution', async () => {
     const ctx = setup();
     ctx.w.github.relationOverrides.set(`${C1}>${C3}`, 'diverged');
+    ctx.w.github.relationOverrides.set(`${C2}>${C3}`, 'diverged');
     await run(ctx, C1, [cookieResult('fail')]);
     await run(ctx, C2, [cookieResult('pass')]);
     expect(cookieFinding(ctx).status).toBe('verified_fixed');
@@ -236,15 +246,19 @@ describe('3. verified fixed must be ahead of every commit where the problem was 
     expect(cookieFinding(ctx).status).toBe('open');
     const onC3 = await run(ctx, C3, [cookieResult('pass')]);
     expect(onC3.commitRelations[C1]).toBe('diverged');
-    expect(cookieFinding(ctx).status).toBe('verified_fixed');
-    expect(types(ctx, cookieFinding(ctx).id)).toEqual(['opened', 'verified_fixed', 'reopened', 'verified_fixed']);
+    expect(cookieFinding(ctx).status).toBe('open');
+    const events = eventsOf(ctx.w.store, ctx.w.alex.id, cookieFinding(ctx).id);
+    expect(events.map((e) => e.type)).toEqual(['opened', 'verified_fixed', 'reopened', 'passed_unrelated_commit']);
+    expect(events[3]!.detail).toContain(`commit ${C1.slice(0, 7)}`);
   });
 
   it('source suspicions follow the same rule', async () => {
     const ctx = setup();
     await run(ctx, C3, [sourceResult('flagged')]);
     const onC1 = await run(ctx, C1, [sourceResult('flagged')]);
-    const onC2 = await run(ctx, C2, [sourceResult('nothing_flagged')]);
+    // A source review that read every file; without coverage, not flagging proves nothing.
+    const reviewed = { ...sourceResult('nothing_flagged'), coverage: { complete: true, unreviewed_paths: [], indeterminate: false } };
+    const onC2 = await run(ctx, C2, [reviewed]);
     const f = ctx.w.store.findFinding(ctx.w.shop.id, SOURCE.id, SOURCE_KEY)!;
     expect(f.status).toBe('open');
     const events = eventsOf(ctx.w.store, ctx.w.alex.id, f.id);
@@ -252,7 +266,8 @@ describe('3. verified fixed must be ahead of every commit where the problem was 
     expect(events[2]!.detail).toContain(C3.slice(0, 7));
     expect(events[2]!.detail).not.toMatch(/\bpassed\b|\bfixed\b/i);
     const obs = ctx.reviews.compareRuns(ctx.w.alex.id, onC1.id, onC2.id)!.checks[0]!.observations[0]!;
-    expect(obs.change).toBe('no_longer_flagged');
+    // Pairwise C1 -> C2 is not flagged on a newer commit, but the finding is still open.
+    expect(obs.change).toBe('not_flagged_finding_open');
     expect(obs.explanation).toMatch(/still open/);
     expect(obs.explanation).toContain(C3.slice(0, 7));
   });
@@ -317,7 +332,7 @@ describe('5. a rejected lab answer while syncing', () => {
       clock: ctx.w.clock,
       logger: { info() {}, warn: (m) => warnings.push(m), error() {} },
     });
-    const started = await reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() });
+    const started = (await reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() })).run;
     ctx.lab.status = async () => {
       throw new LabRejectedError('invalid_response', 'The lab answered with something unreadable.');
     };
@@ -338,13 +353,14 @@ describe('6. createRun failing after the lab accepted the job', () => {
       throw new Error('disk full');
     };
     await expect(ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() })).rejects.toThrow('disk full');
-    expect(ctx.lab.submits).toBe(1);
+    // The run is recorded before the lab is called, so a failed record never reaches the lab.
+    expect(ctx.lab.submits).toBe(0);
     expect(ctx.w.github.discarded).toHaveLength(1);
   });
 
   it('keeps the snapshot when another active run still uses it', async () => {
     const ctx = setup();
-    await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() });
+    (await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() })).run;
     ctx.w.store.createRun = () => {
       throw new Error('disk full');
     };
@@ -381,7 +397,7 @@ describe('7. remaining coverage', () => {
       ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, input),
       ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, input),
     ]);
-    expect(b.id).toBe(a.id);
+    expect(b.run.id).toBe(a.run.id);
     expect(ctx.lab.submits).toBe(1);
     expect(ctx.w.github.calls.prepareSnapshot).toBe(1);
     expect(ctx.w.store.listRuns(ctx.w.alex.id, ctx.w.shop.id)).toHaveLength(1);
@@ -390,7 +406,7 @@ describe('7. remaining coverage', () => {
 
   it('a lab that is unavailable while syncing still only marks the run', async () => {
     const ctx = setup();
-    const started = await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() });
+    const started = (await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() })).run;
     ctx.lab.status = async () => {
       throw new LabUnavailableError();
     };

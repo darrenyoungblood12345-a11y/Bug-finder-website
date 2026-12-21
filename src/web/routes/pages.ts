@@ -4,6 +4,7 @@ import { findCatalogEntry } from '../../checks/catalog.ts';
 import {
   AccessRevokedError,
   AppError,
+  GitHubAccessInconclusiveError,
   GitHubAuthRequiredError,
   LabRejectedError,
   LabUnavailableError,
@@ -16,11 +17,12 @@ import type { RepoRef } from '../../core/ports.ts';
 import type { CheckRef, Project, User } from '../../core/types.ts';
 import { GITHUB_UNAVAILABLE } from '../errors.ts';
 import { formField, idParam, newRequestToken, pageContext, requireAuth, requirePost, sendHtml, textField } from '../context.ts';
+import { formatTime } from '../labels.ts';
 import { renderAssistant } from '../views/assistant.ts';
 import { renderCompare } from '../views/compare.ts';
 import { renderFinding } from '../views/finding.ts';
 import { renderProject } from '../views/project.ts';
-import type { CommitListState, ProjectView } from '../views/project.ts';
+import type { CommitListState, ProjectView, ReviewSelection } from '../views/project.ts';
 import { renderProjects } from '../views/projects.ts';
 import type { ProjectsView, RepoListState } from '../views/projects.ts';
 import { renderRun } from '../views/run.ts';
@@ -66,19 +68,25 @@ export function reviewErrorMessage(err: unknown): { status: number; text: string
   if (err instanceof LabUnavailableError) return { status: 503, text: 'The lab is offline, so the review was not started and nothing was recorded. Reports stay readable.' };
   if (err instanceof LabRejectedError) return { status: 502, text: `The lab refused this review (${err.labCode}). Nothing was recorded.` };
   if (err instanceof GitHubAuthRequiredError) return { status: 401, text: 'Your GitHub sign-in has expired. Sign in with GitHub again to start a review.' };
+  if (err instanceof GitHubAccessInconclusiveError) return { status: 502, text: `The review was not started and nothing was recorded. ${err.message}` };
   if (err instanceof AppError && err.code === GITHUB_UNAVAILABLE) return { status: 502, text: 'GitHub could not be reached, so the review was not started and nothing was recorded. Try again shortly.' };
   return null;
 }
 
+/** Records a repository's current name, default branch and installation when they changed. Same project id and history. */
+function refreshProjectRepo(services: Services, user: User, project: Project, repo: RepoRef): Project {
+  if (repo.id !== project.repoId) return project;
+  if (repo.fullName === project.repoFullName && repo.defaultBranch === project.defaultBranch && repo.installationId === project.installationId) return project;
+  services.store.updateProjectRepo(project.id, { repoFullName: repo.fullName, defaultBranch: repo.defaultBranch, installationId: repo.installationId });
+  return services.store.getProject(user.id, project.id) ?? project;
+}
+
 async function projectsView(services: Services, user: User, message: Message | null): Promise<ProjectsView> {
-  const projects = services.store.listProjects(user.id, services.config.mode).map((project) => ({
-    project,
-    lastRun: services.store.listRuns(user.id, project.id, { limit: 1 })[0] ?? null,
-    openFindings: services.store.listFindings(user.id, project.id, { status: 'open' }).length,
-  }));
   let repos: RepoListState;
+  let current: RepoRef[] = [];
   try {
     const authorized = await services.github.listAuthorizedRepos(user.id);
+    current = [...authorized.repos, ...authorized.notApproved];
     repos = authorized.installationCount === 0 ? { state: 'no_installation', installUrl: services.github.installUrl() } : { state: 'ok', repos: authorized, installUrl: services.github.installUrl() };
   } catch (err) {
     if (err instanceof GitHubAuthRequiredError) repos = { state: 'github_auth' };
@@ -87,39 +95,84 @@ async function projectsView(services: Services, user: User, message: Message | n
       repos = { state: 'unavailable' };
     }
   }
+  const byId = new Map(current.map((repo) => [repo.id, repo]));
+  const projects = services.store.listProjects(user.id, services.config.mode).map((stored) => {
+    const repo = byId.get(stored.repoId);
+    const project = repo ? refreshProjectRepo(services, user, stored, repo) : stored;
+    return {
+      project,
+      lastRun: services.store.listRuns(user.id, project.id, { limit: 1 })[0] ?? null,
+      openFindings: services.store.listFindings(user.id, project.id, { status: 'open' }).length,
+    };
+  });
   return { projects, repos, message };
 }
 
-async function projectView(services: Services, user: User, project: Project, message: Message | null): Promise<ProjectView> {
+/** The `runs_before` cursor of a project page or the project endpoint: a run id, or absent for the newest runs. */
+export function runsCursor(query: unknown): string | undefined {
+  const value = ((query ?? {}) as Record<string, unknown>)['runs_before'];
+  if (value === undefined || value === '') return undefined;
+  if (!isId(value, 'run')) throw new ValidationError('runs_before must be a run id');
+  return value;
+}
+
+async function projectView(services: Services, user: User, stored: Project, message: Message | null, runsBefore?: string, selection: ReviewSelection | null = null): Promise<ProjectView> {
   let lab: ProjectView['lab'];
   try {
     lab = await services.reviews.labStatus();
   } catch {
     lab = { online: false, detail: null };
   }
+  let project = stored;
   let commits: CommitListState = { state: 'not_loaded' };
   if (project.accessState !== 'revoked') {
+    // The picker uses the repository as GitHub has it now (resolved by id), not the name and default
+    // branch saved when it was added, and the saved ones are brought up to date.
     try {
-      commits = { state: 'ok', commits: await services.github.listCommits(user.id, repoRefOf(project), { limit: 30 }) };
+      const repo = await services.github.checkRepoAccess(user.id, project.repoId);
+      if (repo === null) {
+        commits = { state: 'no_access' };
+      } else {
+        project = refreshProjectRepo(services, user, project, repo);
+        commits = { state: 'ok', commits: await services.github.listCommits(user.id, repo, { limit: 30 }) };
+      }
     } catch (err) {
-      commits = err instanceof GitHubAuthRequiredError ? { state: 'github_auth' } : { state: 'unavailable' };
+      if (err instanceof GitHubAuthRequiredError) commits = { state: 'github_auth' };
+      else if (err instanceof RepoNotApprovedError) commits = { state: 'not_approved' };
+      else if (err instanceof GitHubAccessInconclusiveError) commits = { state: 'inconclusive', reason: err.message };
+      else commits = { state: 'unavailable' };
     }
   }
+  const page = services.store.listRunsPage(user.id, project.id, { before: runsBefore });
   return {
     project,
     lab,
-    runs: services.store.listRuns(user.id, project.id),
+    runs: page.runs,
+    runsBefore: runsBefore ?? null,
+    nextRunsBefore: page.nextBefore,
+    latestRun: runsBefore === undefined ? (page.runs[0] ?? null) : (services.store.listRuns(user.id, project.id, { limit: 1 })[0] ?? null),
     findings: services.store.listFindings(user.id, project.id),
     commits,
     checks: services.reviews.listChecks(),
     requestToken: newRequestToken(),
     message,
+    selection,
   };
 }
 
-async function sendProjectPage(services: Services, request: FastifyRequest, reply: FastifyReply, user: User, projectId: string, message: Message | null, status = 200) {
+async function sendProjectPage(
+  services: Services,
+  request: FastifyRequest,
+  reply: FastifyReply,
+  user: User,
+  projectId: string,
+  message: Message | null,
+  status = 200,
+  runsBefore?: string,
+  selection: ReviewSelection | null = null,
+) {
   const project = ownedProject(services, user.id, projectId);
-  return sendHtml(reply, renderProject(pageContext(services, request), await projectView(services, user, project, message)), status);
+  return sendHtml(reply, renderProject(pageContext(services, request), await projectView(services, user, project, message, runsBefore, selection)), status);
 }
 
 export function registerPageRoutes(app: FastifyInstance, services: Services): void {
@@ -159,24 +212,28 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
 
   app.get('/projects/:projectId', async (request, reply) => {
     const { user } = requireAuth(services, request);
-    return sendProjectPage(services, request, reply, user, params(request)['projectId'] ?? '', null);
+    return sendProjectPage(services, request, reply, user, params(request)['projectId'] ?? '', null, 200, runsCursor(request.query));
   });
 
   app.post('/projects/:projectId/reviews', async (request, reply) => {
     const { user } = requirePost(services, request);
     const project = ownedProject(services, user.id, params(request)['projectId']);
+    // What the user chose stays chosen when the page comes back with an error (with a fresh token).
+    const selection: ReviewSelection = { commitSha: null, checks: null };
     try {
       const commitSha = formField(request.body, 'commitSha');
       if (typeof commitSha !== 'string' || !SHA_PATTERN.test(commitSha)) throw new ValidationError('Choose a commit from the list.');
+      selection.commitSha = commitSha;
       const checks = parseCheckRefs(formField(request.body, 'checks'));
+      selection.checks = checks.map((c) => `${c.id}@${c.version}`);
       const requestToken = formField(request.body, 'requestToken');
       if (typeof requestToken !== 'string') throw new ValidationError('The form is missing its request token. Reload the page and try again.');
-      const run = await services.reviews.startReview(user, project.id, { commitSha, checks, requestToken });
+      const run = (await services.reviews.startReview(user, project.id, { commitSha, checks, requestToken })).run;
       return reply.redirect(`/runs/${run.id}`, 303);
     } catch (err) {
       const known = reviewErrorMessage(err);
       if (!known) throw err;
-      return sendProjectPage(services, request, reply, user, project.id, { kind: 'error', text: known.text }, known.status);
+      return sendProjectPage(services, request, reply, user, project.id, { kind: 'error', text: known.text }, known.status, undefined, selection);
     }
   });
 
@@ -185,6 +242,19 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
     const project = ownedProject(services, user.id, params(request)['projectId']);
     const updated = await services.reviews.refreshAccess(user, project.id);
     if (!updated) throw new NotFoundError();
+    if (updated.recheck === 'inconclusive') {
+      const text = `Access was not rechecked and the state shown is the old one. ${updated.recheckDetail ?? new GitHubAccessInconclusiveError().message}`;
+      return sendProjectPage(services, request, reply, user, project.id, { kind: 'warning', text }, 502);
+    }
+    if (updated.recheck === 'unavailable') {
+      // Not a redirect: the person must see that nothing was checked, and that the state shown is the old one.
+      const since = updated.accessCheckedAt ? ` The access shown is from the last check, ${formatTime(updated.accessCheckedAt)}.` : '';
+      const text = `GitHub could not be reached, so access was not rechecked.${since} Try again in a few minutes.`;
+      return sendProjectPage(services, request, reply, user, project.id, { kind: 'warning', text }, 502);
+    }
+    if (updated.recheck === 'not_approved') {
+      return sendProjectPage(services, request, reply, user, project.id, { kind: 'error', text: "This repository is not on the operator's approved list, so access was recorded as revoked." }, 403);
+    }
     return reply.redirect(`/projects/${project.id}`, 303);
   });
 
@@ -206,9 +276,7 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
       if (!titles.has(event.findingId)) titles.set(event.findingId, store.getFinding(user.id, event.findingId)?.finding.title ?? 'Finding');
       return { event, findingTitle: titles.get(event.findingId) as string };
     });
-    const runs = store.listRuns(user.id, report.project.id);
-    const index = runs.findIndex((r) => r.id === runId);
-    const previousRunId = index >= 0 ? (runs[index + 1]?.id ?? null) : null;
+    const previousRunId = store.getPreviousRun(user.id, runId)?.id ?? null;
     return sendHtml(reply, renderRun(pageContext(services, request), { report, syncFailed, events, previousRunId }));
   });
 
@@ -237,7 +305,7 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
       reply,
       renderAssistant(pageContext(services, request), {
         project,
-        status: await assistant.status(),
+        status: await assistant.status(user.id, project.id),
         changes: assistant.whatChanged(user.id, project.id),
         messages: assistant.history(user.id, project.id),
         notes: assistant.listNotes(user.id, project.id),

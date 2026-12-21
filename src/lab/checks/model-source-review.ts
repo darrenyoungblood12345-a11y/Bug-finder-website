@@ -5,14 +5,56 @@ import type { ModelClient } from '../../core/ports.ts';
 import { checkResultSchema, SEVERITIES } from '../contract.ts';
 import type { CheckRef, CheckResultV1, ObservationV1, Severity } from '../contract.ts';
 import type { SourceFile, SourceReviewer, SourceReviewInput } from '../ports.ts';
-import { clipText, elapsedMs, noVerdictResult } from './common.ts';
+import { redactClipped, redactText, redactWindow, valueScrubber } from '../redact.ts';
+import type { Scrubber } from '../redact.ts';
+import { clipText, elapsedMs, noVerdictResult, omittedCoverage, sourceCoverage } from './common.ts';
 
 const KIND = 'source_review' as const;
 const MAX_OBSERVATIONS = 25;
+/**
+ * At most this many distinct claims are looked up in the source. Each lookup searches a file of
+ * up to 256 KB, and the reply has no length limit, so this bounds the work one reply can cause.
+ * A real review raises far fewer; claims past it are reported as not checked.
+ */
+const MAX_CLAIM_LOOKUPS = 2000;
 const MIN_QUOTE_LENGTH = 8;
 const PROMPT_MARGIN_TOKENS = 2000;
 const EXCERPT_MAX = 300;
 const EXPECTED = 'No security concern at this location.';
+
+/**
+ * Files that are clearly not source: images, fonts, archives, media, compiled files and PDFs. The
+ * reader leaves them out as binary or oversized and the model could not read them anyway, so they
+ * are out of scope for this review's coverage. Anything else the reader left out is listed.
+ */
+const ASSET_EXTENSIONS = new Set([
+  'png', 'jpg', 'jpeg', 'gif', 'bmp', 'ico', 'webp', 'avif', 'tif', 'tiff', 'psd', 'heic',
+  'woff', 'woff2', 'ttf', 'otf', 'eot',
+  'zip', 'gz', 'tgz', 'bz2', 'xz', 'zst', '7z', 'rar', 'tar', 'jar', 'war',
+  'mp3', 'mp4', 'm4a', 'aac', 'wav', 'flac', 'ogg', 'oga', 'ogv', 'webm', 'mov', 'avi', 'mkv',
+  'exe', 'dll', 'so', 'dylib', 'o', 'a', 'obj', 'lib', 'class', 'pyc', 'pyo', 'wasm', 'node',
+  'pdf',
+]);
+/** Names a symbolic link may have and still be taken for a source file rather than a directory. */
+const SOURCE_EXTENSIONS = new Set([
+  'js', 'mjs', 'cjs', 'ts', 'mts', 'cts', 'jsx', 'tsx', 'vue', 'svelte', 'html', 'htm', 'css', 'scss',
+  'py', 'rb', 'go', 'rs', 'java', 'kt', 'scala', 'swift', 'php', 'cs', 'c', 'h', 'cc', 'cpp', 'hpp', 'sh', 'sql',
+  'json', 'yml', 'yaml', 'toml', 'xml', 'md', 'txt',
+]);
+
+function extensionOf(filePath: string): string {
+  const name = filePath.split('/').at(-1) ?? '';
+  const dot = name.lastIndexOf('.');
+  return dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
+}
+
+function inReviewScope(filePath: string): boolean {
+  return !ASSET_EXTENSIONS.has(extensionOf(filePath));
+}
+
+function isSourceFileName(filePath: string): boolean {
+  return SOURCE_EXTENSIONS.has(extensionOf(filePath));
+}
 
 const REASON_NO_FILES = 'There were no readable source files to review.';
 const REASON_TOO_LARGE = "None of the source files fit in the local model's context window.";
@@ -145,34 +187,122 @@ function observationKey(path: string, category: string, quote: string): string {
 
 interface ReviewedFile {
   lines: string[];
-  /** Whitespace-normalized lines, computed once on first use for quote matching. */
-  normalized: string[] | null;
+  /**
+   * The whitespace-normalized lines joined by newlines, and where each starts, computed once on
+   * first use: a quote is found by a native search of this text rather than a scan of every line.
+   */
+  normalized: { text: string; starts: number[] } | null;
+  /** Scrubs every value the redactor removes from this file out of other text, prepared once on first use. */
+  scrub: Scrubber | null;
 }
 
-function verifyClaim(claim: Claim, files: Map<string, ReviewedFile>): ObservationV1 | null {
+/**
+ * Model text about a file, with every value the redactor would remove from that file taken out:
+ * a model explaining a hard-coded secret tends to repeat it.
+ */
+function safeProse(text: string, file: ReviewedFile, max: number): { text: string; changed: boolean } {
+  file.scrub ??= valueScrubber(redactText(file.lines.join('\n'), 'source').removed);
+  const scrub = file.scrub;
+  let scrubbed = 0;
+  // The reply has no length limit: only a bounded window at its start is scrubbed and redacted.
+  // Model prose is not code: an unquoted value in it (`token=abc123`) is the value itself.
+  const result = redactWindow(text, max, (window) => {
+    const clean = scrub(window);
+    scrubbed = clean.count;
+    return redactText(clean.text, 'prose');
+  });
+  return { text: result.text, changed: scrubbed > 0 || result.removed.length > 0 };
+}
+
+function normalizedFile(file: ReviewedFile): { text: string; starts: number[] } {
+  if (!file.normalized) {
+    const starts: number[] = [];
+    let at = 0;
+    const parts = file.lines.map((line) => {
+      const part = normalizeSpace(line);
+      starts.push(at);
+      at += part.length + 1;
+      return part;
+    });
+    file.normalized = { text: parts.join('\n'), starts };
+  }
+  return file.normalized;
+}
+
+/** The line number (1-based) of the line holding `quote` that is nearest the claimed line, the first on a tie. */
+function locateQuote(file: ReviewedFile, quote: string, claimed: number | null): number | null {
+  const { text, starts } = normalizedFile(file);
+  // A normalized quote holds no newline, so a match never spans two lines.
+  const lineAt = (offset: number): number => {
+    let lo = 0;
+    let hi = starts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (starts[mid]! <= offset) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo + 1;
+  };
+  if (claimed === null) {
+    const at = text.indexOf(quote);
+    return at < 0 ? null : lineAt(at);
+  }
+  const index = Math.min(Math.max(claimed, 1), starts.length) - 1;
+  const lineStart = starts[index]!;
+  const after = text.indexOf(quote, lineStart);
+  const before = lineStart > 0 ? text.lastIndexOf(quote, lineStart - 1) : -1;
+  const below = after < 0 ? null : lineAt(after);
+  const above = before < 0 ? null : lineAt(before);
+  if (below === null) return above;
+  if (above === null) return below;
+  return Math.abs(above - claimed) <= Math.abs(below - claimed) ? above : below;
+}
+
+interface MatchedClaim {
+  claim: Claim;
+  file: ReviewedFile;
+  key: string;
+  category: string;
+  line: number;
+}
+
+/** The key a claim would be reported under, or null when it cannot be one (no such file, a quote too short). */
+function claimKey(claim: Claim, files: Map<string, ReviewedFile>): string | null {
+  if (!files.has(claim.path)) return null;
+  if (normalizeSpace(claim.quote).length < MIN_QUOTE_LENGTH) return null;
+  return observationKey(claim.path, kebab(claim.category), claim.quote);
+}
+
+/** Whether the claim's quote is in its file at all: all a claim past the report cap needs. */
+function quoteInFile(claim: Claim, files: Map<string, ReviewedFile>): boolean {
+  const file = files.get(claim.path);
+  return file !== undefined && normalizedFile(file).text.includes(normalizeSpace(claim.quote));
+}
+
+function matchClaim(claim: Claim, key: string, files: Map<string, ReviewedFile>): MatchedClaim | null {
   const file = files.get(claim.path);
   if (!file) return null;
-  const quote = normalizeSpace(claim.quote);
-  if (quote.length < MIN_QUOTE_LENGTH) return null;
-  const { lines } = file;
-  file.normalized ??= lines.map(normalizeSpace);
-  const normalized = file.normalized;
-  const claimed = toLine(claim.line);
-  let best: number | null = null;
-  for (let i = 0; i < normalized.length; i++) {
-    if (!(normalized[i] ?? '').includes(quote)) continue;
-    const lineNo = i + 1;
-    if (best === null || (claimed !== null && Math.abs(lineNo - claimed) < Math.abs(best - claimed))) best = lineNo;
-  }
-  if (best === null) return null;
+  const line = locateQuote(file, normalizeSpace(claim.quote), toLine(claim.line));
+  return line === null ? null : { claim, file, key, category: kebab(claim.category), line };
+}
 
-  const category = kebab(claim.category);
-  const realLine = lines[best - 1] ?? '';
-  const title = clipText(normalizeSpace(claim.title ?? '') || category, 200);
-  const observed = clipText((claim.explanation ?? '').trim() || title, 1000);
-  const remediation = (claim.remediation ?? '').trim();
+/** Builds the observation for a kept claim. Only kept claims get here, so the prose is built at most once per reported result. */
+function buildObservation({ claim, file, key, category, line: best }: MatchedClaim): ObservationV1 {
+  const { lines } = file;
+  // The cited line is repository text and the rest is model text about it: both may repeat a
+  // value hard-coded in the file, so both go through the shared redactor before they are kept.
+  const line = redactClipped(lines[best - 1] ?? '', EXCERPT_MAX, 'source');
+  let proseChanged = false;
+  const prose = (text: string, max: number): string => {
+    const safe = safeProse(text, file, max);
+    proseChanged ||= safe.changed;
+    return safe.text;
+  };
+  const title = clipText(prose(normalizeSpace(claim.title ?? ''), 200) || category, 200);
+  const observed = clipText(prose((claim.explanation ?? '').trim(), 1000) || title, 1000);
+  const remediation = prose((claim.remediation ?? '').trim(), 2000);
   return {
-    key: observationKey(claim.path, category, claim.quote),
+    key,
     title,
     status: 'suspected',
     severity: toSeverity(claim.severity),
@@ -184,8 +314,8 @@ function verifyClaim(claim: Claim, files: Map<string, ReviewedFile>): Observatio
       {
         type: 'source_excerpt',
         summary: clipText(`${claim.path}, line ${best}`, 500),
-        data: { path: clipText(claim.path, 400), line: best, text: clipText(realLine, EXCERPT_MAX) },
-        redactions: [],
+        data: { path: clipText(claim.path, 400), line: best, text: clipText(line.text, EXCERPT_MAX) },
+        redactions: [...line.redactions, ...(proseChanged ? ["secret-like values in the model's text about this line"] : [])],
       },
     ],
   };
@@ -247,6 +377,7 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
         total -= prepared[index]!.tokens;
       }
       const included = prepared.filter((_, i) => !dropped.has(i));
+      const droppedPaths = [...dropped].map((i) => prepared[i]!.path);
       let ownOmitted = dropped.size;
       if (included.length === 0) return fail('The model source review did not run.', REASON_TOO_LARGE);
 
@@ -255,6 +386,7 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
       while (included.length > 0 && model.estimateTokens(SOURCE_REVIEW_SYSTEM_PROMPT) + model.estimateTokens(userText) > budget) {
         let largest = 0;
         for (let i = 1; i < included.length; i++) if (included[i]!.size > included[largest]!.size) largest = i;
+        droppedPaths.push(included[largest]!.path);
         included.splice(largest, 1);
         ownOmitted += 1;
         userText = joinPrompt(included.map((f) => f.block));
@@ -287,25 +419,52 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
       if (input.signal.aborted) return cancelled();
       if (claims === null) return fail('The model source review did not produce a result.', truncated ? REASON_TRUNCATED : REASON_UNREADABLE);
 
-      const fileLines = new Map<string, ReviewedFile>(included.map((f) => [f.path, { lines: f.lines, normalized: null }] as const));
+      const fileLines = new Map<string, ReviewedFile>(included.map((f) => [f.path, { lines: f.lines, normalized: null, scrub: null }] as const));
       const observations: ObservationV1[] = [];
-      const seen = new Set<string>();
+      // Whether each key seen so far matched the source. Claims with one key share a file and a
+      // normalized quote, so they match or fail alike: each key is looked up once. The reply has
+      // no length limit, so the work per claim must not grow with the file's removed values:
+      // prose is built only for the results that are kept.
+      const outcomes = new Map<string, boolean>();
       let unmatched = 0;
       let overCap = 0;
+      let unchecked = 0;
       for (const raw of claims) {
         const parsed = claimSchema.safeParse(raw);
-        const verified = parsed.success ? verifyClaim(parsed.data, fileLines) : null;
-        if (!verified) {
+        const key = parsed.success ? claimKey(parsed.data, fileLines) : null;
+        if (!parsed.success || key === null) {
           unmatched += 1;
           continue;
         }
-        if (seen.has(verified.key)) continue;
-        seen.add(verified.key);
-        if (observations.length < MAX_OBSERVATIONS) observations.push(verified);
-        else overCap += 1;
+        const known = outcomes.get(key);
+        if (known !== undefined) {
+          if (!known) unmatched += 1;
+          continue;
+        }
+        if (outcomes.size >= MAX_CLAIM_LOOKUPS) {
+          unchecked += 1;
+          continue;
+        }
+        // Past the cap only whether the claim matches is needed, not where.
+        const full = observations.length >= MAX_OBSERVATIONS;
+        const matched = full ? quoteInFile(parsed.data, fileLines) : matchClaim(parsed.data, key, fileLines);
+        outcomes.set(key, matched !== null && matched !== false);
+        if (!matched) {
+          unmatched += 1;
+          continue;
+        }
+        if (matched === true) overCap += 1;
+        else observations.push(buildObservation(matched));
       }
 
       const omittedTotal = input.omitted.length + ownOmitted;
+      // Every file the reader passed in is in scope: unreadable, or dropped to fit the prompt, it
+      // was not reviewed. So is every file the reader left out, except binary assets named as
+      // such. A cut-off reply, or verified suspicions over the report cap, leave a gap that no
+      // file list describes.
+      const left = omittedCoverage(input.omitted, inReviewScope, isSourceFileName);
+      const unreadable = input.files.filter((f) => typeof f.content !== 'string').map((f) => f.path);
+      const coverage = sourceCoverage([...left.paths, ...unreadable, ...droppedPaths], left.indeterminate || truncated || overCap > 0 || unchecked > 0);
       const summary = clipText(
         [
           `The local model raised ${plural(observations.length, 'suspicion', 'suspicions')}.`,
@@ -313,7 +472,11 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
             ? [`${plural(overCap, 'further verified suspicion was', 'further verified suspicions were')} left out because a review reports at most ${MAX_OBSERVATIONS}.`]
             : []),
           `${plural(unmatched, 'model claim was', 'model claims were')} dropped because ${unmatched === 1 ? 'it' : 'they'} could not be matched to the source.`,
+          ...(unchecked > 0
+            ? [`${plural(unchecked, 'further model claim was', 'further model claims were')} not checked because a review checks at most ${MAX_CLAIM_LOOKUPS} distinct claims.`]
+            : []),
           `${plural(omittedTotal, 'file was', 'files were')} left out of the review.`,
+          ...(truncated ? ["The model's reply was cut off, so it may not cover every file it was given."] : []),
           'These are suspicions to confirm, not observed failures.',
         ].join(' '),
         1000,
@@ -327,6 +490,7 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
         reason: null,
         observations,
         duration_ms: elapsedMs(startedAt),
+        coverage,
       };
       return checkResultSchema.safeParse(result).success ? result : fail('The model source review did not produce a result.', REASON_INTERNAL);
     } catch {

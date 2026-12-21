@@ -2,19 +2,32 @@ import { z } from 'zod';
 import { CHECK_INPUT_NOT_LOGGED, SCENARIO_DECLARED_INPUT } from '../../checks/catalog.ts';
 import type { CheckResultV1, EvidenceV1, ObservationV1 } from '../contract.ts';
 import type { InputProbeResult } from '../../../lab-probe/probe.mjs';
-import { submissionsFrom, writeTraffic, type Submission, type TrafficWriter, type Writing } from '../traffic.ts';
+import { DEFAULT_TRAFFIC_DEADLINE_MS, submissionsFrom, writeTraffic, type Submission, type TrafficWriter, type Writing } from '../traffic.ts';
+import { redactClipped, redactText } from '../redact.ts';
 import { clipTail, clipText, elapsedMs, noVerdictResult, plainText } from './common.ts';
 import { readInputManifest, type InputManifest } from './input-manifest.ts';
+import { sessionEstablished } from './session-cookie.ts';
 import { detectStack } from './stack.ts';
 
 export type { InputProbeResult } from '../../../lab-probe/probe.mjs';
 
 /** Shape of what the probe prints with --inputs. Anything else coming out of a container is rejected. */
+const httpStatus = z.number().int().min(0).max(999);
 export const inputProbeResultSchema = z.strictObject({
   reachable: z.boolean(),
-  signIn: z.strictObject({ status: z.number().int().min(0).max(999), cookieCount: z.number().int().min(0).max(100_000) }).nullable(),
-  submissions: z.array(z.strictObject({ status: z.number().int().min(0).max(999) })).max(100),
+  signIn: z
+    .strictObject({
+      status: httpStatus,
+      cookieCount: z.number().int().min(0).max(100_000),
+      cookieNames: z.array(z.string().regex(/^[A-Za-z0-9_.-]{2,64}$/)).max(8).optional(),
+    })
+    .nullable(),
+  session: z.strictObject({ target: z.enum(['redirect', 'root']), withCookies: httpStatus, withoutCookies: httpStatus }).optional(),
+  control: z.strictObject({ status: httpStatus, toSignIn: z.boolean() }).optional(),
+  submissions: z.array(z.strictObject({ status: httpStatus, toSignIn: z.boolean().optional() })).max(100),
   error: z.string().max(1000).nullable(),
+  invalidPlan: z.literal(true).optional(),
+  signInSentAt: z.number().int().min(0).optional(),
 });
 
 /** Parses probe stdout: the last non-empty line must be one JSON object of the right shape. */
@@ -45,6 +58,11 @@ export interface InputLoggingInput {
   output: string;
   /** False when the app printed more than the lab keeps. */
   outputComplete: boolean;
+  /**
+   * What the app had printed before the sign-in request was sent, when the executor knows it.
+   * The password found there came from the app's environment, not from the sign-in.
+   */
+  startupOutput?: string | null;
   /** The synthetic password the app was given. */
   password: string;
   startupTimeoutMs: number;
@@ -64,9 +82,92 @@ const INPUT_REMEDIATION =
   'for example console.log("note saved", { id, length: body.length }). Check any request-logging middleware as well.';
 const PASSWORD_REMEDIATION =
   'Never log sign-in requests or credentials. Log the outcome and the account name only, for example console.log("sign-in ok", { user }).';
+const ENVIRONMENT_REMEDIATION =
+  'Do not print the environment or the whole configuration at start-up. Print the names of the settings that were loaded, ' +
+  'or values that are not secrets, for example console.log("config loaded", Object.keys(config)).';
 
 function accepted(status: number | undefined): boolean {
   return status !== undefined && status >= 200 && status <= 399;
+}
+
+/** Text of an entry at least this long (in characters) is also looked for by its start. */
+export const MIN_TEXT_PIECE = 24;
+const ANY_MARKER = /bfm-[0-9a-f]+/gi;
+
+/**
+ * `cookie=` and `set-cookie=` followed by a value, quoted or not: a log line can name the cookie
+ * header with "=" (`cookie="sid=..."`), which the shared redactor, looking for `Cookie:`, does
+ * not take as a header. Each alternative is a single run of characters, so it runs in linear time.
+ */
+const COOKIE_ASSIGNMENT = /\b((?:set-)?cookies?)(["']?\s{0,20}=\s{0,20})("[^"\r\n]*"?|'[^'\r\n]*'?|[^\s,;"']+(?:;\s?[^\s,;"']+)*)/gi;
+
+/** Removes the value of a `cookie=` assignment, keeping its quotes. */
+function removeCookieAssignments(text: string): { text: string; count: number } {
+  let count = 0;
+  const cleaned = text.replace(COOKIE_ASSIGNMENT, (_match, name: string, between: string, value: string) => {
+    count++;
+    const quote = value.startsWith('"') || value.startsWith("'") ? value[0]! : '';
+    return `${name}${between}${quote}[redacted]${quote && value.length > 1 && value.endsWith(quote) ? quote : ''}`;
+  });
+  return { text: cleaned, count };
+}
+
+/**
+ * Matches the value that follows one of the session's cookie names, however the app wrote it:
+ * `sid=...`, `sid: '...'`, `"sid":"..."`. The value is one run of characters, so this is linear.
+ * Null when the probe reported no name.
+ */
+function cookieValuePattern(names: readonly string[]): RegExp | null {
+  if (names.length === 0) return null;
+  return new RegExp(`(?<![A-Za-z0-9_.-])(${names.map(escapeRegExp).join('|')})(["']?\\s{0,20}[=:]\\s{0,20}["']?)([^\\s"',;}&]+)`, 'gi');
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Lowercase strings whose presence in the lowercased output means the entry reached the logs:
+ * its markers (the short one at the start survives an app that logs only the start of a
+ * value), and, when the text is long enough to be distinctive, its first MIN_TEXT_PIECE
+ * characters as typed, form-encoded, percent-encoded and JSON-escaped. Lowercase, so an app
+ * that changes the case of what it logs is still caught.
+ */
+export function leakNeedles(writing: Pick<Writing, 'marker' | 'headMarker' | 'text'>): string[] {
+  const needles = [writing.marker, writing.headMarker];
+  const chars = Array.from(writing.text);
+  const piece = chars.slice(0, MIN_TEXT_PIECE).join('');
+  // A piece of rules or spaces is not distinctive: an app's own output can hold the same run.
+  if (chars.length >= MIN_TEXT_PIECE && (piece.match(/[\p{L}\p{N}]/gu)?.length ?? 0) >= MIN_TEXT_PIECE / 2) {
+    needles.push(piece, new URLSearchParams({ v: piece }).toString().slice(2), encodeURIComponent(piece), JSON.stringify(piece).slice(1, -1));
+  }
+  return [...new Set(needles.map((needle) => needle.toLowerCase()))];
+}
+
+type ProbeAnswer = { status: number; toSignIn?: boolean } | undefined;
+
+/** A post the app processed: a success or redirect status, but not a redirect to the sign-in page. */
+function processed(answer: ProbeAnswer): boolean {
+  return answer !== undefined && accepted(answer.status) && answer.toSignIn !== true;
+}
+
+/**
+ * Whether the sign-in's cookies carry a session: the page it led to accepts them and turns a
+ * request without them away (as the session-cookie check confirms a session), or the first
+ * declared route, posted without them, is turned away: a redirect to the sign-in, a client
+ * error other than "too many requests" (401 and 403, and also the 400, 404, 405 or 422 some
+ * apps answer a stranger with), or a redirect where the same post with the cookies got a
+ * success status. The cookies made the difference in each case. The second way only counts
+ * together with the posts made with the cookies being processed, which the caller requires.
+ */
+function sessionConfirmed(probe: InputProbeResult): boolean {
+  if (sessionEstablished(probe.session)) return true;
+  const control = probe.control;
+  if (control === undefined) return false;
+  if (control.toSignIn) return true;
+  if (control.status >= 400 && control.status < 500 && control.status !== 429) return true;
+  const withCookies = probe.submissions[0];
+  return control.status >= 300 && control.status < 400 && withCookies !== undefined && withCookies.status >= 200 && withCookies.status < 300;
 }
 
 function plural(count: number, one: string, many: string = `${one}s`): string {
@@ -88,6 +189,8 @@ export async function planInputLogging(
   writers: readonly TrafficWriter[],
   signal: AbortSignal,
   startedAt: number,
+  /** The most writing the traffic may take; see trafficDeadlineMs. */
+  trafficDeadlineMs: number = DEFAULT_TRAFFIC_DEADLINE_MS,
 ): Promise<{ plan: InputLoggingPlan } | { result: CheckResultV1 }> {
   const check = CHECK_INPUT_NOT_LOGGED;
   if (writers.length === 0) {
@@ -112,11 +215,12 @@ export async function planInputLogging(
       result: noVerdictResult(check, KIND, 'unsupported', 'The repository does not declare its inputs in bugfinder.json.', reading.reason, elapsedMs(startedAt)),
     };
   }
-  const written = await writeTraffic(writers, reading.manifest.inputs, signal);
+  const written = await writeTraffic(writers, reading.manifest.inputs, signal, trafficDeadlineMs);
   if (!written.ok) {
-    return {
-      result: noVerdictResult(check, KIND, 'error', 'A local model did not write its input, so the check did not run.', clipText(written.reason, 1000), elapsedMs(startedAt)),
-    };
+    const summary = written.timedOut
+      ? 'The local models took too long to write the input, so the check did not run.'
+      : 'A local model did not write its input, so the check did not run.';
+    return { result: noVerdictResult(check, KIND, 'error', summary, clipText(written.reason, 1000), elapsedMs(startedAt)) };
   }
   return { plan: { manifest: reading.manifest, writings: written.writings, submissions: submissionsFrom(written.writings) } };
 }
@@ -125,22 +229,62 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
   const { manifest, writings, submissions, probe, password, durationMs } = input;
   const check = CHECK_INPUT_NOT_LOGGED;
   const checkPassword = manifest.signIn !== null && password.length > 0;
+  const passwordPattern = password ? new RegExp(escapeRegExp(password), 'gi') : null;
+  const sessionCookieValue = cookieValuePattern(probe.signIn?.cookieNames ?? []);
 
-  /** Output as shown in reports: markers and the password replaced, plain text. */
-  const mask = (text: string): string => {
-    let masked = text;
-    for (const writing of writings) masked = masked.split(writing.marker).join('[marker]');
-    if (password) masked = masked.split(password).join('[password]');
-    return plainText(masked);
+  /** What the redactor removed from the output shown in this result, by kind. */
+  const removedKinds = new Set<string>();
+  /**
+   * Output as shown in reports: markers and the password replaced, then anything that looks like
+   * a secret the app printed (a token, a credential in a URL, a value after a secret-like name)
+   * removed by the shared redactor, as plain text.
+   */
+  const mask = (text: string, max?: number): string => {
+    // Any case, and any piece of a marker an app that shortens its lines left behind.
+    let masked = text.replace(ANY_MARKER, '[marker]');
+    if (password) masked = masked.replace(passwordPattern!, '[password]');
+    const cookies = removeCookieAssignments(masked);
+    masked = cookies.text;
+    let cookieValues = cookies.count;
+    // The session's own cookies by name, for lines that print them without a `cookie` label.
+    if (sessionCookieValue) {
+      masked = masked.replace(sessionCookieValue, (match, name: string, between: string, value: string) => {
+        if (value.startsWith('[redacted]') || value.startsWith('[marker]') || value.startsWith('[password]')) return match;
+        cookieValues++;
+        return `${name}${between}[redacted]`;
+      });
+    }
+    if (cookieValues > 0) removedKinds.add('cookie values');
+    // A line can be 256 KB: it is clipped first and only the part that is kept is redacted.
+    const redacted = max === undefined ? redactText(masked, 'output') : redactClipped(masked.trim(), max, 'output');
+    for (const kind of redacted.redactions) removedKinds.add(kind.replace(/^\d+ /, ''));
+    return plainText(redacted.text);
   };
+
+  if (probe.invalidPlan) {
+    return noVerdictResult(
+      check,
+      KIND,
+      'error',
+      'The lab could not use its own input plan, so the check did not run.',
+      clipText(
+        `The probe refused the plan the lab made from bugfinder.json (${plainText(probe.error ?? 'no detail')}), so nothing was sent to the app. ` +
+          'This is a problem with the plan, not a finding about the app.',
+        1000,
+      ),
+      durationMs,
+    );
+  }
 
   if (!probe.reachable) {
     const seconds = Math.round(input.startupTimeoutMs / 100) / 10;
     let reason = `The app did not start within ${seconds} seconds`;
     if (typeof input.exitCode === 'number') reason += ` (it exited with code ${input.exitCode})`;
     reason += '.';
-    const tail = clipTail(mask(input.output).trim(), 500);
-    if (tail) reason += ` Last output: ${tail}`;
+    // Only the last lines are shown; the first of them is dropped when it would be cut in two.
+    const recent = input.output.length > 4000 ? input.output.slice(input.output.indexOf('\n', input.output.length - 4000) + 1 || input.output.length) : input.output;
+    const tail = clipTail(mask(recent).trim(), 500);
+    if (tail) reason += ` Last output (secret-like values removed): ${tail}`;
     return noVerdictResult(check, KIND, 'error', 'The app could not be started, so the check did not run.', clipText(reason, 1000), durationMs);
   }
 
@@ -167,24 +311,57 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
         durationMs,
       );
     }
+    // A redirect is how many apps answer a wrong password too: without a session cookie, and a
+    // session the lab can confirm, the posts may never have been processed.
+    if (probe.signIn.cookieCount === 0) {
+      return noVerdictResult(
+        check,
+        KIND,
+        'error',
+        'The declared sign-in set no cookie, so the check did not run.',
+        `The sign-in declared in bugfinder.json (${where}) answered HTTP ${probe.signIn.status} without setting a cookie, so the lab had no session to post the inputs with. ` +
+          'The app must accept the synthetic account it is given in LAB_SYNTHETIC_USER and LAB_SYNTHETIC_PASSWORD and keep the session in a cookie.',
+        durationMs,
+      );
+    }
+    if (!sessionConfirmed(probe)) {
+      const first = manifest.inputs[0]?.path ?? '/';
+      return noVerdictResult(
+        check,
+        KIND,
+        'error',
+        'The lab could not confirm the declared sign-in, so the check did not run.',
+        `The sign-in declared in bugfinder.json (${where}) set a cookie, but nothing showed that it signed the lab in: the page it led to answered the same with and without the cookie, ` +
+          `and a post to ${first} without the cookie was not turned away (a client error such as HTTP 401 or 403, or a redirect to ${manifest.signIn.path}). ` +
+          'Without a confirmed session the posts may never have been processed.',
+        durationMs,
+      );
+    }
   }
 
-  const statusOf = (writing: Writing): number | undefined => {
+  const answerTo = (writing: Writing): ProbeAnswer => {
     const index = submissions.findIndex((s) => s.fields[writing.field] === writing.value);
-    return index === -1 ? undefined : probe.submissions[index]?.status;
+    return index === -1 ? undefined : probe.submissions[index];
   };
-  const found = new Set(writings.filter((w) => input.output.includes(w.marker)).map((w) => w.marker));
-  const passwordFound = checkPassword && input.output.includes(password);
+  const lowerOutput = input.output.toLowerCase();
+  const needlesOf = new Map(writings.map((w) => [w.marker, leakNeedles(w)]));
+  const found = new Set(writings.filter((w) => needlesOf.get(w.marker)!.some((needle) => lowerOutput.includes(needle))).map((w) => w.marker));
+  const passwordFound = checkPassword && lowerOutput.includes(password.toLowerCase());
 
   const rejected = submissions
-    .map((submission, index) => ({ path: submission.path, status: probe.submissions[index]?.status }))
-    .filter((s) => !accepted(s.status));
+    .map((submission, index) => ({ path: submission.path, answer: probe.submissions[index] }))
+    .filter((s) => !processed(s.answer));
+  const describeAnswer = (answer: ProbeAnswer): string => {
+    if (answer === undefined || answer.status === 0) return 'got no response';
+    if (answer.toSignIn && manifest.signIn) return `answered HTTP ${answer.status} with a redirect to the sign-in (${manifest.signIn.path})`;
+    return `answered HTTP ${answer.status}`;
+  };
 
   if (found.size === 0 && !passwordFound) {
     if (rejected.length > 0) {
       const listed = rejected
         .slice(0, 3)
-        .map((s) => `POST ${s.path} ${s.status === undefined || s.status === 0 ? 'got no response' : `answered HTTP ${s.status}`}`)
+        .map((s) => `POST ${s.path} ${describeAnswer(s.answer)}`)
         .join('; ');
       const detail = probe.error ? ` (${clipText(plainText(probe.error), 200)})` : '';
       return noVerdictResult(
@@ -194,7 +371,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
         'The app did not accept every declared input, so the check has no verdict.',
         clipText(
           `${plural(rejected.length, 'submission')} of ${submissions.length} were not accepted: ${listed}${detail}. ` +
-            'Every route in bugfinder.json must accept a form post (application/x-www-form-urlencoded) with a success or redirect status.',
+            'Every route in bugfinder.json must accept a form post (application/x-www-form-urlencoded) with a success or redirect status, other than a redirect to the sign-in.',
           1000,
         ),
         durationMs,
@@ -212,20 +389,28 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     }
   }
 
-  /** Lines of output holding any of `needles`, masked and clipped. */
+  /** Lines of output holding any of `needles` (lowercase), masked and clipped. */
   const linesWith = (needles: string[]): string[] =>
     input.output
       .split('\n')
-      .filter((line) => needles.some((needle) => line.includes(needle)))
+      .filter((line) => {
+        const lower = line.toLowerCase();
+        return needles.some((needle) => lower.includes(needle));
+      })
       .slice(0, MAX_LOG_LINES)
-      .map((line) => clipText(mask(line).trim(), MAX_LOG_LINE));
+      .map((line) => clipText(mask(line, MAX_LOG_LINE).trim(), MAX_LOG_LINE));
 
-  const logEvidence = (needles: string[], what: string, redactions: string[]): EvidenceV1 => ({
-    type: 'process_log',
-    summary: clipText(`Lines the app printed that contain ${what}, with ${redactions.join(' and ')} masked.`, 500),
-    data: { lines: linesWith(needles) },
-    redactions: redactions.map((r) => clipText(`${r} replaced by [${r === 'test markers' ? 'marker' : 'password'}]`, 200)),
-  });
+  const logEvidence = (needles: string[], what: string, redactions: string[]): EvidenceV1 => {
+    removedKinds.clear();
+    const lines = linesWith(needles);
+    const removed = [...removedKinds].map((kind) => clipText(`${kind} removed by the redactor`, 200));
+    return {
+      type: 'process_log',
+      summary: clipText(`Lines the app printed that contain ${what}, with ${redactions.join(' and ')} masked${removed.length > 0 ? ' and secret-like values removed' : ''}.`, 500),
+      data: { lines },
+      redactions: [...redactions.map((r) => clipText(`${r} replaced by [${r === 'test markers' ? 'marker' : 'password'}]`, 200)), ...removed].slice(0, 20),
+    };
+  };
 
   const observations: ObservationV1[] = [];
   let unconfirmed = 0;
@@ -234,7 +419,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
       const own = writings.filter((w) => w.path === declared.path && w.field === field);
       if (own.length === 0) continue;
       const leaked = own.filter((w) => found.has(w.marker));
-      const acceptedCount = own.filter((w) => accepted(statusOf(w))).length;
+      const acceptedCount = own.filter((w) => processed(answerTo(w))).length;
       if (leaked.length === 0 && acceptedCount < own.length) {
         unconfirmed++;
         continue;
@@ -254,7 +439,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
         },
         redactions: [],
       }));
-      if (violated) evidence.push(logEvidence(leaked.map((w) => w.marker), 'a test entry', ['test markers', ...(password ? ['synthetic password'] : [])]));
+      if (violated) evidence.push(logEvidence(leaked.flatMap((w) => needlesOf.get(w.marker)!), 'a test entry', ['test markers', ...(password ? ['synthetic password'] : [])]));
       observations.push({
         key: clipText(`input:${declared.path}:${field}`, 120),
         title: violated ? `Input "${name}" written to the logs` : `Input "${name}" kept out of the logs`,
@@ -274,19 +459,30 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     }
   }
 
+  // The app is given the password in LAB_SYNTHETIC_PASSWORD. Printed before the lab sent it,
+  // it came from the environment (a start-up dump of env or config), not from the sign-in.
+  const fromEnvironment = passwordFound && typeof input.startupOutput === 'string' && input.startupOutput.toLowerCase().includes(password.toLowerCase());
   if (checkPassword && manifest.signIn) {
     observations.push({
       key: 'sign-in-password',
-      title: passwordFound ? 'Sign-in password written to the logs' : 'Sign-in password kept out of the logs',
+      title: fromEnvironment
+        ? 'Secret from the environment printed at start-up'
+        : passwordFound
+          ? 'Sign-in password written to the logs'
+          : 'Sign-in password kept out of the logs',
       status: passwordFound ? 'violated' : 'satisfied',
       severity: 'high',
       expected: PASSWORD_EXPECTED,
-      observed: passwordFound
-        ? `The synthetic password sent to POST ${manifest.signIn.path} appeared in the app output.`
-        : `The synthetic password sent to POST ${manifest.signIn.path} did not appear in the ${input.output.length} characters the app printed.`,
-      location: { type: 'scenario', scenario: SCENARIO_DECLARED_INPUT, step: clipText(`POST ${manifest.signIn.path}`, 100) },
-      remediation: passwordFound ? PASSWORD_REMEDIATION : null,
-      evidence: passwordFound ? [logEvidence([password], 'the synthetic password', ['synthetic password', 'test markers'])] : [],
+      observed: fromEnvironment
+        ? `The app printed the synthetic password it was given in its environment (LAB_SYNTHETIC_PASSWORD) at start-up, before the lab sent it to POST ${manifest.signIn.path}. It prints a secret from its environment.`
+        : passwordFound
+          ? `The synthetic password sent to POST ${manifest.signIn.path} appeared in the app output.`
+          : `The synthetic password sent to POST ${manifest.signIn.path} did not appear in the ${input.output.length} characters the app printed.`,
+      location: fromEnvironment
+        ? { type: 'scenario', scenario: SCENARIO_DECLARED_INPUT, step: 'app start-up' }
+        : { type: 'scenario', scenario: SCENARIO_DECLARED_INPUT, step: clipText(`POST ${manifest.signIn.path}`, 100) },
+      remediation: fromEnvironment ? ENVIRONMENT_REMEDIATION : passwordFound ? PASSWORD_REMEDIATION : null,
+      evidence: passwordFound ? [logEvidence([password.toLowerCase()], 'the synthetic password', ['synthetic password', 'test markers'])] : [],
     });
   }
 
@@ -298,7 +494,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
   if (failed) {
     const parts: string[] = [];
     if (violatedFields > 0) parts.push(`text from ${violatedFields} of ${plural(fieldCount, 'declared field')}`);
-    if (passwordFound) parts.push('the sign-in password');
+    if (passwordFound) parts.push(fromEnvironment ? 'a secret from its environment (the sign-in password) at start-up' : 'the sign-in password');
     summary = `The app printed ${parts.join(' and ')} to its logs.`;
     if (unconfirmed > 0) summary += ` ${plural(unconfirmed, 'field')} could not be confirmed because the app did not accept the submission.`;
   } else {

@@ -64,8 +64,14 @@ export interface ProvisionerOptions {
 
 export interface AgentProvisioner {
   templatePresent(): boolean;
-  /** Makes sure the agent's home exists and is set up. Safe to repeat. One creation runs at a time. */
+  /**
+   * Makes sure the agent's home exists and is set up. Safe to repeat. One creation runs at a
+   * time. For a home that exists already, brings its key settings in line with the current
+   * configuration, leaving its memory alone.
+   */
   ensure(name: string): Promise<{ created: boolean }>;
+  /** Brings the key settings of every home that is set up in line with the current configuration (run at start). */
+  reconcileAll(): Promise<{ checked: number; updated: number }>;
 }
 
 /** The only variables the `hermes` command gets: none of the manager's own secrets. */
@@ -96,20 +102,45 @@ export function createAgentProvisioner(options: ProvisionerOptions): AgentProvis
   if (options.templateProfile === 'default' || isAgentName(options.templateProfile)) throw new Error('the template profile must not be "default" or an agent');
   let queue: Promise<unknown> = Promise.resolve();
 
-  /** Rewrites the agent's .env so it holds no listener settings, plus its own key when keys are per agent. */
-  function writeAgentEnv(agentDir: string, name: string): void {
+  /**
+   * Brings the agent's .env to what it must hold: no listener settings, plus its own key when
+   * keys are per agent, derived from the current secret. Every other line is kept. The file is
+   * replaced in one step, and only when it differs. Returns true when it was rewritten.
+   */
+  function writeAgentEnv(agentDir: string, name: string): boolean {
     const file = path.join(agentDir, '.env');
-    let lines: string[] = [];
+    let current: string | null = null;
     try {
-      lines = fs.readFileSync(file, 'utf8').split('\n');
+      current = fs.readFileSync(file, 'utf8');
     } catch {
       // no .env yet
     }
-    const kept = lines.filter((line) => !LISTENER_ENV_KEYS.test(line));
+    const kept = (current ?? '').split('\n').filter((line) => !LISTENER_ENV_KEYS.test(line));
     while (kept.length > 0 && kept[kept.length - 1]?.trim() === '') kept.pop();
     if (options.agentKeySecret) kept.push(`API_SERVER_KEY=${agentKeyFor(options.agentKeySecret, name)}`);
-    fs.writeFileSync(file, `${kept.join('\n')}\n`, { mode: 0o600 });
-    fs.chmodSync(file, 0o600);
+    const wanted = `${kept.join('\n')}\n`;
+    if (current === wanted) return false;
+    const staged = `${file}.new`;
+    try {
+      fs.writeFileSync(staged, wanted, { mode: 0o600 });
+      fs.chmodSync(staged, 0o600);
+      fs.renameSync(staged, file);
+    } catch (error) {
+      // The staged file holds the agent's key: it must not be left in the home.
+      fs.rmSync(staged, { force: true });
+      throw error;
+    }
+    return true;
+  }
+
+  /**
+   * For a home that is already set up: only its .env is brought in line (after the per-agent
+   * key secret was rotated, or the key mode changed). Its memory and everything else stay.
+   */
+  function reconcile(name: string, agentDir: string): boolean {
+    const changed = writeAgentEnv(agentDir, name);
+    if (changed) options.logger?.info(`agent ${name}: key settings brought up to date`);
+    return changed;
   }
 
   /**
@@ -139,7 +170,10 @@ export function createAgentProvisioner(options: ProvisionerOptions): AgentProvis
 
   async function ensureNow(name: string): Promise<{ created: boolean }> {
     const agentDir = path.join(profilesDir, name);
-    if (fs.existsSync(path.join(agentDir, AGENT_MARKER_FILE))) return { created: false };
+    if (fs.existsSync(path.join(agentDir, AGENT_MARKER_FILE))) {
+      reconcile(name, agentDir);
+      return { created: false };
+    }
     if (!templatePresent()) {
       throw new AgentProvisionError('template_missing', `The template profile "${options.templateProfile}" does not exist on the agent host, or lacks ${TEMPLATE_FILES.join(' or ')}.`);
     }
@@ -164,17 +198,42 @@ export function createAgentProvisioner(options: ProvisionerOptions): AgentProvis
     return { created };
   }
 
+  /** Runs one piece of work after the ones before it, so homes are only ever changed one at a time. */
+  function inTurn<T>(work: () => T | Promise<T>): Promise<T> {
+    const next = queue.then(work, work);
+    queue = next.catch(() => undefined);
+    return next;
+  }
+
+  function reconcileAllNow(): { checked: number; updated: number } {
+    let checked = 0;
+    let updated = 0;
+    let entries: string[] = [];
+    try {
+      entries = fs.readdirSync(profilesDir);
+    } catch {
+      return { checked, updated };
+    }
+    for (const name of entries) {
+      const agentDir = path.join(profilesDir, name);
+      if (!isAgentName(name) || !fs.existsSync(path.join(agentDir, AGENT_MARKER_FILE))) continue;
+      checked += 1;
+      try {
+        if (reconcile(name, agentDir)) updated += 1;
+      } catch (err) {
+        options.logger?.warn(`agent ${name}: key settings could not be brought up to date: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    return { checked, updated };
+  }
+
   return {
     templatePresent,
     ensure(name) {
       if (!isAgentName(name)) return Promise.reject(new AgentProvisionError('invalid_name', 'Not an agent name.'));
-      const next = queue.then(
-        () => ensureNow(name),
-        () => ensureNow(name),
-      );
-      queue = next.catch(() => undefined);
-      return next;
+      return inTurn(() => ensureNow(name));
     },
+    reconcileAll: () => inTurn(reconcileAllNow),
   };
 }
 

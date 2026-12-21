@@ -1,5 +1,5 @@
 import type { CheckKind, CheckOutcome, CommitRelation, FindingEventType, FindingKind, FindingStatus, Location, RunState } from '../core/types.ts';
-import type { ObservationChange } from '../core/ports.ts';
+import type { ComparisonSideState, ObservationChange } from '../core/ports.ts';
 import { html } from './html.ts';
 import type { SafeHtml } from './html.ts';
 
@@ -88,6 +88,8 @@ export const CHANGE_LABELS: Record<ObservationChange, string> = {
   not_flagged_not_newer: 'Not flagged, but not counted as resolved',
   unchanged_ok: 'Unchanged (satisfied)',
   not_evaluated: 'Not evaluated (not a pass, not a fix)',
+  passed_finding_open: 'Passed on a newer commit, but the finding is still open',
+  not_flagged_finding_open: 'Not flagged on a newer commit, but the finding is still open',
 };
 
 const CHANGE_CLASSES: Record<ObservationChange, string> = {
@@ -99,6 +101,16 @@ const CHANGE_CLASSES: Record<ObservationChange, string> = {
   not_flagged_not_newer: 'badge--noverdict',
   unchanged_ok: 'badge--neutral',
   not_evaluated: 'badge--noverdict',
+  passed_finding_open: 'badge--noverdict',
+  not_flagged_finding_open: 'badge--noverdict',
+};
+
+/** What a comparison side shows when it has no stored result, by why it has none. */
+export const SIDE_STATE_LABELS: Record<Exclude<ComparisonSideState, 'result'>, string> = {
+  not_requested: 'Not requested in this run',
+  pending: 'Requested; the run has not finished yet',
+  incomplete: 'Requested; the run did not finish, so there is no result',
+  missing: 'Requested; the finished run has no result for this check',
 };
 
 export function changeBadge(change: ObservationChange): SafeHtml {

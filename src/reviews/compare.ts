@@ -1,8 +1,9 @@
 import { NON_VERDICT_OUTCOMES, checkRefKey } from '../lab/contract.ts';
 import { CHECK_CATALOG, catalogTitle } from '../checks/catalog.ts';
-import type { CheckComparison, ObservationChange, RunComparison, Store } from '../core/ports.ts';
+import type { CheckComparison, ComparisonSideState, ObservationChange, RunComparison, Store } from '../core/ports.ts';
 import type { CheckRef, CheckResultWithObservations, CommitRelation, Finding, ObservationWithEvidence, Run, RunReport } from '../core/types.ts';
-import { observedCommitsSinceResolved, resolutionBlocker } from './reconcile.ts';
+import { commitsNotBehind, evidenceReader, observationPath, projectFinding, relationLookup, speaksFor } from './ledger.ts';
+import type { EvidenceReader, Relation } from './ledger.ts';
 import { clause, outcomeWords, relationWords, shortSha } from './text.ts';
 
 /**
@@ -19,12 +20,20 @@ const INVERSE:Record<CommitRelation, CommitRelation> = {
   unknown: 'unknown',
 };
 
-export function relationBetween(base: Run, head: Run): CommitRelation {
-  const direct = head.commitRelations[base.commitSha];
-  if (direct) return direct;
+/**
+ * How head's commit relates to base's. A relation confirmed for the project (in either
+ * direction, or through a chain of confirmed relations) comes first; the maps stored on the
+ * runs are only a fallback, and an unknown in one of them never hides a confirmed relation in
+ * the other.
+ */
+export function relationBetween(base: Run, head: Run, relation?: Relation): CommitRelation {
   if (head.commitSha === base.commitSha) return 'identical';
+  const stored = relation?.(base.commitSha, head.commitSha) ?? 'unknown';
+  if (stored !== 'unknown') return stored;
+  const direct = head.commitRelations[base.commitSha];
+  if (direct && direct !== 'unknown') return direct;
   const inverse = base.commitRelations[head.commitSha];
-  if (inverse) return INVERSE[inverse];
+  if (inverse && inverse !== 'unknown') return INVERSE[inverse];
   return 'unknown';
 }
 
@@ -45,17 +54,32 @@ interface Side {
   result: CheckResultWithObservations | null;
 }
 
+function sideState(side: Side): ComparisonSideState {
+  if (!side.requested) return 'not_requested';
+  if (side.result) return 'result';
+  if (side.run.state === 'failed') return 'incomplete';
+  if (side.run.state !== 'complete') return 'pending';
+  return 'missing';
+}
+
 function hasVerdict(side: Side): boolean {
   return side.result !== null && !NON_VERDICT_OUTCOMES.includes(side.result.outcome);
 }
 
 function whyNoVerdict(side: Side): string {
   const where = `the ${side.label} run (commit ${shortSha(side.run.commitSha)})`;
-  if (!side.requested) return `${where} did not request this check`;
-  if (side.result) return `in ${where} the check ${outcomeWords(side.result.outcome)}: ${clause(side.result.reason) || 'no reason given'}`;
-  if (side.run.state === 'failed') return `${where} did not finish (${side.run.failure?.code ?? 'failed'})`;
-  if (side.run.state !== 'complete') return `${where} has not finished yet`;
-  return `${where} has no stored result for this check`;
+  switch (sideState(side)) {
+    case 'not_requested':
+      return `${where} did not request this check`;
+    case 'result':
+      return `in ${where} the check ${outcomeWords((side.result as CheckResultWithObservations).outcome)}: ${clause(side.result?.reason) || 'no reason given'}`;
+    case 'incomplete':
+      return `${where} did not finish (${side.run.failure?.code ?? 'failed'})`;
+    case 'pending':
+      return `${where} has not finished yet`;
+    case 'missing':
+      return `${where} finished without a stored result for this check`;
+  }
 }
 
 function isProblem(o: ObservationWithEvidence | null): boolean {
@@ -107,15 +131,23 @@ function judge(
     };
   }
   if (bObs?.status === 'suspected') {
-    if (relation === 'ahead') {
+    if (relation !== 'ahead') {
       return {
-        change: 'no_longer_flagged',
-        explanation: `Flagged on commit ${baseShort} and not flagged on commit ${headShort}, a newer commit; not flagged is not proof of a fix.`,
+        change: 'not_flagged_not_newer',
+        explanation: `Not flagged on commit ${headShort}, but this does not count as resolved because ${relationWords(relation)}.`,
+      };
+    }
+    // Not flagging a file the head run did not review in full says nothing about it.
+    const path = observationPath(bObs);
+    if (!speaksFor(headResult, bObs.key, path)) {
+      return {
+        change: 'not_evaluated',
+        explanation: `Not flagged on commit ${headShort}, but the head run's result does not show that ${path ?? 'the flagged code'} was reviewed in full, so this was not evaluated; it is not a pass and not a fix.`,
       };
     }
     return {
-      change: 'not_flagged_not_newer',
-      explanation: `Not flagged on commit ${headShort}, but this does not count as resolved because ${relationWords(relation)}.`,
+      change: 'no_longer_flagged',
+      explanation: `Flagged on commit ${baseShort} and not flagged on commit ${headShort}, a newer commit; not flagged is not proof of a fix.`,
     };
   }
   // An assertion that failed on other items without reporting this key never evaluated it.
@@ -136,13 +168,18 @@ function judge(
   return { change: 'unchanged_ok', explanation: `Not reported as a problem on commit ${baseShort} or commit ${headShort}.` };
 }
 
-/** A pairwise fix whose finding is still open: say so instead of implying it is closed. */
-function stillOpenExplanation(store: Store, head: Run, finding: Finding, change: 'fixed' | 'no_longer_flagged'): string {
-  const observed = observedCommitsSinceResolved(store, head.userId, finding);
-  const blocker = resolutionBlocker(head, observed);
-  const where = shortSha(blocker?.sha ?? finding.lastSeenCommitSha);
+/** A pairwise fix whose finding is still open: say so, and why, instead of implying it is closed. */
+function stillOpenExplanation(store: Store, reader: EvidenceReader, relation: Relation, head: Run, finding: Finding, change: 'fixed' | 'no_longer_flagged'): string {
+  const unsettled = commitsNotBehind(projectFinding(store, reader, finding, relation), head.commitSha, relation);
+  const headShort = shortSha(head.commitSha);
   const verb = change === 'fixed' ? 'Passed' : 'Not flagged';
-  return `${verb} on a newer commit than the base run's, but the finding is still open because it was also seen on ${where}.`;
+  const seen = change === 'fixed' ? 'failed' : 'been flagged';
+  const settled = change === 'fixed' ? 'passed' : 'did not flag it';
+  if (unsettled.length === 0) {
+    return `${verb} on commit ${headShort}, a newer commit than the base run's, but the finding is still open (last seen on ${shortSha(finding.lastSeenCommitSha)}).`;
+  }
+  const where = change === 'fixed' ? 'failed' : 'was flagged';
+  return `${verb} on commit ${headShort}, a newer commit than the base run's, but the finding is still open because it has also ${seen} on ${unsettled.map(shortSha).join(', ')}, which commit ${headShort} is not known to descend from, and no run where the check ${settled} is known to descend from every commit where it ${where}.`;
 }
 
 function findResult(report: RunReport, ref: CheckRef): CheckResultWithObservations | null {
@@ -152,7 +189,9 @@ function findResult(report: RunReport, ref: CheckRef): CheckResultWithObservatio
 export function compareReports(store: Store, baseReport: RunReport, headReport: RunReport): RunComparison {
   const base = baseReport.run;
   const head = headReport.run;
-  const relation = relationBetween(base, head);
+  const lookup = relationLookup(store, base.projectId);
+  const relation = relationBetween(base, head, lookup);
+  const reader = evidenceReader(store, base.projectId);
   const requestedIn = (run: Run, ref: CheckRef) => run.checksRequested.some((c) => checkRefKey(c) === checkRefKey(ref));
 
   const checks: CheckComparison[] = orderedChecks(base, head).map((ref) => {
@@ -189,17 +228,20 @@ export function compareReports(store: Store, baseReport: RunReport, headReport: 
       const hObs = headSide.result?.observations.find((o) => o.key === key) ?? null;
       const judged = judge(baseSide, headSide, bObs, hObs, relation);
       const finding = store.findFinding(base.projectId, ref.id, key);
-      let explanation = judged.explanation;
-      if (finding && finding.status === 'open' && (judged.change === 'fixed' || judged.change === 'no_longer_flagged')) {
-        explanation = stillOpenExplanation(store, head, finding, judged.change);
+      let { change, explanation } = judged;
+      // The pairwise result never stands in for the finding's status: an open finding is not fixed.
+      if (finding && finding.status === 'open' && (change === 'fixed' || change === 'no_longer_flagged')) {
+        explanation = stillOpenExplanation(store, reader, lookup, head, finding, change);
+        change = change === 'fixed' ? 'passed_finding_open' : 'not_flagged_finding_open';
       }
       return {
         key,
         title: titles.get(key) ?? key,
-        change: judged.change,
+        change,
         base: bObs,
         head: hObs,
         findingId: finding?.id ?? null,
+        findingStatus: finding?.status ?? null,
         explanation,
       };
     });
@@ -207,7 +249,15 @@ export function compareReports(store: Store, baseReport: RunReport, headReport: 
     const summarize = (side: Side) =>
       side.result ? { outcome: side.result.outcome, summary: side.result.summary, reason: side.result.reason } : null;
 
-    return { check: { id: ref.id, version: ref.version }, title: catalogTitle(ref.id), base: summarize(baseSide), head: summarize(headSide), observations };
+    return {
+      check: { id: ref.id, version: ref.version },
+      title: catalogTitle(ref.id),
+      base: summarize(baseSide),
+      head: summarize(headSide),
+      baseState: sideState(baseSide),
+      headState: sideState(headSide),
+      observations,
+    };
   });
 
   return { base, head, relation, checks };

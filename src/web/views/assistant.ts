@@ -8,7 +8,17 @@ import type { PageContext } from '../layout.ts';
 
 export interface AssistantView {
   project: Project;
-  status: { available: boolean; configured: boolean; model: string | null; mode: 'fixture' | 'live'; backend?: 'agent' | 'model' | 'none' };
+  status: {
+    available: boolean;
+    configured: boolean;
+    model: string | null;
+    mode: 'fixture' | 'live';
+    backend?: 'agent' | 'model' | 'none';
+    /** For the agent backend: whether this project's own agent can answer (see AgentDirectory.readiness). */
+    agent?: 'ready' | 'pending' | 'unavailable';
+    /** For the agent backend: whether the agent host's gateway is reachable and keeps agents apart. */
+    gateway?: boolean;
+  };
   changes: ChangeSummary;
   messages: AssistantMessage[];
   notes: ProjectNote[];
@@ -45,7 +55,13 @@ export function linkCitations(text: string, citations: Citation[]): SafeHtml {
 function statusLine(view: AssistantView): string {
   if (view.status.mode === 'fixture') return 'Fixture mode has no model: answers come straight from the records.';
   if (view.status.backend === 'agent') {
-    return view.status.available
+    if (view.status.agent === 'pending' && view.status.gateway) {
+      return "Your own agent for this project will be set up when you ask your first question. It keeps its memory for this project only, and it answers from this project's records.";
+    }
+    if (view.status.agent === 'unavailable' && view.status.gateway) {
+      return 'The agent host is reachable, but your agent for this project is not ready, so questions are answered from the records. Reports are unaffected.';
+    }
+    return view.status.available && view.status.agent !== 'unavailable'
       ? 'Your own agent for this project is available. It keeps its memory for this project only, and it answers from this project\'s records.'
       : 'Your agent for this project is unavailable. Reports are unaffected.';
   }

@@ -16,6 +16,12 @@ export interface AppConfig {
   databasePath: string;
   /** Where prepared snapshots are written for the lab to read. */
   snapshotDir: string;
+  /**
+   * SNAPSHOT_SHARED_GROUP: when true, snapshots are group-readable (directory 2750, archives 0640)
+   * so a worker running under another account in the directory's group can read them. Off (or
+   * absent): directory 0700, archives 0600, for a worker under the website's own account.
+   */
+  snapshotSharedGroup?: boolean;
   /** Signs the short-lived sign-in state cookie. */
   sessionSecret: string;
   sessionTtlSeconds: number;
@@ -27,8 +33,13 @@ export interface AppConfig {
     clientSecret: string | null;
     apiBaseUrl: string;
     webBaseUrl: string;
-    /** Lower-case GitHub logins. When not empty, only these accounts can sign in (live mode). */
+    /** Lower-case GitHub logins. In live mode only these accounts can sign in, unless `anyAccount` is set. */
     allowedLogins: string[];
+    /**
+     * True when ALLOWED_GITHUB_LOGINS is "*": every GitHub account may sign in (live mode).
+     * Absent or false with an empty list means nobody: an empty list never opens the site.
+     */
+    anyAccount?: boolean;
     /** Lower-case "owner/name" entries. Only these can be reviewed in live mode. */
     approvedRepos: string[];
     /** True when APPROVED_REPOS is "*": any repository the app is installed on and the signed-in account can read. */
@@ -138,6 +149,14 @@ function str(env: Env, key: string): string | null {
   return value ? value : null;
 }
 
+/** An on/off setting: `true`/`1` or `false`/`0`; absent means off. */
+function flag(env: Env, key: string): boolean {
+  const value = str(env, key)?.toLowerCase() ?? null;
+  if (value === null || value === 'false' || value === '0') return false;
+  if (value === 'true' || value === '1') return true;
+  throw new ConfigError(`${key} must be true or false`);
+}
+
 function int(env: Env, key: string, fallback: number, min: number, max: number): number {
   const raw = str(env, key);
   if (raw === null) return fallback;
@@ -174,6 +193,40 @@ function httpUrl(env: Env, key: string): string | null {
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new ConfigError(`${key} must start with http:// or https://`);
   return raw.replace(/\/+$/, '');
+}
+
+/** A host name that stays on this machine. Plain http to it never crosses a network. */
+export function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host === 'localhost' || host === '[::1]' || /^127(?:\.\d{1,3}){3}$/.test(host);
+}
+
+/** An address credentials may be sent to: https, or plain http to this machine only (local stubs). */
+export function isSecureEndpoint(address: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(address);
+  } catch {
+    return false;
+  }
+  return url.protocol === 'https:' || (url.protocol === 'http:' && isLoopbackHost(url.hostname));
+}
+
+/**
+ * A GitHub endpoint. The OAuth client secret, refresh tokens and user tokens go to these
+ * addresses, so plain http is refused unless it stays on this machine.
+ */
+function githubUrl(env: Env, key: string): string | null {
+  const value = plainHttpUrl(env, key);
+  if (value !== null && !isSecureEndpoint(value)) throw new ConfigError(`${key} must start with https:// (plain http is only accepted for a loopback address)`);
+  return value;
+}
+
+/** The secret between the website and the lab worker. One rule for both, so neither accepts a value the other refuses. */
+function labSharedSecret(env: Env, why: string): string {
+  const secret = required(env, 'LAB_SHARED_SECRET', why);
+  if (secret.length < 32) throw new ConfigError('LAB_SHARED_SECRET must be at least 32 characters');
+  return secret;
 }
 
 /** The full context window of the first model the project uses (1,048,576 tokens). */
@@ -244,19 +297,27 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
   const approveAnyRepo = approvedEntries.includes('*');
   if (approveAnyRepo && approvedEntries.length > 1) throw new ConfigError('APPROVED_REPOS must be either "*" on its own or a list of owner/name entries');
   const approvedRepos = approveAnyRepo ? [] : approvedEntries;
-  const allowedLogins = (str(env, 'ALLOWED_GITHUB_LOGINS') ?? '')
+  const loginEntries = (str(env, 'ALLOWED_GITHUB_LOGINS') ?? '')
     .split(',')
     .map((entry) => entry.trim().toLowerCase())
     .filter(Boolean);
+  const anyAccount = loginEntries.includes('*');
+  if (anyAccount && loginEntries.length > 1) throw new ConfigError('ALLOWED_GITHUB_LOGINS must be either "*" on its own or a list of GitHub user names');
+  const allowedLogins = anyAccount ? [] : loginEntries;
   for (const entry of live ? allowedLogins : []) {
     if (!/^[a-z0-9](?:[a-z0-9-]{0,38})$/.test(entry)) throw new ConfigError(`ALLOWED_GITHUB_LOGINS entry "${entry}" must be a GitHub user name`);
   }
   for (const entry of approvedRepos) {
     if (!/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/.test(entry)) throw new ConfigError(`APPROVED_REPOS entry "${entry}" must look like owner/name`);
   }
+  // Letting every GitHub account in is a choice the operator makes on purpose ("*"), never what
+  // an empty list means: removing the last tester must not open the site to everyone.
+  if (live && !anyAccount && allowedLogins.length === 0) {
+    throw new ConfigError('ALLOWED_GITHUB_LOGINS is required in live mode: list the GitHub user names that may sign in, or set it to "*" to let any GitHub account sign in');
+  }
   // Every repository is only acceptable when the people who can sign in are named.
   if (live && approveAnyRepo && allowedLogins.length === 0) {
-    throw new ConfigError('APPROVED_REPOS="*" needs an invite list: set ALLOWED_GITHUB_LOGINS');
+    throw new ConfigError('APPROVED_REPOS="*" needs an invite list: set ALLOWED_GITHUB_LOGINS to GitHub user names, not "*"');
   }
 
   const model = loadModelConfig(env);
@@ -269,6 +330,7 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
     dataDir,
     databasePath: path.join(dataDir, mode === 'fixture' ? 'fixture.db' : 'app.db'),
     snapshotDir: path.resolve(str(env, 'SNAPSHOT_DIR') ?? path.join(dataDir, 'snapshots')),
+    snapshotSharedGroup: flag(env, 'SNAPSHOT_SHARED_GROUP'),
     sessionSecret,
     sessionTtlSeconds: int(env, 'SESSION_TTL_SECONDS', 60 * 60 * 12, 300, 60 * 60 * 24 * 30),
     tokenEncryptionKey,
@@ -276,16 +338,17 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
       appSlug: live ? required(env, 'GITHUB_APP_SLUG', 'in live mode') : null,
       clientId: live ? required(env, 'GITHUB_CLIENT_ID', 'in live mode') : null,
       clientSecret: live ? required(env, 'GITHUB_CLIENT_SECRET', 'in live mode') : null,
-      apiBaseUrl: httpUrl(env, 'GITHUB_API_BASE_URL') ?? 'https://api.github.com',
-      webBaseUrl: httpUrl(env, 'GITHUB_WEB_BASE_URL') ?? 'https://github.com',
+      apiBaseUrl: githubUrl(env, 'GITHUB_API_BASE_URL') ?? 'https://api.github.com',
+      webBaseUrl: githubUrl(env, 'GITHUB_WEB_BASE_URL') ?? 'https://github.com',
       allowedLogins,
+      anyAccount: live && anyAccount,
       approvedRepos,
       approveAnyRepo,
       maxSnapshotBytes: int(env, 'MAX_SNAPSHOT_BYTES', 50 * 1024 * 1024, 1024, 2 * 1024 * 1024 * 1024),
     },
     lab: {
       url: live ? (httpUrl(env, 'LAB_URL') ?? required(env, 'LAB_URL', 'in live mode')) : null,
-      sharedSecret: live ? required(env, 'LAB_SHARED_SECRET', 'in live mode') : null,
+      sharedSecret: live ? labSharedSecret(env, 'in live mode') : null,
       requestTimeoutMs: int(env, 'LAB_REQUEST_TIMEOUT_MS', 10_000, 100, 120_000),
       pollIntervalMs: int(env, 'LAB_POLL_INTERVAL_MS', 2000, 50, 60_000),
     },
@@ -364,8 +427,7 @@ export function loadAgentManagerConfig(env: Env = process.env): AgentManagerConf
 
 export function loadWorkerConfig(env: Env = process.env): WorkerConfig {
   const dataDir = path.resolve(str(env, 'DATA_DIR') ?? './data');
-  const sharedSecret = required(env, 'LAB_SHARED_SECRET', 'for the lab worker');
-  if (sharedSecret.length < 32) throw new ConfigError('LAB_SHARED_SECRET must be at least 32 characters');
+  const sharedSecret = labSharedSecret(env, 'for the lab worker');
   const model = loadModelConfig(env);
   return {
     host: str(env, 'LAB_HOST') ?? '127.0.0.1',

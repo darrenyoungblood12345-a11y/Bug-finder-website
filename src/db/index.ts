@@ -5,9 +5,10 @@ import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
 import { NotFoundError, ValidationError } from '../core/errors.ts';
 import { newId } from '../core/ids.ts';
-import type { FindingPatch, NewFinding, NewFindingEvent, NewProject, NewRun, RunPatch, Store } from '../core/ports.ts';
+import type { FindingPatch, ItemObservation, NewFinding, NewFindingEvent, NewProject, NewRun, RunPatch, Store, StoredCommitRelation } from '../core/ports.ts';
 import type {
   CheckResultWithObservations,
+  CommitRelation,
   EvidenceRecord,
   Finding,
   FindingStatus,
@@ -17,7 +18,7 @@ import type {
   RunReport,
   User,
 } from '../core/types.ts';
-import type { CheckResultV1 } from '../lab/contract.ts';
+import type { CheckResultV1, JobRequestV1 } from '../lab/contract.ts';
 import {
   toAssistantMessage,
   toCheckResult,
@@ -53,6 +54,7 @@ import { migrate } from './schema.ts';
 export { MIGRATIONS, SCHEMA_VERSION } from './schema.ts';
 
 const DEFAULT_RUN_LIMIT = 50;
+const INVERSE_RELATION: Record<CommitRelation, CommitRelation> = { ahead: 'behind', behind: 'ahead', identical: 'identical', diverged: 'diverged', unknown: 'unknown' };
 const MAX_RUN_LIMIT = 200;
 
 const RUN_PATCH_KEYS = [
@@ -117,6 +119,8 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
        VALUES (@id, @githubUserId, @login, @displayName, @isFixture, @createdAt)`,
     ),
     updateGitHubUser: db.prepare('UPDATE users SET login = @login, display_name = @displayName WHERE github_user_id = @githubUserId'),
+    insertSettingIfMissing: db.prepare('INSERT INTO instance_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING'),
+    settingByKey: db.prepare('SELECT value FROM instance_settings WHERE key = ?'),
 
     insertSession: db.prepare(
       `INSERT INTO sessions (token_hash, user_id, csrf_token, created_at, expires_at)
@@ -138,6 +142,12 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     ),
     getToken: db.prepare('SELECT * FROM github_tokens WHERE user_id = ?'),
     deleteToken: db.prepare('DELETE FROM github_tokens WHERE user_id = ?'),
+    replaceTokenIf: db.prepare(
+      `UPDATE github_tokens SET access_token_enc = @accessTokenEnc, refresh_token_enc = @refreshTokenEnc,
+         access_expires_at = @accessExpiresAt, refresh_expires_at = @refreshExpiresAt, updated_at = @updatedAt
+       WHERE user_id = @userId AND access_token_enc = @expected`,
+    ),
+    deleteTokenIf: db.prepare('DELETE FROM github_tokens WHERE user_id = ? AND access_token_enc = ?'),
 
     upsertProject: db.prepare(
       `INSERT INTO projects (id, user_id, mode, repo_id, repo_full_name, installation_id, default_branch, access_state, access_checked_at, created_at)
@@ -152,14 +162,33 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     projectById: db.prepare('SELECT * FROM projects WHERE id = ?'),
     listProjects: db.prepare('SELECT * FROM projects WHERE user_id = ? AND mode = ? ORDER BY created_at, rowid'),
     setProjectAccess: db.prepare('UPDATE projects SET access_state = ?, access_checked_at = ? WHERE id = ?'),
+    updateProjectRepo: db.prepare('UPDATE projects SET repo_full_name = ?, default_branch = ?, installation_id = ? WHERE id = ?'),
+    bindApprovedRepo: db.prepare('INSERT INTO approved_repo_bindings (instance, full_name, repo_id, bound_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING'),
+    approvedRepoBinding: db.prepare('SELECT repo_id FROM approved_repo_bindings WHERE instance = ? AND full_name = ?'),
+    oldestLiveProjectRepoId: db.prepare(
+      "SELECT repo_id FROM projects WHERE mode = 'live' AND lower(repo_full_name) = ? ORDER BY created_at, rowid LIMIT 1",
+    ),
+    // Forgetting keeps a row whose id is 0 (never a GitHub id): "bind the next repository seen", so
+    // the first-sight lookup of existing projects below does not bring the old binding back.
+    forgetApprovedRepo: db.prepare(
+      `INSERT INTO approved_repo_bindings (instance, full_name, repo_id, bound_at) VALUES (?, ?, 0, ?)
+       ON CONFLICT (instance, full_name) DO UPDATE SET repo_id = 0, bound_at = excluded.bound_at`,
+    ),
+    rebindForgottenRepo: db.prepare('UPDATE approved_repo_bindings SET repo_id = ?, bound_at = ? WHERE instance = ? AND full_name = ? AND repo_id = 0'),
 
     insertRun: db.prepare(
       `INSERT INTO runs (id, project_id, user_id, mode, commit_sha, commit_summary, commit_committed_at, checks_requested,
          idempotency_key, snapshot_id, lab_job_id, state, attempt, progress, failure, commit_relations, lab_runner,
-         lab_worker_id, lab_unreachable_since, reconciled, created_at, started_at, finished_at)
+         lab_worker_id, lab_unreachable_since, reconciled, created_at, started_at, finished_at, lab_request)
        VALUES (@id, @projectId, @userId, @mode, @commitSha, @commitSummary, @commitCommittedAt, @checksRequested,
          @idempotencyKey, @snapshotId, NULL, 'queued', 1, NULL, NULL, @commitRelations, NULL,
-         NULL, NULL, 0, @createdAt, NULL, NULL)`,
+         NULL, NULL, 0, @createdAt, NULL, NULL, @labRequest)`,
+    ),
+    runLabRequest: db.prepare('SELECT lab_request FROM runs WHERE id = ?'),
+    deleteUnsubmittedRun: db.prepare(
+      `DELETE FROM runs WHERE id = ? AND lab_job_id IS NULL AND state = 'queued' AND reconciled = 0
+         AND NOT EXISTS (SELECT 1 FROM check_results c WHERE c.run_id = runs.id)
+         AND NOT EXISTS (SELECT 1 FROM finding_events e WHERE e.run_id = runs.id)`,
     ),
     runById: db.prepare('SELECT * FROM runs WHERE id = ?'),
     runByIdempotencyKey: db.prepare('SELECT * FROM runs WHERE idempotency_key = ?'),
@@ -171,6 +200,20 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       `SELECT r.* FROM runs r JOIN projects p ON p.id = r.project_id AND p.user_id = r.user_id
        WHERE r.project_id = ? AND r.user_id = ?
        ORDER BY r.created_at DESC, r.rowid DESC LIMIT ?`,
+    ),
+    // Keyset pages in the same order as listRuns: everything strictly after the cursor run.
+    listRunsBefore: db.prepare(
+      `SELECT r.* FROM runs r JOIN projects p ON p.id = r.project_id AND p.user_id = r.user_id
+       JOIN runs c ON c.id = ? AND c.project_id = r.project_id AND c.user_id = r.user_id
+       WHERE r.project_id = ? AND r.user_id = ?
+         AND (r.created_at < c.created_at OR (r.created_at = c.created_at AND r.rowid < c.rowid))
+       ORDER BY r.created_at DESC, r.rowid DESC LIMIT ?`,
+    ),
+    previousRun: db.prepare(
+      `SELECT r.* FROM runs r JOIN projects p ON p.id = r.project_id AND p.user_id = r.user_id
+       JOIN runs c ON c.id = ? AND c.user_id = ? AND c.project_id = r.project_id AND c.user_id = r.user_id
+       WHERE r.created_at < c.created_at OR (r.created_at = c.created_at AND r.rowid < c.rowid)
+       ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1`,
     ),
     listActiveRuns: db.prepare(`SELECT * FROM runs WHERE state IN ('queued', 'running') ORDER BY created_at, rowid`),
     updateRun: db.prepare(
@@ -184,8 +227,8 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     deleteObservationsForRun: db.prepare('DELETE FROM observations WHERE run_id = ?'),
     deleteCheckResultsForRun: db.prepare('DELETE FROM check_results WHERE run_id = ?'),
     insertCheckResult: db.prepare(
-      `INSERT INTO check_results (id, run_id, project_id, check_id, check_version, kind, outcome, summary, reason, duration_ms, position)
-       VALUES (@id, @runId, @projectId, @checkId, @checkVersion, @kind, @outcome, @summary, @reason, @durationMs, @position)`,
+      `INSERT INTO check_results (id, run_id, project_id, check_id, check_version, kind, outcome, summary, reason, duration_ms, position, coverage)
+       VALUES (@id, @runId, @projectId, @checkId, @checkVersion, @kind, @outcome, @summary, @reason, @durationMs, @position, @coverage)`,
     ),
     insertObservation: db.prepare(
       `INSERT INTO observations (id, check_result_id, run_id, project_id, key, title, status, severity, expected, observed, location, remediation, position)
@@ -196,6 +239,20 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
        VALUES (@id, @observationId, @checkResultId, @runId, @projectId, @type, @summary, @data, @redactions, @position)`,
     ),
     checkResultsForRun: db.prepare('SELECT * FROM check_results WHERE run_id = ? ORDER BY position, rowid'),
+    checkResultsForProjectCheck: db.prepare(
+      `SELECT c.*, r.commit_sha AS run_commit_sha, r.state AS run_state, r.created_at AS run_created_at, r.checks_requested AS run_checks_requested
+       FROM check_results c JOIN runs r ON r.id = c.run_id AND r.project_id = c.project_id
+       WHERE c.project_id = ? AND c.check_id = ?
+       ORDER BY r.created_at, r.id, c.position`,
+    ),
+    itemObservationsForCheck: db.prepare(
+      `SELECT o.id, o.check_result_id, o.key, o.status,
+              CASE WHEN json_extract(o.location, '$.type') = 'source' THEN json_extract(o.location, '$.path') END AS path
+       FROM check_results c
+       JOIN observations o ON o.check_result_id = c.id
+       WHERE c.project_id = ? AND c.check_id = ?
+       ORDER BY o.rowid`,
+    ),
     observationsForRun: db.prepare('SELECT * FROM observations WHERE run_id = ? ORDER BY position, rowid'),
     evidenceForRun: db.prepare('SELECT * FROM evidence WHERE run_id = ? ORDER BY position, rowid'),
     evidenceOwned: db.prepare(
@@ -231,6 +288,12 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     ),
     findingEventById: db.prepare('SELECT * FROM finding_events WHERE id = ?'),
     eventsForFinding: db.prepare('SELECT * FROM finding_events WHERE finding_id = ? ORDER BY created_at, rowid'),
+    commitRelation: db.prepare('SELECT relation FROM commit_relations WHERE project_id = ? AND base_sha = ? AND head_sha = ?'),
+    commitRelationsForProject: db.prepare('SELECT base_sha, head_sha, relation FROM commit_relations WHERE project_id = ?').raw(true),
+    putCommitRelation: db.prepare(
+      `INSERT INTO commit_relations (project_id, base_sha, head_sha, relation, checked_at) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (project_id, base_sha, head_sha) DO UPDATE SET relation = excluded.relation, checked_at = excluded.checked_at`,
+    ),
     eventsForRunOwned: db.prepare(
       `SELECT e.* FROM finding_events e
        JOIN runs r ON r.id = e.run_id AND r.project_id = e.project_id
@@ -240,8 +303,8 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     ),
 
     insertMessage: db.prepare(
-      `INSERT INTO assistant_messages (id, user_id, project_id, role, content, citations, source, created_at)
-       VALUES (@id, @userId, @projectId, @role, @content, @citations, @source, @createdAt)`,
+      `INSERT INTO assistant_messages (id, user_id, project_id, role, content, citations, source, created_at, turn_id)
+       VALUES (@id, @userId, @projectId, @role, @content, @citations, @source, @createdAt, @turnId)`,
     ),
     messageById: db.prepare('SELECT * FROM assistant_messages WHERE id = ?'),
     listMessages: db.prepare(
@@ -316,6 +379,12 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     });
   }
 
+  /** Stores a confirmed relation of `headSha` to `baseSha`. Unknown (and identical) is never stored. */
+  function putRelation(projectId: string, baseSha: string, headSha: string, relation: CommitRelation): void {
+    if (relation === 'unknown' || relation === 'identical' || baseSha === headSha) return;
+    q.putCommitRelation.run(projectId, baseSha, headSha, relation, now());
+  }
+
   function findingUnscoped(findingId: string): Finding | null {
     const row = q.findingById.get(findingId) as FindingRow | undefined;
     return row ? toFinding(row) : null;
@@ -345,6 +414,13 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
           });
         }
         return toUser(q.userByGitHubId.get(input.githubUserId) as UserRow);
+      });
+    },
+
+    bindGitHubIssuer(issuer) {
+      return tx(() => {
+        q.insertSettingIfMissing.run('github_issuer', issuer);
+        return (q.settingByKey.get('github_issuer') as { value: string }).value;
       });
     },
 
@@ -415,6 +491,23 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       q.deleteToken.run(userId);
     },
 
+    replaceGitHubTokenIf(token, expectedAccessTokenEnc) {
+      const result = q.replaceTokenIf.run({
+        userId: token.userId,
+        accessTokenEnc: token.accessTokenEnc,
+        refreshTokenEnc: token.refreshTokenEnc,
+        accessExpiresAt: token.accessExpiresAt,
+        refreshExpiresAt: token.refreshExpiresAt,
+        updatedAt: token.updatedAt,
+        expected: expectedAccessTokenEnc,
+      });
+      return result.changes > 0;
+    },
+
+    deleteGitHubTokenIf(userId, expectedAccessTokenEnc) {
+      return q.deleteTokenIf.run(userId, expectedAccessTokenEnc).changes > 0;
+    },
+
     // ---- projects ---------------------------------------------------------------------
     createProject(input: NewProject) {
       return tx(() => {
@@ -445,6 +538,34 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       q.setProjectAccess.run(state, checkedAt, projectId);
     },
 
+    updateProjectRepo(projectId, repo) {
+      q.updateProjectRepo.run(repo.repoFullName, repo.defaultBranch, repo.installationId, projectId);
+    },
+
+    bindApprovedRepo(instance, fullName, repoId) {
+      return tx(() => {
+        const bound = q.approvedRepoBinding.get(instance, fullName) as { repo_id: number } | undefined;
+        if (bound === undefined) {
+          // First sight since bindings began (for example just after an upgrade): if a project was
+          // already made from a repository with this name, that is the one the operator approved,
+          // even if a newcomer has taken the name since.
+          const existing = q.oldestLiveProjectRepoId.get(fullName) as { repo_id: number } | undefined;
+          q.bindApprovedRepo.run(instance, fullName, existing?.repo_id ?? repoId, now());
+        } else if (bound.repo_id === 0) {
+          q.rebindForgottenRepo.run(repoId, now(), instance, fullName);
+        }
+        return (q.approvedRepoBinding.get(instance, fullName) as { repo_id: number }).repo_id;
+      });
+    },
+
+    forgetApprovedRepo(instance, fullName) {
+      return tx(() => {
+        const bound = q.approvedRepoBinding.get(instance, fullName) as { repo_id: number } | undefined;
+        q.forgetApprovedRepo.run(instance, fullName, now());
+        return bound !== undefined && bound.repo_id !== 0;
+      });
+    },
+
     // ---- runs -------------------------------------------------------------------------
     createRun(input: NewRun) {
       return tx(() => {
@@ -465,7 +586,11 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
             snapshotId: input.snapshotId,
             commitRelations: toJson(input.commitRelations),
             createdAt: now(),
+            labRequest: input.labRequest === undefined ? null : toJson(input.labRequest),
           });
+          for (const [other, relation] of Object.entries(input.commitRelations)) {
+            if (other !== input.commitSha) putRelation(input.projectId, other, input.commitSha, relation);
+          }
         } catch (err) {
           if (isDuplicateIdempotencyKey(err)) {
             const error = new ValidationError('A run with this idempotency key already exists');
@@ -495,11 +620,36 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       return (q.listRuns.all(projectId, userId, limit) as RunRow[]).map(toRun);
     },
 
+    listRunsPage(userId, projectId, options) {
+      const requested = options?.limit ?? DEFAULT_RUN_LIMIT;
+      const limit = Number.isFinite(requested) ? Math.max(1, Math.min(MAX_RUN_LIMIT, Math.floor(requested))) : DEFAULT_RUN_LIMIT;
+      const before = options?.before;
+      const rows = (
+        before === undefined ? q.listRuns.all(projectId, userId, limit + 1) : q.listRunsBefore.all(before, projectId, userId, limit + 1)
+      ) as RunRow[];
+      const runs = rows.slice(0, limit).map(toRun);
+      return { runs, nextBefore: rows.length > limit ? (runs.at(-1)?.id ?? null) : null };
+    },
+
+    getPreviousRun(userId, runId) {
+      const row = q.previousRun.get(runId, userId) as RunRow | undefined;
+      return row ? toRun(row) : null;
+    },
+
     listActiveRuns() {
       return (q.listActiveRuns.all() as RunRow[]).map(toRun);
     },
 
     getRunUnscoped: runUnscoped,
+
+    getRunLabRequest(runId) {
+      const row = q.runLabRequest.get(runId) as { lab_request: string | null } | undefined;
+      return row?.lab_request ? (JSON.parse(row.lab_request) as JobRequestV1) : null;
+    },
+
+    deleteUnsubmittedRun(runId) {
+      return q.deleteUnsubmittedRun.run(runId).changes > 0;
+    },
 
     updateRun(runId, patch: RunPatch) {
       return tx(() => {
@@ -531,6 +681,7 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
             reason: result.reason,
             durationMs: result.duration_ms,
             position: checkPosition,
+            coverage: result.coverage ? toJson(result.coverage) : null,
           });
           result.observations.forEach((observation, observationPosition) => {
             const observationId = newId('obs');
@@ -669,6 +820,49 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       return (q.eventsForRunOwned.all(runId, userId) as FindingEventRow[]).map(toFindingEvent);
     },
 
+    // ---- commit relations -------------------------------------------------------------
+    getCommitRelation(projectId, baseSha, headSha) {
+      if (baseSha === headSha) return 'identical';
+      const direct = q.commitRelation.get(projectId, baseSha, headSha) as { relation: CommitRelation } | undefined;
+      if (direct) return direct.relation;
+      const inverse = q.commitRelation.get(projectId, headSha, baseSha) as { relation: CommitRelation } | undefined;
+      return inverse ? INVERSE_RELATION[inverse.relation] : 'unknown';
+    },
+
+    putCommitRelation: (projectId, baseSha, headSha, relation) => putRelation(projectId, baseSha, headSha, relation),
+
+    listCommitRelations(projectId) {
+      return q.commitRelationsForProject.all(projectId) as StoredCommitRelation[];
+    },
+
+    // ---- evidence for findings ---------------------------------------------------------
+    listCheckResultsForProject(projectId, checkId) {
+      const rows = q.checkResultsForProjectCheck.all(projectId, checkId) as Array<
+        CheckResultRow & { run_commit_sha: string; run_state: string; run_created_at: string; run_checks_requested: string }
+      >;
+      return rows.map((row) => ({
+        run: {
+          id: row.run_id,
+          commitSha: row.run_commit_sha,
+          state: row.run_state as Run['state'],
+          createdAt: row.run_created_at,
+          checksRequested: JSON.parse(row.run_checks_requested) as Run['checksRequested'],
+        },
+        result: toCheckResult(row),
+      }));
+    },
+
+    listItemObservations(projectId, checkId) {
+      const rows = q.itemObservationsForCheck.all(projectId, checkId) as Array<Pick<ObservationRow, 'id' | 'check_result_id' | 'key' | 'status'> & { path: string | null }>;
+      return rows.map((row) => ({
+        id: row.id,
+        checkResultId: row.check_result_id,
+        key: row.key,
+        status: row.status as ItemObservation['status'],
+        path: typeof row.path === 'string' ? row.path.replace(/^\.\//, '') : null,
+      }));
+    },
+
     // ---- assistant --------------------------------------------------------------------
     addAssistantMessage(input) {
       return tx(() => {
@@ -683,6 +877,7 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
           citations: toJson(input.citations),
           source: input.source,
           createdAt: now(),
+          turnId: input.turnId ?? null,
         });
         return toAssistantMessage(q.messageById.get(id) as AssistantMessageRow);
       });

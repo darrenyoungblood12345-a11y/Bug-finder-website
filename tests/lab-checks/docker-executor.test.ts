@@ -28,6 +28,7 @@ const DOCKER: WorkerConfig['docker'] = {
   startupTimeoutMs: 4000,
 };
 
+const OWNER = 'ownerkey-tests';
 const PROBE_SOURCE = '// stand-in for the sign-in probe\n';
 const temps: string[] = [];
 function tempDir(): string {
@@ -64,6 +65,7 @@ const probeLine = (httpOnly: boolean) =>
       withoutHttpOnly: httpOnly ? 0 : 1,
       cookies: [{ name: 'sid', valueLength: 43, attributes: httpOnly ? ['Path=/', 'HttpOnly', 'SameSite=Lax'] : ['Path=/', 'SameSite=Lax'], unknownAttributes: 0, httpOnly, secure: false, sameSite: 'Lax' }],
     },
+    session: { target: 'redirect', withCookies: 200, withoutCookies: 302 },
     error: null,
   });
 
@@ -93,7 +95,7 @@ function fakeDocker(options: FakeOptions = {}) {
     const [cmd, sub] = args;
     if (cmd === 'version') {
       if (options.version === 'throw') throw new Error('spawn docker ENOENT');
-      return options.version ?? ok('27.0.0\n');
+      return options.version ?? ok('29.0.0\n');
     }
     if (cmd === 'image' && sub === 'inspect') return options.image ?? ok('sha256:abc\n');
     if (cmd === 'run' && args.includes('-d')) return ok('containerid\n');
@@ -122,7 +124,7 @@ async function setup(revisionDir = 'demo-shop/rev-1-missing-httponly', fake = fa
   mkdirSync(probeDir, { mode: 0o700 });
   writeFileSync(path.join(probeDir, 'probe.mjs'), PROBE_SOURCE, { mode: 0o600 });
   chmodSync(probeDir, 0o700);
-  const executor = createDockerExecutor({ docker: DOCKER, snapshotDir, workDir, probeDir, sourceReviewer: reviewer, run: fake.run });
+  const executor = createDockerExecutor({ docker: DOCKER, snapshotDir, workDir, probeDir, sourceReviewer: reviewer, run: fake.run, owner: OWNER });
   const job = makeJob({ repository: REPOSITORY, commitSha: COMMIT, snapshotId, checks: ALL });
   job.mode = 'live';
   return { executor, job, workDir, fake, snapshotId };
@@ -193,10 +195,13 @@ describe('docker executor', () => {
     expect(network).toMatch(/^bf-[0-9a-f]{12}-net$/);
     const suffix = network.slice(3, 15);
     expect(fake.calls.find((c) => c.args[0] === 'network' && c.args[1] === 'create')?.args).toEqual([
-      'network', 'create', '--internal', '--label', 'bug-finder-lab=1', '--label', `bug-finder-job=${suffix}`, network,
+      'network', 'create', '--driver', 'bridge', '--internal',
+      '--opt', 'com.docker.network.bridge.gateway_mode_ipv4=isolated', '--opt', 'com.docker.network.bridge.gateway_mode_ipv6=isolated',
+      '--label', 'bug-finder-lab=1', '--label', `bug-finder-worker=${OWNER}`, '--label', `bug-finder-job=${suffix}`, network,
     ]);
     for (const call of runs) {
       expect(hasSequence(call.args, ['--label', 'bug-finder-lab=1'])).toBe(true);
+      expect(hasSequence(call.args, ['--label', `bug-finder-worker=${OWNER}`])).toBe(true);
       expect(hasSequence(call.args, ['--label', `bug-finder-job=${suffix}`])).toBe(true);
     }
     expect(hasSequence(probe.args, ['--network', network])).toBe(true);
@@ -468,7 +473,7 @@ describe('docker executor', () => {
     let suffix = '';
     const fake = fakeDocker({
       other: (args) => {
-        if (args[0] === 'network' && args[1] === 'create') suffix = args[args.indexOf('--label', 4) + 1]!.split('=')[1]!;
+        if (args[0] === 'network' && args[1] === 'create') suffix = args.find((a) => a.startsWith('bug-finder-job='))!.split('=')[1]!;
         if (args[0] === 'ps') return { code: 0, stdout: 'aaaaaaaaaaaa\nnot an id\nbbbbbbbbbbbb\n', stderr: '' };
         if (args[0] === 'network' && args[1] === 'ls') return { code: 0, stdout: 'cccccccccccc\n', stderr: '' };
         if (args[0] === 'network' && args[1] === 'rm' && args[2] === 'cccccccccccc') return { code: 1, stdout: '', stderr: 'in use' };
@@ -489,25 +494,36 @@ describe('docker executor', () => {
       ['network', 'rm', 'cccccccccccc'],
       ['network', 'ls', '-q', '--filter', `label=bug-finder-job=${suffix}`],
       ['network', 'rm', 'cccccccccccc'],
+      // Listed again to confirm they are gone.
+      ['ps', '-aq', '--filter', `label=bug-finder-job=${suffix}`],
+      ['network', 'ls', '-q', '--filter', `label=bug-finder-job=${suffix}`],
     ]);
     expect(suffix).toMatch(/^[0-9a-f]{12}$/);
-    for (const call of fake.calls.slice(-6)) expect(call.hadSignal).toBe(false);
+    for (const call of fake.calls.slice(-8)) expect(call.hadSignal).toBe(false);
   });
 
-  it('sweepLabLeftovers removes every labelled container and network and never throws', async () => {
+  it('sweepLabLeftovers removes this worker\'s and unowned containers and networks, confirms, and never throws', async () => {
     const calls: string[][] = [];
+    const removed = { containers: false, networks: false };
     const run: DockerRun = async (args) => {
       calls.push(args);
-      if (args[0] === 'ps') return { code: 0, stdout: 'aaaaaaaaaaaa\n', stderr: '' };
-      if (args[0] === 'network' && args[1] === 'ls') return { code: 0, stdout: 'cccccccccccc\ndddddddddddd\n', stderr: '' };
+      if (args[0] === 'rm') removed.containers = true;
+      if (args[0] === 'network' && args[1] === 'rm') removed.networks = true;
+      // Another worker's container is never removed, and stays listed.
+      if (args[0] === 'ps') return { code: 0, stdout: `${removed.containers ? '' : `${'a'.repeat(64)} ${OWNER}\n`}${'b'.repeat(64)} someone-else\n`, stderr: '' };
+      if (args[0] === 'network' && args[1] === 'ls') return { code: 0, stdout: removed.networks ? '' : `${'c'.repeat(64)} ${OWNER}\n${'d'.repeat(64)} \n`, stderr: '' };
       return { code: 0, stdout: '', stderr: '' };
     };
-    expect(await sweepLabLeftovers(run)).toEqual({ containers: 1, networks: 2 });
+    const outcome = await sweepLabLeftovers(run, OWNER);
+    expect(outcome).toEqual({ found: { containers: 1, networks: 2 }, removed: { containers: 1, networks: 2 }, confirmed: true, answered: true });
+    const format = ['--format', '{{.ID}} {{.Label "bug-finder-worker"}}'];
     expect(calls).toEqual([
-      ['ps', '-aq', '--filter', 'label=bug-finder-lab=1'],
-      ['rm', '-f', 'aaaaaaaaaaaa'],
-      ['network', 'ls', '-q', '--filter', 'label=bug-finder-lab=1'],
-      ['network', 'rm', 'cccccccccccc', 'dddddddddddd'],
+      ['ps', '-a', '--no-trunc', '--filter', 'label=bug-finder-lab=1', ...format],
+      ['rm', '-f', 'a'.repeat(64)],
+      ['network', 'ls', '--no-trunc', '--filter', 'label=bug-finder-lab=1', ...format],
+      ['network', 'rm', 'c'.repeat(64), 'd'.repeat(64)],
+      ['ps', '-a', '--no-trunc', '--filter', 'label=bug-finder-lab=1', ...format],
+      ['network', 'ls', '--no-trunc', '--filter', 'label=bug-finder-lab=1', ...format],
     ]);
 
     const empty: string[][] = [];
@@ -515,15 +531,15 @@ describe('docker executor', () => {
       await sweepLabLeftovers(async (args) => {
         empty.push(args);
         return { code: 0, stdout: '', stderr: '' };
-      }),
-    ).toEqual({ containers: 0, networks: 0 });
-    expect(empty.map((a) => a[0])).toEqual(['ps', 'network']);
+      }, OWNER),
+    ).toEqual({ found: { containers: 0, networks: 0 }, removed: { containers: 0, networks: 0 }, confirmed: true, answered: true });
+    expect(empty.map((a) => a[0])).toEqual(['ps', 'network', 'ps', 'network']);
 
     await expect(
       sweepLabLeftovers(async () => {
         throw new Error('daemon down');
-      }),
-    ).resolves.toEqual({ containers: 0, networks: 0 });
+      }, OWNER),
+    ).resolves.toEqual({ found: { containers: 0, networks: 0 }, removed: { containers: 0, networks: 0 }, confirmed: false, answered: false });
   });
 });
 
@@ -546,7 +562,7 @@ describe('docker executor: user input stays out of logs', () => {
         if (args[0] === 'run' && args.includes('--rm')) {
           const dir = args[args.indexOf('-v') + 1]!.replace(/:\/probe:ro$/, '');
           plan = JSON.parse(readFileSync(path.join(dir, 'inputs.json'), 'utf8')) as Plan;
-          const line = { reachable: true, signIn: { status: 302, cookieCount: 1 }, submissions: plan.submissions.map(() => ({ status: probeStatus })), error: null };
+          const line = { reachable: true, signIn: { status: 302, cookieCount: 1 }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, submissions: plan.submissions.map(() => ({ status: probeStatus })), error: null };
           return { code: 0, stdout: `${JSON.stringify(line)}\n`, stderr: '' };
         }
         if (args[0] === 'logs') return { code: 0, stdout: appOutput(plan!, password), stderr: '' };

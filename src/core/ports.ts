@@ -57,6 +57,8 @@ export interface NewRun {
   idempotencyKey: string;
   snapshotId: string;
   commitRelations: Record<string, CommitRelation>;
+  /** The exact job request, recorded before the lab is called so a lost answer can be retried with it. */
+  labRequest?: JobRequestV1;
 }
 
 /** Fields the review service may change on a run after it is created. */
@@ -78,6 +80,21 @@ export interface NewFinding {
 
 export type FindingPatch = Partial<Pick<Finding, 'title' | 'severity' | 'status' | 'lastSeenRunId' | 'lastSeenCommitSha' | 'resolvedRunId'>>;
 
+/** A stored check result with the run fields the finding ledger needs (see listCheckResultsForProject). */
+export interface StoredCheckResult {
+  run: Pick<Run, 'id' | 'commitSha' | 'state' | 'createdAt' | 'checksRequested'>;
+  result: import('./types.ts').CheckResultRecord;
+}
+
+/**
+ * The fields of a stored observation the finding ledger needs (see listItemObservations).
+ * `path`: the file of a source location (without a leading "./"), null for other locations.
+ */
+/** A stored commit relation: `head` is `relation` of `base` (never unknown or identical). */
+export type StoredCommitRelation = [baseSha: string, headSha: string, relation: 'ahead' | 'behind' | 'diverged'];
+
+export type ItemObservation = Pick<import('./types.ts').ObservationRecord, 'id' | 'checkResultId' | 'key' | 'status'> & { path: string | null };
+
 export interface NewFindingEvent {
   findingId: string;
   projectId: string;
@@ -98,6 +115,11 @@ export interface Store {
   /** Creates the fixture user if missing. Keyed by login among fixture users. */
   ensureFixtureUser(input: { login: string; displayName: string }): User;
   getUser(userId: string): User | null;
+  /**
+   * Ties the database to one GitHub instance: records `issuer` if none is recorded yet, and
+   * returns the recorded one (equal to `issuer` the first time).
+   */
+  bindGitHubIssuer(issuer: string): string;
 
   // ---- sessions -----------------------------------------------------------------------
   insertSession(session: Session): void;
@@ -110,6 +132,14 @@ export interface Store {
   putGitHubToken(token: StoredGitHubToken): void;
   getGitHubToken(userId: string): StoredGitHubToken | null;
   deleteGitHubToken(userId: string): void;
+  /**
+   * Compare-and-set: replaces the stored token only while its access token ciphertext is still
+   * `expectedAccessTokenEnc` (each save encrypts with a fresh IV, so the ciphertext names one save).
+   * False when the row was replaced or removed in the meantime.
+   */
+  replaceGitHubTokenIf(token: StoredGitHubToken, expectedAccessTokenEnc: string): boolean;
+  /** Compare-and-delete, with the same meaning as `replaceGitHubTokenIf`. */
+  deleteGitHubTokenIf(userId: string, expectedAccessTokenEnc: string): boolean;
 
   // ---- projects -----------------------------------------------------------------------
   /** One project per (user, mode, repoId). Returns the existing one if it is already there. */
@@ -117,6 +147,21 @@ export interface Store {
   listProjects(userId: string, mode: Mode): Project[];
   getProject(userId: string, projectId: string): Project | null;
   setProjectAccess(projectId: string, state: AccessState, checkedAt: string): void;
+  /** Records the repository's current name, default branch and installation. The project id and its history stay. */
+  updateProjectRepo(projectId: string, repo: { repoFullName: string; defaultBranch: string; installationId: number | null }): void;
+
+  // ---- operator approvals of named repositories ----------------------------------------
+  /**
+   * The repository id an approved `owner/name` (lower case) was first seen with on this GitHub
+   * instance. When the name has no binding yet, records the repository id of the oldest live project
+   * with that name, or `repoId` if there is none. Returns the bound id.
+   */
+  bindApprovedRepo(instance: string, fullName: string, repoId: number): number;
+  /**
+   * Forgets the binding, so the next repository seen under that name is approved (existing projects
+   * are not consulted again). True if a repository was bound.
+   */
+  forgetApprovedRepo(instance: string, fullName: string): boolean;
 
   // ---- runs ---------------------------------------------------------------------------
   createRun(input: NewRun): Run;
@@ -125,10 +170,24 @@ export interface Store {
   getRun(userId: string, runId: string): Run | null;
   /** Newest first. */
   listRuns(userId: string, projectId: string, options?: { limit?: number }): Run[];
+  /**
+   * One page of a project's runs, newest first. `before` is the id of the last run of the previous
+   * page; `nextBefore` is set when older runs exist. An unknown or foreign `before` gives an empty page.
+   */
+  listRunsPage(userId: string, projectId: string, options?: { limit?: number; before?: string }): { runs: Run[]; nextBefore: string | null };
+  /** The run of the same project just before this one in the listing order, or null. */
+  getPreviousRun(userId: string, runId: string): Run | null;
   /** System use (poller): every run that is queued or running, oldest first. */
   listActiveRuns(): Run[];
   /** System use. */
   getRunUnscoped(runId: string): Run | null;
+  /** System use: the job request recorded with the run, or null for runs recorded before requests were kept. */
+  getRunLabRequest(runId: string): JobRequestV1 | null;
+  /**
+   * System use: removes a run that the lab never accepted (no job id, nothing stored for it).
+   * Returns false, and keeps the row, when anything else already happened to it.
+   */
+  deleteUnsubmittedRun(runId: string): boolean;
   updateRun(runId: string, patch: RunPatch): Run;
   /** Stores the lab's results for a run (check results, observations, evidence). Replaces any earlier results for the run. */
   saveRunResults(runId: string, results: CheckResultV1[]): void;
@@ -151,6 +210,26 @@ export interface Store {
   /** Events for one run, across findings (for the report page). Owner-scoped. */
   listFindingEventsForRun(userId: string, runId: string): FindingEvent[];
 
+  // ---- commit relations (system use) --------------------------------------------------
+  /**
+   * How `headSha` relates to `baseSha` in this project, from a relation confirmed in either
+   * direction: `ahead` means head descends from base. `unknown` when none is stored.
+   */
+  getCommitRelation(projectId: string, baseSha: string, headSha: string): CommitRelation;
+  /** Records a relation confirmed by GitHub. `unknown` is never stored, so it never masks a confirmed one. */
+  putCommitRelation(projectId: string, baseSha: string, headSha: string, relation: CommitRelation): void;
+  /** Every relation stored for the project, as [base, head, relation], in one read (the ledger chains them). */
+  listCommitRelations(projectId: string): StoredCommitRelation[];
+
+  // ---- evidence for findings (system use, reconciler) ----------------------------------
+  /**
+   * Every stored result of `checkId` in the project, with the few run fields the ledger
+   * needs, oldest run first. No limit: a finding's evidence must never fall out of reach.
+   */
+  listCheckResultsForProject(projectId: string, checkId: string): StoredCheckResult[];
+  /** Every stored observation in a result of `checkId` in the project, with only the fields the ledger needs. */
+  listItemObservations(projectId: string, checkId: string): ItemObservation[];
+
   // ---- assistant ----------------------------------------------------------------------
   addAssistantMessage(input: {
     userId: string;
@@ -159,6 +238,8 @@ export interface Store {
     content: string;
     citations: Citation[];
     source: AssistantSource;
+    /** Shared by a question and its answers. */
+    turnId?: string | null;
   }): AssistantMessage;
   /** Oldest first. Scoped by BOTH user and project. */
   listAssistantMessages(userId: string, projectId: string, options?: { limit?: number }): AssistantMessage[];
@@ -228,6 +309,8 @@ export interface AuthorizedRepos {
   repos: RepoRef[];
   /** Installed but not on the operator's approved list. Shown greyed out, cannot be reviewed. */
   notApproved: RepoRef[];
+  /** True when GitHub listed more installations or repositories than are walked, so the lists are incomplete. */
+  partial?: boolean;
 }
 
 export interface GitHubProvider {
@@ -238,8 +321,11 @@ export interface GitHubProvider {
   listAuthorizedRepos(userId: string): Promise<AuthorizedRepos>;
   /**
    * Fresh check, made before every job: can this user still read this repository through
-   * the app, and is it approved? Returns null when not. Throws GitHubAuthRequiredError
-   * when the token is gone, RepoNotApprovedError when installed but not approved.
+   * the app, and is it approved? Returns null only when GitHub's complete answer does not
+   * include it. Throws GitHubAuthRequiredError when the token is gone, RepoNotApprovedError
+   * when installed but not approved, and an AppError with code `github_unavailable` when the
+   * answer could not be had or was cut short by the walk's bounds ("could not tell"), which
+   * must never be recorded as a revocation.
    */
   checkRepoAccess(userId: string, repoId: number): Promise<RepoRef | null>;
   /** Newest first, from the default branch. */
@@ -321,11 +407,29 @@ export interface AgentDirectory {
    * reached or created. The caller must already have checked that the project is the user's.
    */
   clientFor(userId: string, projectId: string): Promise<ModelClient>;
+  /**
+   * Whether this user's agent for this project can answer, told apart from whether the agent
+   * host's gateway is reachable. Never creates anything and never throws. `agent` is "ready"
+   * when the agent is served and can be used now, "pending" when it does not exist yet but
+   * the agent manager is reachable to create it on the first question, else "unavailable".
+   */
+  readiness?(userId: string, projectId: string): Promise<AgentReadiness>;
+}
+
+export interface AgentReadiness {
+  gateway: boolean;
+  agent: 'ready' | 'pending' | 'unavailable';
 }
 
 // =======================================================================================
 // Review service (src/reviews)
 // =======================================================================================
+
+/** A started review, and whether this call created it (false: it replays an earlier request with the same token). */
+export interface StartedReview {
+  run: Run;
+  created: boolean;
+}
 
 export interface StartReviewInput {
   commitSha: string;
@@ -346,13 +450,24 @@ export type ObservationChange =
   | 'no_longer_flagged' // suspected in base, head's source check completed on a newer commit without it
   | 'not_flagged_not_newer' // suspected in base, not in head, but head is not a descendant commit
   | 'unchanged_ok' // satisfied in both
-  | 'not_evaluated'; // one side has no verdict (not requested, skipped, unsupported, error, failed run)
+  | 'not_evaluated' // one side has no verdict (not requested, skipped, unsupported, error, failed run)
+  | 'passed_finding_open' // as 'fixed' between these two runs, but the project's finding is still open
+  | 'not_flagged_finding_open'; // as 'no_longer_flagged' between these two runs, but the finding is still open
+
+/**
+ * Why a side of a comparison has the result it has: the run did not request the check, has
+ * not finished, did not finish, finished without a result for it, or has a stored result.
+ */
+export type ComparisonSideState = 'not_requested' | 'pending' | 'incomplete' | 'missing' | 'result';
 
 export interface CheckComparison {
   check: CheckRef;
   title: string;
   base: { outcome: CheckOutcome; summary: string; reason: string | null } | null; // null: not part of that run
   head: { outcome: CheckOutcome; summary: string; reason: string | null } | null;
+  /** Set by the review service; tells apart the reasons a side has no result. */
+  baseState?: ComparisonSideState;
+  headState?: ComparisonSideState;
   observations: Array<{
     key: string;
     title: string;
@@ -360,6 +475,8 @@ export interface CheckComparison {
     base: ObservationWithEvidence | null;
     head: ObservationWithEvidence | null;
     findingId: string | null;
+    /** The stored status of that finding now, apart from what these two runs show. */
+    findingStatus?: FindingStatus | null;
     /** One plain sentence explaining the change, e.g. why it does not count as fixed. */
     explanation: string;
   }>;
@@ -384,6 +501,17 @@ export interface CatalogEntry {
   needsModel: boolean;
 }
 
+/**
+ * The project after an access recheck, and what the recheck found. `unavailable` means GitHub
+ * could not answer (an outage), `inconclusive` that its answer was cut short by the walk's bounds
+ * before this repository: in both the last known state and time are kept.
+ */
+export interface AccessRecheck extends Project {
+  recheck: 'confirmed' | 'revoked' | 'not_approved' | 'unavailable' | 'inconclusive';
+  /** For `inconclusive`: why, in a sentence the person can act on. */
+  recheckDetail?: string;
+}
+
 export interface ReviewService {
   /** Operator-approved checks, in display order. */
   listChecks(): CatalogEntry[];
@@ -392,16 +520,20 @@ export interface ReviewService {
    * Rechecks repository access with GitHub and records the result on the project.
    * Returns the updated project, or null if the user does not own it.
    */
-  refreshAccess(user: User, projectId: string): Promise<Project | null>;
+  refreshAccess(user: User, projectId: string): Promise<AccessRecheck | null>;
   /**
    * Starts a review. In order: check the project is the user's (NotFoundError), validate
    * the input against the catalog (ValidationError), return the existing run for a
-   * repeated requestToken, recheck access (AccessRevokedError), resolve the commit
-   * (ValidationError if unknown), prepare the snapshot, submit the job
-   * (LabUnavailableError leaves no run behind), record the run.
+   * repeated requestToken with the same commit and checks (a different selection is a
+   * ValidationError), recheck access (AccessRevokedError), resolve the commit
+   * (ValidationError if unknown), check the lab is online (LabUnavailableError, nothing
+   * recorded), prepare the snapshot, record the run with its exact job request, submit the
+   * job and attach its id. A refusal by the lab removes the run and rethrows; an answer
+   * that was lost keeps the run, and syncing submits the same request again.
+   * `created` is false when an earlier or concurrent request with the token made the run.
    * Throws NotFoundError when the project is not the user's.
    */
-  startReview(user: User, projectId: string, input: StartReviewInput): Promise<Run>;
+  startReview(user: User, projectId: string, input: StartReviewInput): Promise<StartedReview>;
   /** Polls the lab once for this run and updates records and findings. Owner-scoped: null if not theirs. */
   syncRun(userId: string, runId: string): Promise<Run | null>;
   /** One poller tick: syncs every active run. Never throws. */
@@ -424,7 +556,10 @@ export interface ChangeSummary {
 
 export interface AssistantService {
   /** `backend` says who answers in the user's own words: a personal agent, the bare model, or nobody. */
-  status(): Promise<{ available: boolean; configured: boolean; model: string | null; mode: Mode; backend: 'agent' | 'model' | 'none' }>;
+  status(
+    userId?: string,
+    projectId?: string,
+  ): Promise<{ available: boolean; configured: boolean; model: string | null; mode: Mode; backend: 'agent' | 'model' | 'none'; agent?: AgentReadiness['agent']; gateway?: boolean }>;
   /**
    * Answers from this user's records for this project only. Stores the question and the
    * answer. Never throws for a model outage: the reply then has source "outage" and says

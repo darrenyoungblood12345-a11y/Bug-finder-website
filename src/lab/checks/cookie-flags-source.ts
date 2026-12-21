@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import { CHECK_COOKIE_FLAGS_SOURCE } from '../../checks/catalog.ts';
 import type { CheckResultV1, ObservationV1 } from '../contract.ts';
 import type { SourceFile } from '../ports.ts';
-import { clipText, elapsedMs, noVerdictResult, plainText } from './common.ts';
+import { redactClipped } from '../redact.ts';
+import { clipText, elapsedMs, noVerdictResult, omittedCoverage, plainText, sourceCoverage } from './common.ts';
 
 const KIND = 'source_review' as const;
 const SOURCE_EXTENSIONS = ['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.jsx', '.tsx'];
@@ -500,7 +501,9 @@ const NOT_RUN = ' This is a suspicion from reading the source; the code was not 
 function toObservation(hit: CookieRuleHit, key: string): ObservationV1 {
   const filePath = plainText(hit.path);
   const where = `Line ${hit.line} of ${clipText(filePath, 300)}`;
-  const excerpt = clipText(plainText(hit.text.trim()), EXCERPT_MAX);
+  // The flagged line is repository text: hard-coded values in it are removed before it is kept.
+  const redacted = redactClipped(hit.text.trim(), EXCERPT_MAX, 'source');
+  const excerpt = clipText(plainText(redacted.text), EXCERPT_MAX);
   return {
     key,
     title: RULE_TEXT[hit.rule].title,
@@ -517,7 +520,7 @@ function toObservation(hit: CookieRuleHit, key: string): ObservationV1 {
         type: 'source_excerpt',
         summary: clipText(`${filePath}, line ${hit.line}`, 500),
         data: { path: clipText(filePath, 400), line: hit.line, text: excerpt },
-        redactions: [],
+        redactions: redacted.redactions,
       },
     ],
   };
@@ -570,8 +573,13 @@ export async function cookieFlagsSourceResult(files: readonly SourceFile[], opti
   let filesRead = 0;
   let outOfBudget = false;
   let pausedAt = 0;
-  for (const file of sources) {
+  /** Files not read, or read only in part (a skipped long line, a stop inside the file). */
+  const unreviewed: string[] = [];
+  let capReached = false;
+  let next = 0;
+  for (; next < sources.length; next++) {
     if (hits.length >= MAX_OBSERVATIONS || outOfBudget) break;
+    const file = sources[next] as SourceFile;
     if (budget.work - pausedAt >= YIELD_EVERY_CHARS) {
       pausedAt = budget.work;
       await pause();
@@ -584,8 +592,15 @@ export async function cookieFlagsSourceResult(files: readonly SourceFile[], opti
     if (scan.unclosedComment) unclosedCommentFiles++;
     if (scan.outOfBudget) outOfBudget = true;
     else filesRead++;
+    // The scan of a file stops at the report cap, so a file that reached it may have more.
+    if (hits.length >= MAX_OBSERVATIONS) capReached = true;
+    if (scan.longLinesSkipped > 0 || scan.outOfBudget || hits.length >= MAX_OBSERVATIONS) unreviewed.push(file.path);
   }
+  for (; next < sources.length; next++) unreviewed.push((sources[next] as SourceFile).path);
   throwIfAborted();
+  const left = omittedCoverage(omitted, isSourceCodePath, isSourceCodePath);
+  // A report cap is not tied to the files listed: what it hid is unknown.
+  const coverage = sourceCoverage([...unreviewed, ...left.paths], left.indeterminate || capReached);
   const notFullyRead = sources.length - filesRead;
 
   // What the reader should know about what was not read. Every limit that hid text is named.
@@ -625,6 +640,7 @@ export async function cookieFlagsSourceResult(files: readonly SourceFile[], opti
       reason: null,
       observations: [],
       duration_ms: elapsedMs(started),
+      coverage,
     };
   }
 
@@ -656,5 +672,6 @@ export async function cookieFlagsSourceResult(files: readonly SourceFile[], opti
     reason: null,
     observations,
     duration_ms: elapsedMs(started),
+    coverage,
   };
 }

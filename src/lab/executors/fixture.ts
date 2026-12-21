@@ -16,19 +16,20 @@ import { sessionCookieResult } from '../checks/session-cookie.ts';
 import { detectStack } from '../checks/stack.ts';
 import { readSourceFiles } from '../snapshots.ts';
 import type { SourceReadResult } from '../snapshots.ts';
-import { ALL_LAB_CHECKS, abortError, runChecksInOrder } from './common.ts';
+import { ALL_LAB_CHECKS, abortError, readWhenQuiet, runChecksInOrder } from './common.ts';
 import type { CheckHandler } from './common.ts';
 
 export interface FixtureExecutorOptions {
   startupTimeoutMs?: number;
   /** Local models for the input-logging check. None, and that check is skipped. */
   trafficWriters?: readonly TrafficWriter[];
+  /** The most the models may take to write that check's input, all together. See trafficDeadlineMs. */
+  trafficDeadlineMs?: number;
 }
 
 const REQUEST_TIMEOUT_MS = 3_000;
 const STDERR_KEEP = 4 * 1024;
 const OUTPUT_KEEP = 256 * 1024;
-const LOG_SETTLE_MS = 250;
 
 function reservePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -54,6 +55,26 @@ export function fixtureAppEnv(port: number, username: string, password: string):
   };
 }
 
+/**
+ * Keeps what an app prints, each stream on its own up to `limit` characters, so a line that
+ * arrives in two chunks is never split by a chunk of the other stream between them. The text
+ * is stdout, then stderr, as the Docker executor reads it.
+ */
+export function createOutputKeeper(limit: number = OUTPUT_KEEP) {
+  const kept = { stdout: '', stderr: '' };
+  let complete = true;
+  return {
+    add(stream: 'stdout' | 'stderr', chunk: string): void {
+      const room = limit - kept[stream].length;
+      if (chunk.length > room) complete = false;
+      if (room > 0) kept[stream] += chunk.slice(0, room);
+    },
+    output(): { text: string; complete: boolean } {
+      return { text: kept.stderr ? `${kept.stdout}\n${kept.stderr}` : kept.stdout, complete };
+    },
+  };
+}
+
 interface FixtureApp {
   baseUrl: string;
   username: string;
@@ -63,7 +84,7 @@ interface FixtureApp {
   exitCode(): number | null;
   /** The last bytes the app wrote to stderr. */
   stderrTail(): string;
-  /** Everything the app printed to stdout and stderr, in arrival order, up to OUTPUT_KEEP. */
+  /** Everything the app printed: stdout, then stderr, each up to OUTPUT_KEEP. */
   output(): { text: string; complete: boolean };
   stop(): Promise<void>;
 }
@@ -81,23 +102,13 @@ async function startFixtureApp(dir: string, signal: AbortSignal): Promise<Fixtur
   });
 
   let stderr = '';
-  let output = '';
-  let complete = true;
-  const keep = (chunk: string) => {
-    output += chunk;
-    if (output.length > OUTPUT_KEEP) {
-      output = output.slice(0, OUTPUT_KEEP);
-      complete = false;
-    }
-  };
+  const kept = createOutputKeeper();
   child.stdout?.setEncoding('utf8');
-  child.stdout?.on('data', (chunk: string) => {
-    if (complete) keep(chunk);
-  });
+  child.stdout?.on('data', (chunk: string) => kept.add('stdout', chunk));
   child.stderr?.setEncoding('utf8');
   child.stderr?.on('data', (chunk: string) => {
     stderr = (stderr + chunk).slice(-STDERR_KEEP);
-    if (complete) keep(chunk);
+    kept.add('stderr', chunk);
   });
 
   const stopWaiting = new AbortController();
@@ -126,7 +137,7 @@ async function startFixtureApp(dir: string, signal: AbortSignal): Promise<Fixtur
     stopWaiting: stopWaiting.signal,
     exitCode: () => (exited ? exitCode : null),
     stderrTail: () => stderr,
-    output: () => ({ text: output, complete }),
+    output: () => kept.output(),
     async stop() {
       signal.removeEventListener('abort', onAbort);
       if (!exited) child.kill('SIGKILL');
@@ -162,14 +173,21 @@ async function runFixtureApp(dir: string, startupTimeoutMs: number, signal: Abor
   }
 }
 
-async function runFixtureInputs(dir: string, writers: readonly TrafficWriter[], startupTimeoutMs: number, signal: AbortSignal): Promise<CheckResultV1> {
+async function runFixtureInputs(
+  dir: string,
+  writers: readonly TrafficWriter[],
+  startupTimeoutMs: number,
+  signal: AbortSignal,
+  trafficDeadlineMs?: number,
+): Promise<CheckResultV1> {
   const started = performance.now();
-  const planned = await planInputLogging(dir, writers, signal, started);
+  const planned = await planInputLogging(dir, writers, signal, started, trafficDeadlineMs);
   if ('result' in planned) return planned.result;
   const { plan } = planned;
 
   const app = await startFixtureApp(dir, signal);
   try {
+    let startupOutput: string | null = null;
     const probe = await runInputProbe({
       baseUrl: app.baseUrl,
       username: app.username,
@@ -179,17 +197,22 @@ async function runFixtureInputs(dir: string, writers: readonly TrafficWriter[], 
       startupTimeoutMs,
       requestTimeoutMs: REQUEST_TIMEOUT_MS,
       signal: app.stopWaiting,
+      onSignIn: () => {
+        startupOutput = app.output().text;
+      },
     });
     if (signal.aborted) throw abortError(signal);
-    // Output written while handling the last request can arrive just after its response.
-    if (probe.reachable) await new Promise((resolve) => setTimeout(resolve, LOG_SETTLE_MS));
-    if (signal.aborted) throw abortError(signal);
-    const output = app.output();
+    // Output written while handling the last requests can arrive after their responses, from an
+    // app that writes its log in batches too: read once it has stopped growing.
+    const output = probe.reachable
+      ? await readWhenQuiet(async () => app.output(), (read) => read.text.length, signal, { stop: (read) => !read.complete })
+      : app.output();
     return inputLoggingResult({
       ...plan,
       probe,
       output: output.text,
       outputComplete: output.complete,
+      startupOutput,
       password: app.password,
       startupTimeoutMs,
       exitCode: app.exitCode(),
@@ -235,7 +258,7 @@ export function createFixtureExecutor(options: FixtureExecutorOptions = {}): Job
             return runFixtureApp(dir, startupTimeoutMs, ctx.signal);
           },
         ],
-        [checkRefKey(CHECK_INPUT_NOT_LOGGED), async () => runFixtureInputs(dir, trafficWriters, startupTimeoutMs, ctx.signal)],
+        [checkRefKey(CHECK_INPUT_NOT_LOGGED), async () => runFixtureInputs(dir, trafficWriters, startupTimeoutMs, ctx.signal, options.trafficDeadlineMs)],
         [
           checkRefKey(CHECK_COOKIE_FLAGS_SOURCE),
           async () => {

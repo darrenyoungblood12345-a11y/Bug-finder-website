@@ -144,7 +144,8 @@ describe('real GitHub provider: repositories and access', () => {
       return json({ repositories: Array.from({ length: 100 }, () => repo(11, 'example-org/approved-repo')) });
     };
     const { provider, gh, user } = setup(handler);
-    expect(await provider.checkRepoAccess(user.id, 999_999)).toBeNull();
+    // The walk was cut short by its bounds, so a missing repository is "could not tell", not "no access".
+    await expect(provider.checkRepoAccess(user.id, 999_999)).rejects.toMatchObject({ code: 'github_unavailable' });
     expect(gh.calls.filter((c) => c.url.pathname === '/user/installations')).toHaveLength(2);
     expect(gh.calls.filter((c) => c.url.pathname === '/user/installations/1/repositories')).toHaveLength(11);
     const listed = await provider.listAuthorizedRepos(user.id);

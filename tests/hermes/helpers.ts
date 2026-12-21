@@ -112,6 +112,7 @@ export function fakeHost(): FakeHost {
         if (!host.managerUp) throw new TypeError('fetch failed');
         if (call.authorization !== `Bearer ${MANAGER_SECRET}`) return json({ error: { code: 'unauthorized' } }, 401);
         if (host.managerStatus !== null) return json({ error: { code: 'template_missing' } }, host.managerStatus);
+        if (call.path === '/v1/health' && call.method === 'GET') return json({ ok: true, template_present: true });
         const match = /^\/v1\/agents\/([^/]+)$/.exec(call.path);
         if (!match || call.method !== 'PUT') return json({ error: { code: 'not_found' } }, 404);
         const name = decodeURIComponent(match[1] as string);

@@ -72,3 +72,15 @@ export class InferenceUnavailableError extends AppError {
     super('inference_unavailable', message, options);
   }
 }
+/**
+ * GitHub answered, but lists more installations or repositories than are walked, and this one was
+ * not reached. Keeps the `github_unavailable` code, so it is never recorded as a revocation, but it
+ * is not an outage: trying again gives the same answer, so its message says what to do instead.
+ */
+export class GitHubAccessInconclusiveError extends AppError {
+  constructor(
+    message = 'GitHub lists more installations or repositories than this site checks, so access to this repository could not be confirmed. Trying again will not help: remove the GitHub App from installations or repositories this site does not need.',
+  ) {
+    super('github_unavailable', message);
+  }
+}

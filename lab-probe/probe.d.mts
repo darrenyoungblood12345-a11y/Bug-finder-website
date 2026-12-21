@@ -20,9 +20,21 @@ export interface ProbeSignIn {
   cookies: ProbeCookie[];
 }
 
+/**
+ * The page the sign-in led to (its same-origin redirect target, else the root), requested once
+ * with the cookies the sign-in set and once without. Status 0 means no response.
+ */
+export interface ProbeSession {
+  target: 'redirect' | 'root';
+  withCookies: number;
+  withoutCookies: number;
+}
+
 export interface ProbeResult {
   reachable: boolean;
   signIn: ProbeSignIn | null;
+  /** Present only when the sign-in answered 2xx/3xx and set at least one cookie with a value. */
+  session?: ProbeSession;
   error: string | null;
 }
 
@@ -49,11 +61,28 @@ export interface InputSubmission {
 
 export interface InputProbeResult {
   reachable: boolean;
-  /** Null when the app declares no sign-in or the sign-in request got no response. */
-  signIn: { status: number; cookieCount: number } | null;
-  /** One entry per submission made, in order. Status 0 means no response. Empty when sign-in failed. */
-  submissions: Array<{ status: number }>;
+  /**
+   * Null when the app declares no sign-in or the sign-in request got no response. `cookieCount`:
+   * cookies kept with a value. `cookieNames`: the names of up to 8 of them, never a value.
+   */
+  signIn: { status: number; cookieCount: number; cookieNames?: string[] } | null;
+  /** When the sign-in request was sent (milliseconds since the epoch), when one was. */
+  signInSentAt?: number;
+  /** After a sign-in that answered 2xx/3xx and set a cookie: the page it led to, with and without the cookies. */
+  session?: ProbeSession;
+  /**
+   * After the same sign-in: the first declared route posted once without the cookies, with a
+   * fixed value and no marker. `toSignIn`: answered with a redirect to the declared sign-in path.
+   */
+  control?: { status: number; toSignIn: boolean };
+  /**
+   * One entry per submission made, in order. Status 0 means no response. `toSignIn`: answered
+   * with a redirect to the declared sign-in path. Empty when the sign-in failed or set no cookie.
+   */
+  submissions: Array<{ status: number; toSignIn?: boolean }>;
   error: string | null;
+  /** Set when the plan itself was refused (see inputPlanProblem): nothing was sent to the app. */
+  invalidPlan?: true;
 }
 
 export interface InputProbeOptions {
@@ -65,6 +94,8 @@ export interface InputProbeOptions {
   startupTimeoutMs?: number;
   requestTimeoutMs?: number;
   signal?: AbortSignal;
+  /** Called just before the sign-in request is sent. */
+  onSignIn?: () => void;
 }
 
 export function inputPlanProblem(plan: unknown): string | null;

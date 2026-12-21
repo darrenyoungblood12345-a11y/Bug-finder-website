@@ -7,17 +7,40 @@ import { FINDING_KIND_LABELS, findingStatusBadge, formatTime, runStateBadge, sho
 import { csrfField, layout, notice } from '../layout.ts';
 import type { PageContext } from '../layout.ts';
 
-export type CommitListState = { state: 'ok'; commits: CommitInfo[] } | { state: 'github_auth' } | { state: 'unavailable' } | { state: 'not_loaded' };
+export type CommitListState =
+  | { state: 'ok'; commits: CommitInfo[] }
+  | { state: 'github_auth' }
+  | { state: 'unavailable' }
+  | { state: 'not_loaded' }
+  /** GitHub's complete answer no longer includes the repository for this user. */
+  | { state: 'no_access' }
+  | { state: 'not_approved' }
+  /** GitHub answered, but the walk was cut short before this repository: retrying gives the same answer. */
+  | { state: 'inconclusive'; reason: string };
 
 export interface ProjectView {
   project: Project;
   lab: { online: boolean; detail: string | null };
+  /** One page of runs, newest first. */
   runs: Run[];
+  /** The cursor this page was opened with, or null for the newest runs. */
+  runsBefore: string | null;
+  /** Set when older runs exist: the cursor of the next page. */
+  nextRunsBefore: string | null;
+  latestRun: Run | null;
   findings: Finding[];
   commits: CommitListState;
   checks: CatalogEntry[];
   requestToken: string;
   message: { kind: 'info' | 'warning' | 'error'; text: string } | null;
+  /** The commit and checks to show as chosen, after a submission came back with an error. */
+  selection?: ReviewSelection | null;
+}
+
+/** `checks` holds `id@version` values; null means the default (every check). */
+export interface ReviewSelection {
+  commitSha: string | null;
+  checks: string[] | null;
 }
 
 export const LAB_OFFLINE_TEXT = 'The lab is offline. Reports stay readable; new reviews cannot start until it is back.';
@@ -44,6 +67,15 @@ function runOption(run: Run, selected: boolean): SafeHtml {
   return html`<option value="${run.id}"${selected ? html` selected` : ''}>${shortSha(run.commitSha)} ${run.commitSummary} (${formatTime(run.createdAt)})</option>`;
 }
 
+function runPager(view: ProjectView): SafeHtml {
+  const links: SafeHtml[] = [];
+  if (view.runsBefore !== null) links.push(html`<a href="/projects/${view.project.id}">Newest runs</a>`);
+  if (view.nextRunsBefore !== null) links.push(html`<a href="/projects/${view.project.id}?runs_before=${view.nextRunsBefore}">Older runs</a>`);
+  if (links.length === 0) return html``;
+  const note = view.nextRunsBefore !== null ? html`<span class="muted">More runs exist than are listed here.</span> ` : '';
+  return html`<p class="pager">${note}${links.map((link, i) => html`${i > 0 ? ' · ' : ''}${link}`)}</p>`;
+}
+
 function compareForm(view: ProjectView): SafeHtml {
   if (view.runs.length < 2) return html`<p class="muted">Two runs are needed to compare.</p>`;
   return html`<form method="get" action="/projects/${view.project.id}/compare" class="form-row">
@@ -58,21 +90,36 @@ function commitSelect(view: ProjectView): SafeHtml {
   if (commits.state === 'github_auth') {
     return notice('warning', html`Your GitHub sign-in has expired, so the commit list cannot be loaded. <a href="/auth/github">Sign in with GitHub again</a>.`);
   }
+  if (commits.state === 'no_access') {
+    return notice('warning', 'GitHub does not list this repository for your account through the GitHub App any more, so the commit list cannot be loaded. Reinstall the app on it if needed, then recheck access below.');
+  }
+  if (commits.state === 'not_approved') {
+    return notice('warning', "This repository is not on the operator's approved list, so the commit list cannot be loaded. Ask the operator to approve it, then recheck access below.");
+  }
+  if (commits.state === 'inconclusive') {
+    return notice('warning', `The commit list cannot be loaded. ${commits.reason}`);
+  }
   if (commits.state === 'unavailable' || commits.state === 'not_loaded') {
     return notice('warning', 'GitHub is unavailable right now, so the commit list cannot be loaded. Try again in a few minutes.');
   }
   if (commits.commits.length === 0) return html`<p class="muted">No commits were found on the default branch.</p>`;
   return html`<label class="field">Commit (newest first)
     <select name="commitSha" required>
-      ${commits.commits.map((c) => html`<option value="${c.sha}">${shortSha(c.sha)} ${c.summary} (${formatTime(c.committedAt)})</option>`)}
+      ${commits.commits.map((c) => html`<option value="${c.sha}"${c.sha === view.selection?.commitSha ? html` selected` : ''}>${shortSha(c.sha)} ${c.summary} (${formatTime(c.committedAt)})</option>`)}
     </select></label>`;
+}
+
+function recheckForm(ctx: PageContext, project: Project): SafeHtml {
+  // A revoked project asks for a recheck; an active one can still pull a new name or default branch from GitHub.
+  const label = project.accessState === 'revoked' ? 'Recheck access' : 'Refresh from GitHub';
+  return html`<form method="post" action="/projects/${project.id}/access/refresh" class="inline-form">${csrfField(ctx)}<button type="submit" class="button">${label}</button></form>`;
 }
 
 function reviewForm(ctx: PageContext, view: ProjectView): SafeHtml {
   const { project } = view;
   if (project.accessState === 'revoked') {
     return html`${notice('error', REVOKED_TEXT)}
-      <form method="post" action="/projects/${project.id}/access/refresh" class="inline-form">${csrfField(ctx)}<button type="submit" class="button">Recheck access</button></form>`;
+      ${recheckForm(ctx, project)}`;
   }
   const canSubmit = view.lab.online && view.commits.state === 'ok' && view.commits.commits.length > 0;
   return html`<form method="post" action="/projects/${project.id}/reviews" class="review-form">
@@ -83,7 +130,7 @@ function reviewForm(ctx: PageContext, view: ProjectView): SafeHtml {
       <legend>Checks</legend>
       ${view.checks.map(
         (c) => html`<div class="check-option">
-          <label><input type="checkbox" name="checks" value="${c.ref.id}@${c.ref.version}" checked> <strong>${c.title}</strong>
+          <label><input type="checkbox" name="checks" value="${c.ref.id}@${c.ref.version}"${(view.selection?.checks ?? null) === null || view.selection?.checks?.includes(`${c.ref.id}@${c.ref.version}`) ? html` checked` : ''}> <strong>${c.title}</strong>
             <span class="muted">(${c.kind === 'assertion' ? 'assertion' : 'source review'}${c.needsModel ? ', needs the local model' : ''})</span></label>
           <p>${c.description}</p>
           <p class="muted">Not tested: ${c.notTested}</p>
@@ -99,7 +146,7 @@ export function renderProject(ctx: PageContext, view: ProjectView): string {
   const { project, runs } = view;
   const open = view.findings.filter((f) => f.status === 'open');
   const resolved = view.findings.filter((f) => f.status !== 'open');
-  const last = runs[0];
+  const last = view.latestRun;
   const access = project.accessState === 'ok' ? 'Confirmed' : project.accessState === 'revoked' ? 'Revoked' : 'Not checked yet';
   return layout(ctx, {
     title: project.repoFullName,
@@ -113,6 +160,7 @@ export function renderProject(ctx: PageContext, view: ProjectView): string {
           <dt>Lab</dt><dd>${view.lab.online ? 'Online' : 'Offline'}</dd>
           <dt>Last run</dt><dd>${last ? html`<a href="/runs/${last.id}">${shortSha(last.commitSha)} ${last.commitSummary}</a> ${runStateBadge(last.state)}` : 'No runs yet'}</dd>
         </dl>
+        ${project.accessState === 'revoked' ? '' : recheckForm(ctx, project)}
         <p><a href="/projects/${project.id}/assistant">Ask the assistant about this project</a></p>
       </section>
       <section class="card">
@@ -132,11 +180,13 @@ export function renderProject(ctx: PageContext, view: ProjectView): string {
         ${runs.length === 0
           ? html`<p class="empty">No runs yet. Pick a commit and the checks above, then start a review.</p>`
           : html`<table class="table">
-              <thead><tr><th>Commit</th><th>State</th><th>Started</th></tr></thead>
+              <thead><tr><th>Commit</th><th>State</th><th>Started</th><th></th></tr></thead>
               <tbody>${runs.map(
-                (r) => html`<tr><td><a href="/runs/${r.id}">${shortSha(r.commitSha)}</a> ${r.commitSummary}</td><td>${runStateBadge(r.state)}</td><td>${formatTime(r.createdAt)}</td></tr>`,
+                (r) => html`<tr><td><a href="/runs/${r.id}">${shortSha(r.commitSha)}</a> ${r.commitSummary}</td><td>${runStateBadge(r.state)}</td><td>${formatTime(r.createdAt)}</td>
+                  <td>${last && r.id !== last.id ? html`<a href="/projects/${project.id}/compare?base=${r.id}&head=${last.id}">Compare with latest</a>` : ''}</td></tr>`,
               )}</tbody>
             </table>`}
+        ${runPager(view)}
         <h3>Compare two runs</h3>
         ${compareForm(view)}
       </section>`,

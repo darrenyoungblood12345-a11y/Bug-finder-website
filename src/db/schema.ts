@@ -211,6 +211,61 @@ export const MIGRATIONS: readonly string[] = [
   );
   CREATE INDEX project_notes_scope ON project_notes (user_id, project_id, created_at);
   `,
+  // Settings that belong to the database itself. `github_issuer` ties a live database to one
+  // GitHub instance, because users are keyed by GitHub's numeric account id, which is only
+  // unique within one instance. An existing database records the instance it next starts with.
+  `
+  CREATE TABLE instance_settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+  `,
+  // An operator approves repositories by owner/name; names can be reused, so each approved name is
+  // bound to the repository id it was first seen with on a GitHub instance (see src/github/real.ts).
+  `
+  CREATE TABLE approved_repo_bindings (
+    instance  TEXT NOT NULL,
+    full_name TEXT NOT NULL,
+    repo_id   INTEGER NOT NULL,
+    bound_at  TEXT NOT NULL,
+    PRIMARY KEY (instance, full_name)
+  );
+  `,
+  // The exact job request of a run, recorded before the lab is called, so that a submission
+  // whose answer was lost can be sent again with the same idempotency key. Older rows keep NULL.
+  `
+  ALTER TABLE runs ADD COLUMN lab_request TEXT;
+  `,
+  // Commit relations confirmed by GitHub, per project and commit pair, so that a relation
+  // learned for one run serves every run (in both directions). Unknown is never stored.
+  // Each check result keeps the coverage its source review reported (NULL: none reported).
+  // The finding ledger reads one check's results of a project at a time (src/reviews/ledger.ts).
+  `
+  CREATE TABLE commit_relations (
+    project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+    base_sha   TEXT NOT NULL,
+    head_sha   TEXT NOT NULL,
+    relation   TEXT NOT NULL CHECK (relation IN ('ahead', 'behind', 'diverged')),
+    checked_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, base_sha, head_sha)
+  );
+  -- Only rows holding a JSON object are read (one malformed value must not stop the upgrade),
+  -- and only keys that are full lowercase commit ids.
+  INSERT OR IGNORE INTO commit_relations (project_id, base_sha, head_sha, relation, checked_at)
+    SELECT r.project_id, j.key, r.commit_sha, j.value, r.created_at
+    FROM runs r,
+      json_each(CASE WHEN json_valid(r.commit_relations) AND json_type(r.commit_relations) = 'object' THEN r.commit_relations ELSE '{}' END) j
+    WHERE j.value IN ('ahead', 'behind', 'diverged') AND j.key <> r.commit_sha
+      AND length(j.key) = 40 AND j.key NOT GLOB '*[^0-9a-f]*';
+
+  ALTER TABLE check_results ADD COLUMN coverage TEXT;
+  CREATE INDEX check_results_project_check ON check_results (project_id, check_id);
+  `,
+  // An assistant question and its answers share a turn id, so overlapping questions are never
+  // paired with each other's answers. Rows written before this have none and are paired as before.
+  `
+  ALTER TABLE assistant_messages ADD COLUMN turn_id TEXT;
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

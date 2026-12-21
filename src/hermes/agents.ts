@@ -2,13 +2,14 @@ import { z } from 'zod';
 import type { HermesConfig, ModelConfig } from '../config.ts';
 import { InferenceUnavailableError } from '../core/errors.ts';
 import type { Logger } from '../compose.ts';
-import type { AgentDirectory, ModelChatRequest, ModelChatResponse, ModelClient } from '../core/ports.ts';
+import type { AgentDirectory, AgentReadiness, ModelChatRequest, ModelChatResponse, ModelClient } from '../core/ports.ts';
 import { AgentHttpError, AgentRunAbandonedError, agentPath, createHermesAgentClient } from './client.ts';
-import type { HermesClientDeps } from './client.ts';
+import type { HermesAgentClient, HermesClientDeps } from './client.ts';
 import { MANAGER_ROUTES } from './manager.ts';
 import { agentKeyFor, agentNameFor } from './names.ts';
 
 const ensureReplySchema = z.object({ name: z.string(), created: z.boolean() });
+const healthSchema = z.object({ ok: z.boolean() });
 const toolsetsSchema = z.object({ data: z.array(z.object({ name: z.string(), enabled: z.boolean() })).min(1) });
 
 /** How often, and how long apart, a just-created agent is retried while the host starts serving it. */
@@ -34,6 +35,8 @@ export interface HermesAgentsOptions {
   /** Test hooks: the wait between attempts on a new agent, and the client's own timing. */
   sleep?: (ms: number) => Promise<void>;
   client?: Pick<HermesClientDeps, 'sleep' | 'now' | 'settleMs'>;
+  /** Test hook: the bound on each gateway or manager check, and on the whole readiness check. */
+  checkTimeoutMs?: number;
 }
 
 /**
@@ -50,6 +53,7 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
   const { hermes } = options;
   const doFetch = options.fetch ?? globalThis.fetch;
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const checkTimeoutMs = options.checkTimeoutMs ?? CHECK_TIMEOUT_MS;
   const configured = Boolean(hermes.baseUrl && hermes.managerUrl && hermes.managerSecret && (hermes.apiKey || hermes.agentKeySecret));
   /** Agents this process has seen the manager confirm. */
   const ensured = new Set<string>();
@@ -59,7 +63,13 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
 
   const keyFor = (name: string) => (hermes.agentKeySecret ? agentKeyFor(hermes.agentKeySecret, name) : (hermes.apiKey as string));
 
-  function oneAtATime<T>(name: string, work: () => Promise<T>): Promise<T> {
+  /**
+   * `cleanup` resolves once the work's background tasks are done. The line waits for it: a
+   * session delete still writes to the agent's home after the answer has been returned, and
+   * the next question must not run beside it. The user who asked is not kept waiting by this;
+   * only a next question to the same agent is.
+   */
+  function oneAtATime<T>(name: string, work: () => Promise<T>, cleanup: () => Promise<void>): Promise<T> {
     const line = lines.get(name) ?? { tail: Promise.resolve(), count: 0 };
     if (line.count >= MAX_IN_LINE_PER_AGENT) return Promise.reject(new InferenceUnavailableError('The agent is busy with an earlier question'));
     lines.set(name, line);
@@ -68,9 +78,9 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
     // The line moves on when the turn is over. For a turn that was given up on, that is not
     // when the caller got its error but when Hermes has stopped working on it.
     const over = result.then(
-      () => undefined,
-      (error: unknown) => (error instanceof AgentRunAbandonedError ? error.settled : undefined),
-    );
+      () => cleanup(),
+      (error: unknown) => (error instanceof AgentRunAbandonedError ? error.settled : cleanup()),
+    ).catch(() => undefined);
     line.tail = over;
     void over.then(() => {
       line.count -= 1;
@@ -118,19 +128,19 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
     }
   }
 
-  function gatewayGet(name: string, path: string): Promise<Response> {
+  function gatewayGet(name: string, path: string, signal: AbortSignal = AbortSignal.timeout(checkTimeoutMs)): Promise<Response> {
     return doFetch(`${hermes.baseUrl}${agentPath(name, path)}`, {
       method: 'GET',
       headers: { accept: 'application/json', authorization: `Bearer ${keyFor(name)}` },
-      signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
+      signal,
       redirect: 'error',
     });
   }
 
   /** True only when the gateway answers "no such agent" for a name no agent can have. */
-  async function keepsAgentsApart(): Promise<'yes' | 'no' | 'unreachable'> {
+  async function keepsAgentsApart(signal?: AbortSignal): Promise<'yes' | 'no' | 'unreachable'> {
     try {
-      const response = await gatewayGet(CANARY_AGENT, '/v1/models');
+      const response = await gatewayGet(CANARY_AGENT, '/v1/models', signal);
       await discard(response);
       return response.status === 404 ? 'yes' : 'no';
     } catch {
@@ -172,7 +182,7 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
     }
   }
 
-  function clientFor(name: string): ModelClient {
+  function clientFor(name: string): HermesAgentClient {
     return createHermesAgentClient(
       {
         baseUrl: hermes.baseUrl as string,
@@ -186,8 +196,80 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
     );
   }
 
+  /** True when the agent manager answers its health route and has its template. Creates nothing. */
+  async function managerHealthy(signal: AbortSignal): Promise<boolean> {
+    try {
+      const response = await doFetch(`${hermes.managerUrl}${MANAGER_ROUTES.health}`, {
+        method: 'GET',
+        headers: { accept: 'application/json', authorization: `Bearer ${hermes.managerSecret}` },
+        signal,
+        redirect: 'error',
+      });
+      if (!response.ok) {
+        await discard(response);
+        return false;
+      }
+      return healthSchema.safeParse(await response.json()).data?.ok === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Whether one agent can answer now. A question first asks the manager to confirm the agent
+   * unless this process already has, so an agent the gateway serves is ready only when that
+   * confirmation is done or the manager is reachable. Nothing is created here.
+   *
+   * This runs on every assistant page load, so it is bounded as a whole: the gateway's
+   * separation check, the agent's toolsets and the manager's health are asked at the same
+   * time, under one deadline. When the deadline passes first, the agent is unavailable.
+   */
+  async function readiness(name: string): Promise<AgentReadiness> {
+    if (!configured) return { gateway: false, agent: 'unavailable' };
+    const signal = AbortSignal.timeout(checkTimeoutMs);
+    let gatewaySeen = false;
+
+    // None of these three rejects: each failure is an answer.
+    const apart = keepsAgentsApart(signal);
+    const toolsets = (async (): Promise<'missing' | 'memory-only' | 'refused'> => {
+      try {
+        const response = await gatewayGet(name, '/v1/toolsets', signal);
+        if (!response.ok) {
+          await discard(response);
+          return response.status === 404 ? 'missing' : 'refused';
+        }
+        const parsed = toolsetsSchema.safeParse(await response.json());
+        return parsed.success && parsed.data.data.every((t) => !t.enabled || t.name === ALLOWED_TOOLSET) ? 'memory-only' : 'refused';
+      } catch {
+        return 'refused';
+      }
+    })();
+    const manager = managerHealthy(signal);
+
+    const decide = async (): Promise<AgentReadiness> => {
+      if ((await apart) !== 'yes') return { gateway: false, agent: 'unavailable' };
+      gatewaySeen = true;
+      const tools = await toolsets;
+      if (tools === 'missing') return { gateway: true, agent: (await manager) ? 'pending' : 'unavailable' };
+      if (tools === 'refused') return { gateway: true, agent: 'unavailable' };
+      return { gateway: true, agent: ensured.has(name) || (await manager) ? 'ready' : 'unavailable' };
+    };
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<AgentReadiness>((resolve) => {
+      timer = setTimeout(() => resolve({ gateway: gatewaySeen, agent: 'unavailable' }), checkTimeoutMs);
+    });
+    try {
+      return await Promise.race([decide(), deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   return {
     describe: () => ({ configured, kind: 'hermes' }),
+
+    readiness: (userId, projectId) => readiness(agentNameFor(userId, projectId)),
 
     async available() {
       if (!configured) return false;
@@ -229,7 +311,7 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
         describe: inner.describe,
         available: inner.available,
         estimateTokens: inner.estimateTokens,
-        chat: (request) => oneAtATime(name, () => chat(request)),
+        chat: (request) => oneAtATime(name, () => chat(request), () => inner.cleanupDone()),
       };
     },
   };
