@@ -71,7 +71,7 @@ function recordingLogger() {
 }
 
 describe('repair 1: the final state cannot be saved', () => {
-  it('serves failed/internal from memory after retries, and the engine stays consistent', async () => {
+  it('keeps showing the durable running state after retries, reports not ready and starts nothing new', async () => {
     const jobs = flakyStore((j) => j.state === 'complete');
     const logger = recordingLogger();
     const engine = engineWith(fakeExecutor(), jobs, { logger });
@@ -79,17 +79,19 @@ describe('repair 1: the final state cannot be saved', () => {
     const { job_id } = engine.submit(makeRequest());
     await engine.idle();
 
+    // Never an outcome that a restart would replace: the disk still says running.
     const status = validStatus(engine, job_id);
-    expect(status.state).toBe('failed');
-    expect(status.failure).toEqual({ code: 'internal', message: 'The lab could not record the result' });
-    expect(engine.health().running).toBe(0);
+    expect(status.state).toBe('running');
+    expect(status.results).toBeNull();
     expect(jobs.inner.get(job_id)?.state).toBe('running');
+    expect(engine.health()).toMatchObject({ ok: false, running: 0 });
+    expect(engine.health().detail).toContain('could not save a job result');
     expect(logger.lines.some((l) => l.startsWith('error:') && l.includes('could not record'))).toBe(true);
 
-    // The engine keeps working: the next job runs (and is also served from memory).
+    // A job accepted now waits instead of running into the same failure.
     const second = engine.submit(makeRequest());
     await engine.idle();
-    expect(validStatus(engine, second.job_id).state).toBe('failed');
+    expect(validStatus(engine, second.job_id).state).toBe('queued');
   });
 
   it('retries a transient failure and records the real outcome', async () => {
@@ -103,14 +105,14 @@ describe('repair 1: the final state cannot be saved', () => {
     expect(jobs.inner.get(job_id)?.state).toBe('complete');
   });
 
-  it('a duplicate submission reports the in-memory final state', async () => {
+  it('a duplicate submission reports the durable state, not the unsaved one', async () => {
     const jobs = flakyStore((j) => j.state === 'complete');
     const engine = engineWith(fakeExecutor(), jobs);
     engine.start();
     const request = makeRequest();
     engine.submit(request);
     await engine.idle();
-    expect(engine.submit(request)).toMatchObject({ state: 'failed', duplicate: true });
+    expect(engine.submit(request)).toMatchObject({ state: 'running', duplicate: true });
   });
 });
 
@@ -131,7 +133,7 @@ describe('repair 2: the running state cannot be saved', () => {
     expect(validStatus(engine, second.job_id).state).toBe('complete');
   });
 
-  it('keeps the failure in memory when no save works, from submit and from the pump after a job', async () => {
+  it('keeps showing queued when neither the start nor the failure can be saved', async () => {
     const jobs = flakyStore((j) => j.state !== 'queued' && j.request.idempotency_key !== 'repair2-good-key');
     const engine = engineWith(fakeExecutor(), jobs);
     engine.start();
@@ -140,32 +142,32 @@ describe('repair 2: the running state cannot be saved', () => {
     await engine.idle();
     expect(validStatus(engine, good.job_id).state).toBe('complete');
     const status = validStatus(engine, bad.job_id);
-    expect(status.state).toBe('failed');
-    expect(status.failure).toEqual({ code: 'internal', message: 'The lab could not record the result' });
+    expect(status.state).toBe('queued');
+    expect(status.failure).toBeNull();
     expect(jobs.inner.get(bad.job_id)?.state).toBe('queued');
-    expect(engine.health()).toMatchObject({ queued: 0, running: 0 });
+    expect(engine.health()).toMatchObject({ ok: false, queued: 0, running: 0 });
   });
 });
 
 describe('repair 3: the grace timer cannot save', () => {
-  it('records the failure in memory without an uncaught exception', async () => {
+  it('keeps the durable running state without an uncaught exception', async () => {
     const release = deferred<never[]>();
     const executor = fakeExecutor(() => release.promise);
     const jobs = flakyStore((j) => j.state === 'failed');
     const engine = engineWith(executor, jobs, { jobTimeoutMs: 20 });
     engine.start();
     const { job_id } = engine.submit(makeRequest());
-    await vi.waitFor(() => expect(engine.status(job_id)?.state).toBe('failed'), { timeout: 2000 });
+    await vi.waitFor(() => expect(engine.health().detail).toContain('has not stopped'), { timeout: 2000 });
     // Let the retries run out.
     await new Promise((r) => setTimeout(r, 500));
-    expect(validStatus(engine, job_id).state).toBe('failed');
+    expect(validStatus(engine, job_id).state).toBe('running');
     release.resolve([]);
     await engine.idle();
     const status = validStatus(engine, job_id);
-    expect(status.state).toBe('failed');
-    expect(status.failure).toEqual({ code: 'internal', message: 'The lab could not record the result' });
+    expect(status.state).toBe('running');
     expect(jobs.inner.get(job_id)?.state).toBe('running');
-    expect(engine.health().running).toBe(0);
+    expect(engine.health()).toMatchObject({ ok: false, running: 0 });
+    expect(engine.health().detail).toContain('could not save a job result');
   });
 });
 

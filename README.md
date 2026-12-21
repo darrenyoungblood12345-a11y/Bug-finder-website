@@ -208,6 +208,11 @@ Every request carries `Authorization: Bearer <shared secret>`.
 - **Worker interruption**: jobs are kept on disk. A job that was running when the worker
   stopped is retried up to `LAB_MAX_ATTEMPTS`, then fails as `worker_interrupted`. The website
   shows such a run as incomplete, with no result for any check.
+- **Health**: `ok` is `false`, with a `detail`, while the worker cannot safely take a job: a
+  timed-out job has not stopped, a job's result could not be saved to disk yet, or the executor
+  reports that it is not ready. Queued jobs wait meanwhile. A job's state only becomes
+  `complete` or `failed` once that state is saved, so a restart never changes an outcome the
+  website has seen. Restart the worker if `ok` stays `false`.
 - The website only uses an answer that matches the run it asked for (commit, key, mode, job,
   snapshot, checks in order, and each result's kind). Anything else fails the run as
   `lab_mismatch` and stores nothing.

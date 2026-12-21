@@ -83,21 +83,42 @@ function assertJobId(jobId: string): void {
 /** Temp files written by `writeAtomically`: `.<job_id>.<hex>.tmp`. */
 const LEFTOVER_TEMP = /^\.job_[0-9a-z]{8,40}\.[0-9a-f]+\.tmp$/;
 
-/** Makes a rename in `dir` durable. Some platforms cannot fsync a directory; that is ignored. */
-function syncDirectory(dir: string): void {
-  let fd: number | undefined;
+/**
+ * Thrown by a save whose rename happened but could not be confirmed durable: after a crash
+ * the job file may hold the new record or the previous one. The caller must not acknowledge
+ * the save. The store keeps serving the previous record; a later save of the same job
+ * replaces the file again, and a restart loads whichever complete record survived.
+ */
+export class UncertainWriteError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'UncertainWriteError';
+  }
+}
+
+/** Errors from fsync on a directory that mean the file system cannot sync directories at all. */
+const DIRECTORY_SYNC_UNSUPPORTED = new Set(['EINVAL', 'ENOTSUP', 'EOPNOTSUPP']);
+
+/**
+ * Makes a rename in `dir` durable. Returns false when this platform or file system cannot sync
+ * a directory at all (Windows cannot open one; some file systems refuse fsync on one): the
+ * file itself was fsynced, which is all such a platform offers. Any other failure is a real
+ * I/O error and is thrown.
+ */
+function syncDirectory(dir: string): boolean {
+  if (process.platform === 'win32') return false;
+  const fd = fs.openSync(dir, 'r');
   try {
-    fd = fs.openSync(dir, 'r');
     fs.fsyncSync(fd);
-  } catch {
-    // Not supported here (for example Windows); the file itself was already fsynced.
+    return true;
+  } catch (err) {
+    if (DIRECTORY_SYNC_UNSUPPORTED.has((err as NodeJS.ErrnoException).code ?? '')) return false;
+    throw err;
   } finally {
-    if (fd !== undefined) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // ignore
-      }
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // The sync result above is what matters.
     }
   }
 }
@@ -136,6 +157,10 @@ export function createFileJobStore(dir: string, options: { logger?: JobStoreLogg
   const logger = options.logger;
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const memory = createMemoryJobStore();
+  /** Highest seq ever written, including saves that failed: a retry must not reuse it. */
+  let seqFloor = -1;
+  let warnedUnsupportedSync = false;
+  const loaded = new Map<string, StoredJob>();
 
   for (const name of fs.readdirSync(dir).sort()) {
     if (LEFTOVER_TEMP.test(name)) {
@@ -165,11 +190,21 @@ export function createFileJobStore(dir: string, options: { logger?: JobStoreLogg
         continue;
       }
       const { format: _format, ...job } = parsed.data;
-      memory.save(job);
+      const twin = loaded.get(job.request.idempotency_key);
+      if (twin) {
+        // Only an uncertain save leaves two jobs for one key: the website was not told about the
+        // first, then submitted again. Keep the later one, which is the one it was told about.
+        // The earlier one never ran: a job only runs once its save was acknowledged, and the
+        // store removes an unacknowledged new job's file again (this pair means that failed).
+        logger?.warn(`job store: two jobs share an idempotency key; keeping the later one`);
+        if (twin.seq > job.seq) continue;
+      }
+      loaded.set(job.request.idempotency_key, job);
     } catch {
       logger?.warn(`job store: skipping ${expectedId}: file could not be read`);
     }
   }
+  for (const job of loaded.values()) memory.save(job);
 
   function writeAtomically(job: StoredJob): void {
     const target = path.join(dir, `${job.job_id}.json`);
@@ -188,17 +223,47 @@ export function createFileJobStore(dir: string, options: { logger?: JobStoreLogg
       fs.rmSync(temp, { force: true });
       throw err;
     }
-    syncDirectory(dir);
+    let synced: boolean;
+    try {
+      synced = syncDirectory(dir);
+    } catch (err) {
+      throw new UncertainWriteError(`job store: job ${job.job_id} was written but its directory could not be synced, so the save is not durable`, { cause: err });
+    }
+    if (!synced && !warnedUnsupportedSync) {
+      warnedUnsupportedSync = true;
+      logger?.warn('job store: this file system cannot sync a directory; a power loss may undo the latest job saves');
+    }
+  }
+
+  /** Best effort: removes the file of a new job whose save was uncertain. */
+  function removeUnacknowledged(jobId: string): void {
+    try {
+      fs.unlinkSync(path.join(dir, `${jobId}.json`));
+      if (!syncDirectory(dir)) return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') return;
+      logger?.warn(`job store: job ${jobId} was not acknowledged, but its file could not be removed for certain, so a restart may run it`);
+    }
   }
 
   return {
     list: memory.list,
     get: memory.get,
     getByIdempotencyKey: memory.getByIdempotencyKey,
-    nextSeq: memory.nextSeq,
+    nextSeq: () => Math.max(memory.nextSeq(), seqFloor + 1),
     save: (job) => {
       assertJobId(job.job_id);
-      writeAtomically(job);
+      if (job.seq > seqFloor) seqFloor = job.seq;
+      const isNew = memory.get(job.job_id) === null;
+      try {
+        writeAtomically(job);
+      } catch (err) {
+        // A new job that is not acknowledged must not be run by the next start, so its file goes
+        // again. An update keeps its file: the caller retries, and either record is valid to load.
+        if (isNew && err instanceof UncertainWriteError) removeUnacknowledged(job.job_id);
+        throw err;
+      }
       memory.save(job);
     },
   };
