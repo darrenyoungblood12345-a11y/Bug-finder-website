@@ -121,9 +121,15 @@ export function createAgentProvisioner(options: ProvisionerOptions): AgentProvis
     const wanted = `${kept.join('\n')}\n`;
     if (current === wanted) return false;
     const staged = `${file}.new`;
-    fs.writeFileSync(staged, wanted, { mode: 0o600 });
-    fs.chmodSync(staged, 0o600);
-    fs.renameSync(staged, file);
+    try {
+      fs.writeFileSync(staged, wanted, { mode: 0o600 });
+      fs.chmodSync(staged, 0o600);
+      fs.renameSync(staged, file);
+    } catch (error) {
+      // The staged file holds the agent's key: it must not be left in the home.
+      fs.rmSync(staged, { force: true });
+      throw error;
+    }
     return true;
   }
 
