@@ -145,8 +145,8 @@ function omissionLine(omitted: BuiltPrompt['omitted']): string | null {
 /**
  * Builds the chat request inside the model's context budget. Every variable section counts:
  * runs, findings with their events, the change summary, notes and earlier conversation. The
- * records the question names come first and must fit; then the change summary, the newest
- * exchanges, the newest runs, the findings (open ones first), and the newest notes. What does
+ * records the question names come first and must fit; then the change summary, the open
+ * findings, the newest exchanges, the newest runs, the other findings, and the newest notes. What does
  * not fit is left out and counted in a line after the records. When even the question and the
  * records it names do not fit, `fits` is false and the model must not be asked.
  */
@@ -222,9 +222,12 @@ export function buildAssistantPrompt(input: PromptInput, model: ModelClient): Bu
   runRecords.forEach((r, i) => asked.has(r.id) && add('runs', i, true, itemCost(r)));
   allFindings.forEach((f, i) => asked.has(f.id) && add('findings', i, true, itemCost(f)));
   input.changes.forEach((l, i) => add('changes', i, false, itemCost(l.text)));
+  // Open findings come before runs: they are the project's current state, while older runs
+  // are history (and were the first thing dropped before every section was budgeted).
+  allFindings.forEach((f, i) => !asked.has(f.id) && f.status === 'open' && add('findings', i, false, itemCost(f)));
   for (let i = pairs.length - 1; i >= 0; i--) add('exchanges', i, false, pairs[i]!.reduce((n, m) => n + model.estimateTokens(m.content), 0));
   runRecords.forEach((r, i) => !asked.has(r.id) && add('runs', i, false, itemCost(r)));
-  allFindings.forEach((f, i) => !asked.has(f.id) && add('findings', i, false, itemCost(f)));
+  allFindings.forEach((f, i) => !asked.has(f.id) && f.status !== 'open' && add('findings', i, false, itemCost(f)));
   for (let i = notes.length - 1; i >= 0; i--) add('notes', i, false, itemCost(notes[i]));
 
   for (const section of Object.keys(kept) as Section[]) kept[section].clear();
