@@ -2,13 +2,14 @@ import { z } from 'zod';
 import type { HermesConfig, ModelConfig } from '../config.ts';
 import { InferenceUnavailableError } from '../core/errors.ts';
 import type { Logger } from '../compose.ts';
-import type { AgentDirectory, ModelChatRequest, ModelChatResponse, ModelClient } from '../core/ports.ts';
+import type { AgentDirectory, AgentReadiness, ModelChatRequest, ModelChatResponse, ModelClient } from '../core/ports.ts';
 import { AgentHttpError, AgentRunAbandonedError, agentPath, createHermesAgentClient } from './client.ts';
 import type { HermesClientDeps } from './client.ts';
 import { MANAGER_ROUTES } from './manager.ts';
 import { agentKeyFor, agentNameFor } from './names.ts';
 
 const ensureReplySchema = z.object({ name: z.string(), created: z.boolean() });
+const healthSchema = z.object({ ok: z.boolean() });
 const toolsetsSchema = z.object({ data: z.array(z.object({ name: z.string(), enabled: z.boolean() })).min(1) });
 
 /** How often, and how long apart, a just-created agent is retried while the host starts serving it. */
@@ -186,8 +187,57 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
     );
   }
 
+  /** True when the agent manager answers its health route and has its template. Creates nothing. */
+  async function managerHealthy(): Promise<boolean> {
+    try {
+      const response = await doFetch(`${hermes.managerUrl}${MANAGER_ROUTES.health}`, {
+        method: 'GET',
+        headers: { accept: 'application/json', authorization: `Bearer ${hermes.managerSecret}` },
+        signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
+        redirect: 'error',
+      });
+      if (!response.ok) {
+        await discard(response);
+        return false;
+      }
+      return healthSchema.safeParse(await response.json()).data?.ok === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Whether one agent can answer now. A question first asks the manager to confirm the agent
+   * unless this process already has, so an agent the gateway serves is ready only when that
+   * confirmation is done or the manager is reachable. Nothing is created here.
+   */
+  async function readiness(name: string): Promise<AgentReadiness> {
+    if (!configured || (await keepsAgentsApart()) !== 'yes') return { gateway: false, agent: 'unavailable' };
+    let response: Response;
+    try {
+      response = await gatewayGet(name, '/v1/toolsets');
+    } catch {
+      return { gateway: true, agent: 'unavailable' };
+    }
+    if (response.status === 404) {
+      await discard(response);
+      return { gateway: true, agent: (await managerHealthy()) ? 'pending' : 'unavailable' };
+    }
+    if (!response.ok) {
+      await discard(response);
+      return { gateway: true, agent: 'unavailable' };
+    }
+    const parsed = toolsetsSchema.safeParse(await response.json().catch(() => null));
+    const memoryOnly = parsed.success && parsed.data.data.every((t) => !t.enabled || t.name === ALLOWED_TOOLSET);
+    if (!memoryOnly) return { gateway: true, agent: 'unavailable' };
+    if (ensured.has(name) || (await managerHealthy())) return { gateway: true, agent: 'ready' };
+    return { gateway: true, agent: 'unavailable' };
+  }
+
   return {
     describe: () => ({ configured, kind: 'hermes' }),
+
+    readiness: (userId, projectId) => readiness(agentNameFor(userId, projectId)),
 
     async available() {
       if (!configured) return false;

@@ -323,6 +323,18 @@ export interface AgentDirectory {
    * reached or created. The caller must already have checked that the project is the user's.
    */
   clientFor(userId: string, projectId: string): Promise<ModelClient>;
+  /**
+   * Whether this user's agent for this project can answer, told apart from whether the agent
+   * host's gateway is reachable. Never creates anything and never throws. `agent` is "ready"
+   * when the agent is served and can be used now, "pending" when it does not exist yet but
+   * the agent manager is reachable to create it on the first question, else "unavailable".
+   */
+  readiness?(userId: string, projectId: string): Promise<AgentReadiness>;
+}
+
+export interface AgentReadiness {
+  gateway: boolean;
+  agent: 'ready' | 'pending' | 'unavailable';
 }
 
 // =======================================================================================
@@ -426,7 +438,10 @@ export interface ChangeSummary {
 
 export interface AssistantService {
   /** `backend` says who answers in the user's own words: a personal agent, the bare model, or nobody. */
-  status(): Promise<{ available: boolean; configured: boolean; model: string | null; mode: Mode; backend: 'agent' | 'model' | 'none' }>;
+  status(
+    userId?: string,
+    projectId?: string,
+  ): Promise<{ available: boolean; configured: boolean; model: string | null; mode: Mode; backend: 'agent' | 'model' | 'none'; agent?: AgentReadiness['agent']; gateway?: boolean }>;
   /**
    * Answers from this user's records for this project only. Stores the question and the
    * answer. Never throws for a model outage: the reply then has source "outage" and says

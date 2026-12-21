@@ -249,11 +249,19 @@ export function createAssistantService(deps: {
   }
 
   return {
-    async status() {
+    async status(userId, projectId) {
       if (mode === 'fixture') return { available: false, configured: false, model: null, mode, backend: 'none' as const };
       if (agents) {
         const configured = agents.describe().configured;
-        return { available: await agents.available(), configured, model: null, mode, backend: configured ? ('agent' as const) : ('none' as const) };
+        const backend = configured ? ('agent' as const) : ('none' as const);
+        // For one project, say whether that project's own agent can answer, not only whether
+        // the agent host's gateway is reachable.
+        if (userId !== undefined && projectId !== undefined && configured && agents.readiness) {
+          ownedProject(userId, projectId);
+          const ready = await agents.readiness(userId, projectId);
+          return { available: ready.gateway && ready.agent !== 'unavailable', configured, model: null, mode, backend, agent: ready.agent, gateway: ready.gateway };
+        }
+        return { available: await agents.available(), configured, model: null, mode, backend };
       }
       const description = model.describe();
       return { available: await model.available(), configured: description.configured, model: description.model, mode, backend: description.configured ? ('model' as const) : ('none' as const) };

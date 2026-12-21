@@ -71,8 +71,11 @@ home private to it.
    the same `HERMES_HOME`: `npm run start:agents`. It needs `AGENT_MANAGER_SECRET` and reads
    `HERMES_HOME`, `HERMES_BIN` and `HERMES_TEMPLATE_PROFILE` (see the main README).
 6. On the website, set `HERMES_BASE_URL`, `HERMES_API_KEY`, `AGENT_MANAGER_URL` and
-   `AGENT_MANAGER_SECRET`, and restart it. The assistant page then says "Your own agent for
-   this project is available".
+   `AGENT_MANAGER_SECRET`, and restart it. The assistant page of a project then says that the
+   user's agent will be set up with the first question (or, once it exists, that it is
+   available). It checks the gateway, that project's agent and, for an agent that does not
+   exist yet, the agent manager's health route; it never creates an agent itself. If the page
+   says the agent host is reachable but the agent is not ready, check the agent manager.
 
 An agent's home is created the first time its user asks a question in that project, and it
 starts with an empty memory.
