@@ -48,6 +48,12 @@ export interface DockerExecutorOptions {
   owner?: string;
   /** How long to wait before trying an unconfirmed cleanup again. Default 30 s. */
   cleanupRetryMs?: number;
+  /**
+   * How long after a check whose container creation was cut short (abort or time limit) to
+   * sweep its label once more: the daemon can finish creating the container after the first
+   * cleanup. Default 5 s.
+   */
+  abortRecheckMs?: number;
   logger?: { info(msg: string): void; warn(msg: string): void };
 }
 
@@ -70,6 +76,9 @@ export interface DockerExecutor extends JobExecutor {
 const OUTPUT_CAP = 256 * 1024;
 const CLI_TIMEOUT_MS = 30_000;
 const CLEANUP_RETRY_MS = 30_000;
+const ABORT_RECHECK_MS = 5_000;
+/** What defaultDockerRun appends when it killed the CLI. */
+const CLI_STOPPED = '[stopped:';
 const PROBE_REQUEST_TIMEOUT_MS = 5_000;
 const LOG_SETTLE_MS = 500;
 const INPUT_PLAN_FILE = 'inputs.json';
@@ -308,24 +317,34 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
   if (!OWNER_KEY.test(owner)) throw new Error('docker executor option owner must be 1 to 64 lowercase letters, digits or dashes');
   const scratchPrefix = `job-${owner}-`;
   const retryMs = options.cleanupRetryMs ?? CLEANUP_RETRY_MS;
+  const recheckMs = options.abortRecheckMs ?? ABORT_RECHECK_MS;
   const logger = options.logger;
 
   /**
    * Cleanups that could not be confirmed, by label. While any is pending the executor is
    * not ready, so the engine starts no new job, and they are retried in the background.
+   * A `recheck` entry was confirmed once, but its container creation was cut short, so it
+   * is swept again no earlier than `notBefore`.
    */
-  const pending = new Map<string, { scope: CleanupScope; workerWide: boolean; answered: boolean }>();
+  const pending = new Map<string, { scope: CleanupScope; workerWide: boolean; answered: boolean; recheck?: { notBefore: number } }>();
   let activeJobs = 0;
   let retryTimer: NodeJS.Timeout | null = null;
+  let retryDueAt = 0;
   let retrying: Promise<void> | null = null;
   let closed = false;
 
   function scheduleRetry(): void {
-    if (closed || retryTimer || pending.size === 0) return;
+    if (closed || pending.size === 0) return;
+    const now = Date.now();
+    const delay = Math.min(...[...pending.values()].map((entry) => (entry.recheck ? Math.max(0, entry.recheck.notBefore - now) : retryMs)));
+    if (retryTimer && retryDueAt <= now + delay) return;
+    if (retryTimer) clearTimeout(retryTimer);
+    retryDueAt = now + delay;
     retryTimer = setTimeout(() => {
       retryTimer = null;
       void retryCleanup();
-    }, retryMs);
+    }, delay);
+    // Never keeps the process alive.
     retryTimer.unref();
   }
 
@@ -338,8 +357,12 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
         for (const [key, entry] of [...pending]) {
           // A worker-wide sweep would remove a running job's containers.
           if (entry.workerWide && activeJobs > 0) continue;
+          // Too early: the container may not exist yet.
+          if (entry.recheck && Date.now() < entry.recheck.notBefore) continue;
           const outcome = await removeInScope(run, entry.scope);
           if (!outcome.confirmed) {
+            // From now on an ordinary unconfirmed cleanup, retried at the usual pace.
+            delete entry.recheck;
             entry.answered = outcome.answered;
             continue;
           }
@@ -389,14 +412,23 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     return removed;
   }
 
-  /** Per-job cleanup: the named resources, then anything else carrying the job label. Never throws. */
-  async function cleanupJob(suffix: string, app: string, probe: string, network: string): Promise<void> {
+  /**
+   * Per-job cleanup: the named resources, then anything else carrying the job label. Never
+   * throws. `cutShort`: a container creation was stopped by an abort or a time limit.
+   */
+  async function cleanupJob(suffix: string, app: string, probe: string, network: string, cutShort: boolean): Promise<void> {
     // Runs without the job signal, so an abort cannot skip it.
     for (const args of [['rm', '-f', app], ['rm', '-f', probe], ['network', 'rm', network]]) await tryRun(run, args);
     // A container still being created when `run -d` was stopped can appear after the removal
     // above: remove anything that still carries this job's label, and confirm nothing does.
     const scope = { label: `${JOB_LABEL_KEY}=${suffix}` };
-    track(scope, false, await removeInScope(run, scope));
+    const outcome = await removeInScope(run, scope);
+    if (!outcome.confirmed || !cutShort) return track(scope, false, outcome);
+    // The daemon can still be creating it, and it can appear after that listing too: sweep
+    // the label once more a little later, and count the cleanup unconfirmed until then. The
+    // label belongs to this finished check alone, so no running job is touched.
+    pending.set(scope.label, { scope, workerWide: false, answered: true, recheck: { notBefore: Date.now() + recheckMs } });
+    scheduleRetry();
   }
 
   async function cli(args: string[], signal?: AbortSignal, timeoutMs = CLI_TIMEOUT_MS): Promise<DockerRunResult> {
@@ -452,12 +484,20 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     const hardening = hardeningFlags(docker);
     const labels = labelFlags(owner, suffix);
     const fail = (summary: string, reason: string) => noVerdictResult(check, 'assertion', 'error', summary, reason, elapsedMs(started));
+    // Whether a container creation was cut short, so a container may appear after cleanup.
+    let cutShort = false;
+    const create = async (args: string[], timeoutMs?: number): Promise<DockerRunResult> => {
+      cutShort = true;
+      const result = await cli(args, signal, timeoutMs);
+      cutShort = result.stderr.includes(CLI_STOPPED);
+      return result;
+    };
 
     try {
       const net = await cli(['network', 'create', ...NETWORK_ISOLATION_FLAGS, ...labels, network], signal);
       if (net.code !== 0) return fail('The lab could not prepare an isolated network, so the check did not run.', 'Creating the isolated lab network failed.');
 
-      const appRun = await cli(
+      const appRun = await create(
         [
           'run', '-d', '--pull', 'never',
           '--name', app,
@@ -474,11 +514,10 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
           docker.runtimeImage,
           'node', 'server.js',
         ],
-        signal,
       );
       if (appRun.code !== 0) return fail('The app container could not be created, so the check did not run.', 'The container runtime refused to start the app container.');
 
-      const probeRun = await cli(
+      const probeRun = await create(
         [
           'run', '--rm', '--pull', 'never',
           '--name', probe,
@@ -492,7 +531,6 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
           docker.runtimeImage,
           'node', `/probe/${PROBE_FILE}`, `http://app:${APP_PORT}`,
         ],
-        signal,
         docker.startupTimeoutMs + CLI_TIMEOUT_MS,
       );
       const result = probeRun.code === 0 ? parseProbeOutput(probeRun.stdout) : null;
@@ -512,7 +550,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
       }
       return sessionCookieResult({ probe: result, startupTimeoutMs: docker.startupTimeoutMs, exitCode, logTail, durationMs: elapsedMs(started) });
     } finally {
-      await cleanupJob(suffix, app, probe, network);
+      await cleanupJob(suffix, app, probe, network, cutShort || signal.aborted);
     }
   }
 
@@ -531,6 +569,14 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     const hardening = hardeningFlags(docker);
     const labels = labelFlags(owner, suffix);
     const fail = (summary: string, reason: string) => noVerdictResult(check, 'assertion', 'error', summary, reason, elapsedMs(started));
+    // Whether a container creation was cut short, so a container may appear after cleanup.
+    let cutShort = false;
+    const create = async (args: string[], timeoutMs?: number): Promise<DockerRunResult> => {
+      cutShort = true;
+      const result = await cli(args, signal, timeoutMs);
+      cutShort = result.stderr.includes(CLI_STOPPED);
+      return result;
+    };
 
     try {
       await writeFile(path.join(probeMount, INPUT_PLAN_FILE), JSON.stringify({ signIn: plan.manifest.signIn, submissions: plan.submissions }), { mode: 0o644 });
@@ -539,7 +585,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
       const net = await cli(['network', 'create', ...NETWORK_ISOLATION_FLAGS, ...labels, network], signal);
       if (net.code !== 0) return fail('The lab could not prepare an isolated network, so the check did not run.', 'Creating the isolated lab network failed.');
 
-      const appRun = await cli(
+      const appRun = await create(
         [
           'run', '-d', '--pull', 'never',
           '--name', app,
@@ -556,11 +602,10 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
           docker.runtimeImage,
           'node', 'server.js',
         ],
-        signal,
       );
       if (appRun.code !== 0) return fail('The app container could not be created, so the check did not run.', 'The container runtime refused to start the app container.');
 
-      const probeRun = await cli(
+      const probeRun = await create(
         [
           'run', '--rm', '--pull', 'never',
           '--name', probe,
@@ -575,7 +620,6 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
           docker.runtimeImage,
           'node', `/probe/${PROBE_FILE}`, `http://app:${APP_PORT}`, '--inputs', `/probe/${INPUT_PLAN_FILE}`,
         ],
-        signal,
         docker.startupTimeoutMs + CLI_TIMEOUT_MS + (plan.submissions.length + 1) * PROBE_REQUEST_TIMEOUT_MS,
       );
       const result = probeRun.code === 0 ? parseInputProbeOutput(probeRun.stdout) : null;
@@ -607,7 +651,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
         durationMs: elapsedMs(started),
       });
     } finally {
-      await cleanupJob(suffix, app, probe, network);
+      await cleanupJob(suffix, app, probe, network, cutShort || signal.aborted);
     }
   }
 
@@ -642,12 +686,16 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
 
     readiness() {
       if (pending.size === 0) return { ok: true, detail: null };
-      const silent = [...pending.values()].some((entry) => !entry.answered);
+      const entries = [...pending.values()];
+      const silent = entries.some((entry) => !entry.answered);
+      const rechecking = entries.every((entry) => entry.recheck);
       return {
         ok: false,
         detail: silent
           ? 'The container runtime did not answer during cleanup, so lab containers may still be running. Cleanup is being retried.'
-          : 'Lab containers or networks could not be confirmed removed. Cleanup is being retried.',
+          : rechecking
+            ? 'The lab is making sure a stopped check left nothing running. It takes new work again in a few seconds.'
+            : 'Lab containers or networks could not be confirmed removed. Cleanup is being retried.',
       };
     },
 

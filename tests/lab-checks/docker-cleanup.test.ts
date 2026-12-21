@@ -18,7 +18,7 @@ afterEach(() => {
   temps.cleanup();
 });
 
-async function setup(run: DockerRun, options: { checks?: CheckRef[]; revision?: string; cleanupRetryMs?: number } = {}) {
+async function setup(run: DockerRun, options: { checks?: CheckRef[]; revision?: string; cleanupRetryMs?: number; abortRecheckMs?: number } = {}) {
   const snapshotDir = temps.make();
   const workDir = path.join(temps.make(), 'work');
   const snapshotId = await writeSnapshot(snapshotDir, options.revision ?? 'demo-shop/rev-2-httponly-set');
@@ -32,6 +32,7 @@ async function setup(run: DockerRun, options: { checks?: CheckRef[]; revision?: 
     run,
     owner: OWNER,
     cleanupRetryMs: options.cleanupRetryMs ?? 60_000,
+    ...(options.abortRecheckMs !== undefined ? { abortRecheckMs: options.abortRecheckMs } : {}),
   });
   executors.push(executor);
   const job = makeJob({ repository: 'example-org/shop-app', commitSha: 'a'.repeat(40), snapshotId, checks: options.checks ?? [CHECK_SESSION_COOKIE_HTTPONLY] });
@@ -89,6 +90,63 @@ describe('docker executor: cleanup is confirmed, not assumed', () => {
     stuck = false;
     await expect.poll(() => executor.readiness().ok, { timeout: 2000, interval: 10 }).toBe(true);
     expect(docker.containers.size).toBe(0);
+  });
+
+  /** Labels a `docker run` was given, as Docker would store them. */
+  function labelsOf(args: string[]): Record<string, string> {
+    const labels: Record<string, string> = {};
+    args.forEach((arg, i) => {
+      if (arg === '--label') {
+        const [key, ...rest] = args[i + 1]!.split('=');
+        labels[key!] = rest.join('=');
+      }
+    });
+    return labels;
+  }
+
+  it('regression: a container that appears after an aborted run -d was cleaned up -> not ready until a delayed sweep removes it', async () => {
+    const controller = new AbortController();
+    let appArgs: string[] = [];
+    const docker = stateDocker((args) => {
+      if (args[0] === 'run' && args.includes('-d')) {
+        // The CLI is stopped while the daemon is still creating the container.
+        appArgs = args;
+        controller.abort(new Error('stopped'));
+        throw controller.signal.reason;
+      }
+      return undefined;
+    });
+    const { executor, job } = await setup(docker.run, { abortRecheckMs: 40 });
+    await expect(executor.execute(job, makeContext(controller.signal).ctx)).rejects.toThrow('stopped');
+    expect(docker.containers.size).toBe(0);
+    // Cleanup found nothing, but the creation was cut short: not confirmed yet.
+    expect(executor.readiness()).toMatchObject({ ok: false, detail: expect.stringContaining('making sure a stopped check left nothing running') });
+
+    // The daemon finishes creating it after that listing.
+    docker.containers.set('dddddddddddd', labelsOf(appArgs));
+    // Too early for the second sweep: nothing is touched yet.
+    await executor.retryCleanup();
+    expect(docker.containers.size).toBe(1);
+    expect(executor.readiness().ok).toBe(false);
+
+    // The delayed sweep runs by itself, removes it, and the executor is ready again.
+    await expect.poll(() => executor.readiness().ok, { timeout: 2000, interval: 10 }).toBe(true);
+    expect(docker.containers.size).toBe(0);
+  });
+
+  it('regression: a run -d stopped by its time limit is swept again too; a clean job is not', async () => {
+    const docker = stateDocker((args) => (args[0] === 'run' && args.includes('-d') ? { code: 1, stdout: '', stderr: '\n[stopped: time limit or output limit reached]' } : undefined));
+    const { executor, job } = await setup(docker.run, { abortRecheckMs: 60_000 });
+    const [result] = await executor.execute(job, makeContext().ctx);
+    expect(result?.outcome).toBe('error');
+    expect(executor.readiness().ok).toBe(false);
+    await executor.retryCleanup();
+    expect(executor.readiness().ok).toBe(false); // Not before the delay.
+
+    const clean = stateDocker();
+    const second = await setup(clean.run, { abortRecheckMs: 60_000 });
+    await second.executor.execute(second.job, makeContext().ctx);
+    expect(second.executor.readiness()).toEqual({ ok: true, detail: null });
   });
 
   it('regression: the startup sweep counts as removed only what a later listing confirms gone', async () => {
