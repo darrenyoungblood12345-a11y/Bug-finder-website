@@ -64,6 +64,7 @@ const probeLine = (httpOnly: boolean) =>
       withoutHttpOnly: httpOnly ? 0 : 1,
       cookies: [{ name: 'sid', valueLength: 43, attributes: httpOnly ? ['Path=/', 'HttpOnly', 'SameSite=Lax'] : ['Path=/', 'SameSite=Lax'], unknownAttributes: 0, httpOnly, secure: false, sameSite: 'Lax' }],
     },
+    session: { target: 'redirect', withCookies: 200, withoutCookies: 302 },
     error: null,
   });
 
