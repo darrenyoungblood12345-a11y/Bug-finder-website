@@ -20,6 +20,9 @@ export const EMPTY_REPLY_TEXT = 'The local model returned an empty answer, so th
 export const AGENT_EMPTY_REPLY_TEXT = 'Your agent for this project returned an empty answer, so this answer comes straight from the records.';
 export const CUT_OFF_TEXT = "The local model's answer was cut off by its output limit before it finished, so it is not shown. This answer comes straight from the records.";
 export const AGENT_CUT_OFF_TEXT = "Your agent's answer was cut off before it finished, so it is not shown. This answer comes straight from the records.";
+export const TOO_LARGE_TEXT = "The question and the records it needs are too large for the local model's context window, so the model was not asked. This answer comes straight from the records.";
+export const AGENT_TOO_LARGE_TEXT = "The question and the records it needs are too large for your agent's context window, so it was not asked. This answer comes straight from the records.";
+const NAMED_RUN = /(?<![A-Za-z0-9_])run_[0-9a-z]{8,40}(?![A-Za-z0-9_])/g;
 
 const CHANGE_INTENT = /\b(chang\w*|since|differ\w*|compar\w*|fix\w*)\b/i;
 const FINDING_INTENT = /\b(open\w*|findings?|bugs?|issues?|problems?)\b/i;
@@ -193,10 +196,10 @@ export function createAssistantService(deps: {
     }
 
     const changes = buildChangeSummary(store, reviews, user.id, projectId).lines;
-    const reports = store
-      .listRuns(user.id, projectId, { limit: DEFAULT_PROMPT_RUNS })
-      .map((r) => store.getRunReport(user.id, r.id))
-      .filter((r): r is RunReport => r !== null && r.run.projectId === projectId);
+    // The newest runs, plus any older run of this project that the question names.
+    const runIds = store.listRuns(user.id, projectId, { limit: DEFAULT_PROMPT_RUNS }).map((r) => r.id);
+    for (const id of new Set(text.match(NAMED_RUN) ?? [])) if (!runIds.includes(id)) runIds.push(id);
+    const reports = runIds.map((id) => store.getRunReport(user.id, id)).filter((r): r is RunReport => r !== null && r.run.projectId === projectId);
     const history = completePairs(store.listAssistantMessages(user.id, projectId, { limit: HISTORY_SCAN }).filter((m) => m.id !== asked.id));
     const prompt = buildAssistantPrompt(
       {
@@ -212,6 +215,10 @@ export function createAssistantService(deps: {
       },
       chatModel,
     );
+
+    // Not even the question and the records it names fit the model's context window: asking
+    // would only be refused, so the model is not asked.
+    if (!prompt.fits) return [recordsInstead(agents ? AGENT_TOO_LARGE_TEXT : TOO_LARGE_TEXT)];
 
     let response: ModelChatResponse;
     try {
