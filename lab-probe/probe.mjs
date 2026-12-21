@@ -325,9 +325,9 @@ function accepted(status) {
  * @param {{ baseUrl: string, username: string, password: string,
  *   signIn: { path: string, usernameField: string, passwordField: string } | null,
  *   submissions: Array<{ path: string, fields: Record<string, string> }>,
- *   startupTimeoutMs?: number, requestTimeoutMs?: number, signal?: AbortSignal }} options
+ *   startupTimeoutMs?: number, requestTimeoutMs?: number, signal?: AbortSignal, onSignIn?: () => void }} options
  */
-export async function runInputProbe({ baseUrl, username, password, signIn, submissions, startupTimeoutMs = 20_000, requestTimeoutMs = 5_000, signal }) {
+export async function runInputProbe({ baseUrl, username, password, signIn, submissions, startupTimeoutMs = 20_000, requestTimeoutMs = 5_000, signal, onSignIn }) {
   let base;
   try {
     base = new URL(baseUrl);
@@ -349,8 +349,12 @@ export async function runInputProbe({ baseUrl, username, password, signIn, submi
   let signedIn = null;
   let session;
   let control;
+  // When the password was first sent: output before it came from the app's own start-up.
+  let signInSentAt;
   if (signIn) {
     let answer;
+    signInSentAt = Date.now();
+    onSignIn?.();
     try {
       const fields = { [signIn.usernameField]: String(username ?? ''), [signIn.passwordField]: String(password ?? '') };
       answer = await postForm(base, signIn.path, fields, jar, requestTimeoutMs, signal);
@@ -359,7 +363,7 @@ export async function runInputProbe({ baseUrl, username, password, signIn, submi
       return { reachable: true, signIn: null, submissions: [], error: `sign-in request failed: ${describeError(err)}` };
     }
     // Without a session cookie the posts would only reach the app as a stranger: none is made.
-    if (!accepted(signedIn.status) || jar.size === 0) return { reachable: true, signIn: signedIn, submissions: [], error: null };
+    if (!accepted(signedIn.status) || jar.size === 0) return { reachable: true, signIn: signedIn, signInSentAt, submissions: [], error: null };
     // Two ways to confirm that the cookies carry a session: the page the sign-in led to, with
     // and without them, as the sign-in probe does; and the first declared route, posted once
     // without them (with a fixed value and no marker), which an app with a working sign-in
@@ -388,6 +392,7 @@ export async function runInputProbe({ baseUrl, username, password, signIn, submi
     }
   }
   const result = { reachable: true, signIn: signedIn };
+  if (signInSentAt !== undefined) result.signInSentAt = signInSentAt;
   if (session) result.session = session;
   if (control) result.control = control;
   return { ...result, submissions: results, error: error && clip(error, MAX_ERROR) };

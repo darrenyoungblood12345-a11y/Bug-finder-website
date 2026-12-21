@@ -178,6 +178,7 @@ async function runFixtureInputs(
 
   const app = await startFixtureApp(dir, signal);
   try {
+    let startupOutput: string | null = null;
     const probe = await runInputProbe({
       baseUrl: app.baseUrl,
       username: app.username,
@@ -187,6 +188,9 @@ async function runFixtureInputs(
       startupTimeoutMs,
       requestTimeoutMs: REQUEST_TIMEOUT_MS,
       signal: app.stopWaiting,
+      onSignIn: () => {
+        startupOutput = app.output().text;
+      },
     });
     if (signal.aborted) throw abortError(signal);
     // Output written while handling the last request can arrive just after its response.
@@ -198,6 +202,7 @@ async function runFixtureInputs(
       probe,
       output: output.text,
       outputComplete: output.complete,
+      startupOutput,
       password: app.password,
       startupTimeoutMs,
       exitCode: app.exitCode(),

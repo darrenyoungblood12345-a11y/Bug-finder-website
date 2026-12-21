@@ -657,11 +657,20 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
       const cutOff = logs.cutOff === true || Buffer.byteLength(logs.stdout) >= OUTPUT_CAP || Buffer.byteLength(logs.stderr) >= OUTPUT_CAP;
       if (logs.code !== 0 && !cutOff) return fail('The app logs could not be read, so the check has no verdict.', 'Reading the app container output failed.');
       const outputComplete = logs.code === 0 && !cutOff;
+      const output = `${logs.stdout}\n${logs.stderr}`;
+      // Only when the password is in the output: what the app printed before the probe sent it.
+      // The probe and the Docker daemon read the same host clock.
+      let startupOutput: string | null = null;
+      if (result.signInSentAt !== undefined && output.toLowerCase().includes(password.toLowerCase())) {
+        const early = await cli(['logs', '--until', new Date(result.signInSentAt).toISOString(), app], signal);
+        if (early.code === 0) startupOutput = `${early.stdout}\n${early.stderr}`;
+      }
       return inputLoggingResult({
         ...plan,
         probe: result,
-        output: `${logs.stdout}\n${logs.stderr}`,
+        output,
         outputComplete,
+        startupOutput,
         password,
         startupTimeoutMs: docker.startupTimeoutMs,
         exitCode,

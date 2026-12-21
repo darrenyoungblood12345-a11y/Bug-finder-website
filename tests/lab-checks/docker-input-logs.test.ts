@@ -102,3 +102,25 @@ describe('docker executor: app output larger than the lab reads', () => {
     expect(result.outcome).toBe('pass');
   });
 });
+
+describe('docker executor: a password printed at start-up', () => {
+  it('reads what the app printed before the sign-in, and blames the environment, not the sign-in', async () => {
+    const sentAt = Date.UTC(2026, 0, 2, 3, 4, 5, 678);
+    const { result, calls } = await runCheck(
+      (args, _plan, password) => (args.includes('--until') ? ok(`env ${password}\n`) : ok(`env ${password}\nlistening\n`)),
+      { signInSentAt: sentAt },
+    );
+    const until = calls.find((args) => args[0] === 'logs' && args.includes('--until'))!;
+    expect(until.slice(0, 3)).toEqual(['logs', '--until', '2026-01-02T03:04:05.678Z']);
+    expect(result.outcome).toBe('fail');
+    expect(result.observations.find((o) => o.key === 'sign-in-password')?.title).toBe('Secret from the environment printed at start-up');
+  });
+
+  it('keeps the sign-in wording when the password was not printed before the sign-in, and asks only when it was printed', async () => {
+    const leaked = await runCheck((args, _plan, password) => (args.includes('--until') ? ok('listening\n') : ok(`listening\nPOST /login password=${password}\n`)), { signInSentAt: 1 });
+    expect(leaked.result.observations.find((o) => o.key === 'sign-in-password')?.title).toBe('Sign-in password written to the logs');
+    const quiet = await runCheck(() => ok('listening\n'), { signInSentAt: 1 });
+    expect(quiet.result.outcome).toBe('pass');
+    expect(quiet.calls.some((args) => args.includes('--until'))).toBe(false);
+  });
+});

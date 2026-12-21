@@ -21,6 +21,7 @@ export const inputProbeResultSchema = z.strictObject({
   submissions: z.array(z.strictObject({ status: httpStatus, toSignIn: z.boolean().optional() })).max(100),
   error: z.string().max(1000).nullable(),
   invalidPlan: z.literal(true).optional(),
+  signInSentAt: z.number().int().min(0).optional(),
 });
 
 /** Parses probe stdout: the last non-empty line must be one JSON object of the right shape. */
@@ -51,6 +52,11 @@ export interface InputLoggingInput {
   output: string;
   /** False when the app printed more than the lab keeps. */
   outputComplete: boolean;
+  /**
+   * What the app had printed before the sign-in request was sent, when the executor knows it.
+   * The password found there came from the app's environment, not from the sign-in.
+   */
+  startupOutput?: string | null;
   /** The synthetic password the app was given. */
   password: string;
   startupTimeoutMs: number;
@@ -70,6 +76,9 @@ const INPUT_REMEDIATION =
   'for example console.log("note saved", { id, length: body.length }). Check any request-logging middleware as well.';
 const PASSWORD_REMEDIATION =
   'Never log sign-in requests or credentials. Log the outcome and the account name only, for example console.log("sign-in ok", { user }).';
+const ENVIRONMENT_REMEDIATION =
+  'Do not print the environment or the whole configuration at start-up. Print the names of the settings that were loaded, ' +
+  'or values that are not secrets, for example console.log("config loaded", Object.keys(config)).';
 
 function accepted(status: number | undefined): boolean {
   return status !== undefined && status >= 200 && status <= 399;
@@ -416,18 +425,29 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     }
   }
 
+  // The app is given the password in LAB_SYNTHETIC_PASSWORD. Printed before the lab sent it,
+  // it came from the environment (a start-up dump of env or config), not from the sign-in.
+  const fromEnvironment = passwordFound && typeof input.startupOutput === 'string' && input.startupOutput.toLowerCase().includes(password.toLowerCase());
   if (checkPassword && manifest.signIn) {
     observations.push({
       key: 'sign-in-password',
-      title: passwordFound ? 'Sign-in password written to the logs' : 'Sign-in password kept out of the logs',
+      title: fromEnvironment
+        ? 'Secret from the environment printed at start-up'
+        : passwordFound
+          ? 'Sign-in password written to the logs'
+          : 'Sign-in password kept out of the logs',
       status: passwordFound ? 'violated' : 'satisfied',
       severity: 'high',
       expected: PASSWORD_EXPECTED,
-      observed: passwordFound
-        ? `The synthetic password sent to POST ${manifest.signIn.path} appeared in the app output.`
-        : `The synthetic password sent to POST ${manifest.signIn.path} did not appear in the ${input.output.length} characters the app printed.`,
-      location: { type: 'scenario', scenario: SCENARIO_DECLARED_INPUT, step: clipText(`POST ${manifest.signIn.path}`, 100) },
-      remediation: passwordFound ? PASSWORD_REMEDIATION : null,
+      observed: fromEnvironment
+        ? `The app printed the synthetic password it was given in its environment (LAB_SYNTHETIC_PASSWORD) at start-up, before the lab sent it to POST ${manifest.signIn.path}. It prints a secret from its environment.`
+        : passwordFound
+          ? `The synthetic password sent to POST ${manifest.signIn.path} appeared in the app output.`
+          : `The synthetic password sent to POST ${manifest.signIn.path} did not appear in the ${input.output.length} characters the app printed.`,
+      location: fromEnvironment
+        ? { type: 'scenario', scenario: SCENARIO_DECLARED_INPUT, step: 'app start-up' }
+        : { type: 'scenario', scenario: SCENARIO_DECLARED_INPUT, step: clipText(`POST ${manifest.signIn.path}`, 100) },
+      remediation: fromEnvironment ? ENVIRONMENT_REMEDIATION : passwordFound ? PASSWORD_REMEDIATION : null,
       evidence: passwordFound ? [logEvidence([password.toLowerCase()], 'the synthetic password', ['synthetic password', 'test markers'])] : [],
     });
   }
@@ -440,7 +460,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
   if (failed) {
     const parts: string[] = [];
     if (violatedFields > 0) parts.push(`text from ${violatedFields} of ${plural(fieldCount, 'declared field')}`);
-    if (passwordFound) parts.push('the sign-in password');
+    if (passwordFound) parts.push(fromEnvironment ? 'a secret from its environment (the sign-in password) at start-up' : 'the sign-in password');
     summary = `The app printed ${parts.join(' and ')} to its logs.`;
     if (unconfirmed > 0) summary += ` ${plural(unconfirmed, 'field')} could not be confirmed because the app did not accept the submission.`;
   } else {
