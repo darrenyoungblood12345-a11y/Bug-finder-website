@@ -8,14 +8,19 @@
  * kind of thing removed is counted, never shown. It is a safety net, not a guarantee: checks
  * still prefer a file and line, or a count, to raw text wherever the text adds nothing.
  *
- * Two modes:
- *  - `output` (application output, model prose): any value after a secret-like name is removed.
+ * Three modes:
+ *  - `output` (application output): any value after a secret-like name is removed, and after a
+ *    colon the rest of the line with it.
+ *  - `prose` (a model's explanation): a word after a secret-like name and `:` or `=` is removed
+ *    only when it looks like a value (a digit or a symbol in it, long, or quoted), so that
+ *    `secret: The session secret is hard-coded` stays readable. Prose about a file is also
+ *    scrubbed of every value removed from the file itself, which is its main protection.
  *  - `source` (a line of code): only literal values (strings, numbers) after a secret-like name
  *    are removed, because an unquoted value there is an expression such as
  *    `process.env.SECRET` or `req.body.password`, not the secret itself.
  */
 
-export type RedactionMode = 'output' | 'source';
+export type RedactionMode = 'output' | 'source' | 'prose';
 
 export interface Redacted {
   text: string;
@@ -72,7 +77,7 @@ const NAME_CH = 'A-Za-z0-9_.-';
  * name, so `DB_PASS` and `--pass` count but `bypass` and `passed` do not.
  */
 const SECRET_WORD =
-  '(?:passw(?:or)?d|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|auth|session|signature|salt|dsn|conn(?:ection)?[_-]?str' +
+  '(?:passw(?:or)?d|passphrase|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|auth|session|signature|salt|dsn|conn(?:ection)?[_-]?str' +
   '|(?<![A-Za-z0-9])(?:pass(?:wd)?|pw)(?![A-Za-z0-9]))';
 const SECRET_NAME = `(?<![${NAME_CH}])(?=[${NAME_CH}]{0,80}?${SECRET_WORD})[${NAME_CH}]{1,120}(?![${NAME_CH}])`;
 /** A quoted literal, possibly cut off at the end of the text. It always matches, so it never backtracks. */
@@ -192,6 +197,16 @@ function redactCookieList(list: string, found: (value: string) => void): string 
   });
 }
 
+/**
+ * In prose, whether the word after a secret-like name looks like a value rather than a word of
+ * the sentence: it has a digit or a symbol in it (sentence punctuation at its end aside), or it is
+ * too long to be an ordinary word.
+ */
+function looksLikeValue(word: string): boolean {
+  const bare = word.replace(/[.,!?:]+$/, '');
+  return /[^A-Za-z]/.test(bare) || bare.length >= 16;
+}
+
 /** A value that is a marker put there by the redactor or by a check (`[redacted]`, `[password]`): nothing left to remove. */
 function isMarker(value: string): boolean {
   return /^\[(?:redacted|marker|password)\b/.test(value);
@@ -249,7 +264,7 @@ export function redactText(input: string, mode: RedactionMode = 'output'): Redac
       return `${head}${numbers}`;
     });
   } else {
-    // A loop rather than a replace, so that a value after a colon can be extended to the end of
+    // Output and prose. A loop rather than a replace, so that a value after a colon can be extended to the end of
     // its line while a kept one (`session: null`, `auth.js:12`) is passed over by itself.
     let out = '';
     let from = 0;
@@ -263,9 +278,11 @@ export function redactText(input: string, mode: RedactionMode = 'output'): Redac
       if (sep === ':' && /^[0-9]/.test(value) && FILE_LINE_NAME.test(name)) continue;
       // `Authorization=Bearer [redacted]`: the scheme is not the secret, and its value is already gone.
       if (!quoted && text.startsWith(` ${MARK}`, m.index + whole.length)) continue;
+      // In prose a plain word after the name is the writer's own words (`token: missing`), not a value.
+      if (mode === 'prose' && !quoted && !looksLikeValue(inner)) continue;
       let end = m.index + whole.length;
       let removedValue = inner;
-      if (!quoted && sep.trim() === ':') {
+      if (mode === 'output' && !quoted && sep.trim() === ':') {
         REST_OF_LINE.lastIndex = end;
         end += REST_OF_LINE.exec(text)?.[0].length ?? 0;
         removedValue = text.slice(m.index + whole.length - value.length, end);
@@ -348,33 +365,66 @@ export function redactedText(input: string, mode: RedactionMode = 'output'): str
   return redactText(input, mode).text;
 }
 
-/** Characters a secret can be made of. A clip that falls inside a run of them drops the whole run. */
-const SECRET_CH = /[A-Za-z0-9+/=_.~%$-]/;
+/**
+ * How far past the clip `redactClipped` reads. A secret is often recognized by what follows it
+ * (the `@` after a URL's credentials, the domain after an email's local part, the rest of a
+ * token that is too short to recognize alone), so the text is redacted a little past where it
+ * will be cut, and only then cut. It is a fixed amount, so the cost stays bounded however long
+ * the text is.
+ */
+const LOOKAHEAD = 256;
+/**
+ * Characters a secret, or the context that marks one, can be made of. When the window ends inside
+ * a run of them, the run may be a secret whose context lies past the window, so it is dropped whole.
+ */
+const WINDOW_RUN_CH = /[A-Za-z0-9+/=_.~%$:@-]/;
+const MARKER_START = '[redacted';
 
 /**
- * Redacts the first `max` characters of a text and clips the result to `max`. The text is clipped
- * before it is redacted, so redaction costs the same however long the text is, and the clip keeps
- * the start: a value at the end still follows its name, and is removed by the same rules. A value
- * the clip cuts in two could be too short for the token rules, so the cut run is dropped whole.
+ * Redacts a text and clips the result to `max` characters, with `...` when anything was cut off.
+ * Only the first `max` characters and a fixed look-ahead are read, so redaction costs the same
+ * however long the text is, and clipping never shows what redacting the whole text would have
+ * removed: the text is redacted before it is clipped, with enough after the clip to recognize a
+ * secret by what follows it.
  */
 export function redactClipped(input: string, max: number, mode: RedactionMode = 'output'): Redacted {
-  const cut = cutForRedaction(input, max);
-  const result = redactText(cut.text, mode);
-  return { ...result, text: clip(cut.clipped ? `${result.text}...` : result.text, max) };
+  return redactWindow(input, max, (window) => redactText(window, mode));
 }
 
 /**
- * The part of a text that `redactClipped` keeps, before it is redacted: the first `max - 3`
- * characters, less a run of secret characters the cut falls inside. `clipped` says whether
- * anything was cut off, so the caller can mark it.
+ * `redactClipped` with the redaction supplied by the caller: `redact` gets the window of the text
+ * to redact, and its text is then clipped to `max`.
  */
-export function cutForRedaction(input: string, max: number): { text: string; clipped: boolean } {
-  if (input.length <= max) return { text: input, clipped: false };
-  let end = Math.max(0, max - 3);
-  if (SECRET_CH.test(input[end] ?? '')) {
-    while (end > 0 && SECRET_CH.test(input[end - 1] ?? '')) end--;
+export function redactWindow<T extends { text: string }>(input: string, max: number, redact: (window: string) => T): T {
+  let window = input;
+  if (input.length > max + LOOKAHEAD) {
+    let end = max + LOOKAHEAD;
+    // A run that the window's end cuts through is treated as removed to the end.
+    if (WINDOW_RUN_CH.test(input[end] ?? '')) {
+      while (end > 0 && WINDOW_RUN_CH.test(input[end - 1] ?? '')) end--;
+    }
+    window = input.slice(0, end);
   }
-  return { text: input.slice(0, end), clipped: true };
+  const result = redact(window);
+  const cut = window.length < input.length;
+  return { ...result, text: clipMarked(result.text, max, cut) };
+}
+
+/**
+ * Clips redacted text to `max` characters. A marker the clip would cut in two is left out whole,
+ * so a clipped text never ends in half a marker.
+ */
+function clipMarked(text: string, max: number, cut: boolean): string {
+  if (text.length <= max && !cut) return text;
+  let end = Math.max(0, max - 3);
+  if (end < text.length) {
+    const marker = text.lastIndexOf(MARKER_START, end - 1);
+    if (marker >= 0 && end > marker) {
+      const close = text.indexOf(']', marker);
+      if (close === -1 || close >= end) end = marker;
+    }
+  }
+  return `${text.slice(0, Math.min(end, text.length))}...`;
 }
 
 export function clip(text: string, max: number): string {
@@ -387,17 +437,96 @@ export function clip(text: string, max: number): string {
  * to match ordinary words, and are left to the redactor's own rules.
  */
 export function scrubValues(input: string, values: readonly string[]): { text: string; count: number } {
-  let text = input;
-  let count = 0;
-  const unique = [...new Set(values.map((v) => v.trim()).filter((v) => v.length >= 4))].sort((a, b) => b.length - a.length);
+  return valueScrubber(values)(input);
+}
+
+export type Scrubber = (input: string) => { text: string; count: number };
+
+/**
+ * Prepares `scrubValues` for one list of values, to apply to many texts. A file can hold tens of
+ * thousands of removed values, so they are put once into one automaton (Aho-Corasick) and each
+ * text is then scrubbed in a single pass whose cost does not depend on how many values there are.
+ * Every character covered by some value is removed; overlapping or adjacent values become one
+ * marker. `count` is the number of markers put in.
+ */
+export function valueScrubber(values: readonly string[]): Scrubber {
+  const unique = new Set<string>();
+  for (const value of values) {
+    const v = value.trim();
+    if (v.length >= 4) unique.add(v);
+  }
+  if (unique.size === 0) return (input) => ({ text: input, count: 0 });
+
+  // goto[n]: transitions of node n; fail[n]: its failure link; longest[n]: the length of the
+  // longest value that ends at node n, itself or through its failure links (0 for none).
+  const goto: Array<Map<string, number>> = [new Map()];
+  const depth: number[] = [0];
+  const longest: number[] = [0];
   for (const value of unique) {
-    const parts = text.split(value);
-    if (parts.length > 1) {
-      count += parts.length - 1;
-      text = parts.join(MARK);
+    let node = 0;
+    for (const ch of value) {
+      let next = goto[node]!.get(ch);
+      if (next === undefined) {
+        next = goto.length;
+        goto.push(new Map());
+        depth.push(depth[node]! + ch.length);
+        longest.push(0);
+        goto[node]!.set(ch, next);
+      }
+      node = next;
+    }
+    longest[node] = depth[node]!;
+  }
+  const fail = new Int32Array(goto.length);
+  const queue: number[] = [];
+  for (const child of goto[0]!.values()) queue.push(child);
+  for (let head = 0; head < queue.length; head++) {
+    const node = queue[head]!;
+    for (const [ch, child] of goto[node]!) {
+      let f = fail[node]!;
+      while (f !== 0 && !goto[f]!.has(ch)) f = fail[f]!;
+      const target = goto[f]!.get(ch);
+      fail[child] = target !== undefined && target !== child ? target : 0;
+      if (longest[child] === 0) longest[child] = longest[fail[child]!]!;
+      queue.push(child);
     }
   }
-  return { text, count };
+
+  return (input) => {
+    // reach[i] > 0: some value covers position i. Built from the longest value ending at each position.
+    const cover = new Int32Array(input.length + 1);
+    let node = 0;
+    let any = false;
+    for (let i = 0; i < input.length; ) {
+      const code = input.codePointAt(i)!;
+      const ch = String.fromCodePoint(code);
+      i += ch.length;
+      while (node !== 0 && !goto[node]!.has(ch)) node = fail[node]!;
+      node = goto[node]!.get(ch) ?? 0;
+      const len = longest[node]!;
+      if (len > 0) {
+        cover[i - len] = cover[i - len]! + 1;
+        cover[i] = cover[i]! - 1;
+        any = true;
+      }
+    }
+    if (!any) return { text: input, count: 0 };
+    let text = '';
+    let count = 0;
+    let open = 0;
+    let from = 0;
+    for (let i = 0; i <= input.length; i++) {
+      const before = open;
+      open += cover[i]!;
+      if (before === 0 && open > 0) {
+        text += input.slice(from, i) + MARK;
+        count += 1;
+      } else if (before > 0 && open === 0) {
+        from = i;
+      }
+    }
+    return { text: text + input.slice(from), count };
+  };
 }
 
 /** Merges two redaction lists into at most `max` entries for an evidence record. */
