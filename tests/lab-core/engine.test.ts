@@ -9,6 +9,7 @@ import type { JobStore } from '../../src/lab/job-store.ts';
 import { JobFailure, LabContractError } from '../../src/lab/ports.ts';
 import type { JobExecutor, LabEngine } from '../../src/lab/ports.ts';
 import { fixedClock } from '../../src/core/clock.ts';
+import { CHECK_INPUT_NOT_LOGGED } from '../../src/checks/catalog.ts';
 import {
   CHECK_A,
   CHECK_B,
@@ -152,6 +153,16 @@ describe('lab engine: submission rules', () => {
     engine.start();
     expect(refusal(() => engine.submit(makeRequest({ checks: [{ id: 'unknown-check', version: '1' }] }))).code).toBe('check_not_allowed');
     expect(refusal(() => engine.submit(makeRequest({ checks: [{ id: CHECK_A.id, version: '9' }] }))).code).toBe('check_not_allowed');
+  });
+
+  it('refuses the corrected input check when the worker offers only the old version', () => {
+    const oldWorker = fakeExecutor();
+    oldWorker.supportedChecks = () => [{ id: 'input-not-logged', version: '1' }];
+    const engine = engineWith(oldWorker);
+    engine.start();
+    expect(CHECK_INPUT_NOT_LOGGED.version).toBe('2');
+    expect(refusal(() => engine.submit(makeRequest({ checks: [CHECK_INPUT_NOT_LOGGED] }))).code).toBe('check_not_allowed');
+    expect(oldWorker.calls).toHaveLength(0);
   });
 
   it('refuses a mode the executor does not run', () => {

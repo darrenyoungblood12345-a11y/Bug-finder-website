@@ -1,5 +1,6 @@
 import { NON_VERDICT_OUTCOMES, checkRefKey } from '../lab/contract.ts';
 import type { SourceCoverageV1 } from '../lab/contract.ts';
+import { CHECK_INPUT_NOT_LOGGED } from '../checks/catalog.ts';
 import type { ItemObservation, StoredCheckResult, Store } from '../core/ports.ts';
 import type { CheckResultRecord, CheckResultWithObservations, CommitRelation, Finding, ObservationRecord, Run } from '../core/types.ts';
 
@@ -10,7 +11,8 @@ import type { CheckResultRecord, CheckResultWithObservations, CommitRelation, Fi
  * runs in any order gives the same status.
  *
  * The rule: a finding is resolved if and only if ONE stored result speaks for the item (a
- * pass or a satisfied observation for an assertion; for a source review, satisfied, or not
+ * pass or a satisfied observation for an assertion (input-not-logged requires the item's own
+ * satisfied observation); for a source review, satisfied, or not
  * flagged with coverage showing the flagged file was reviewed) on a commit that is a proven
  * descendant of every commit on which the problem was observed (proven by a relation GitHub
  * confirmed, or by a chain of them: see relationLookup). A result on one of those commits, or
@@ -61,8 +63,13 @@ export function coverageReviewed(coverage: SourceCoverageV1 | null | undefined, 
 export function speaksForItem(result: CheckResultRecord, own: Pick<ObservationRecord, 'status'> | null, path: string | null): boolean {
   if (!hasVerdict(result)) return false;
   if (own?.status === 'violated' || own?.status === 'suspected') return false;
-  if (own?.status === 'satisfied') return true;
-  if (result.kind === 'assertion') return result.outcome === 'pass';
+  // Version 1 could mark a field satisfied in a failed mixed result without proving it was
+  // absent from the full log. Ignore that negative evidence, but retain its violations.
+  // This does not automatically repair statuses already persisted by older versions.
+  if (own?.status === 'satisfied') {
+    return !(result.checkId === CHECK_INPUT_NOT_LOGGED.id && result.checkVersion === '1' && result.outcome === 'fail');
+  }
+  if (result.kind === 'assertion') return result.checkId !== CHECK_INPUT_NOT_LOGGED.id && result.outcome === 'pass';
   return coverageReviewed(result.coverage, path);
 }
 

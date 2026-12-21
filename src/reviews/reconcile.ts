@@ -1,8 +1,8 @@
 import { NON_VERDICT_OUTCOMES, checkRefKey } from '../lab/contract.ts';
-import { catalogTitle } from '../checks/catalog.ts';
+import { catalogTitle, CHECK_INPUT_NOT_LOGGED } from '../checks/catalog.ts';
 import type { Store } from '../core/ports.ts';
 import type { CheckResultWithObservations, CommitRelation, Finding, FindingEventType, FindingKind, FindingStatus, Run } from '../core/types.ts';
-import { blockerFor, evidenceReader, isProblemObservation, observationPath, problemCommits, project, relationLookup } from './ledger.ts';
+import { blockerFor, evidenceReader, isProblemObservation, observationPath, problemCommits, project, relationLookup, speaksForItem } from './ledger.ts';
 import type { EvidenceReader, Projection, Sample } from './ledger.ts';
 import { clause, outcomeWords, shortSha } from './text.ts';
 
@@ -107,12 +107,18 @@ function resolvedWords(kind: FindingKind): string {
   return kind === 'failed_assertion' ? 'verified fixed' : 'no longer flagged';
 }
 
+function mixedInput(result: Pick<CheckResultWithObservations, 'checkId' | 'outcome'>): boolean {
+  return result.checkId === CHECK_INPUT_NOT_LOGGED.id && result.outcome === 'fail';
+}
+
 /** The event text for a finding resolved by `by`; true because `by` descends from every problem commit. */
 function resolvedDetail(kind: FindingKind, title: string, by: Sample, projection: Projection): string {
   const short = shortSha(by.run.commitSha);
   const seenOn = problemCommits(projection).map(shortSha).join(', ');
   return kind === 'failed_assertion'
-    ? `The check "${title}" passed on commit ${short}, a descendant of every commit where it failed (${seenOn}), so this is verified fixed.`
+    ? mixedInput(by.result)
+      ? `The check "${title}" reported this item satisfied on commit ${short}, a descendant of every commit where this item failed (${seenOn}), so this is verified fixed.`
+      : `The check "${title}" passed on commit ${short}, a descendant of every commit where it failed (${seenOn}), so this is verified fixed.`
     : `The check "${title}" did not flag this on commit ${short}, a descendant of every commit where it was flagged (${seenOn}), and ${by.observation?.status === 'satisfied' ? 'reported it satisfied' : 'its result shows the file was reviewed'}; it is no longer flagged, which does not prove the problem is gone.`;
 }
 
@@ -162,14 +168,14 @@ function reconcileVerdict(store: Store, run: Run, result: CheckResultWithObserva
       store.addFindingEvent({
         ...base,
         type: 'observed_again',
-        detail: `"${observation.title}" ${word} on commit ${short}, but commit ${shortSha(by.run.commitSha)}, where the check "${title}" ${existing.kind === 'failed_assertion' ? 'passed' : 'did not flag it'}, descends from it and from every other commit where it ${word}, so the finding stays ${resolvedWords(existing.kind)}.`,
+        detail: `"${observation.title}" ${word} on commit ${short}, but commit ${shortSha(by.run.commitSha)}, where the check "${title}" ${existing.kind === 'failed_assertion' ? (mixedInput(by.result) ? 'reported this item satisfied' : 'passed') : 'did not flag it'}, descends from it and from every other commit where it ${word}, so the finding stays ${resolvedWords(existing.kind)}.`,
       });
     } else {
       store.updateFinding(existing.id, { ...seen, status: 'open', resolvedRunId: null });
       store.addFindingEvent({
         ...base,
         type: 'reopened',
-        detail: `"${observation.title}" ${word} again on commit ${short}, and no run where the check "${title}" ${existing.kind === 'failed_assertion' ? 'passed' : 'did not flag it'} is known to descend from every commit where it ${word}, so the finding is open again.`,
+        detail: `"${observation.title}" ${word} again on commit ${short}, and no run where the check "${title}" ${existing.kind === 'failed_assertion' ? (result.checkId === CHECK_INPUT_NOT_LOGGED.id ? 'reported this item satisfied' : 'passed') : 'did not flag it'} is known to descend from every commit where it ${word}, so the finding is open again.`,
       });
     }
   }
@@ -178,7 +184,16 @@ function reconcileVerdict(store: Store, run: Run, result: CheckResultWithObserva
     if (seenKeys.has(finding.key)) continue;
     const own = result.observations.find((o) => o.key === finding.key) ?? null;
     const satisfied = own?.status === 'satisfied' ? own : null;
-    if (finding.kind === 'failed_assertion' && !(result.outcome === 'pass' || satisfied)) continue;
+    if (finding.kind === 'failed_assertion' && !speaksForItem(result, own, null)) {
+      if (result.checkId === CHECK_INPUT_NOT_LOGGED.id) {
+        store.addFindingEvent({
+          findingId: finding.id, projectId: run.projectId, runId: run.id, observationId: null,
+          type: 'not_evaluated',
+          detail: `The check "${title}" did not report a satisfied observation for this item on commit ${short}, so this finding was not evaluated and stays open.`,
+        });
+      }
+      continue;
+    }
     if (finding.kind === 'source_suspicion' && result.outcome !== 'flagged' && result.outcome !== 'nothing_flagged') continue;
 
     const { samples, projection } = projectionOf(result.checkId, finding.key);
@@ -193,7 +208,7 @@ function reconcileVerdict(store: Store, run: Run, result: CheckResultWithObserva
     if (projection.resolved) continue; // resolved by an earlier run; recorded by settleProjections
     const blocker = blockerFor(projection, head, relation);
     if (!blocker) continue;
-    const verb = finding.kind === 'failed_assertion' ? 'passed' : 'did not flag this';
+    const verb = finding.kind === 'failed_assertion' ? (mixedInput(result) ? 'reported this item satisfied' : 'passed') : 'did not flag this';
     if (blocker.uncoveredPath !== null) {
       store.addFindingEvent({
         ...base,
@@ -206,14 +221,16 @@ function reconcileVerdict(store: Store, run: Run, result: CheckResultWithObserva
         type: 'passed_same_commit',
         detail:
           finding.kind === 'failed_assertion'
-            ? `The check "${title}" passed on commit ${short}, the same commit it failed on, so this does not count as a fix and the finding stays open.`
+            ? mixedInput(result)
+              ? `The check "${title}" reported this item satisfied on commit ${short}, the same commit where this item failed, so this does not count as a fix and the finding stays open.`
+              : `The check "${title}" passed on commit ${short}, the same commit it failed on, so this does not count as a fix and the finding stays open.`
             : `The check "${title}" did not flag this on commit ${short}, the same commit where it was flagged, so the finding stays open.`,
       });
     } else {
       store.addFindingEvent({
         ...base,
         type: 'passed_unrelated_commit',
-        detail: `The check "${title}" ${verb} on commit ${short}, but it ${finding.kind === 'failed_assertion' ? 'also failed' : 'was also flagged'} on commit ${shortSha(blocker.sha)} and commit ${short} is not a known descendant of it (${blocker.relation}), so ${finding.kind === 'failed_assertion' ? 'this does not count as a fix and ' : ''}the finding stays open.`,
+        detail: `The check "${title}" ${verb} on commit ${short}, but ${mixedInput(result) && finding.kind === 'failed_assertion' ? 'this item also failed' : `it ${finding.kind === 'failed_assertion' ? 'also failed' : 'was also flagged'}`} on commit ${shortSha(blocker.sha)} and commit ${short} is not a known descendant of it (${blocker.relation}), so ${finding.kind === 'failed_assertion' ? 'this does not count as a fix and ' : ''}the finding stays open.`,
       });
     }
   }

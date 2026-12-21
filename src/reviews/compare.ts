@@ -1,8 +1,8 @@
 import { NON_VERDICT_OUTCOMES, checkRefKey } from '../lab/contract.ts';
-import { CHECK_CATALOG, catalogTitle } from '../checks/catalog.ts';
+import { CHECK_CATALOG, CHECK_INPUT_NOT_LOGGED, catalogTitle } from '../checks/catalog.ts';
 import type { CheckComparison, ComparisonSideState, ObservationChange, RunComparison, Store } from '../core/ports.ts';
 import type { CheckRef, CheckResultWithObservations, CommitRelation, Finding, ObservationWithEvidence, Run, RunReport } from '../core/types.ts';
-import { commitsNotBehind, evidenceReader, observationPath, projectFinding, relationLookup, speaksFor } from './ledger.ts';
+import { commitsNotBehind, evidenceReader, observationPath, projectFinding, relationLookup, speaksFor, speaksForItem } from './ledger.ts';
 import type { EvidenceReader, Relation } from './ledger.ts';
 import { clause, outcomeWords, relationWords, shortSha } from './text.ts';
 
@@ -87,7 +87,7 @@ function isProblem(o: ObservationWithEvidence | null): boolean {
 }
 
 function passedFor(result: CheckResultWithObservations, o: ObservationWithEvidence | null): boolean {
-  return result.outcome === 'pass' || o?.status === 'satisfied';
+  return result.kind === 'assertion' ? speaksForItem(result, o, null) : result.outcome === 'pass' || o?.status === 'satisfied';
 }
 
 function judge(
@@ -113,6 +113,9 @@ function judge(
     return { change: 'still_present', explanation: `Reported on commit ${baseShort} and still reported on commit ${headShort}.` };
   }
   if (isProblem(hObs)) {
+    if (baseResult.checkId === CHECK_INPUT_NOT_LOGGED.id && !passedFor(baseResult, bObs)) {
+      return { change: 'not_evaluated', explanation: `The head run reported this item, but the base run on commit ${baseShort} did not evaluate it, so it cannot be called new.` };
+    }
     return { change: 'new', explanation: `Reported on commit ${headShort} but not in the base run on commit ${baseShort}.` };
   }
   if (bObs?.status === 'violated') {
@@ -122,12 +125,17 @@ function judge(
         explanation: `The head run on commit ${headShort} did not report on this item, so it is not a pass and not a fix.`,
       };
     }
+    const mixedInput = headResult.checkId === CHECK_INPUT_NOT_LOGGED.id && headResult.outcome === 'fail' && hObs?.status === 'satisfied';
     if (relation === 'ahead') {
-      return { change: 'fixed', explanation: `Failed on commit ${baseShort} and passed on commit ${headShort}, a newer descendant commit.` };
+      return { change: 'fixed', explanation: mixedInput
+        ? `This item was violated on commit ${baseShort}, and the head run reported that this item was satisfied on commit ${headShort}, a newer descendant commit.`
+        : `Failed on commit ${baseShort} and passed on commit ${headShort}, a newer descendant commit.` };
     }
     return {
       change: 'passed_not_newer',
-      explanation: `Passed on commit ${headShort}, but this does not count as a fix because ${relationWords(relation)}.`,
+      explanation: mixedInput
+        ? `The head run reported that this item was satisfied on commit ${headShort}, but this does not count as a fix because ${relationWords(relation)}.`
+        : `Passed on commit ${headShort}, but this does not count as a fix because ${relationWords(relation)}.`,
     };
   }
   if (bObs?.status === 'suspected') {
@@ -156,7 +164,9 @@ function judge(
     return result.kind === 'assertion' && !passedFor(result, i === 0 ? bObs : hObs);
   });
   if (unreported.length > 0) {
-    const reasons = unreported.map((s) => `in the ${s.label} run (commit ${shortSha(s.run.commitSha)}) the check failed on other items without reporting on this one`);
+    const reasons = unreported.map((s) => s.result?.checkId === CHECK_INPUT_NOT_LOGGED.id
+      ? `in the ${s.label} run (commit ${shortSha(s.run.commitSha)}) the check did not report a satisfied observation for this item`
+      : `in the ${s.label} run (commit ${shortSha(s.run.commitSha)}) the check failed on other items without reporting on this one`);
     return {
       change: 'not_evaluated',
       explanation: `Not evaluated because ${reasons.join(', and ')}; this is not a pass and not a fix.`,
@@ -169,9 +179,14 @@ function judge(
 }
 
 /** A pairwise fix whose finding is still open: say so, and why, instead of implying it is closed. */
-function stillOpenExplanation(store: Store, reader: EvidenceReader, relation: Relation, head: Run, finding: Finding, change: 'fixed' | 'no_longer_flagged'): string {
+function stillOpenExplanation(store: Store, reader: EvidenceReader, relation: Relation, head: Run, finding: Finding, change: 'fixed' | 'no_longer_flagged', mixedInput: boolean): string {
   const unsettled = commitsNotBehind(projectFinding(store, reader, finding, relation), head.commitSha, relation);
   const headShort = shortSha(head.commitSha);
+  if (mixedInput && change === 'fixed') {
+    const intro = `The head run reported that this item was satisfied on commit ${headShort}, a newer commit than the base run's, but the finding is still open`;
+    if (unsettled.length === 0) return `${intro} (last seen on ${shortSha(finding.lastSeenCommitSha)}).`;
+    return `${intro} because it was also violated on ${unsettled.map(shortSha).join(', ')}, which commit ${headShort} is not known to descend from, and no run where this item was satisfied is known to descend from every commit where it was violated.`;
+  }
   const verb = change === 'fixed' ? 'Passed' : 'Not flagged';
   const seen = change === 'fixed' ? 'failed' : 'been flagged';
   const settled = change === 'fixed' ? 'passed' : 'did not flag it';
@@ -208,16 +223,18 @@ export function compareReports(store: Store, baseReport: RunReport, headReport: 
         titles.set(o.key, o.title);
       }
     }
-    if (!hasVerdict(baseSide) || !hasVerdict(headSide)) {
+    if (!hasVerdict(baseSide) || !hasVerdict(headSide) || ref.id === CHECK_INPUT_NOT_LOGGED.id) {
       const runIds = new Set([base.id, head.id]);
       for (const f of store.listFindingsForProject(base.projectId)) {
         if (f.checkId !== ref.id || titles.has(f.key)) continue;
-        const related = f.status === 'open' || runIds.has(f.firstRunId) || runIds.has(f.lastSeenRunId) || (f.resolvedRunId !== null && runIds.has(f.resolvedRunId));
+        const related = ref.id === CHECK_INPUT_NOT_LOGGED.id
+          ? f.createdAt < (base.createdAt < head.createdAt ? base.createdAt : head.createdAt) || runIds.has(f.firstRunId)
+          : f.status === 'open' || runIds.has(f.firstRunId) || runIds.has(f.lastSeenRunId) || (f.resolvedRunId !== null && runIds.has(f.resolvedRunId));
         if (!related) continue;
         keys.push(f.key);
         titles.set(f.key, f.title);
       }
-      if (keys.length === 0) {
+      if (keys.length === 0 && (!hasVerdict(baseSide) || !hasVerdict(headSide))) {
         keys.push(WHOLE_CHECK_KEY);
         titles.set(WHOLE_CHECK_KEY, 'Whole check (no individual observations)');
       }
@@ -231,7 +248,8 @@ export function compareReports(store: Store, baseReport: RunReport, headReport: 
       let { change, explanation } = judged;
       // The pairwise result never stands in for the finding's status: an open finding is not fixed.
       if (finding && finding.status === 'open' && (change === 'fixed' || change === 'no_longer_flagged')) {
-        explanation = stillOpenExplanation(store, reader, lookup, head, finding, change);
+        const mixedInput = ref.id === CHECK_INPUT_NOT_LOGGED.id && headSide.result?.outcome === 'fail' && hObs?.status === 'satisfied';
+        explanation = stillOpenExplanation(store, reader, lookup, head, finding, change, mixedInput);
         change = change === 'fixed' ? 'passed_finding_open' : 'not_flagged_finding_open';
       }
       return {

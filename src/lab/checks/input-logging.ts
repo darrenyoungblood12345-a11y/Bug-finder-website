@@ -345,8 +345,43 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
   };
   const lowerOutput = input.output.toLowerCase();
   const needlesOf = new Map(writings.map((w) => [w.marker, leakNeedles(w)]));
-  const found = new Set(writings.filter((w) => needlesOf.get(w.marker)!.some((needle) => lowerOutput.includes(needle))).map((w) => w.marker));
+  // A text prefix may appear anywhere in another submitted text, not just at its start.
+  // Compare all supported representations before treating a match as identifying one writing.
+  const textForms = writings.map((w) => [w.text, new URLSearchParams({ v: w.text }).toString().slice(2), encodeURIComponent(w.text), JSON.stringify(w.text).slice(1, -1)].map((s) => s.toLowerCase()));
+  const found = new Set<string>();
+  const ambiguous = new Set<string>();
+  const matchedNeedles = new Map<string, string[]>();
+  const fieldNeedles = new Map<string, string[]>();
+  const fieldKey = (w: Writing): string => JSON.stringify([w.path, w.field]);
+  for (const [index, w] of writings.entries()) {
+    const markers = [w.marker.toLowerCase(), w.headMarker.toLowerCase()];
+    const matched = needlesOf.get(w.marker)!.filter((needle) => lowerOutput.includes(needle));
+    const certain = matched.filter((needle) => markers.includes(needle) || !textForms.some((forms, i) => i !== index && forms.some((form) => form.includes(needle))));
+    if (certain.length) {
+      found.add(w.marker);
+      matchedNeedles.set(w.marker, certain);
+    }
+    for (const needle of matched.filter((n) => !certain.includes(n))) {
+      ambiguous.add(w.marker);
+      const candidates = [w];
+      for (const [i, forms] of textForms.entries()) {
+        if (i !== index && forms.some((form) => form.includes(needle))) {
+          candidates.push(writings[i]!);
+          ambiguous.add(writings[i]!.marker);
+        }
+      }
+      if (candidates.every((candidate) => fieldKey(candidate) === fieldKey(w))) {
+        const key = fieldKey(w);
+        fieldNeedles.set(key, [...(fieldNeedles.get(key) ?? []), needle]);
+      }
+    }
+  }
   const passwordFound = checkPassword && lowerOutput.includes(password.toLowerCase());
+
+  if (ambiguous.size > 0 && found.size === 0 && fieldNeedles.size === 0 && !passwordFound) {
+    return noVerdictResult(check, KIND, 'error', 'The output contained text shared by multiple test entries, so the check has no verdict.',
+      'The matching text cannot be attributed to a particular entry or field. The app may have printed submitted input.', durationMs);
+  }
 
   const rejected = submissions
     .map((submission, index) => ({ path: submission.path, answer: probe.submissions[index] }))
@@ -357,7 +392,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     return `answered HTTP ${answer.status}`;
   };
 
-  if (found.size === 0 && !passwordFound) {
+  if (found.size === 0 && fieldNeedles.size === 0 && !passwordFound) {
     if (rejected.length > 0) {
       const listed = rejected
         .slice(0, 3)
@@ -419,12 +454,15 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
       const own = writings.filter((w) => w.path === declared.path && w.field === field);
       if (own.length === 0) continue;
       const leaked = own.filter((w) => found.has(w.marker));
+      const sharedNeedles = fieldNeedles.get(fieldKey(own[0]!)) ?? [];
+      const violated = leaked.length > 0 || sharedNeedles.length > 0;
       const acceptedCount = own.filter((w) => processed(answerTo(w))).length;
-      if (leaked.length === 0 && acceptedCount < own.length) {
+      if (!violated && own.some((w) => ambiguous.has(w.marker))) continue;
+      if (!violated && acceptedCount < own.length) {
         unconfirmed++;
         continue;
       }
-      const violated = leaked.length > 0;
+      if (!violated && !input.outputComplete) continue;
       const name = clipText(`${declared.label} \u203a ${field}`, 120);
       const evidence: EvidenceV1[] = own.slice(0, 4).map((w) => ({
         type: 'note',
@@ -435,11 +473,11 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
           input: declared.label,
           field,
           text: w.text,
-          in_logs: found.has(w.marker),
+          in_logs: found.has(w.marker) ? true : input.outputComplete && !ambiguous.has(w.marker) ? false : null,
         },
         redactions: [],
       }));
-      if (violated) evidence.push(logEvidence(leaked.flatMap((w) => needlesOf.get(w.marker)!), 'a test entry', ['test markers', ...(password ? ['synthetic password'] : [])]));
+      if (violated) evidence.push(logEvidence([...leaked.flatMap((w) => matchedNeedles.get(w.marker)!), ...sharedNeedles], 'a test entry', ['test markers', ...(password ? ['synthetic password'] : [])]));
       observations.push({
         key: clipText(`input:${declared.path}:${field}`, 120),
         title: violated ? `Input "${name}" written to the logs` : `Input "${name}" kept out of the logs`,
@@ -448,7 +486,9 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
         expected: INPUT_EXPECTED,
         observed: clipText(
           violated
-            ? `${leaked.length} of ${own.length} test entries submitted in this field appeared in the app output.`
+            ? sharedNeedles.length > 0
+              ? `Text submitted in this field appeared in the app output; shared text cannot be attributed to a particular entry. ${leaked.length} of ${own.length} entries were individually confirmed.`
+              : `${leaked.length} of ${own.length} test entries submitted in this field appeared in the app output.`
             : `None of the ${own.length} test entries submitted in this field appeared in the ${input.output.length} characters the app printed.`,
           1000,
         ),
@@ -462,7 +502,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
   // The app is given the password in LAB_SYNTHETIC_PASSWORD. Printed before the lab sent it,
   // it came from the environment (a start-up dump of env or config), not from the sign-in.
   const fromEnvironment = passwordFound && typeof input.startupOutput === 'string' && input.startupOutput.toLowerCase().includes(password.toLowerCase());
-  if (checkPassword && manifest.signIn) {
+  if (checkPassword && manifest.signIn && (passwordFound || input.outputComplete)) {
     observations.push({
       key: 'sign-in-password',
       title: fromEnvironment
@@ -497,6 +537,8 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     if (passwordFound) parts.push(fromEnvironment ? 'a secret from its environment (the sign-in password) at start-up' : 'the sign-in password');
     summary = `The app printed ${parts.join(' and ')} to its logs.`;
     if (unconfirmed > 0) summary += ` ${plural(unconfirmed, 'field')} could not be confirmed because the app did not accept the submission.`;
+    if (ambiguous.size > 0) summary += ' Some matching text was shared by multiple entries and could not be attributed to a particular entry.';
+    if (!input.outputComplete) summary += ' The output was incomplete, so other leaks may have been missed.';
   } else {
     summary =
       `None of the ${writings.length} entries written by ${plural(models.length, 'local model')} for ${plural(fieldCount, 'declared field')}` +

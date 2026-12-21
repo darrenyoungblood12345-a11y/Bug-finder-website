@@ -94,6 +94,38 @@ describe('input-logging result', () => {
     expect(result.observations.filter((o) => o.status === 'violated').map((o) => o.key)).toEqual(['sign-in-password']);
   });
 
+  it('keeps only observed violations when output is incomplete', async () => {
+    const plan = await planFor();
+    const title = plan.writings.find((w) => w.field === 'title')!;
+    const result = inputLoggingResult(input(plan, { outputComplete: false, output: logLine(title) }));
+    expectValidResult(result);
+    expect(result.outcome).toBe('fail');
+    expect(result.observations.map((o) => [o.key, o.status])).toEqual([['input:/notes:title', 'violated']]);
+    expect(result.observations[0]!.evidence.filter((e) => e.type === 'note').map((e) => e.data.in_logs)).toEqual([true, null, null, null]);
+    expect(result.summary).toContain('output');
+
+    const passwordResult = inputLoggingResult(input(plan, { outputComplete: false, output: `login ${PASSWORD}` }));
+    expectValidResult(passwordResult);
+    expect(passwordResult.outcome).toBe('fail');
+    expect(passwordResult.observations.map((o) => [o.key, o.status])).toEqual([['sign-in-password', 'violated']]);
+    expect(passwordResult.summary).toContain('output');
+  });
+
+  it('preserves all observed leaks and rejected-submission context when output is incomplete', async () => {
+    const plan = await planFor();
+    const probe = { ...allAccepted(plan.submissions.length), submissions: plan.submissions.map(() => ({ status: 500 })) };
+    const title = plan.writings.find((w) => w.field === 'title')!;
+    const result = inputLoggingResult(input(plan, { probe, outputComplete: false, output: `${logLine(title)}\n${PASSWORD}` }));
+    expectValidResult(result);
+    expect(result.outcome).toBe('fail');
+    expect(result.observations.map((o) => [o.key, o.status])).toEqual([
+      ['input:/notes:title', 'violated'],
+      ['sign-in-password', 'violated'],
+    ]);
+    expect(result.summary).toContain('1 field could not be confirmed because the app did not accept the submission.');
+    expect(result.summary).toContain('output was incomplete');
+  });
+
   it('has no password observation when the app declares no sign-in', async () => {
     const plan = await planFor({ signIn: null, inputs: [{ path: '/feedback', label: 'Feedback', fields: ['message'] }] });
     const result = inputLoggingResult(input(plan, { output: `started with ${PASSWORD}\n` }));

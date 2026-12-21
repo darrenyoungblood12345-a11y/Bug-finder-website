@@ -8,7 +8,7 @@ import type { CatalogEntry } from '../core/ports.ts';
 export const CHECK_SESSION_COOKIE_HTTPONLY: CheckRef = { id: 'session-cookie-httponly', version: '1' };
 export const CHECK_COOKIE_FLAGS_SOURCE: CheckRef = { id: 'cookie-flags-source', version: '1' };
 export const CHECK_MODEL_SOURCE_REVIEW: CheckRef = { id: 'model-source-review', version: '1' };
-export const CHECK_INPUT_NOT_LOGGED: CheckRef = { id: 'input-not-logged', version: '1' };
+export const CHECK_INPUT_NOT_LOGGED: CheckRef = { id: 'input-not-logged', version: '2' };
 
 /** The scenario the session-cookie check runs. Shown in reports as the location of the observation. */
 export const SCENARIO_SYNTHETIC_SIGN_IN = 'synthetic-sign-in@1';

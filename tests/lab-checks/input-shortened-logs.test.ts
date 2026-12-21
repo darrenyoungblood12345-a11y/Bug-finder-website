@@ -11,7 +11,7 @@ import { fakeWriters } from './traffic-helpers.ts';
 
 const MANIFEST: InputManifest = { signIn: null, inputs: [{ path: '/notes', label: 'New note', fields: ['title', 'body'] }] };
 /** Long enough that the full marker at the end falls well past the first 60 characters. */
-const TEXT = (field: string, model: string) => `Remember to bring the projector and the long cable for the ${field} meeting on Thursday, says ${model}`;
+const TEXT = (field: string, model: string, userType: string) => `${field} ${userType} reminder: bring the projector and the long cable for the meeting on Thursday, says ${model}`;
 
 let server: Server | null = null;
 afterEach(async () => {
@@ -40,7 +40,7 @@ async function run(logLine: (body: string) => string | null) {
   });
   await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
   const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  const { writers } = fakeWriters(['example-model-a'], (r, model) => TEXT(r.field, model));
+  const { writers } = fakeWriters(['example-model-a'], (r, model) => TEXT(r.field, model, r.userType.id));
   const written = await writeTraffic(writers, MANIFEST.inputs, new AbortController().signal);
   if (!written.ok) throw new Error(written.reason);
   const submissions = submissionsFrom(written.writings);
