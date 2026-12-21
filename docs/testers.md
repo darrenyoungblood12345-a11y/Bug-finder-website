@@ -32,7 +32,11 @@ Changing either list needs a restart of the website.
   only, and the report says so.
 - Only an assertion (a check that ran the app) can pass or fail. A source review can only
   flag something for a person to look at, and the model's flags can be wrong.
-- The assistant explains results from the stored records. It cannot change a result.
+- The assistant on a project explains that project's results from the stored records. The
+  "Personal agent" page does the same for all of the tester's projects together. Neither can
+  change a result.
+- Each tester has their own conversation on the "Personal agent" page. The website shows it to
+  no other tester, but it is stored in the site's database, which the operator can read.
 
 ## What to expect as the operator
 

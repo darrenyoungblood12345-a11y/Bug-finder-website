@@ -24,7 +24,7 @@ export interface AssistantView {
   notes: ProjectNote[];
 }
 
-const SOURCE_LABELS: Record<AssistantMessage['source'], string> = {
+export const SOURCE_LABELS: Record<AssistantMessage['source'], string> = {
   records: 'From the records',
   model: 'Local model',
   agent: 'Your agent',
@@ -72,9 +72,11 @@ function statusLine(view: AssistantView): string {
 export function renderAssistant(ctx: PageContext, view: AssistantView): string {
   const { project } = view;
   return layout(ctx, {
+    section: 'projects',
     title: `Assistant: ${project.repoFullName}`,
     body: html`<h1>Assistant for ${project.repoFullName}</h1>
       ${notice('info', statusLine(view))}
+      <p class="muted">This assistant is about this project only. To ask about all of your projects together, open the <a href="/agent">Personal agent</a> page.</p>
       <section class="card">
         <h2>What changed since the last run</h2>
         ${view.changes.lines.length

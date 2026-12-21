@@ -37,6 +37,7 @@ function outcomeCell(entry: CheckEntry['base'], state: CheckEntry['baseState']):
 
 export function renderCompare(ctx: PageContext, projectId: string, repoFullName: string, cmp: RunComparison): string {
   return layout(ctx, {
+    section: 'projects',
     title: 'Compare runs',
     body: html`<h1>Compare runs of ${repoFullName}</h1>
       <section class="card">
