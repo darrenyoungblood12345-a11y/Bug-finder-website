@@ -35,6 +35,8 @@ export interface HermesAgentsOptions {
   /** Test hooks: the wait between attempts on a new agent, and the client's own timing. */
   sleep?: (ms: number) => Promise<void>;
   client?: Pick<HermesClientDeps, 'sleep' | 'now' | 'settleMs'>;
+  /** Test hook: the bound on each gateway or manager check, and on the whole readiness check. */
+  checkTimeoutMs?: number;
 }
 
 /**
@@ -51,6 +53,7 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
   const { hermes } = options;
   const doFetch = options.fetch ?? globalThis.fetch;
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const checkTimeoutMs = options.checkTimeoutMs ?? CHECK_TIMEOUT_MS;
   const configured = Boolean(hermes.baseUrl && hermes.managerUrl && hermes.managerSecret && (hermes.apiKey || hermes.agentKeySecret));
   /** Agents this process has seen the manager confirm. */
   const ensured = new Set<string>();
@@ -119,19 +122,19 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
     }
   }
 
-  function gatewayGet(name: string, path: string): Promise<Response> {
+  function gatewayGet(name: string, path: string, signal: AbortSignal = AbortSignal.timeout(checkTimeoutMs)): Promise<Response> {
     return doFetch(`${hermes.baseUrl}${agentPath(name, path)}`, {
       method: 'GET',
       headers: { accept: 'application/json', authorization: `Bearer ${keyFor(name)}` },
-      signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
+      signal,
       redirect: 'error',
     });
   }
 
   /** True only when the gateway answers "no such agent" for a name no agent can have. */
-  async function keepsAgentsApart(): Promise<'yes' | 'no' | 'unreachable'> {
+  async function keepsAgentsApart(signal?: AbortSignal): Promise<'yes' | 'no' | 'unreachable'> {
     try {
-      const response = await gatewayGet(CANARY_AGENT, '/v1/models');
+      const response = await gatewayGet(CANARY_AGENT, '/v1/models', signal);
       await discard(response);
       return response.status === 404 ? 'yes' : 'no';
     } catch {
@@ -188,12 +191,12 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
   }
 
   /** True when the agent manager answers its health route and has its template. Creates nothing. */
-  async function managerHealthy(): Promise<boolean> {
+  async function managerHealthy(signal: AbortSignal): Promise<boolean> {
     try {
       const response = await doFetch(`${hermes.managerUrl}${MANAGER_ROUTES.health}`, {
         method: 'GET',
         headers: { accept: 'application/json', authorization: `Bearer ${hermes.managerSecret}` },
-        signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
+        signal,
         redirect: 'error',
       });
       if (!response.ok) {
@@ -210,28 +213,51 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
    * Whether one agent can answer now. A question first asks the manager to confirm the agent
    * unless this process already has, so an agent the gateway serves is ready only when that
    * confirmation is done or the manager is reachable. Nothing is created here.
+   *
+   * This runs on every assistant page load, so it is bounded as a whole: the gateway's
+   * separation check, the agent's toolsets and the manager's health are asked at the same
+   * time, under one deadline. When the deadline passes first, the agent is unavailable.
    */
   async function readiness(name: string): Promise<AgentReadiness> {
-    if (!configured || (await keepsAgentsApart()) !== 'yes') return { gateway: false, agent: 'unavailable' };
-    let response: Response;
+    if (!configured) return { gateway: false, agent: 'unavailable' };
+    const signal = AbortSignal.timeout(checkTimeoutMs);
+    let gatewaySeen = false;
+
+    // None of these three rejects: each failure is an answer.
+    const apart = keepsAgentsApart(signal);
+    const toolsets = (async (): Promise<'missing' | 'memory-only' | 'refused'> => {
+      try {
+        const response = await gatewayGet(name, '/v1/toolsets', signal);
+        if (!response.ok) {
+          await discard(response);
+          return response.status === 404 ? 'missing' : 'refused';
+        }
+        const parsed = toolsetsSchema.safeParse(await response.json());
+        return parsed.success && parsed.data.data.every((t) => !t.enabled || t.name === ALLOWED_TOOLSET) ? 'memory-only' : 'refused';
+      } catch {
+        return 'refused';
+      }
+    })();
+    const manager = managerHealthy(signal);
+
+    const decide = async (): Promise<AgentReadiness> => {
+      if ((await apart) !== 'yes') return { gateway: false, agent: 'unavailable' };
+      gatewaySeen = true;
+      const tools = await toolsets;
+      if (tools === 'missing') return { gateway: true, agent: (await manager) ? 'pending' : 'unavailable' };
+      if (tools === 'refused') return { gateway: true, agent: 'unavailable' };
+      return { gateway: true, agent: ensured.has(name) || (await manager) ? 'ready' : 'unavailable' };
+    };
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<AgentReadiness>((resolve) => {
+      timer = setTimeout(() => resolve({ gateway: gatewaySeen, agent: 'unavailable' }), checkTimeoutMs);
+    });
     try {
-      response = await gatewayGet(name, '/v1/toolsets');
-    } catch {
-      return { gateway: true, agent: 'unavailable' };
+      return await Promise.race([decide(), deadline]);
+    } finally {
+      clearTimeout(timer);
     }
-    if (response.status === 404) {
-      await discard(response);
-      return { gateway: true, agent: (await managerHealthy()) ? 'pending' : 'unavailable' };
-    }
-    if (!response.ok) {
-      await discard(response);
-      return { gateway: true, agent: 'unavailable' };
-    }
-    const parsed = toolsetsSchema.safeParse(await response.json().catch(() => null));
-    const memoryOnly = parsed.success && parsed.data.data.every((t) => !t.enabled || t.name === ALLOWED_TOOLSET);
-    if (!memoryOnly) return { gateway: true, agent: 'unavailable' };
-    if (ensured.has(name) || (await managerHealthy())) return { gateway: true, agent: 'ready' };
-    return { gateway: true, agent: 'unavailable' };
   }
 
   return {
