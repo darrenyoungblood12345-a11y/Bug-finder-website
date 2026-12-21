@@ -6,13 +6,15 @@ This is for the operator of a live-mode site who wants a handful of invited peop
 
 - Run in live mode behind an `https://` address and set `PUBLIC_BASE_URL` to it. The GitHub
   App's callback URL must be `<PUBLIC_BASE_URL>/auth/github/callback`.
-- Set `ALLOWED_GITHUB_LOGINS` to the GitHub user names of your testers. Without it, anyone
-  with a GitHub account can sign in.
+- Set `ALLOWED_GITHUB_LOGINS` to the GitHub user names of your testers. Live mode does not
+  start without it. Letting anyone with a GitHub account sign in is a separate choice:
+  `ALLOWED_GITHUB_LOGINS=*`. An empty list never means everyone.
 - Set `APPROVED_REPOS` to the repositories that may be reviewed. A tester can only review a
   repository that is on this list, that the GitHub App is installed on, and that their own
   GitHub account can read. `APPROVED_REPOS=*` drops the list: every repository the app is
   installed on and the tester can read may be reviewed. It is only accepted together with an
-  invite list, because the lab then runs code from repositories you have not looked at.
+  invite list of names (not `*`), because the lab then runs code from repositories you have
+  not looked at.
 - Sign in yourself and run one review end to end.
 - With a second GitHub account, confirm that it cannot see the first account's projects.
 
@@ -38,8 +40,10 @@ Changing either list needs a restart of the website.
   number of jobs.
 - Snapshots and reports accumulate in `DATA_DIR`; old snapshots are not cleaned up yet.
 - To remove a tester, take their name off `ALLOWED_GITHUB_LOGINS` and restart. Their sessions
-  are refused for as long as the name is off the list. Reviews they already started still
-  finish, and their projects and reports stay in the database.
+  are refused from their next request on, for as long as the name is off the list. Reviews
+  they already started still finish, and their projects and reports stay in the database.
+- To remove the last tester, stop the website, or leave your own name on the list. The site
+  will not start with an empty list; it never falls back to letting everyone in.
 - The list holds GitHub user names, not account ids. A tester who renames their account must
   be listed again under the new name, and a name that a tester gives up should come off the
   list, because GitHub lets someone else take it.

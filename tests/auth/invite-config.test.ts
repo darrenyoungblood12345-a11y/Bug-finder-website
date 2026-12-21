@@ -11,12 +11,15 @@ const LIVE = {
   GITHUB_CLIENT_SECRET: 'example-client-secret-not-real',
   LAB_URL: 'http://lab.example.com',
   LAB_SHARED_SECRET: 'example-shared-secret-not-real-0000000000',
+  ALLOWED_GITHUB_LOGINS: 'example-dev',
 };
 
 describe('invite list setting', () => {
-  it('is empty by default, which lets every GitHub account sign in', () => {
-    expect(loadAppConfig(LIVE).github.allowedLogins).toEqual([]);
-    expect(loadAppConfig({ ...LIVE, ALLOWED_GITHUB_LOGINS: ' , ' }).github.allowedLogins).toEqual([]);
+  it('is required in live mode: an empty list does not let every GitHub account sign in', () => {
+    for (const empty of [undefined, '', ' , ']) {
+      expect(() => loadAppConfig({ ...LIVE, ALLOWED_GITHUB_LOGINS: empty }), String(empty)).toThrow(/ALLOWED_GITHUB_LOGINS is required in live mode/);
+    }
+    expect(loadAppConfig({ APP_MODE: 'fixture' }).github).toMatchObject({ allowedLogins: [], anyAccount: false });
   });
 
   it('reads a comma-separated list and lower-cases it', () => {

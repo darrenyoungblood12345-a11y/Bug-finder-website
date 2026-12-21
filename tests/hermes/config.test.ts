@@ -12,6 +12,7 @@ const LIVE = {
   GITHUB_CLIENT_SECRET: 'example-client-secret-not-real',
   LAB_URL: 'http://lab.example.com',
   LAB_SHARED_SECRET: 'example-shared-secret-not-real-0000000000',
+  ALLOWED_GITHUB_LOGINS: 'example-dev',
 };
 const HERMES = { HERMES_BASE_URL: 'http://hermes.example.com:8642', HERMES_API_KEY: SHARED_KEY, AGENT_MANAGER_URL: 'http://agents.example.com:3200', AGENT_MANAGER_SECRET: MANAGER_SECRET };
 

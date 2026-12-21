@@ -27,8 +27,13 @@ export interface AppConfig {
     clientSecret: string | null;
     apiBaseUrl: string;
     webBaseUrl: string;
-    /** Lower-case GitHub logins. When not empty, only these accounts can sign in (live mode). */
+    /** Lower-case GitHub logins. In live mode only these accounts can sign in, unless `anyAccount` is set. */
     allowedLogins: string[];
+    /**
+     * True when ALLOWED_GITHUB_LOGINS is "*": every GitHub account may sign in (live mode).
+     * Absent or false with an empty list means nobody: an empty list never opens the site.
+     */
+    anyAccount?: boolean;
     /** Lower-case "owner/name" entries. Only these can be reviewed in live mode. */
     approvedRepos: string[];
     /** True when APPROVED_REPOS is "*": any repository the app is installed on and the signed-in account can read. */
@@ -278,19 +283,27 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
   const approveAnyRepo = approvedEntries.includes('*');
   if (approveAnyRepo && approvedEntries.length > 1) throw new ConfigError('APPROVED_REPOS must be either "*" on its own or a list of owner/name entries');
   const approvedRepos = approveAnyRepo ? [] : approvedEntries;
-  const allowedLogins = (str(env, 'ALLOWED_GITHUB_LOGINS') ?? '')
+  const loginEntries = (str(env, 'ALLOWED_GITHUB_LOGINS') ?? '')
     .split(',')
     .map((entry) => entry.trim().toLowerCase())
     .filter(Boolean);
+  const anyAccount = loginEntries.includes('*');
+  if (anyAccount && loginEntries.length > 1) throw new ConfigError('ALLOWED_GITHUB_LOGINS must be either "*" on its own or a list of GitHub user names');
+  const allowedLogins = anyAccount ? [] : loginEntries;
   for (const entry of live ? allowedLogins : []) {
     if (!/^[a-z0-9](?:[a-z0-9-]{0,38})$/.test(entry)) throw new ConfigError(`ALLOWED_GITHUB_LOGINS entry "${entry}" must be a GitHub user name`);
   }
   for (const entry of approvedRepos) {
     if (!/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/.test(entry)) throw new ConfigError(`APPROVED_REPOS entry "${entry}" must look like owner/name`);
   }
+  // Letting every GitHub account in is a choice the operator makes on purpose ("*"), never what
+  // an empty list means: removing the last tester must not open the site to everyone.
+  if (live && !anyAccount && allowedLogins.length === 0) {
+    throw new ConfigError('ALLOWED_GITHUB_LOGINS is required in live mode: list the GitHub user names that may sign in, or set it to "*" to let any GitHub account sign in');
+  }
   // Every repository is only acceptable when the people who can sign in are named.
   if (live && approveAnyRepo && allowedLogins.length === 0) {
-    throw new ConfigError('APPROVED_REPOS="*" needs an invite list: set ALLOWED_GITHUB_LOGINS');
+    throw new ConfigError('APPROVED_REPOS="*" needs an invite list: set ALLOWED_GITHUB_LOGINS to GitHub user names, not "*"');
   }
 
   const model = loadModelConfig(env);
@@ -313,6 +326,7 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
       apiBaseUrl: githubUrl(env, 'GITHUB_API_BASE_URL') ?? 'https://api.github.com',
       webBaseUrl: githubUrl(env, 'GITHUB_WEB_BASE_URL') ?? 'https://github.com',
       allowedLogins,
+      anyAccount: live && anyAccount,
       approvedRepos,
       approveAnyRepo,
       maxSnapshotBytes: int(env, 'MAX_SNAPSHOT_BYTES', 50 * 1024 * 1024, 1024, 2 * 1024 * 1024 * 1024),

@@ -11,6 +11,7 @@ const LIVE = {
   GITHUB_CLIENT_SECRET: 'example-client-secret-not-real',
   LAB_URL: 'http://lab.example.com',
   LAB_SHARED_SECRET: 'example-shared-secret-not-real-0000000000',
+  ALLOWED_GITHUB_LOGINS: 'example-dev',
 };
 
 describe('APPROVED_REPOS', () => {
@@ -25,7 +26,8 @@ describe('APPROVED_REPOS', () => {
     const github = loadAppConfig({ ...LIVE, APPROVED_REPOS: ' * ', ALLOWED_GITHUB_LOGINS: 'example-dev' }).github;
     expect(github.approveAnyRepo).toBe(true);
     expect(github.approvedRepos).toEqual([]);
-    expect(() => loadAppConfig({ ...LIVE, APPROVED_REPOS: '*' })).toThrow(ConfigError);
+    expect(() => loadAppConfig({ ...LIVE, APPROVED_REPOS: '*', ALLOWED_GITHUB_LOGINS: '' })).toThrow(ConfigError);
+    expect(() => loadAppConfig({ ...LIVE, APPROVED_REPOS: '*', ALLOWED_GITHUB_LOGINS: '*' })).toThrow(/not "\*"/);
     expect(() => loadAppConfig({ ...LIVE, APPROVED_REPOS: '*', ALLOWED_GITHUB_LOGINS: ' , ' })).toThrow(ConfigError);
   });
 

@@ -51,8 +51,12 @@ export function createAuthService(deps: { config: AppConfig; store: Store; clock
   const stateCookieName = secure ? '__Host-bf_oauth_state' : 'bf_oauth_state';
   const redirectUri = `${config.publicBaseUrl}/auth/github/callback`;
   const inviteList = new Set(config.github.allowedLogins);
-  /** With no invite list, every GitHub account that completes sign-in is let in. */
-  const invited = (login: string): boolean => inviteList.size === 0 || inviteList.has(login.toLowerCase());
+  const anyAccount = config.github.anyAccount === true && inviteList.size === 0;
+  /**
+   * Only listed accounts get in, unless the operator chose "*". An empty list lets nobody in:
+   * taking the last tester off the list must lock them out, not open the site.
+   */
+  const invited = (login: string): boolean => anyAccount || inviteList.has(login.toLowerCase());
   const vault = createTokenVault({ config, store, clock });
   let lastPurgeMs = Number.NEGATIVE_INFINITY;
 

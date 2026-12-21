@@ -44,6 +44,8 @@ export function liveConfig(dir: string): AppConfig {
       clientSecret: 'example-client-secret-not-real',
       apiBaseUrl: 'https://api.github.example.com',
       webBaseUrl: 'https://github.example.com',
+      // As with ALLOWED_GITHUB_LOGINS=*. A test that sets a list is restricted to it.
+      anyAccount: true,
     },
     lab: { ...base.lab, url: 'http://lab.example.com', sharedSecret: 'example-shared-secret-not-real-0000000000' },
   };
