@@ -18,6 +18,14 @@ export interface ProjectView {
   checks: CatalogEntry[];
   requestToken: string;
   message: { kind: 'info' | 'warning' | 'error'; text: string } | null;
+  /** The commit and checks to show as chosen, after a submission came back with an error. */
+  selection?: ReviewSelection | null;
+}
+
+/** `checks` holds `id@version` values; null means the default (every check). */
+export interface ReviewSelection {
+  commitSha: string | null;
+  checks: string[] | null;
 }
 
 export const LAB_OFFLINE_TEXT = 'The lab is offline. Reports stay readable; new reviews cannot start until it is back.';
@@ -64,7 +72,7 @@ function commitSelect(view: ProjectView): SafeHtml {
   if (commits.commits.length === 0) return html`<p class="muted">No commits were found on the default branch.</p>`;
   return html`<label class="field">Commit (newest first)
     <select name="commitSha" required>
-      ${commits.commits.map((c) => html`<option value="${c.sha}">${shortSha(c.sha)} ${c.summary} (${formatTime(c.committedAt)})</option>`)}
+      ${commits.commits.map((c) => html`<option value="${c.sha}"${c.sha === view.selection?.commitSha ? html` selected` : ''}>${shortSha(c.sha)} ${c.summary} (${formatTime(c.committedAt)})</option>`)}
     </select></label>`;
 }
 
@@ -83,7 +91,7 @@ function reviewForm(ctx: PageContext, view: ProjectView): SafeHtml {
       <legend>Checks</legend>
       ${view.checks.map(
         (c) => html`<div class="check-option">
-          <label><input type="checkbox" name="checks" value="${c.ref.id}@${c.ref.version}" checked> <strong>${c.title}</strong>
+          <label><input type="checkbox" name="checks" value="${c.ref.id}@${c.ref.version}"${(view.selection?.checks ?? null) === null || view.selection?.checks?.includes(`${c.ref.id}@${c.ref.version}`) ? html` checked` : ''}> <strong>${c.title}</strong>
             <span class="muted">(${c.kind === 'assertion' ? 'assertion' : 'source review'}${c.needsModel ? ', needs the local model' : ''})</span></label>
           <p>${c.description}</p>
           <p class="muted">Not tested: ${c.notTested}</p>

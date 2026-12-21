@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { CONTRACT_VERSION, checkRefKey } from '../lab/contract.ts';
-import type { CheckRef, JobRequestV1, JobStatusV1 } from '../lab/contract.ts';
+import type { CheckRef, JobAcceptedV1, JobRequestV1, JobStatusV1 } from '../lab/contract.ts';
 import { CHECK_CATALOG } from '../checks/catalog.ts';
 import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
@@ -13,7 +13,7 @@ import {
   RepoNotApprovedError,
   ValidationError,
 } from '../core/errors.ts';
-import type { CatalogEntry, GitHubProvider, LabAdapter, ReviewService, RunPatch, StartReviewInput, Store } from '../core/ports.ts';
+import type { CatalogEntry, GitHubProvider, LabAdapter, ReviewService, RunPatch, StartedReview, StartReviewInput, Store } from '../core/ports.ts';
 import type { CommitRelation, Mode, Project, Run, User } from '../core/types.ts';
 import { compareReports } from './compare.ts';
 import { observedCommitsSinceResolved, reconcileCompletedRun, reconcileFailedRun } from './reconcile.ts';
@@ -71,6 +71,37 @@ function validateChecks(raw: unknown): CheckRef[] {
   });
 }
 
+function checksKey(checks: CheckRef[]): string {
+  return checks.map(checkRefKey).join(',');
+}
+
+/** A request token stands for one selection: the same token with another commit or checks is refused. */
+export class RequestTokenConflictError extends ValidationError {
+  constructor() {
+    super('This form was already used to start a review of a different commit or set of checks. Start the new review from a fresh form.');
+  }
+}
+
+/** The lab said no to this exact request. Anything else (no answer, an unreadable answer) may hide an accepted job. */
+function isRefusal(err: unknown): err is LabRejectedError {
+  return err instanceof LabRejectedError && err.labCode !== 'invalid_response';
+}
+
+function isTerminal(run: Run): boolean {
+  return run.state === 'complete' || run.state === 'failed' || run.reconciled;
+}
+
+/**
+ * True when an active status is older than what the run already shows: a lower attempt, or
+ * the same attempt moving from running back to queued or losing progress. A requeue after
+ * a worker restart comes with a higher attempt and is accepted.
+ */
+function goesBackwards(current: Run, status: JobStatusV1): boolean {
+  if (status.attempt !== current.attempt) return status.attempt < current.attempt;
+  if (current.state === 'running' && status.state === 'queued') return true;
+  return current.progress !== null && status.progress.checks_done < current.progress.checks_done;
+}
+
 export function idempotencyKeyFor(userId: string, projectId: string, requestToken: string): string {
   const digest = createHash('sha256').update(`${userId}\n${projectId}\n${requestToken}`).digest('hex');
   return `rv_${digest}`.slice(0, 60);
@@ -82,14 +113,53 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
   const logger = deps.logger ?? silentLogger;
   const now = (): string => clock.now().toISOString();
 
+  /*
+   * Snapshots are stored by digest, so runs of the same commit share one file. A snapshot is
+   * protected by every active run row that names it, and from the start of a preparation
+   * until its run row exists (the digest is unknown until the archive is written). While a
+   * preparation is in progress discards wait; a preparation waits for discards already
+   * deleting a file, so a delete never removes an archive a new submission has just written.
+   */
+  let preparing = 0;
+  const discarding = new Set<Promise<void>>();
+  const deferredDiscards = new Set<string>();
+
+  async function beginPreparation(): Promise<void> {
+    while (discarding.size > 0) await Promise.allSettled([...discarding]);
+    preparing += 1;
+  }
+
+  function endPreparation(): void {
+    preparing -= 1;
+    if (preparing > 0 || deferredDiscards.size === 0) return;
+    const ids = [...deferredDiscards];
+    deferredDiscards.clear();
+    for (const id of ids) void discardSnapshot(id);
+  }
+
   /** A snapshot can be shared by runs of the same commit: keep it while one of them is still active. */
-  async function discardSnapshot(snapshotId: string): Promise<void> {
+  function discardSnapshot(snapshotId: string): Promise<void> {
+    if (preparing > 0) {
+      deferredDiscards.add(snapshotId);
+      return Promise.resolve();
+    }
     try {
-      if (store.listActiveRuns().some((r) => r.snapshotId === snapshotId)) return;
-      await github.discardSnapshot(snapshotId);
+      if (store.listActiveRuns().some((r) => r.snapshotId === snapshotId)) return Promise.resolve();
     } catch (err) {
       logger.warn(`reviews: could not discard a snapshot: ${errorLabel(err)}`);
+      return Promise.resolve();
     }
+    let call: Promise<void>;
+    try {
+      call = github.discardSnapshot(snapshotId);
+    } catch (err) {
+      call = Promise.reject(err);
+    }
+    const task: Promise<void> = call
+      .catch((err: unknown) => logger.warn(`reviews: could not discard a snapshot: ${errorLabel(err)}`))
+      .finally(() => discarding.delete(task));
+    discarding.add(task);
+    return task;
   }
 
   /**
@@ -129,10 +199,16 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     return Object.fromEntries(entries) as Record<string, CommitRelation>;
   }
 
-  /** Concurrent requests with the same key in this process share one submission. */
-  const inFlight = new Map<string, Promise<Run>>();
+  /** Concurrent requests with the same key in this process share one submission, if they ask for the same thing. */
+  const inFlight = new Map<string, { commitSha: string; checks: string; started: Promise<StartedReview> }>();
 
-  async function startReview(user: User, projectId: string, input: StartReviewInput): Promise<Run> {
+  /** Replays a stored run for a repeated token, or refuses when the token was used for another selection. */
+  function replay(run: Run, commitSha: string, checks: CheckRef[]): StartedReview {
+    if (run.commitSha !== commitSha || checksKey(run.checksRequested) !== checksKey(checks)) throw new RequestTokenConflictError();
+    return { run, created: false };
+  }
+
+  async function startReview(user: User, projectId: string, input: StartReviewInput): Promise<StartedReview> {
     const project = store.getProject(user.id, projectId);
     if (!project || project.mode !== mode) throw new NotFoundError('Project not found');
 
@@ -144,22 +220,25 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     const idempotencyKey = idempotencyKeyFor(user.id, project.id, requestToken);
     const existing = store.getRunByIdempotencyKey(idempotencyKey);
     if (existing) {
-      if (existing.userId === user.id && existing.projectId === project.id) return existing;
+      if (existing.userId === user.id && existing.projectId === project.id) return replay(existing, commitSha, checks);
       throw new ValidationError('The request token was already used');
     }
     // The key is derived from the user and project, so a pending request with it is theirs.
     const pending = inFlight.get(idempotencyKey);
-    if (pending) return pending;
+    if (pending) {
+      if (pending.commitSha !== commitSha || pending.checks !== checksKey(checks)) throw new RequestTokenConflictError();
+      return { run: (await pending.started).run, created: false };
+    }
     const started = submitReview(user, project, commitSha, checks, idempotencyKey);
-    inFlight.set(idempotencyKey, started);
+    inFlight.set(idempotencyKey, { commitSha, checks: checksKey(checks), started });
     try {
       return await started;
     } finally {
-      if (inFlight.get(idempotencyKey) === started) inFlight.delete(idempotencyKey);
+      if (inFlight.get(idempotencyKey)?.started === started) inFlight.delete(idempotencyKey);
     }
   }
 
-  async function submitReview(user: User, project: Project, commitSha: string, checks: CheckRef[], idempotencyKey: string): Promise<Run> {
+  async function submitReview(user: User, project: Project, commitSha: string, checks: CheckRef[], idempotencyKey: string): Promise<StartedReview> {
     const repo = await github.checkRepoAccess(user.id, project.repoId);
     if (!repo) {
       store.setProjectAccess(project.id, 'revoked', now());
@@ -171,28 +250,30 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     if (!commit) throw new ValidationError('Unknown commit');
 
     const relations = await commitRelations(user, project, repo, commitSha);
-    const { snapshotId } = await github.prepareSnapshot(user.id, repo, commitSha);
 
-    const request: JobRequestV1 = {
-      contract_version: CONTRACT_VERSION,
-      idempotency_key: idempotencyKey,
-      mode,
-      subject: { user_ref: user.id, project_ref: project.id },
-      source: { repository: project.repoFullName, commit_sha: commitSha, snapshot_id: snapshotId },
-      checks,
-      submitted_at: now(),
-    };
+    // An offline lab is refused before anything is downloaded or recorded.
+    const health = await lab.health();
+    if (!health.online) throw new LabUnavailableError(health.detail || 'The lab cannot be reached.');
+    if (!health.health.ok) throw new LabUnavailableError(health.health.detail ?? 'The lab answered but reports that it is not ready.');
 
-    let accepted;
+    // The run row, with the exact request, exists before the lab hears of the job: whatever
+    // happens to the answer, the row keeps the snapshot and lets syncing submit it again.
+    await beginPreparation();
+    let snapshotId: string | null = null;
+    let request: JobRequestV1 | null = null;
+    let run: Run | null = null;
+    let recordError: unknown = null;
     try {
-      accepted = await lab.submit(request);
-    } catch (err) {
-      await discardSnapshot(snapshotId);
-      throw err;
-    }
-
-    let run: Run;
-    try {
+      ({ snapshotId } = await github.prepareSnapshot(user.id, repo, commitSha));
+      request = {
+        contract_version: CONTRACT_VERSION,
+        idempotency_key: idempotencyKey,
+        mode,
+        subject: { user_ref: user.id, project_ref: project.id },
+        source: { repository: project.repoFullName, commit_sha: commitSha, snapshot_id: snapshotId },
+        checks,
+        submitted_at: now(),
+      };
       run = store.createRun({
         projectId: project.id,
         userId: user.id,
@@ -204,8 +285,16 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
         idempotencyKey,
         snapshotId,
         commitRelations: relations,
+        labRequest: request,
       });
     } catch (err) {
+      recordError = err;
+    } finally {
+      endPreparation();
+    }
+
+    if (run === null || request === null || snapshotId === null) {
+      if (snapshotId === null) throw recordError;
       let raced: Run | null = null;
       try {
         raced = store.getRunByIdempotencyKey(idempotencyKey);
@@ -215,22 +304,92 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       if (raced && raced.userId === user.id && raced.projectId === project.id) {
         // Another process won the race; keep its snapshot, drop ours if it is a different one.
         if (raced.snapshotId !== snapshotId) await discardSnapshot(snapshotId);
-        return raced;
+        return replay(raced, commitSha, checks);
       }
       // No run records this submission, so nothing will ever discard the snapshot later.
       await discardSnapshot(snapshotId);
-      throw err;
+      throw recordError;
     }
-    // A terminal state is left for syncRun, which stores results and reconciles findings.
-    const state = accepted.state === 'running' ? 'running' : 'queued';
-    return store.updateRun(run.id, { labJobId: accepted.job_id, state });
+
+    let accepted: JobAcceptedV1;
+    try {
+      accepted = await lab.submit(request);
+    } catch (err) {
+      if (isRefusal(err)) {
+        // The lab definitely did not take the job: nothing is recorded, as before.
+        if (store.deleteUnsubmittedRun(run.id)) await discardSnapshot(snapshotId);
+        throw err;
+      }
+      // The job may have been accepted and the answer lost. Keep the run; syncing submits
+      // the same request again with the same key and attaches the job the lab names.
+      logger.warn(`reviews: the lab's answer to run ${run.id} was lost, it will be submitted again: ${errorLabel(err)}`);
+      return { run: markUnreachable(run) ?? store.getRunUnscoped(run.id) ?? run, created: true };
+    }
+    return { run: attachJob(run.id, accepted) ?? store.getRunUnscoped(run.id) ?? run, created: true };
   }
 
-  /** Writes a patch only while the stored run is still active and not reconciled. */
-  function patchActive(runId: string, patch: RunPatch): Run | null {
+  /** Links an accepted job to its run. A terminal state is left for syncRun, which stores results and reconciles findings. */
+  function attachJob(runId: string, accepted: JobAcceptedV1): Run | null {
+    return store.transaction(() => {
+      const current = store.getRunUnscoped(runId);
+      if (!current || isTerminal(current)) return null;
+      if (current.labJobId !== null) return current;
+      const state = accepted.state === 'running' ? 'running' : current.state;
+      return store.updateRun(runId, { labJobId: accepted.job_id, state, labUnreachableSince: null });
+    });
+  }
+
+  /** The request recorded with the run; runs recorded before requests were kept get theirs rebuilt from the row. */
+  function labRequestFor(run: Run): JobRequestV1 | null {
+    const stored = store.getRunLabRequest(run.id);
+    if (stored) return stored;
+    const project = store.getProject(run.userId, run.projectId);
+    if (!project) return null;
+    return {
+      contract_version: CONTRACT_VERSION,
+      idempotency_key: run.idempotencyKey,
+      mode: run.mode,
+      subject: { user_ref: run.userId, project_ref: run.projectId },
+      source: { repository: project.repoFullName, commit_sha: run.commitSha, snapshot_id: run.snapshotId },
+      checks: run.checksRequested,
+      submitted_at: run.createdAt,
+    };
+  }
+
+  /**
+   * A run whose submission was never confirmed: send the same request with the same key
+   * again. The lab answers with the job it already has, or takes it now. Only a refusal
+   * fails the run; no answer leaves it waiting for the next sync.
+   */
+  async function resubmit(run: Run): Promise<Run> {
+    const request = labRequestFor(run);
+    if (!request) {
+      const failed = failRun(run, { code: 'lab_not_submitted', message: 'The review could not be sent to the lab again, so it did not run.' }, now());
+      if (failed) await discardSnapshot(failed.snapshotId);
+      return failed ?? store.getRunUnscoped(run.id) ?? run;
+    }
+    let accepted: JobAcceptedV1;
+    try {
+      accepted = await lab.submit(request);
+    } catch (err) {
+      if (isRefusal(err)) {
+        const failed = failRun(run, { code: 'lab_refused', message: `The lab refused this review (${err.labCode}), so it did not run.` }, now());
+        if (failed) await discardSnapshot(failed.snapshotId);
+        return failed ?? store.getRunUnscoped(run.id) ?? run;
+      }
+      if (!(err instanceof LabUnavailableError) && !(err instanceof LabRejectedError)) throw err;
+      logger.warn(`reviews: run ${run.id} could not be submitted again yet: ${errorLabel(err)}`);
+      return markUnreachable(run) ?? store.getRunUnscoped(run.id) ?? run;
+    }
+    return attachJob(run.id, accepted) ?? store.getRunUnscoped(run.id) ?? run;
+  }
+
+  /** Writes a patch only while the stored run is still active and not reconciled, and only if `accept` allows it. */
+  function patchActive(runId: string, patch: RunPatch, accept: (current: Run) => boolean = () => true): Run | null {
     return store.transaction(() => {
       const current = store.getRunUnscoped(runId);
       if (!current || current.state === 'complete' || current.state === 'failed' || current.reconciled) return null;
+      if (!accept(current)) return null;
       return store.updateRun(runId, patch);
     });
   }
@@ -264,12 +423,26 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     return null;
   }
 
-  function failRun(run: Run, failure: { code: string; message: string }, finishedAt: string): Run | null {
+  /**
+   * `status` is the lab's own failed status, when it passed the match check: its attempt,
+   * progress, start time and worker are saved with the failure. Failures the website
+   * decides itself (lost job, mismatch, refusal) have none and keep what the run last showed.
+   */
+  function failRun(run: Run, failure: { code: string; message: string }, finishedAt: string, status?: JobStatusV1): Run | null {
     return store.transaction(() => {
       const current = store.getRunUnscoped(run.id);
       if (!current || current.state === 'complete' || current.state === 'failed' || current.reconciled) return null;
       reconcileFailedRun(store, current, failure);
-      return store.updateRun(run.id, { state: 'failed', failure, finishedAt, labUnreachableSince: null, reconciled: true });
+      const final: RunPatch = status
+        ? {
+            attempt: status.attempt,
+            progress: status.progress,
+            startedAt: status.started_at ?? current.startedAt,
+            labRunner: status.lab.runner,
+            labWorkerId: status.lab.worker_id,
+          }
+        : {};
+      return store.updateRun(run.id, { ...final, state: 'failed', failure, finishedAt, labUnreachableSince: null, reconciled: true });
     });
   }
 
@@ -293,23 +466,43 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     });
   }
 
+  /**
+   * Status reads of one run are serialized in this process (the poller and a page can both
+   * sync it), so an older answer is never applied after a newer one. Each sync reloads the
+   * row once its turn comes.
+   */
+  const syncing = new Map<string, Promise<Run>>();
+
+  function syncSerialized(run: Run): Promise<Run> {
+    const previous = syncing.get(run.id);
+    const next = (previous ?? Promise.resolve(run)).catch(() => run).then(() => syncLoaded(store.getRunUnscoped(run.id) ?? run));
+    syncing.set(run.id, next);
+    return next.finally(() => {
+      if (syncing.get(run.id) === next) syncing.delete(run.id);
+    });
+  }
+
   async function syncLoaded(run: Run): Promise<Run> {
     if (run.state === 'complete' || run.state === 'failed') return run;
 
-    let status: JobStatusV1 | null;
     if (run.labJobId === null) {
-      status = null;
-    } else {
-      try {
-        status = await lab.status(run.labJobId);
-      } catch (err) {
-        if (err instanceof LabRejectedError) {
-          logger.warn(`reviews: the lab gave an unusable answer for run ${run.id}: ${errorLabel(err)} (${err.labCode})`);
-        } else if (!(err instanceof LabUnavailableError)) {
-          throw err;
-        }
-        return markUnreachable(run) ?? store.getRunUnscoped(run.id) ?? run;
+      // This process is still submitting it; startReview attaches the job.
+      if (inFlight.has(run.idempotencyKey)) return run;
+      run = await resubmit(run);
+      if (run.labJobId === null || isTerminal(run)) return run;
+    }
+
+    // From here on the lab confirmed the job: a null status means it no longer knows it.
+    let status: JobStatusV1 | null;
+    try {
+      status = await lab.status(run.labJobId);
+    } catch (err) {
+      if (err instanceof LabRejectedError) {
+        logger.warn(`reviews: the lab gave an unusable answer for run ${run.id}: ${errorLabel(err)} (${err.labCode})`);
+      } else if (!(err instanceof LabUnavailableError)) {
+        throw err;
       }
+      return markUnreachable(run) ?? store.getRunUnscoped(run.id) ?? run;
     }
 
     let finished: Run | null;
@@ -319,19 +512,24 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     } else if (mismatch !== null) {
       finished = failRun(run, { code: 'lab_mismatch', message: `The lab's answer does not match this run (${mismatch}), so its results were not used.` }, now());
     } else if (status.state === 'queued' || status.state === 'running') {
-      const updated = patchActive(run.id, {
-        state: status.state,
-        attempt: status.attempt,
-        progress: status.progress,
-        startedAt: status.started_at ?? null,
-        labRunner: status.lab.runner,
-        labWorkerId: status.lab.worker_id,
-        labUnreachableSince: null,
-      });
+      const active = status;
+      const updated = patchActive(
+        run.id,
+        {
+          state: active.state,
+          attempt: active.attempt,
+          progress: active.progress,
+          startedAt: active.started_at ?? null,
+          labRunner: active.lab.runner,
+          labWorkerId: active.lab.worker_id,
+          labUnreachableSince: null,
+        },
+        (current) => !goesBackwards(current, active),
+      );
       return updated ?? store.getRunUnscoped(run.id) ?? run;
     } else if (status.state === 'failed') {
       const failure = status.failure ?? { code: 'internal', message: 'The lab reported a failure without details.' };
-      finished = failRun(run, { code: failure.code, message: failure.message }, status.finished_at ?? now());
+      finished = failRun(run, { code: failure.code, message: failure.message }, status.finished_at ?? now(), status);
     } else {
       finished = completeRun(run, status);
     }
@@ -375,7 +573,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     async syncRun(userId: string, runId: string): Promise<Run | null> {
       const run = store.getRun(userId, runId);
       if (!run || run.mode !== mode) return null;
-      return syncLoaded(run);
+      return syncSerialized(run);
     },
 
     async syncActiveRuns(): Promise<void> {
@@ -388,7 +586,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       }
       for (const run of runs) {
         try {
-          await syncLoaded(run);
+          await syncSerialized(run);
         } catch (err) {
           logger.error(`reviews: sync of run ${run.id} failed: ${errorLabel(err)}`);
         }

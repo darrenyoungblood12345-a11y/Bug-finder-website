@@ -38,7 +38,7 @@ async function run(ctx: Ctx, sha: string, results: CheckResultV1[] | Script, che
   if (Array.isArray(results)) ctx.lab.nextResults = results;
   else ctx.lab.nextScript = results;
   const requested = checks ?? (Array.isArray(results) ? results.map((r) => r.check) : [COOKIE]);
-  const started = await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: sha, checks: requested, requestToken: token() });
+  const started = (await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: sha, checks: requested, requestToken: token() })).run;
   ctx.w.clock.advance(1000);
   return (await ctx.reviews.syncRun(ctx.w.alex.id, started.id)) as Run;
 }
@@ -199,7 +199,7 @@ describe('sync', () => {
   it('copies queued and running state, then completes once', async () => {
     const ctx = setup();
     ctx.lab.nextResults = [cookieResult('fail')];
-    const started = await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() });
+    const started = (await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() })).run;
     expect(started.state).toBe('queued');
     expect(started.labJobId).toMatch(/^job_/);
     const jobId = started.labJobId!;
@@ -230,7 +230,7 @@ describe('sync', () => {
   it('keeps the state while the lab is unreachable, then clears the marker', async () => {
     const ctx = setup();
     ctx.lab.nextScript = { kind: 'unreachable' };
-    const started = await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() });
+    const started = (await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() })).run;
     const first = (await ctx.reviews.syncRun(ctx.w.alex.id, started.id))!;
     expect(first.state).toBe('queued');
     expect(first.labUnreachableSince).toBe('2026-12-19T12:00:00.000Z');
@@ -269,9 +269,9 @@ describe('sync', () => {
   it('syncActiveRuns syncs every active run and never throws', async () => {
     const ctx = setup();
     ctx.lab.nextResults = [cookieResult('fail')];
-    const a = await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() });
+    const a = (await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() })).run;
     ctx.lab.nextResults = [cookieResult('pass')];
-    const b = await ctx.reviews.startReview(ctx.w.blake, ctx.w.blakeShop.id, { commitSha: C2, checks: [COOKIE], requestToken: token() });
+    const b = (await ctx.reviews.startReview(ctx.w.blake, ctx.w.blakeShop.id, { commitSha: C2, checks: [COOKIE], requestToken: token() })).run;
     const broken = ctx.w.store.createRun({
       projectId: ctx.w.shop.id,
       userId: ctx.w.alex.id,
@@ -291,10 +291,13 @@ describe('sync', () => {
       if (calls === 1) throw new Error('boom');
       return original(jobId);
     };
+    // A run without a job id was never confirmed by the lab: it is submitted again, not failed.
+    ctx.lab.nextScript = { kind: 'status', state: 'queued' };
     await expect(ctx.reviews.syncActiveRuns()).resolves.toBeUndefined();
     expect(ctx.w.store.getRunUnscoped(a.id)?.state).toBe('queued');
     expect(ctx.w.store.getRunUnscoped(b.id)?.state).toBe('complete');
-    expect(ctx.w.store.getRunUnscoped(broken.id)?.failure?.code).toBe('lab_lost_job');
+    expect(ctx.w.store.getRunUnscoped(broken.id)?.state).toBe('queued');
+    expect(ctx.w.store.getRunUnscoped(broken.id)?.labJobId).toMatch(/^job_/);
   });
 });
 
@@ -303,8 +306,8 @@ describe('startReview', () => {
     const ctx = setup();
     ctx.lab.nextResults = [cookieResult('fail')];
     const input = { commitSha: C1, checks: [COOKIE], requestToken: token() };
-    const a = await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, input);
-    const b = await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, input);
+    const a = (await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, input)).run;
+    const b = (await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, input)).run;
     expect(b.id).toBe(a.id);
     expect(ctx.lab.submits).toBe(1);
     expect(ctx.w.github.calls.prepareSnapshot).toBe(1);
@@ -315,11 +318,11 @@ describe('startReview', () => {
 
   it('builds the job request from the project, never from free text', async () => {
     const ctx = setup();
-    const started = await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, {
+    const started = (await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, {
       commitSha: C1,
       checks: [MODEL, COOKIE, SOURCE],
       requestToken: token(),
-    });
+    })).run;
     const req = ctx.lab.requests[0]!;
     expect(req).toMatchObject({
       contract_version: '1',
@@ -360,9 +363,9 @@ describe('startReview', () => {
   it('the same token in another project starts a separate run', async () => {
     const ctx = setup();
     const requestToken = token();
-    await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken });
+    (await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken })).run;
     // Same token, different project: the key differs, so this is simply a new run.
-    const other = await ctx.reviews.startReview(ctx.w.alex, ctx.w.notes.id, { commitSha: 'd4c6b8a0e2f4d6c8b0a2e4f6d8c0b2a4e6f8d0c2', checks: [COOKIE], requestToken });
+    const other = (await ctx.reviews.startReview(ctx.w.alex, ctx.w.notes.id, { commitSha: 'd4c6b8a0e2f4d6c8b0a2e4f6d8c0b2a4e6f8d0c2', checks: [COOKIE], requestToken })).run;
     expect(other.projectId).toBe(ctx.w.notes.id);
   });
 
@@ -406,12 +409,14 @@ describe('startReview', () => {
     expect(ctx.w.store.listRuns(ctx.w.alex.id, ctx.w.shop.id)).toHaveLength(0);
   });
 
-  it('records nothing when the lab is offline and discards the snapshot', async () => {
+  it('records nothing when the lab is offline and does not prepare a snapshot', async () => {
     const ctx = setup();
     ctx.lab.offline = true;
     await expect(ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() })).rejects.toBeInstanceOf(LabUnavailableError);
     expect(ctx.w.store.listRuns(ctx.w.alex.id, ctx.w.shop.id)).toHaveLength(0);
-    expect(ctx.w.github.discarded).toEqual([fixtureSnapshotId(SHOP.fullName, C1)]);
+    // The lab's health is checked first, so nothing is downloaded and nothing reaches the lab.
+    expect(ctx.w.github.calls.prepareSnapshot).toBe(0);
+    expect(ctx.lab.submits).toBe(0);
   });
 
   it('computes relations only against distinct earlier commits', async () => {
@@ -448,13 +453,13 @@ describe('ownership', () => {
     expect(ctx.reviews.compareRuns(ctx.w.alex.id, a.id, b.id)).not.toBeNull();
 
     ctx.lab.nextResults = [cookieResult('pass')];
-    const notesRun = await ctx.reviews.startReview(ctx.w.alex, ctx.w.notes.id, { commitSha: 'd4c6b8a0e2f4d6c8b0a2e4f6d8c0b2a4e6f8d0c2', checks: [COOKIE], requestToken: token() });
+    const notesRun = (await ctx.reviews.startReview(ctx.w.alex, ctx.w.notes.id, { commitSha: 'd4c6b8a0e2f4d6c8b0a2e4f6d8c0b2a4e6f8d0c2', checks: [COOKIE], requestToken: token() })).run;
     expect(ctx.reviews.compareRuns(ctx.w.alex.id, a.id, notesRun.id)).toBeNull();
 
     const requestToken = token();
-    await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken });
+    (await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken })).run;
     // Blake reusing Alex's token gets a different key, so it does not reach Alex's run.
-    const blakeRun = await ctx.reviews.startReview(ctx.w.blake, ctx.w.blakeShop.id, { commitSha: C1, checks: [COOKIE], requestToken });
+    const blakeRun = (await ctx.reviews.startReview(ctx.w.blake, ctx.w.blakeShop.id, { commitSha: C1, checks: [COOKIE], requestToken })).run;
     expect(blakeRun.userId).toBe(ctx.w.blake.id);
   });
 });

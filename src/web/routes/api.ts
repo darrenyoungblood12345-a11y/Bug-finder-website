@@ -3,7 +3,6 @@ import type { Services } from '../../compose.ts';
 import { NotFoundError, ValidationError } from '../../core/errors.ts';
 import { isId } from '../../core/ids.ts';
 import type { StartReviewInput } from '../../core/ports.ts';
-import { idempotencyKeyFor } from '../../reviews/index.ts';
 import { CsrfError, idParam, requireAuth } from '../context.ts';
 import { ownedProject } from './pages.ts';
 
@@ -65,15 +64,12 @@ export function registerApiRoutes(app: FastifyInstance, services: Services): voi
     const body = request.body;
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw new ValidationError('The body must be a JSON object');
     const input = body as Partial<StartReviewInput>;
-    const requestToken = input.requestToken;
-    const existing =
-      typeof requestToken === 'string' ? store.getRunByIdempotencyKey(idempotencyKeyFor(auth.user.id, project.id, requestToken)) : null;
-    const reused = existing !== null && existing.userId === auth.user.id && existing.projectId === project.id;
-    const run = await services.reviews.startReview(auth.user, project.id, {
+    // 201 only for the request that created the run; a replay, also one racing it, gets 200.
+    const { run, created } = await services.reviews.startReview(auth.user, project.id, {
       commitSha: input.commitSha as string,
       checks: input.checks as StartReviewInput['checks'],
-      requestToken: requestToken as string,
+      requestToken: input.requestToken as string,
     });
-    return reply.code(reused ? 200 : 201).send({ run });
+    return reply.code(created ? 201 : 200).send({ run });
   });
 }

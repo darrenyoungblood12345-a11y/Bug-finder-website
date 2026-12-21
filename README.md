@@ -189,6 +189,11 @@ Every request carries `Authorization: Bearer <shared secret>`.
 - The website only uses an answer that matches the run it asked for (commit, key, mode, job,
   snapshot, checks in order, and each result's kind). Anything else fails the run as
   `lab_mismatch` and stores nothing.
+- The website records a run, with its exact job, before it calls the lab, then links the job
+  id the lab answers with. If that answer is lost (a timeout, a restart), the next sync sends
+  the same job again with the same key and links the job the lab already has. Only a refusal
+  fails such a run (`lab_refused`); a linked job the lab no longer knows fails as
+  `lab_lost_job`.
 
 ## Live mode
 
