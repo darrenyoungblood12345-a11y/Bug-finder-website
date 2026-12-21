@@ -1,4 +1,4 @@
-import { checkModelCitations, checkOutcomeClaims, markUnverified, projectOfRecord, withoutCopiedNotes, withoutUnverifiedNote } from '../assistant/citations.ts';
+import { checkModelCitations, markUnverified, projectOfRecord, withoutCopiedNotes, withoutUnverifiedNote } from '../assistant/citations.ts';
 import { NAMED_RUN, completePairs, requireText, transcript } from '../assistant/index.ts';
 import { DEFAULT_PROMPT_RUNS } from '../assistant/prompt.ts';
 import { buildChangeSummary } from '../assistant/summary.ts';
@@ -7,7 +7,7 @@ import { InferenceUnavailableError } from '../core/errors.ts';
 import { newId } from '../core/ids.ts';
 import type { AgentDirectory, ModelChatResponse, ModelClient, PersonalAgentService, PersonalAgentStatus, ReviewService, Store } from '../core/ports.ts';
 import type { AssistantSource, Citation, Mode, PersonalAgentMessage, Project, Run, RunReport, User } from '../core/types.ts';
-import { repositoryNames } from './names.ts';
+import { checkPersonalClaims } from './claims.ts';
 import { buildPersonalPrompt } from './prompt.ts';
 import type { PersonalPrompt, ProjectRecords } from './prompt.ts';
 import { namedProjects, personalRecordsAnswer } from './records.ts';
@@ -156,12 +156,13 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
 
     // Held to the same checks as the per-project assistant's replies (see src/assistant/index.ts):
     // an empty or cut-off reply is not an answer, references must be to this user's records, and
-    // a stated verdict or resolution must agree with the records sent.
+    // a stated verdict or resolution must agree with the records sent. A repository's name can only
+    // leave a statement unchecked, never have the reply thrown away (see claims.ts).
     const reply = withoutCopiedNotes(response.content);
     if (!reply) return [fromRecords(PERSONAL_EMPTY_REPLY_TEXT)];
     if (response.truncated) return [fromRecords(PERSONAL_CUT_OFF_TEXT)];
     const checked = checkModelCitations(store, user.id, new Set(projects.map((p) => p.id)), reply, "your projects' records");
-    const claims = checkOutcomeClaims(checked.content, { ...prompt.supplied, repositories: repositoryNames(projects) });
+    const claims = checkPersonalClaims(checked.content, prompt.supplied, projects);
     if (claims.contradicted > 0) return [fromRecords(PERSONAL_CONTRADICTED_TEXT)];
     const marked = markUnverified(checked, claims.unverified);
     return [answer(marked.content, marked.citations, 'agent')];
