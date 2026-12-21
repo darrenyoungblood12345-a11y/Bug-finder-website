@@ -16,6 +16,7 @@ import type {
   ObservationStatus,
   RunnerKind,
   Severity,
+  SourceCoverageV1,
 } from '../lab/contract.ts';
 
 export type { CheckKind, CheckOutcome, CheckRef, EvidenceType, JsonValue, Location, Mode, ObservationStatus, RunnerKind, Severity };
@@ -127,6 +128,11 @@ export interface CheckResultRecord {
   reason: string | null;
   durationMs: number;
   position: number;
+  /**
+   * What a source review read, as the lab reported it. Null when it reported none (and for
+   * results stored before coverage existed): then an absent observation proves nothing.
+   */
+  coverage?: SourceCoverageV1 | null;
 }
 
 export interface ObservationRecord {

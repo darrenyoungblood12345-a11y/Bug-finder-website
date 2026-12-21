@@ -129,6 +129,11 @@ h1, h2, h3, h4, h5 { line-height: 1.25; margin: 0 0 0.5rem; }
 }
 .table th { font-size: 0.875rem; color: var(--color-muted); }
 
+/* A table that may be wider than a phone scrolls inside its own box, which takes keyboard focus. */
+.table-scroll { max-width: 100%; overflow-x: auto; }
+.table-scroll:focus-visible { outline: 2px solid var(--color-link); outline-offset: 2px; }
+.table--outcomes td { overflow-wrap: anywhere; }
+
 /* Badges: only .badge--pass looks like success */
 
 .badge {
@@ -147,6 +152,10 @@ h1, h2, h3, h4, h5 { line-height: 1.25; margin: 0 0 0.5rem; }
 .badge--neutral { background: var(--color-neutral-bg); color: var(--color-neutral-text); }
 .badge--noverdict { background: var(--color-noverdict-bg); color: var(--color-noverdict-text); }
 .badge--active { background: var(--color-active-bg); color: var(--color-active-text); }
+
+/* Long outcome and change labels wrap rather than push a comparison off a narrow screen. */
+.table--outcomes .badge,
+.observation h4 .badge { white-space: normal; }
 
 /* Reports */
 
@@ -180,6 +189,7 @@ h1, h2, h3, h4, h5 { line-height: 1.25; margin: 0 0 0.5rem; }
 }
 .events li { margin-bottom: 0.5rem; }
 .compare { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space); }
+.compare__side { min-width: 0; overflow-wrap: anywhere; }
 .repo-list { list-style: none; padding: 0; }
 
 .repo-list__item {

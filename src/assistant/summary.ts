@@ -64,6 +64,10 @@ function observationLine(cc: CheckComparison, o: CheckComparison['observations']
     case 'not_flagged_not_newer':
       text = `${label} was flagged in ${b} and not flagged in ${h}, but this does not count as a fix because ${notDescendant}.`;
       break;
+    case 'passed_finding_open':
+    case 'not_flagged_finding_open':
+      text = `${label} ${o.change === 'passed_finding_open' ? `was violated in ${b} and the check passed` : `was flagged in ${b} and not flagged`} in ${h} on a newer commit, but its finding is still open, so it is not resolved: ${sentence(o.explanation)}`;
+      break;
     case 'not_evaluated':
       text = `${label} could not be compared between ${b} and ${h}, so this does not count as a fix: ${notEvaluatedWhy(cc, o, base, head)}`;
       break;
@@ -76,10 +80,29 @@ function observationLine(cc: CheckComparison, o: CheckComparison['observations']
   return { text, citations };
 }
 
+function sentence(text: string): string {
+  const trimmed = text.trim();
+  return /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+}
+
+/** Why a side has no result, from the state the review service reports for it. */
+function noResultWhy(state: CheckComparison['headState'], run: Run): string {
+  switch (state) {
+    case 'pending':
+      return `the check was requested in ${cite(run.id)}, but that run has not finished yet`;
+    case 'incomplete':
+      return `the check was requested in ${cite(run.id)}, but that run did not finish`;
+    case 'missing':
+      return `the check was requested in ${cite(run.id)}, but that finished run has no result for it`;
+    default:
+      return `the check was not part of ${cite(run.id)}`;
+  }
+}
+
 function notEvaluatedWhy(cc: CheckComparison, o: CheckComparison['observations'][number], base: Run, head: Run): string {
-  if (!cc.head) return `the check was not part of ${cite(head.id)}.`;
+  if (!cc.head) return `${noResultWhy(cc.headState, head)}.`;
   if (isNonVerdict(cc.head.outcome)) return `the check did not produce a verdict in ${cite(head.id)} (${cc.head.outcome}${cc.head.reason ? `: ${cc.head.reason}` : ''}).`;
-  if (!cc.base) return `the check was not part of ${cite(base.id)}.`;
+  if (!cc.base) return `${noResultWhy(cc.baseState, base)}.`;
   if (isNonVerdict(cc.base.outcome)) return `the check did not produce a verdict in ${cite(base.id)} (${cc.base.outcome}${cc.base.reason ? `: ${cc.base.reason}` : ''}).`;
   const explanation = o.explanation.trim();
   return explanation ? (/[.!?]$/.test(explanation) ? explanation : `${explanation}.`) : 'one of the runs has no verdict for it.';
@@ -87,7 +110,11 @@ function notEvaluatedWhy(cc: CheckComparison, o: CheckComparison['observations']
 
 function checkLines(cc: CheckComparison, head: Run): SummaryLine[] {
   if (!cc.head) {
-    return [{ text: `${checkTitle(cc)} was not part of ${cite(head.id)}, so nothing is known about it for that commit.`, citations: [runCitation(head.id)] }];
+    const requested = cc.headState !== undefined && cc.headState !== 'not_requested';
+    const text = requested
+      ? `${checkTitle(cc)} has no result: ${noResultWhy(cc.headState, head)}, so nothing is known about it for that commit. This is not a pass.`
+      : `${checkTitle(cc)} was not part of ${cite(head.id)}, so nothing is known about it for that commit.`;
+    return [{ text, citations: [runCitation(head.id)] }];
   }
   if (isNonVerdict(cc.head.outcome)) {
     return [
