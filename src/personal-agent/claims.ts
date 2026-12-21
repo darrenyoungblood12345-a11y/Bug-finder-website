@@ -8,8 +8,15 @@ import type { PersonalPrompt } from './prompt.ts';
 /** Words that say of one repository what was said before of another. The only word list here. */
 const SAME_AGAIN = /\b(?:same|too|also|as well|likewise|both|either|neither|similarly|so did|as did|identical)\b/i;
 
-/** The text with these mentions made unreadable. Its length stays the same, so places in it do too. */
-function masked(text: string, mentions: readonly Mention[]): string {
+/**
+ * What a name is replaced with before the claim reader sees the text. Always the same few
+ * characters: the reader ties an id to the nearest claim by distance, so a stand-in as long
+ * as the name would let a long repository name move an id from one claim to another.
+ */
+const STAND_IN = 'xx';
+
+/** The text with these mentions made unreadable, each as long as it was, so places in it stay the same. */
+function blanked(text: string, mentions: readonly Mention[]): string {
   let out = '';
   let at = 0;
   for (const m of mentions) {
@@ -20,26 +27,64 @@ function masked(text: string, mentions: readonly Mention[]): string {
 }
 
 /**
+ * The text with each of these mentions replaced by STAND_IN, and a way back from a place in
+ * that text to the place in the original. A place inside a stand-in is the end of its name.
+ */
+function neutral(text: string, mentions: readonly Mention[]): { text: string; back(at: number): number } {
+  const swaps: Array<{ at: number; from: number; to: number }> = [];
+  let out = '';
+  let at = 0;
+  for (const m of mentions) {
+    out += text.slice(at, m.from);
+    swaps.push({ at: out.length, from: m.from, to: m.to });
+    out += STAND_IN;
+    at = m.to;
+  }
+  out += text.slice(at);
+  const back = (place: number): number => {
+    let before: (typeof swaps)[number] | undefined;
+    for (const swap of swaps) {
+      if (swap.at > place) break;
+      before = swap;
+    }
+    if (!before) return place;
+    if (place === before.at) return before.from;
+    const end = before.at + STAND_IN.length;
+    return place < end ? before.to : before.to + (place - end);
+  };
+  return { text: out, back };
+}
+
+/** The statements of a text with stand-ins, with their places given in the original text. */
+function readNeutral(text: string, mentions: readonly Mention[], supplied: PersonalPrompt['supplied']): Statement[] {
+  const swapped = neutral(text, mentions);
+  return readStatements(swapped.text, supplied).map((s) => ({ ...s, from: swapped.back(s.from), to: swapped.back(s.to) }));
+}
+
+/**
  * How many statements a differently read stretch of the reply counts for. `a` and `b` are the
- * statements read only without, and only with, the short names masked. Where those overlap they
- * are readings of the same words, so the larger number of claims counts, not both.
+ * statements read only with the short names left in, and only with them replaced. Where those
+ * overlap they are readings of the same words. The reading without the names says how many
+ * claims the words make, so a name never adds to the count; a stretch that claims something
+ * only because of a name counts once.
  */
 function countAmbiguous(a: readonly Statement[], b: readonly Statement[]): number {
   const all = [...a.map((s) => ({ s, first: true })), ...b.map((s) => ({ s, first: false }))].sort((x, y) => x.s.from - y.s.from);
+  const count = (withNames: number, withoutNames: number) => (withoutNames > 0 ? withoutNames : withNames > 0 ? 1 : 0);
   let total = 0;
   let end = -1;
   let inFirst = 0;
   let inSecond = 0;
   for (const { s, first } of all) {
     if (s.from >= end) {
-      total += Math.max(inFirst, inSecond);
+      total += count(inFirst, inSecond);
       inFirst = inSecond = 0;
     }
     end = Math.max(end, s.to);
     if (first) inFirst += s.claims.length;
     else inSecond += s.claims.length;
   }
-  return total + Math.max(inFirst, inSecond);
+  return total + count(inFirst, inSecond);
 }
 
 /**
@@ -60,12 +105,15 @@ function countAmbiguous(a: readonly Statement[], b: readonly Statement[]): numbe
 export function checkPersonalClaims(text: string, supplied: PersonalPrompt['supplied'], projects: readonly Project[]): ClaimCheck {
   const body = collapseSpace(text);
   const mentions = mentionsIn(body, projects);
-  const withoutFull = masked(body, mentions.filter((m) => m.full));
-  const statements = readStatements(withoutFull, supplied);
-  const withoutAny = readStatements(masked(body, mentions), supplied);
+  const fullOnly = mentions.filter((m) => m.full);
+  const withoutFull = blanked(body, fullOnly);
+  // Two readings, both with places in `body`: full names replaced, and every name replaced.
+  const statements = readNeutral(body, fullOnly, supplied);
+  const withoutAny = readNeutral(body, mentions, supplied);
 
-  // What the reader finds in a statement. One that claims nothing in either reading reads the same.
-  const readAs = (s: Statement) => (s.claims.length > 0 ? JSON.stringify(s) : `${s.from}-${s.to}`);
+  // What the reader finds in a statement, apart from where in the clause it finds it (that
+  // moves with the length of a short name). One that claims nothing in either reading reads the same.
+  const readAs = (s: Statement) => (s.claims.length > 0 ? JSON.stringify({ ...s, claims: s.claims.map((c) => ({ ...c, at: 0 })) }) : `${s.from}-${s.to}`);
   const inSecond = new Set(withoutAny.map(readAs));
   const inBoth = new Set(statements.map(readAs).filter((s) => inSecond.has(s)));
   const differs = (s: Statement) => !inBoth.has(readAs(s));

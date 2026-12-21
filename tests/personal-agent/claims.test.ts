@@ -320,3 +320,54 @@ describe('any shape of sentence', () => {
     expect(wrong).toEqual([]);
   });
 });
+
+describe('the length of a repository name', () => {
+  /** X's only run failed in {S} and Y's passed in {B}, so every statement below is true. */
+  function pair(x: string, y: string) {
+    const w = liveWorld();
+    const failed = addRun(w.store, addProject(w, x), { results: [failResult()] });
+    const passed = addRun(w.store, addProject(w, y), { results: [passResult()] });
+    return { w, fill: (text: string) => text.replaceAll('X', x).replaceAll('Y', y).replaceAll('{S}', `[${failed.id}]`).replaceAll('{B}', `[${passed.id}]`) };
+  }
+
+  const TRUE_OF_BOTH = [
+    'The cookie check failed for X in {S} - it passed for Y in {B}.',
+    'The cookie check failed for X in {S} \u2014 passed for Y in {B}.',
+    'Failed for X ({S}) \u2013 passed for Y ({B}).',
+    '| failed | X | {S} | passed | Y | {B} |',
+    'Failed in X ({S}) or passed in Y ({B}).',
+  ];
+  const PAIRS: Array<[string, string]> = [
+    ['demo/shop', 'demo/blog'],
+    ['acme/orders', 'acme/ledger'],
+    ['northwind/orders-service', 'northwind/ledger-service'],
+    ['a-very-long-organisation-name/a-very-long-repository-name-for-orders', 'a-very-long-organisation-name/a-very-long-repository-name-for-ledgers'],
+  ];
+
+  it.each(TRUE_OF_BOTH)('never decides whether "%s" is thrown away', async (text) => {
+    const outcomes = new Set<Outcome>();
+    for (const [x, y] of PAIRS) {
+      const { w, fill } = pair(x, y);
+      outcomes.add(await stored(w, fill(text)));
+    }
+    // Whatever the reader makes of the sentence, it makes the same of it for every pair of names.
+    expect([...outcomes]).toHaveLength(1);
+  });
+
+  it.each(TRUE_OF_BOTH)('keeps the true statement "%s" with long names', async (text) => {
+    const { w, fill } = pair('northwind/orders-service', 'northwind/ledger-service');
+    expect(await stored(w, fill(text))).not.toBe('contradicted');
+  });
+});
+
+describe('a name that is also a claim word', () => {
+  it.each([
+    ['passed', 'The run of passed passed in {B}.'],
+    ['fixed', 'fixed failed in {S}.'],
+  ])('does not add to the count of unchecked statements (acme/%s)', async (name, text) => {
+    const { w, fill } = acme(name);
+    const [answer] = await answering(w, () => fill(text)).personal.ask(w.alice, 'How are things?');
+    expect(answer!.source).toBe('agent');
+    expect(counted(answer!.content)).toBe(1);
+  });
+});
