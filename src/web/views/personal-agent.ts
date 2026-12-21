@@ -6,12 +6,15 @@ import { formatTime, runStateBadge, shortSha } from '../labels.ts';
 import { csrfField, layout, notice } from '../layout.ts';
 import type { PageContext } from '../layout.ts';
 import { SOURCE_LABELS, linkCitations } from './assistant.ts';
+import type { CitationProject } from './assistant.ts';
 
 export interface PersonalAgentView {
   status: PersonalAgentStatus;
   projects: PersonalAgentProject[];
   /** Oldest first, each question followed by its own answers. */
   messages: PersonalAgentMessage[];
+  /** Looked up in the user's own records, never taken from a message. */
+  projectOf: CitationProject;
   /** A question that was not accepted, with the reason. */
   refused: { reason: string; question: string } | null;
 }
@@ -66,6 +69,10 @@ const WAIT_NOTE = {
   agent: 'Your agent may take a while to answer. This page stays as it is until the answer is ready.',
 };
 
+/** What the label on a link is for: the site cannot tell which project a sentence is about. */
+export const CITATION_NOTE =
+  'Links to runs and findings show the project each belongs to: compare it with the project the sentence names. The site checks that cited records are yours and checks stated results against them, but not which project a sentence is about.';
+
 function projectList(view: PersonalAgentView): SafeHtml {
   if (view.projects.length === 0) return html`<p>You have no projects yet, so there are no records to ask about. <a href="/projects">Add a repository on the projects page</a>.</p>`;
   return html`<p class="muted">${PROJECTS_NOTE[expectedAnswer(view.status)]}</p>
@@ -78,10 +85,10 @@ function projectList(view: PersonalAgentView): SafeHtml {
     </ul>`;
 }
 
-function messageItem(message: PersonalAgentMessage, newest: boolean): SafeHtml {
+function messageItem(message: PersonalAgentMessage, newest: boolean, projectOf: CitationProject): SafeHtml {
   return html`<li class="conversation__message conversation__message--${message.source}"${newest ? html` id="${NEWEST_MESSAGE_ID}"` : ''}>
     <p class="conversation__meta"><strong>${SOURCE_LABELS[message.source]}</strong> <span class="muted">${formatTime(message.createdAt)}</span></p>
-    <div class="prewrap">${linkCitations(message.content, message.citations)}</div>
+    <div class="prewrap">${linkCitations(message.content, message.citations, projectOf)}</div>
   </li>`;
 }
 
@@ -89,6 +96,8 @@ export function renderPersonalAgent(ctx: PageContext, view: PersonalAgentView): 
   const { messages, refused } = view;
   const expected = expectedAnswer(view.status);
   const waitNote = WAIT_NOTE[expected];
+  // Answers from the records need no such care; an agent's earlier answers do, even once it is gone.
+  const agentSpeaks = expected !== 'records' || messages.some((m) => m.source === 'agent');
   return layout(ctx, {
     section: 'agent',
     title: 'Personal agent',
@@ -104,7 +113,8 @@ export function renderPersonalAgent(ctx: PageContext, view: PersonalAgentView): 
         <h2>Conversation</h2>
         ${messages.length === 0
           ? html`<p class="muted">No questions yet.</p>`
-          : html`<ol class="conversation">${messages.map((m, i) => messageItem(m, i === messages.length - 1))}</ol>`}
+          : html`<ol class="conversation">${messages.map((m, i) => messageItem(m, i === messages.length - 1, view.projectOf))}</ol>`}
+        ${agentSpeaks ? html`<p class="muted">${CITATION_NOTE}</p>` : ''}
         <form method="post" action="/agent/ask" class="stack-form">
           ${csrfField(ctx)}
           <label class="field">Question about any of your projects <textarea name="question" rows="3" maxlength="2000" required>

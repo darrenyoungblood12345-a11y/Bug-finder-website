@@ -230,6 +230,7 @@ h1, h2, h3, h4, h5 { line-height: 1.25; margin: 0 0 0.5rem; }
 .conversation__message--user { margin-left: auto; background: var(--color-active-bg); }
 .conversation__message--outage { background: var(--color-flag-bg); }
 .conversation__meta { margin: 0 0 0.25rem; font-size: 0.875rem; }
+.citation__project { font-size: 0.875em; font-weight: 600; }
 .agent-projects__item { overflow-wrap: anywhere; }
 
 /* Forms */

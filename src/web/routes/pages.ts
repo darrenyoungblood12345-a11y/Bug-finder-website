@@ -14,7 +14,7 @@ import {
 } from '../../core/errors.ts';
 import { isId } from '../../core/ids.ts';
 import type { RepoRef } from '../../core/ports.ts';
-import type { CheckRef, Project, User } from '../../core/types.ts';
+import type { CheckRef, Citation, Project, User } from '../../core/types.ts';
 import { GITHUB_UNAVAILABLE } from '../errors.ts';
 import { formField, idParam, newRequestToken, pageContext, requireAuth, requirePost, sendHtml, textField } from '../context.ts';
 import { formatTime } from '../labels.ts';
@@ -176,6 +176,25 @@ async function sendProjectPage(
   return sendHtml(reply, renderProject(pageContext(services, request), await projectView(services, user, project, message, runsBefore, selection)), status);
 }
 
+/**
+ * The repository a cited run or finding belongs to, from the user's own records in the current
+ * mode. Null for anything else, such as another user's id. A conversation often cites the same
+ * record again, so each is looked up once per page.
+ */
+function citationProjects(services: Services, userId: string): (citation: Citation) => string | null {
+  const { store, config } = services;
+  const known = new Map<string, string | null>();
+  return ({ type, id }) => {
+    const seen = known.get(id);
+    if (seen !== undefined) return seen;
+    const projectId = type === 'run' ? store.getRun(userId, id)?.projectId : store.getFinding(userId, id)?.finding.projectId;
+    const project = projectId ? store.getProject(userId, projectId) : null;
+    const name = project && project.mode === config.mode ? project.repoFullName : null;
+    known.set(id, name);
+    return name;
+  };
+}
+
 /** `refused` is a question that was not accepted: the reason is shown and what the person typed is kept. */
 async function sendPersonalAgentPage(services: Services, request: FastifyRequest, reply: FastifyReply, user: User, refused: { reason: string; question: string } | null = null) {
   const { personalAgent } = services;
@@ -185,6 +204,7 @@ async function sendPersonalAgentPage(services: Services, request: FastifyRequest
       status: await personalAgent.status(user.id),
       projects: personalAgent.projects(user.id),
       messages: personalAgent.history(user.id),
+      projectOf: citationProjects(services, user.id),
       refused,
     }),
     refused ? 400 : 200,
