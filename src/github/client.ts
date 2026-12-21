@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isSecureEndpoint } from '../config.ts';
 import type { AppConfig } from '../config.ts';
 import { AppError, GitHubAuthRequiredError } from '../core/errors.ts';
 import type { GitHubTokenSet } from './token-vault.ts';
@@ -8,6 +9,14 @@ export const API_TIMEOUT_MS = 30_000;
 
 export function githubUnavailable(message = 'GitHub could not be reached. Try again shortly.'): AppError {
   return new AppError('github_unavailable', message);
+}
+
+/**
+ * Refuses to send a secret or token to a GitHub address without TLS. The settings loader
+ * already refuses one; this also covers a configuration built some other way.
+ */
+export function requireSecureEndpoint(address: string): void {
+  if (!isSecureEndpoint(address)) throw githubUnavailable('The GitHub address is not https, so no credentials were sent. Check GITHUB_API_BASE_URL and GITHUB_WEB_BASE_URL.');
 }
 
 export function apiHeaders(accessToken: string): Record<string, string> {
@@ -52,6 +61,7 @@ export async function requestUserToken(
       ? { client_id: github.clientId, client_secret: github.clientSecret, code: grant.code, redirect_uri: grant.redirectUri }
       : { client_id: github.clientId, client_secret: github.clientSecret, grant_type: 'refresh_token', refresh_token: grant.refreshToken };
 
+  requireSecureEndpoint(github.webBaseUrl);
   let response: Response;
   try {
     response = await deps.fetch(`${github.webBaseUrl}/login/oauth/access_token`, {

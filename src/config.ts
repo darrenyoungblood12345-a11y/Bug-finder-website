@@ -176,6 +176,33 @@ function httpUrl(env: Env, key: string): string | null {
   return raw.replace(/\/+$/, '');
 }
 
+/** A host name that stays on this machine. Plain http to it never crosses a network. */
+export function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host === 'localhost' || host === '[::1]' || /^127(?:\.\d{1,3}){3}$/.test(host);
+}
+
+/** An address credentials may be sent to: https, or plain http to this machine only (local stubs). */
+export function isSecureEndpoint(address: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(address);
+  } catch {
+    return false;
+  }
+  return url.protocol === 'https:' || (url.protocol === 'http:' && isLoopbackHost(url.hostname));
+}
+
+/**
+ * A GitHub endpoint. The OAuth client secret, refresh tokens and user tokens go to these
+ * addresses, so plain http is refused unless it stays on this machine.
+ */
+function githubUrl(env: Env, key: string): string | null {
+  const value = plainHttpUrl(env, key);
+  if (value !== null && !isSecureEndpoint(value)) throw new ConfigError(`${key} must start with https:// (plain http is only accepted for a loopback address)`);
+  return value;
+}
+
 /** The secret between the website and the lab worker. One rule for both, so neither accepts a value the other refuses. */
 function labSharedSecret(env: Env, why: string): string {
   const secret = required(env, 'LAB_SHARED_SECRET', why);
@@ -283,8 +310,8 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
       appSlug: live ? required(env, 'GITHUB_APP_SLUG', 'in live mode') : null,
       clientId: live ? required(env, 'GITHUB_CLIENT_ID', 'in live mode') : null,
       clientSecret: live ? required(env, 'GITHUB_CLIENT_SECRET', 'in live mode') : null,
-      apiBaseUrl: httpUrl(env, 'GITHUB_API_BASE_URL') ?? 'https://api.github.com',
-      webBaseUrl: httpUrl(env, 'GITHUB_WEB_BASE_URL') ?? 'https://github.com',
+      apiBaseUrl: githubUrl(env, 'GITHUB_API_BASE_URL') ?? 'https://api.github.com',
+      webBaseUrl: githubUrl(env, 'GITHUB_WEB_BASE_URL') ?? 'https://github.com',
       allowedLogins,
       approvedRepos,
       approveAnyRepo,

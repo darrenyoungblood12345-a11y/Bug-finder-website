@@ -7,7 +7,7 @@ import type { Clock } from '../core/clock.ts';
 import { GitHubAuthRequiredError, NotInvitedError, ValidationError } from '../core/errors.ts';
 import type { AuthService, AuthenticatedRequest, Store } from '../core/ports.ts';
 import type { Session, User } from '../core/types.ts';
-import { API_TIMEOUT_MS, apiHeaders, githubUnavailable, requestUserToken } from '../github/client.ts';
+import { API_TIMEOUT_MS, apiHeaders, githubUnavailable, requestUserToken, requireSecureEndpoint } from '../github/client.ts';
 import { createTokenVault } from '../github/token-vault.ts';
 
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
@@ -85,6 +85,7 @@ export function createAuthService(deps: { config: AppConfig; store: Store; clock
   }
 
   async function fetchGitHubUser(accessToken: string): Promise<z.infer<typeof githubUserSchema>> {
+    requireSecureEndpoint(config.github.apiBaseUrl);
     let response: Response;
     try {
       response = await doFetch(`${config.github.apiBaseUrl}/user`, {
