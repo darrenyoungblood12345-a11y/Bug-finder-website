@@ -112,6 +112,8 @@ export function cleanWriting(reply: string): string {
 export interface Writing {
   model: string;
   userType: UserType;
+  /** Which round of user types this entry belongs to: one form post per round and input. */
+  round: number;
   /** Position of the input in bugfinder.json. */
   inputIndex: number;
   path: string;
@@ -130,17 +132,24 @@ export interface Writing {
 export type WritingOutcome = { ok: true; writings: Writing[] } | { ok: false; reason: string };
 
 /**
- * Asks the models for one value per user type and declared field, one request at a time. User
- * types are dealt to the models in turn. Any model that fails or writes nothing ends the whole
- * batch: the check then has no verdict instead of testing with fewer kinds of traffic.
+ * Asks the models for one value per user type and declared field, one request at a time: one
+ * round per user type, and more rounds (user types again, in order) when there are fewer
+ * entries than models. Entries are dealt to the models field by field, so every configured
+ * model writes some of them and each field gets text from several models. Any model that fails
+ * or writes nothing ends the whole batch: the check then has no verdict instead of testing with
+ * fewer kinds of traffic.
  */
 export async function writeTraffic(writers: readonly TrafficWriter[], inputs: readonly DeclaredInput[], signal: AbortSignal): Promise<WritingOutcome> {
   if (writers.length === 0) return { ok: false, reason: 'No local models are configured.' };
   const writings: Writing[] = [];
-  for (const [index, userType] of USER_TYPES.entries()) {
-    const writer = writers[index % writers.length]!;
+  const fieldCount = inputs.reduce((sum, input) => sum + input.fields.length, 0);
+  const rounds = Math.max(USER_TYPES.length, Math.ceil(writers.length / Math.max(1, fieldCount)));
+  for (let round = 0; round < rounds; round++) {
+    const userType = USER_TYPES[round % USER_TYPES.length]!;
+    let fieldIndex = 0;
     for (const [inputIndex, input] of inputs.entries()) {
       for (const field of input.fields) {
+        const writer = writers[(fieldIndex++ * rounds + round) % writers.length]!;
         signal.throwIfAborted();
         const where = `field "${field}" of ${input.path} as ${userType.title}`;
         let reply: string;
@@ -156,7 +165,7 @@ export async function writeTraffic(writers: readonly TrafficWriter[], inputs: re
         const marker = newMarker();
         const headMarker = newHeadMarker();
         const value = submittedValue(headMarker, text, marker);
-        writings.push({ model: writer.model, userType, inputIndex, path: input.path, inputLabel: input.label, field, text, marker, headMarker, value });
+        writings.push({ model: writer.model, userType, round, inputIndex, path: input.path, inputLabel: input.label, field, text, marker, headMarker, value });
       }
     }
   }
@@ -168,12 +177,12 @@ export interface Submission {
   fields: Record<string, string>;
 }
 
-/** One form post per user type and declared input, in the order the writings were made. */
+/** One form post per round (user type) and declared input, in the order the writings were made. */
 export function submissionsFrom(writings: readonly Writing[]): Submission[] {
   const submissions: Submission[] = [];
   const byKey = new Map<string, Submission>();
   for (const writing of writings) {
-    const key = `${writing.userType.id}\u0000${writing.inputIndex}`;
+    const key = `${writing.round}\u0000${writing.inputIndex}`;
     let submission = byKey.get(key);
     if (!submission) {
       // No prototype: a field name is only ever a key of this map.

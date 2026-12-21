@@ -20,15 +20,16 @@ const INPUTS: DeclaredInput[] = [
 const signal = () => new AbortController().signal;
 
 describe('writing traffic with local models', () => {
-  it('deals the user types to the models in turn and writes every declared field once per user type', async () => {
+  it('deals the entries to the models field by field and writes every declared field once per user type', async () => {
     const { writers, calls } = fakeWriters(['example-model-a', 'example-model-b', 'example-model-c']);
     const outcome = await writeTraffic(writers, INPUTS, signal());
     expect(outcome.ok).toBe(true);
     if (!outcome.ok) return;
     expect(outcome.writings).toHaveLength(USER_TYPES.length * 3);
     expect(USER_TYPES.map((t) => t.id)).toEqual(['new-user', 'power-user', 'messy-paste', 'other-language']);
-    const modelFor = Object.fromEntries(calls.map((c) => [c.userType, c.model]));
-    expect(modelFor).toEqual({ 'new-user': 'example-model-a', 'power-user': 'example-model-b', 'messy-paste': 'example-model-c', 'other-language': 'example-model-a' });
+    // Field by field over the rounds: title a b c a, body b c a b, message c a b c.
+    expect(calls.filter((c) => c.field === 'title').map((c) => c.model.slice(-1))).toEqual(['a', 'b', 'c', 'a']);
+    expect(calls.filter((c) => c.field === 'message').map((c) => c.model.slice(-1))).toEqual(['c', 'a', 'b', 'c']);
     expect(calls.filter((c) => c.userType === 'new-user').map((c) => `${c.inputLabel}/${c.field}`)).toEqual(['New note/title', 'New note/body', 'Feedback/message']);
 
     const markers = outcome.writings.map((w) => w.marker);
