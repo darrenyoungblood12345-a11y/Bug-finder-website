@@ -150,22 +150,22 @@ describe('2. a stale status never overwrites a finished run', () => {
       return original(id);
     };
 
-    // Status reads of one run are serialized, so sync B only asks the lab once A's answer is
-    // applied: the stale answer can no longer land after the completion.
+    // Syncs of one run are serialized within a process, so sync B runs in a second website
+    // process on the same database: only the terminal guard keeps A's stale answer out.
+    const otherProcess = service(ctx.w, ctx.lab);
     const syncA = ctx.reviews.syncRun(ctx.w.alex.id, started.id);
     await answered.promise;
     ctx.lab.script.set(jobId, final);
-    const syncB = ctx.reviews.syncRun(ctx.w.alex.id, started.id);
+    const b = (await otherProcess.syncRun(ctx.w.alex.id, started.id))!;
+    expect(b.state).toBe('complete');
     gate.resolve();
     const a = (await syncA)!;
-    const b = (await syncB)!;
-    expect(b.state).toBe('complete');
 
     const stored = ctx.w.store.getRunUnscoped(started.id)!;
     expect(stored.state).toBe('complete');
     expect(stored.reconciled).toBe(true);
     expect(stored.labUnreachableSince).toBeNull();
-    expect(a.state).not.toBe('failed');
+    expect(a.state).toBe('complete');
     expect(ctx.w.store.listActiveRuns().map((r) => r.id)).not.toContain(started.id);
     expect(types(ctx, cookieFinding(ctx).id)).toEqual(['opened']);
   }

@@ -120,20 +120,33 @@ describe('review-token-replays-different-commit-or-checks: a token stands for on
     expect(ctx.w.store.listRuns(ctx.w.alex.id, ctx.w.shop.id)).toHaveLength(1);
   });
 
-  it('refuses a different selection while the first submission is still in flight', async () => {
+  it.each([
+    ['a different commit', { commitSha: C2, checks: [COOKIE] }],
+    ['different checks', { commitSha: C1, checks: [COOKIE, SOURCE] }],
+  ])('refuses %s while the first submission is still in flight, before its run is recorded', async (_name, changed) => {
     const ctx = setup();
-    const original = ctx.lab.submit.bind(ctx.lab);
+    // Held before the run row exists, so only the in-flight check can see the first request.
+    const original = ctx.w.github.prepareSnapshot.bind(ctx.w.github);
     const gate = deferred();
-    ctx.lab.submit = async (request) => {
+    const preparing = deferred();
+    ctx.w.github.prepareSnapshot = async (...args) => {
+      preparing.resolve();
       await gate.promise;
-      return original(request);
+      return original(...args);
     };
     const requestToken = token();
     const first = ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken });
+    await preparing.promise;
+    expect(ctx.w.store.listRuns(ctx.w.alex.id, ctx.w.shop.id)).toEqual([]);
+    const second = ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { ...changed, requestToken }).then(
+      () => 'replayed',
+      (err: unknown) => err,
+    );
     await settle();
-    await expect(ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C2, checks: [COOKIE], requestToken })).rejects.toBeInstanceOf(RequestTokenConflictError);
     gate.resolve();
+    expect(await second).toBeInstanceOf(RequestTokenConflictError);
     expect((await first).run.commitSha).toBe(C1);
+    expect(ctx.lab.submits).toBe(1);
   });
 });
 
@@ -317,7 +330,7 @@ describe('late-active-polls-regress-run-progress: an older status never replaces
     };
   }
 
-  it('serializes status reads, so a slow older answer cannot land after a newer one', async () => {
+  it('one status read at a time: a sync asked for during a slow read joins it, a later one reads again', async () => {
     const ctx = setup();
     const run = (await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE, SOURCE], requestToken: token() })).run;
     const slow = deferred<JobStatusV1>();
@@ -340,7 +353,11 @@ describe('late-active-polls-regress-run-progress: an older status never replaces
     const page = ctx.reviews.syncRun(ctx.w.alex.id, run.id);
     await settle();
     slow.resolve(statusFor(run, {}));
-    await Promise.all([poller, page]);
+    const [fromPoller, fromPage] = await Promise.all([poller, page]);
+    expect(calls).toBe(1);
+    expect(fromPage).toEqual(fromPoller);
+    // A sync asked for after that read finished reads again, and its newer answer stays.
+    await ctx.reviews.syncRun(ctx.w.alex.id, run.id);
     expect(calls).toBe(2);
     expect(mostOutstanding).toBe(1);
     const stored = ctx.w.store.getRunUnscoped(run.id)!;

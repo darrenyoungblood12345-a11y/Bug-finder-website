@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { CONTRACT_VERSION, checkRefKey } from '../lab/contract.ts';
-import type { CheckRef, JobAcceptedV1, JobRequestV1, JobStatusV1 } from '../lab/contract.ts';
+import type { CheckRef, JobAcceptedV1, JobRequestV1, JobStatusV1, LabErrorCode } from '../lab/contract.ts';
 import { CHECK_CATALOG } from '../checks/catalog.ts';
 import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
@@ -82,9 +82,40 @@ export class RequestTokenConflictError extends ValidationError {
   }
 }
 
-/** The lab said no to this exact request. Anything else (no answer, an unreadable answer) may hide an accepted job. */
-function isRefusal(err: unknown): err is LabRejectedError {
-  return err instanceof LabRejectedError && err.labCode !== 'invalid_response';
+/**
+ * What a failed job submission says about the job:
+ *  - `refused`: the lab will not run this request as it stands; sending it again cannot change that.
+ *  - `lab_unusable`: the lab turned the call away before looking at the job (every request would
+ *    get the same answer). It did not take the job on this call, but says nothing about an
+ *    earlier call with the same key.
+ *  - `unknown`: no answer, an unreadable one, or an error inside the lab; the job may have been taken.
+ */
+type SubmitErrorKind = 'refused' | 'lab_unusable' | 'unknown';
+
+/** Each lab error code, classified on purpose: a new code in the contract must be added here. */
+const SUBMIT_ERROR_KINDS: Record<LabErrorCode, SubmitErrorKind> = {
+  // About the request's content: the lab will refuse this exact request every time.
+  invalid_request: 'refused',
+  check_not_allowed: 'refused',
+  mode_not_supported: 'refused',
+  // The key was used for a different body: this request can never be taken under its key.
+  idempotency_conflict: 'refused',
+  // The website sends its one contract version with every request: a mismatch is a
+  // deployment where one side was upgraded first, and the lab checks it before the key.
+  unsupported_contract_version: 'lab_unusable',
+  // A wrong or changed shared secret, or a lab answering without the jobs route: the call
+  // never reached the job store.
+  unauthorized: 'lab_unusable',
+  not_found: 'lab_unusable',
+  // An error inside the lab (adapters normally report it as unavailable): it may have saved the job.
+  internal: 'unknown',
+};
+
+function submitErrorKind(err: unknown): SubmitErrorKind | null {
+  if (err instanceof LabUnavailableError) return 'unknown';
+  if (!(err instanceof LabRejectedError)) return null;
+  // `invalid_response` and any code this website does not know: the answer cannot be trusted.
+  return Object.hasOwn(SUBMIT_ERROR_KINDS, err.labCode) ? SUBMIT_ERROR_KINDS[err.labCode as LabErrorCode] : 'unknown';
 }
 
 function isTerminal(run: Run): boolean {
@@ -315,8 +346,11 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     try {
       accepted = await lab.submit(request);
     } catch (err) {
-      if (isRefusal(err)) {
-        // The lab definitely did not take the job: nothing is recorded, as before.
+      // The key is new here, so any answer in which the lab turned the call away (a refusal of
+      // the request, or a lab that cannot be used right now) means the job was not taken: the
+      // user is told at once and nothing is recorded. Only an unknown outcome keeps the run.
+      const kind = submitErrorKind(err);
+      if (kind === 'refused' || kind === 'lab_unusable') {
         if (store.deleteUnsubmittedRun(run.id)) await discardSnapshot(snapshotId);
         throw err;
       }
@@ -339,13 +373,17 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     });
   }
 
-  /** The request recorded with the run; runs recorded before requests were kept get theirs rebuilt from the row. */
-  function labRequestFor(run: Run): JobRequestV1 | null {
+  /**
+   * The request recorded with the run; runs recorded before requests were kept get theirs
+   * rebuilt from the row (`rebuilt`), which only matches the original while the project's
+   * repository name is unchanged.
+   */
+  function labRequestFor(run: Run): { request: JobRequestV1; rebuilt: boolean } | null {
     const stored = store.getRunLabRequest(run.id);
-    if (stored) return stored;
+    if (stored) return { request: stored, rebuilt: false };
     const project = store.getProject(run.userId, run.projectId);
     if (!project) return null;
-    return {
+    const request: JobRequestV1 = {
       contract_version: CONTRACT_VERSION,
       idempotency_key: run.idempotencyKey,
       mode: run.mode,
@@ -354,26 +392,38 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       checks: run.checksRequested,
       submitted_at: run.createdAt,
     };
+    return { request, rebuilt: true };
   }
 
   /**
    * A run whose submission was never confirmed: send the same request with the same key
-   * again. The lab answers with the job it already has, or takes it now. Only a refusal
-   * fails the run; no answer leaves it waiting for the next sync.
+   * again. The lab answers with the job it already has, or takes it now. Only a refusal of
+   * the request fails the run; no answer, or a lab that cannot be used right now (it may
+   * still hold and finish the job), leaves it waiting for the next sync.
    */
   async function resubmit(run: Run): Promise<Run> {
-    const request = labRequestFor(run);
-    if (!request) {
+    const found = labRequestFor(run);
+    if (!found) {
       const failed = failRun(run, { code: 'lab_not_submitted', message: 'The review could not be sent to the lab again, so it did not run.' }, now());
       if (failed) await discardSnapshot(failed.snapshotId);
       return failed ?? store.getRunUnscoped(run.id) ?? run;
     }
+    const { request, rebuilt } = found;
     let accepted: JobAcceptedV1;
     try {
       accepted = await lab.submit(request);
     } catch (err) {
-      if (isRefusal(err)) {
-        const failed = failRun(run, { code: 'lab_refused', message: `The lab refused this review (${err.labCode}), so it did not run.` }, now());
+      if (err instanceof LabRejectedError && submitErrorKind(err) === 'refused') {
+        // The lab compares everything but the submission time for a repeated key: a rebuilt
+        // request that conflicts is one that can no longer be rebuilt as it was first sent.
+        const failure =
+          rebuilt && err.labCode === 'idempotency_conflict'
+            ? {
+                code: 'lab_request_not_kept',
+                message: 'This review was recorded before its request was kept, and the request could not be rebuilt as it was first sent (the repository may have been renamed), so the lab could not be asked about it again.',
+              }
+            : { code: 'lab_refused', message: `The lab refused this review (${err.labCode}), so it did not run.` };
+        const failed = failRun(run, failure, now());
         if (failed) await discardSnapshot(failed.snapshotId);
         return failed ?? store.getRunUnscoped(run.id) ?? run;
       }
@@ -467,19 +517,23 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
   }
 
   /**
-   * Status reads of one run are serialized in this process (the poller and a page can both
-   * sync it), so an older answer is never applied after a newer one. Each sync reloads the
-   * row once its turn comes.
+   * At most one sync of a run is in progress in this process (the poller and pages can all
+   * ask for it), so an older answer is never applied after a newer one. A request that comes
+   * while a sync is in progress joins it instead of queueing another lab call behind it:
+   * reloads during a hung lab call wait for that one call, not one call each.
    */
   const syncing = new Map<string, Promise<Run>>();
 
   function syncSerialized(run: Run): Promise<Run> {
-    const previous = syncing.get(run.id);
-    const next = (previous ?? Promise.resolve(run)).catch(() => run).then(() => syncLoaded(store.getRunUnscoped(run.id) ?? run));
-    syncing.set(run.id, next);
-    return next.finally(() => {
-      if (syncing.get(run.id) === next) syncing.delete(run.id);
-    });
+    const current = syncing.get(run.id);
+    if (current) return current;
+    const started = Promise.resolve()
+      .then(() => syncLoaded(store.getRunUnscoped(run.id) ?? run))
+      .finally(() => {
+        if (syncing.get(run.id) === started) syncing.delete(run.id);
+      });
+    syncing.set(run.id, started);
+    return started;
   }
 
   async function syncLoaded(run: Run): Promise<Run> {
