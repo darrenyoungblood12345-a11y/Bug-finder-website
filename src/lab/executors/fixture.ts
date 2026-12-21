@@ -55,6 +55,26 @@ export function fixtureAppEnv(port: number, username: string, password: string):
   };
 }
 
+/**
+ * Keeps what an app prints, each stream on its own up to `limit` characters, so a line that
+ * arrives in two chunks is never split by a chunk of the other stream between them. The text
+ * is stdout, then stderr, as the Docker executor reads it.
+ */
+export function createOutputKeeper(limit: number = OUTPUT_KEEP) {
+  const kept = { stdout: '', stderr: '' };
+  let complete = true;
+  return {
+    add(stream: 'stdout' | 'stderr', chunk: string): void {
+      const room = limit - kept[stream].length;
+      if (chunk.length > room) complete = false;
+      if (room > 0) kept[stream] += chunk.slice(0, room);
+    },
+    output(): { text: string; complete: boolean } {
+      return { text: kept.stderr ? `${kept.stdout}\n${kept.stderr}` : kept.stdout, complete };
+    },
+  };
+}
+
 interface FixtureApp {
   baseUrl: string;
   username: string;
@@ -64,7 +84,7 @@ interface FixtureApp {
   exitCode(): number | null;
   /** The last bytes the app wrote to stderr. */
   stderrTail(): string;
-  /** Everything the app printed to stdout and stderr, in arrival order, up to OUTPUT_KEEP. */
+  /** Everything the app printed: stdout, then stderr, each up to OUTPUT_KEEP. */
   output(): { text: string; complete: boolean };
   stop(): Promise<void>;
 }
@@ -82,23 +102,13 @@ async function startFixtureApp(dir: string, signal: AbortSignal): Promise<Fixtur
   });
 
   let stderr = '';
-  let output = '';
-  let complete = true;
-  const keep = (chunk: string) => {
-    output += chunk;
-    if (output.length > OUTPUT_KEEP) {
-      output = output.slice(0, OUTPUT_KEEP);
-      complete = false;
-    }
-  };
+  const kept = createOutputKeeper();
   child.stdout?.setEncoding('utf8');
-  child.stdout?.on('data', (chunk: string) => {
-    if (complete) keep(chunk);
-  });
+  child.stdout?.on('data', (chunk: string) => kept.add('stdout', chunk));
   child.stderr?.setEncoding('utf8');
   child.stderr?.on('data', (chunk: string) => {
     stderr = (stderr + chunk).slice(-STDERR_KEEP);
-    if (complete) keep(chunk);
+    kept.add('stderr', chunk);
   });
 
   const stopWaiting = new AbortController();
@@ -127,7 +137,7 @@ async function startFixtureApp(dir: string, signal: AbortSignal): Promise<Fixtur
     stopWaiting: stopWaiting.signal,
     exitCode: () => (exited ? exitCode : null),
     stderrTail: () => stderr,
-    output: () => ({ text: output, complete }),
+    output: () => kept.output(),
     async stop() {
       signal.removeEventListener('abort', onAbort);
       if (!exited) child.kill('SIGKILL');
