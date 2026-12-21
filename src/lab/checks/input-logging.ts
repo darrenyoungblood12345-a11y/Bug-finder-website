@@ -78,6 +78,24 @@ function accepted(status: number | undefined): boolean {
 export const MIN_TEXT_PIECE = 24;
 const ANY_MARKER = /bfm-[0-9a-f]+/gi;
 
+/**
+ * `cookie=` and `set-cookie=` followed by a value, quoted or not: a log line can name the cookie
+ * header with "=" (`cookie="sid=..."`), which the shared redactor, looking for `Cookie:`, does
+ * not take as a header. Each alternative is a single run of characters, so it runs in linear time.
+ */
+const COOKIE_ASSIGNMENT = /\b((?:set-)?cookies?)(["']?\s{0,20}=\s{0,20})("[^"\r\n]*"?|'[^'\r\n]*'?|[^\s,;"']+(?:;\s?[^\s,;"']+)*)/gi;
+
+/** Removes the value of a `cookie=` assignment, keeping its quotes. */
+function removeCookieAssignments(text: string): { text: string; count: number } {
+  let count = 0;
+  const cleaned = text.replace(COOKIE_ASSIGNMENT, (_match, name: string, between: string, value: string) => {
+    count++;
+    const quote = value.startsWith('"') || value.startsWith("'") ? value[0]! : '';
+    return `${name}${between}${quote}[redacted]${quote && value.length > 1 && value.endsWith(quote) ? quote : ''}`;
+  });
+  return { text: cleaned, count };
+}
+
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -187,6 +205,9 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     // Any case, and any piece of a marker an app that shortens its lines left behind.
     let masked = text.replace(ANY_MARKER, '[marker]');
     if (password) masked = masked.replace(passwordPattern!, '[password]');
+    const cookies = removeCookieAssignments(masked);
+    masked = cookies.text;
+    if (cookies.count > 0) removedKinds.add('cookie values');
     // A line can be 256 KB: it is clipped first and only the part that is kept is redacted.
     const redacted = max === undefined ? redactText(masked, 'output') : redactClipped(masked.trim(), max, 'output');
     for (const kind of redacted.redactions) removedKinds.add(kind.replace(/^\d+ /, ''));
