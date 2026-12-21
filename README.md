@@ -215,7 +215,14 @@ Notes from a first install on a small Linux machine:
 - Use a Node build from nodejs.org. Some distribution packages of Node 22 are built without
   TypeScript support and fail with `ERR_UNKNOWN_FILE_EXTENSION` on `src/server.ts`.
 - Rootless Docker works for the lab worker. Run the worker as the account that owns the
-  Docker socket and set `DOCKER_HOST` to it.
+  Docker socket and set `DOCKER_HOST` to it. The worker needs Docker Engine 28.0 or later for
+  checks that start the app.
+- Only one worker may use a jobs directory. The worker holds `worker.lock` in `LAB_JOBS_DIR`
+  while it runs and refuses to start if another live worker holds it; a lock left by a crashed
+  worker is taken over. At start-up the worker removes only its own leftover containers
+  (label `bug-finder-worker`, plus unlabelled ones from versions before it) and its own stale
+  scratch directories in `LAB_WORK_DIR`. If Docker does not confirm a cleanup, the worker
+  reports itself not ready and retries until it can.
 - Before inviting people, set `ALLOWED_GITHUB_LOGINS` and read [docs/testers.md](docs/testers.md).
 
 ### Environment variables
@@ -273,8 +280,13 @@ Every value in `.env.example` is a placeholder.
   sign-in and nothing about it is stored.
 - State-changing requests need a per-session CSRF token. Sessions are `HttpOnly` cookies.
 - The app under test runs in a container with no outside network, a read-only file system,
-  dropped capabilities, and memory, CPU and process limits. Repository content and model
-  output are treated as data and are escaped wherever they are shown.
+  dropped capabilities, and memory, CPU and process limits. Its network is an internal Docker
+  bridge created with gateway mode `isolated`, which gives the bridge no address on the Docker
+  host, so the app can reach the probe container and nothing else: not the Internet and not
+  services listening on the lab machine. This needs Docker Engine 28.0 or later; on an older
+  engine the worker refuses checks that start the app. Container logs use Docker's `local`
+  driver with a size limit (at most 64 MB per container, removed with it). Repository content
+  and model output are treated as data and are escaped wherever they are shown.
 - Evidence is redacted before it is stored, and each record says what was removed.
 - A personal agent is named by the website from ids it has already authorized, never from
   anything a user sent. The agent manager can only create a home with such a name from the

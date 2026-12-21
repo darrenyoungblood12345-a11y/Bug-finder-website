@@ -1,0 +1,257 @@
+import { mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { CHECK_COOKIE_FLAGS_SOURCE, CHECK_INPUT_NOT_LOGGED, CHECK_SESSION_COOKIE_HTTPONLY } from '../../src/checks/catalog.ts';
+import type { CheckRef } from '../../src/lab/contract.ts';
+import { createDockerExecutor, dockerVersionSupported } from '../../src/lab/executors/docker.ts';
+import type { DockerExecutor, DockerRun } from '../../src/lab/executors/docker.ts';
+import { JobFailure } from '../../src/lab/ports.ts';
+import { expectValidResult, makeContext, makeJob } from './helpers.ts';
+import { fakeWriters } from './traffic-helpers.ts';
+import { makeTempDirs, ok, stateDocker, TEST_DOCKER, writeProbeDir, writeSnapshot } from './docker-fakes.ts';
+
+const OWNER = 'ownerkey-tests';
+const temps = makeTempDirs();
+const executors: DockerExecutor[] = [];
+afterEach(() => {
+  for (const executor of executors.splice(0)) executor.close();
+  temps.cleanup();
+});
+
+async function setup(run: DockerRun, options: { checks?: CheckRef[]; revision?: string; cleanupRetryMs?: number } = {}) {
+  const snapshotDir = temps.make();
+  const workDir = path.join(temps.make(), 'work');
+  const snapshotId = await writeSnapshot(snapshotDir, options.revision ?? 'demo-shop/rev-2-httponly-set');
+  const executor = createDockerExecutor({
+    docker: TEST_DOCKER,
+    snapshotDir,
+    workDir,
+    probeDir: writeProbeDir(temps.make()),
+    sourceReviewer: null,
+    trafficWriters: fakeWriters().writers,
+    run,
+    owner: OWNER,
+    cleanupRetryMs: options.cleanupRetryMs ?? 60_000,
+  });
+  executors.push(executor);
+  const job = makeJob({ repository: 'example-org/shop-app', commitSha: 'a'.repeat(40), snapshotId, checks: options.checks ?? [CHECK_SESSION_COOKIE_HTTPONLY] });
+  job.mode = 'live';
+  return { executor, job, workDir };
+}
+
+describe('docker executor: cleanup is confirmed, not assumed', () => {
+  it('starts ready, and stays ready after a cleanup Docker confirmed', async () => {
+    const docker = stateDocker();
+    const { executor, job } = await setup(docker.run);
+    expect(executor.readiness()).toEqual({ ok: true, detail: null });
+    const [result] = await executor.execute(job, makeContext().ctx);
+    expect(result?.outcome).toBe('pass');
+    expect(docker.containers.size).toBe(0);
+    expect(docker.networks.size).toBe(0);
+    expect(executor.readiness()).toEqual({ ok: true, detail: null });
+  });
+
+  it('regression: Docker stops answering during cleanup -> not ready, until a retry confirms nothing is left', async () => {
+    let down = false;
+    const docker = stateDocker((args) => {
+      if (args[0] === 'run' && args.includes('--rm')) down = true; // The daemon goes away after the probe.
+      if (down && args[0] !== 'run') throw new Error('Cannot connect to the Docker daemon');
+      return undefined;
+    });
+    const { executor, job } = await setup(docker.run);
+    const [result] = await executor.execute(job, makeContext().ctx);
+    expectValidResult(result!);
+    // The app container is still there, and nothing confirmed otherwise.
+    expect(docker.containers.size).toBe(1);
+    const readiness = executor.readiness();
+    expect(readiness.ok).toBe(false);
+    expect(readiness.detail).toContain('did not answer');
+
+    // Still down: still not ready.
+    await executor.retryCleanup();
+    expect(executor.readiness().ok).toBe(false);
+
+    down = false;
+    await executor.retryCleanup();
+    expect(docker.containers.size).toBe(0);
+    expect(docker.networks.size).toBe(0);
+    expect(executor.readiness()).toEqual({ ok: true, detail: null });
+  });
+
+  it('regression: a container that survives removal -> not ready; retried in the background until it is gone', async () => {
+    let stuck = true;
+    const docker = stateDocker((args) => (args[0] === 'rm' && stuck ? { code: 1, stdout: '', stderr: 'removal of container is already in progress' } : undefined));
+    const { executor, job } = await setup(docker.run, { cleanupRetryMs: 5 });
+    await executor.execute(job, makeContext().ctx);
+    expect(docker.containers.size).toBe(1);
+    expect(executor.readiness()).toMatchObject({ ok: false, detail: expect.stringContaining('could not be confirmed removed') });
+
+    stuck = false;
+    await expect.poll(() => executor.readiness().ok, { timeout: 2000, interval: 10 }).toBe(true);
+    expect(docker.containers.size).toBe(0);
+  });
+
+  it('regression: the startup sweep counts as removed only what a later listing confirms gone', async () => {
+    const owned = { 'bug-finder-lab': '1', 'bug-finder-worker': OWNER, 'bug-finder-job': 'abcdefabcdef' };
+    let refuse = true;
+    const docker = stateDocker((args) => (args[0] === 'rm' && refuse ? { code: 1, stdout: '', stderr: 'device or resource busy' } : undefined));
+    docker.containers.set('aaaaaaaaaaaa', owned);
+    docker.containers.set('bbbbbbbbbbbb', owned);
+    docker.networks.set('cccccccccccc', owned);
+    const { executor } = await setup(docker.run);
+
+    const first = await executor.recoverLeftovers();
+    expect(first.docker).toMatchObject({ found: { containers: 2, networks: 1 }, removed: { containers: 0, networks: 1 }, confirmed: false, answered: true });
+    expect(executor.readiness().ok).toBe(false);
+
+    refuse = false;
+    await executor.retryCleanup();
+    expect(docker.containers.size).toBe(0);
+    expect(executor.readiness().ok).toBe(true);
+  });
+
+  it('regression: a worker-wide retry waits while a job runs, so it cannot remove that job\'s containers', async () => {
+    let downForSweep = true;
+    let release!: () => void;
+    const probeGate = new Promise<void>((resolve) => (release = resolve));
+    let probeStarted!: () => void;
+    const started = new Promise<void>((resolve) => (probeStarted = resolve));
+    const docker = stateDocker(async (args) => {
+      if (args[0] === 'ps' && args.includes('--format') && downForSweep) return { code: 1, stdout: '', stderr: 'daemon busy' };
+      if (args[0] === 'run' && args.includes('--rm')) {
+        probeStarted();
+        await probeGate;
+      }
+      return undefined;
+    });
+    const { executor, job } = await setup(docker.run);
+    expect((await executor.recoverLeftovers()).docker.confirmed).toBe(false);
+    downForSweep = false;
+
+    // The engine would not start a job now; run one anyway to prove the retry stays away from it.
+    const running = executor.execute(job, makeContext().ctx);
+    await started;
+    const appContainers = docker.containers.size;
+    expect(appContainers).toBeGreaterThan(0);
+    await executor.retryCleanup();
+    expect(docker.containers.size).toBe(appContainers);
+    expect(executor.readiness().ok).toBe(false);
+
+    release();
+    await running;
+    await executor.retryCleanup();
+    expect(executor.readiness().ok).toBe(true);
+  });
+});
+
+describe('docker executor: the job network keeps the app away from the Docker host', () => {
+  it('regression: creates an internal bridge with gateway mode isolated, for IPv4 and IPv6', async () => {
+    const docker = stateDocker();
+    const { executor, job } = await setup(docker.run);
+    await executor.execute(job, makeContext().ctx);
+    const create = docker.calls.find((args) => args[0] === 'network' && args[1] === 'create')!;
+    const opts = create.flatMap((arg, i) => (arg === '--opt' ? [create[i + 1]] : []));
+    expect(create).toContain('--internal');
+    expect(create.slice(create.indexOf('--driver'), create.indexOf('--driver') + 2)).toEqual(['--driver', 'bridge']);
+    expect(opts).toEqual(['com.docker.network.bridge.gateway_mode_ipv4=isolated', 'com.docker.network.bridge.gateway_mode_ipv6=isolated']);
+  });
+
+  it('regression: refuses app checks on a Docker Engine too old for gateway mode isolated, before creating anything', async () => {
+    for (const version of ['27.5.1', '20.10.24', 'garbage']) {
+      const docker = stateDocker((args) => (args[0] === 'version' ? ok(`${version}\n`) : undefined));
+      const { executor, job } = await setup(docker.run);
+      const err = await executor.execute(job, makeContext().ctx).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(JobFailure);
+      expect((err as JobFailure).code).toBe('runtime_unavailable');
+      expect((err as JobFailure).message).toContain('Docker Engine 28.0');
+      expect(docker.calls.some((args) => args[0] === 'network' || args[0] === 'run')).toBe(false);
+    }
+  });
+
+  it('still runs source-only jobs on an older engine, which start no container', async () => {
+    const docker = stateDocker((args) => (args[0] === 'version' ? ok('27.5.1\n') : undefined));
+    const { executor, job } = await setup(docker.run, { checks: [CHECK_COOKIE_FLAGS_SOURCE] });
+    const [result] = await executor.execute(job, makeContext().ctx);
+    expectValidResult(result!);
+    expect(docker.calls.some((args) => args[0] === 'run')).toBe(false);
+  });
+
+  it('compares versions by major and minor', () => {
+    expect(dockerVersionSupported('28.0.0')).toBe(true);
+    expect(dockerVersionSupported('28.0.0-rc.1')).toBe(true);
+    expect(dockerVersionSupported('29.1.3\n')).toBe(true);
+    expect(dockerVersionSupported('100.0.0')).toBe(true);
+    expect(dockerVersionSupported('27.99.0')).toBe(false);
+    expect(dockerVersionSupported('')).toBe(false);
+  });
+});
+
+describe('docker executor: host-side container logs are bounded', () => {
+  it('regression: every container gets the local log driver with a size and file limit, and the app logs are still read', async () => {
+    const docker = stateDocker((args) => {
+      if (args[0] === 'run' && args.includes('--rm')) {
+        return ok(`${JSON.stringify({ reachable: true, signIn: { status: 302, cookieCount: 1 }, submissions: [1, 2, 3, 4].map(() => ({ status: 303 })), error: null })}\n`);
+      }
+      if (args[0] === 'logs') return ok('listening\n');
+      return undefined;
+    });
+    const { executor, job } = await setup(docker.run, { checks: [CHECK_INPUT_NOT_LOGGED], revision: 'team-notes/rev-2-quiet-logs' });
+    const [result] = await executor.execute(job, makeContext().ctx);
+    expect(result?.outcome).toBe('pass');
+    const runs = docker.calls.filter((args) => args[0] === 'run');
+    expect(runs).toHaveLength(2);
+    for (const args of runs) {
+      const at = args.indexOf('--log-driver');
+      expect(args.slice(at, at + 6)).toEqual(['--log-driver', 'local', '--log-opt', 'max-size=32m', '--log-opt', 'max-file=2']);
+      // Before the image: everything after it is the container's command.
+      expect(at).toBeLessThan(args.indexOf(TEST_DOCKER.runtimeImage));
+    }
+    expect(docker.calls.some((args) => args[0] === 'logs')).toBe(true);
+  });
+});
+
+describe('docker executor: stale scratch directories', () => {
+  function seedScratch(workDir: string) {
+    mkdirSync(workDir, { recursive: true });
+    for (const name of [`job-${OWNER}-Ab12Cd`, 'job-Zz9yX8', 'job-otherworker00001-Ab12Cd', 'notes', 'job-toolongname1']) {
+      mkdirSync(path.join(workDir, name));
+      writeFileSync(path.join(workDir, name, 'server.js'), '// private source\n');
+    }
+  }
+
+  it('regression: recovery removes this worker\'s (and pre-upgrade) scratch directories once no container is left', async () => {
+    const docker = stateDocker();
+    const { executor, workDir } = await setup(docker.run);
+    seedScratch(workDir);
+    const recovered = await executor.recoverLeftovers();
+    expect(recovered.scratchRemoved).toBe(2);
+    expect(readdirSync(workDir).sort()).toEqual(['job-otherworker00001-Ab12Cd', 'job-toolongname1', 'notes']);
+  });
+
+  it('regression: keeps scratch directories while a container may still use them, and removes them once a retry confirms', async () => {
+    let down = true;
+    const docker = stateDocker((args) => (down && args[0] === 'ps' ? { code: 1, stdout: '', stderr: 'no answer' } : undefined));
+    const { executor, workDir } = await setup(docker.run);
+    seedScratch(workDir);
+    expect((await executor.recoverLeftovers()).scratchRemoved).toBe(0);
+    expect(readdirSync(workDir)).toHaveLength(5);
+
+    down = false;
+    await executor.retryCleanup();
+    expect(executor.readiness().ok).toBe(true);
+    expect(readdirSync(workDir).sort()).toEqual(['job-otherworker00001-Ab12Cd', 'job-toolongname1', 'notes']);
+  });
+
+  it('names job scratch directories with the owner, and removes them after the job', async () => {
+    let seen: string[] = [];
+    const docker = stateDocker((args) => {
+      if (args[0] === 'run' && args.includes('-d')) seen = readdirSync(path.dirname(args[args.indexOf('-v') + 1]!.split(':')[0]!.replace(/\/src$/, '')));
+      return undefined;
+    });
+    const { executor, job, workDir } = await setup(docker.run);
+    await executor.execute(job, makeContext().ctx);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatch(new RegExp(`^job-${OWNER}-[0-9A-Za-z]{6}$`));
+    expect(readdirSync(workDir)).toEqual([]);
+  });
+});
