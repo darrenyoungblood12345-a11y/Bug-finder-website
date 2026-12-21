@@ -17,7 +17,7 @@ import type {
   RunReport,
   User,
 } from '../core/types.ts';
-import type { CheckResultV1 } from '../lab/contract.ts';
+import type { CheckResultV1, JobRequestV1 } from '../lab/contract.ts';
 import {
   toAssistantMessage,
   toCheckResult,
@@ -156,10 +156,16 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     insertRun: db.prepare(
       `INSERT INTO runs (id, project_id, user_id, mode, commit_sha, commit_summary, commit_committed_at, checks_requested,
          idempotency_key, snapshot_id, lab_job_id, state, attempt, progress, failure, commit_relations, lab_runner,
-         lab_worker_id, lab_unreachable_since, reconciled, created_at, started_at, finished_at)
+         lab_worker_id, lab_unreachable_since, reconciled, created_at, started_at, finished_at, lab_request)
        VALUES (@id, @projectId, @userId, @mode, @commitSha, @commitSummary, @commitCommittedAt, @checksRequested,
          @idempotencyKey, @snapshotId, NULL, 'queued', 1, NULL, NULL, @commitRelations, NULL,
-         NULL, NULL, 0, @createdAt, NULL, NULL)`,
+         NULL, NULL, 0, @createdAt, NULL, NULL, @labRequest)`,
+    ),
+    runLabRequest: db.prepare('SELECT lab_request FROM runs WHERE id = ?'),
+    deleteUnsubmittedRun: db.prepare(
+      `DELETE FROM runs WHERE id = ? AND lab_job_id IS NULL AND state = 'queued' AND reconciled = 0
+         AND NOT EXISTS (SELECT 1 FROM check_results c WHERE c.run_id = runs.id)
+         AND NOT EXISTS (SELECT 1 FROM finding_events e WHERE e.run_id = runs.id)`,
     ),
     runById: db.prepare('SELECT * FROM runs WHERE id = ?'),
     runByIdempotencyKey: db.prepare('SELECT * FROM runs WHERE idempotency_key = ?'),
@@ -465,6 +471,7 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
             snapshotId: input.snapshotId,
             commitRelations: toJson(input.commitRelations),
             createdAt: now(),
+            labRequest: input.labRequest === undefined ? null : toJson(input.labRequest),
           });
         } catch (err) {
           if (isDuplicateIdempotencyKey(err)) {
@@ -500,6 +507,15 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     },
 
     getRunUnscoped: runUnscoped,
+
+    getRunLabRequest(runId) {
+      const row = q.runLabRequest.get(runId) as { lab_request: string | null } | undefined;
+      return row?.lab_request ? (JSON.parse(row.lab_request) as JobRequestV1) : null;
+    },
+
+    deleteUnsubmittedRun(runId) {
+      return q.deleteUnsubmittedRun.run(runId).changes > 0;
+    },
 
     updateRun(runId, patch: RunPatch) {
       return tx(() => {

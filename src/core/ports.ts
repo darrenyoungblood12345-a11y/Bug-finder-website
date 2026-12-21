@@ -57,6 +57,8 @@ export interface NewRun {
   idempotencyKey: string;
   snapshotId: string;
   commitRelations: Record<string, CommitRelation>;
+  /** The exact job request, recorded before the lab is called so a lost answer can be retried with it. */
+  labRequest?: JobRequestV1;
 }
 
 /** Fields the review service may change on a run after it is created. */
@@ -129,6 +131,13 @@ export interface Store {
   listActiveRuns(): Run[];
   /** System use. */
   getRunUnscoped(runId: string): Run | null;
+  /** System use: the job request recorded with the run, or null for runs recorded before requests were kept. */
+  getRunLabRequest(runId: string): JobRequestV1 | null;
+  /**
+   * System use: removes a run that the lab never accepted (no job id, nothing stored for it).
+   * Returns false, and keeps the row, when anything else already happened to it.
+   */
+  deleteUnsubmittedRun(runId: string): boolean;
   updateRun(runId: string, patch: RunPatch): Run;
   /** Stores the lab's results for a run (check results, observations, evidence). Replaces any earlier results for the run. */
   saveRunResults(runId: string, results: CheckResultV1[]): void;
