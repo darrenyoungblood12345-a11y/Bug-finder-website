@@ -3,7 +3,7 @@ import { CHECK_INPUT_NOT_LOGGED, SCENARIO_DECLARED_INPUT } from '../../checks/ca
 import type { CheckResultV1, EvidenceV1, ObservationV1 } from '../contract.ts';
 import type { InputProbeResult } from '../../../lab-probe/probe.mjs';
 import { submissionsFrom, writeTraffic, type Submission, type TrafficWriter, type Writing } from '../traffic.ts';
-import { redactText } from '../redact.ts';
+import { redactClipped, redactText } from '../redact.ts';
 import { clipTail, clipText, elapsedMs, noVerdictResult, plainText } from './common.ts';
 import { readInputManifest, type InputManifest } from './input-manifest.ts';
 import { detectStack } from './stack.ts';
@@ -134,11 +134,12 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
    * a secret the app printed (a token, a credential in a URL, a value after a secret-like name)
    * removed by the shared redactor, as plain text.
    */
-  const mask = (text: string): string => {
+  const mask = (text: string, max?: number): string => {
     let masked = text;
     for (const writing of writings) masked = masked.split(writing.marker).join('[marker]');
     if (password) masked = masked.split(password).join('[password]');
-    const redacted = redactText(masked, 'output');
+    // A line can be 256 KB: it is clipped first and only the part that is kept is redacted.
+    const redacted = max === undefined ? redactText(masked, 'output') : redactClipped(masked.trim(), max, 'output');
     for (const kind of redacted.redactions) removedKinds.add(kind.replace(/^\d+ /, ''));
     return plainText(redacted.text);
   };
@@ -229,7 +230,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
       .split('\n')
       .filter((line) => needles.some((needle) => line.includes(needle)))
       .slice(0, MAX_LOG_LINES)
-      .map((line) => clipText(mask(line).trim(), MAX_LOG_LINE));
+      .map((line) => clipText(mask(line, MAX_LOG_LINE).trim(), MAX_LOG_LINE));
 
   const logEvidence = (needles: string[], what: string, redactions: string[]): EvidenceV1 => {
     removedKinds.clear();

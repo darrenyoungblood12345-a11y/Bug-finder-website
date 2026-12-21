@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { CHECK_COOKIE_FLAGS_SOURCE } from '../../checks/catalog.ts';
 import type { CheckResultV1, ObservationV1 } from '../contract.ts';
 import type { SourceFile } from '../ports.ts';
-import { redactText } from '../redact.ts';
+import { redactClipped } from '../redact.ts';
 import { clipText, elapsedMs, noVerdictResult, omittedCoverage, plainText, sourceCoverage } from './common.ts';
 
 const KIND = 'source_review' as const;
@@ -502,7 +502,7 @@ function toObservation(hit: CookieRuleHit, key: string): ObservationV1 {
   const filePath = plainText(hit.path);
   const where = `Line ${hit.line} of ${clipText(filePath, 300)}`;
   // The flagged line is repository text: hard-coded values in it are removed before it is kept.
-  const redacted = redactText(hit.text.trim(), 'source');
+  const redacted = redactClipped(hit.text.trim(), EXCERPT_MAX, 'source');
   const excerpt = clipText(plainText(redacted.text), EXCERPT_MAX);
   return {
     key,

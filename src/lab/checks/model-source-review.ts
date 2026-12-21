@@ -5,7 +5,7 @@ import type { ModelClient } from '../../core/ports.ts';
 import { checkResultSchema, SEVERITIES } from '../contract.ts';
 import type { CheckRef, CheckResultV1, ObservationV1, Severity } from '../contract.ts';
 import type { SourceFile, SourceReviewer, SourceReviewInput } from '../ports.ts';
-import { redactText, scrubValues } from '../redact.ts';
+import { clip, cutForRedaction, redactClipped, redactText, scrubValues } from '../redact.ts';
 import { clipText, elapsedMs, noVerdictResult, omittedCoverage, sourceCoverage } from './common.ts';
 
 const KIND = 'source_review' as const;
@@ -156,11 +156,13 @@ interface ReviewedFile {
  * Model text about a file, with every value the redactor would remove from that file taken out:
  * a model explaining a hard-coded secret tends to repeat it.
  */
-function safeProse(text: string, file: ReviewedFile): { text: string; changed: boolean } {
+function safeProse(text: string, file: ReviewedFile, max: number): { text: string; changed: boolean } {
   file.secrets ??= redactText(file.lines.join('\n'), 'source').removed;
-  const scrubbed = scrubValues(text, file.secrets);
+  // The reply has no length limit: only the part that is kept is scrubbed and redacted.
+  const cut = cutForRedaction(text, max);
+  const scrubbed = scrubValues(cut.text, file.secrets);
   const redacted = redactText(scrubbed.text, 'source');
-  return { text: redacted.text, changed: scrubbed.count > 0 || redacted.removed.length > 0 };
+  return { text: clip(cut.clipped ? `${redacted.text}...` : redacted.text, max), changed: scrubbed.count > 0 || redacted.removed.length > 0 };
 }
 
 function verifyClaim(claim: Claim, files: Map<string, ReviewedFile>): ObservationV1 | null {
@@ -183,16 +185,16 @@ function verifyClaim(claim: Claim, files: Map<string, ReviewedFile>): Observatio
   const category = kebab(claim.category);
   // The cited line is repository text and the rest is model text about it: both may repeat a
   // value hard-coded in the file, so both go through the shared redactor before they are kept.
-  const line = redactText(lines[best - 1] ?? '', 'source');
+  const line = redactClipped(lines[best - 1] ?? '', EXCERPT_MAX, 'source');
   let proseChanged = false;
-  const prose = (text: string): string => {
-    const safe = safeProse(text, file);
+  const prose = (text: string, max: number): string => {
+    const safe = safeProse(text, file, max);
     proseChanged ||= safe.changed;
     return safe.text;
   };
-  const title = clipText(prose(normalizeSpace(claim.title ?? '')) || category, 200);
-  const observed = clipText(prose((claim.explanation ?? '').trim()) || title, 1000);
-  const remediation = prose((claim.remediation ?? '').trim());
+  const title = clipText(prose(normalizeSpace(claim.title ?? ''), 200) || category, 200);
+  const observed = clipText(prose((claim.explanation ?? '').trim(), 1000) || title, 1000);
+  const remediation = prose((claim.remediation ?? '').trim(), 2000);
   return {
     key: observationKey(claim.path, category, claim.quote),
     title,
