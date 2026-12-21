@@ -15,6 +15,9 @@ function fakeAgents(options: { up?: boolean; failClientFor?: boolean } = {}) {
     asked,
     describe: () => ({ configured: true, kind: 'hermes' }),
     available: async () => options.up !== false,
+    async personalClientFor() {
+      throw new InferenceUnavailableError('This stand-in has no personal agents');
+    },
     async clientFor(userId, projectId) {
       asked.push([userId, projectId]);
       if (options.failClientFor) throw new InferenceUnavailableError('The agent manager could not be reached');

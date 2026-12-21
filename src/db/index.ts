@@ -21,6 +21,7 @@ import type {
 import type { CheckResultV1, JobRequestV1 } from '../lab/contract.ts';
 import {
   toAssistantMessage,
+  toPersonalAgentMessage,
   toCheckResult,
   toEvidence,
   toFinding,
@@ -37,6 +38,7 @@ import {
 } from './rows.ts';
 import type {
   AssistantMessageRow,
+  PersonalAgentMessageRow,
   CheckResultRow,
   EvidenceRow,
   FindingEventRow,
@@ -311,6 +313,18 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       `SELECT * FROM (
          SELECT m.*, m.rowid AS seq FROM assistant_messages m JOIN projects p ON p.id = m.project_id AND p.user_id = m.user_id
          WHERE m.user_id = ? AND m.project_id = ?
+         ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?
+       ) ORDER BY created_at, seq`,
+    ),
+    insertPersonalMessage: db.prepare(
+      `INSERT INTO personal_agent_messages (id, user_id, role, content, citations, source, created_at, turn_id)
+       VALUES (@id, @userId, @role, @content, @citations, @source, @createdAt, @turnId)`,
+    ),
+    personalMessageById: db.prepare('SELECT * FROM personal_agent_messages WHERE id = ?'),
+    listPersonalMessages: db.prepare(
+      `SELECT * FROM (
+         SELECT m.*, m.rowid AS seq FROM personal_agent_messages m
+         WHERE m.user_id = ?
          ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?
        ) ORDER BY created_at, seq`,
     ),
@@ -911,6 +925,31 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
 
     deleteProjectNote(userId, noteId) {
       return q.deleteNote.run(noteId, userId).changes > 0;
+    },
+
+    // ---- personal agent ---------------------------------------------------------------
+    addPersonalAgentMessage(input) {
+      return tx(() => {
+        if (!store.getUser(input.userId)) throw new NotFoundError('User not found');
+        const id = newId('msg');
+        q.insertPersonalMessage.run({
+          id,
+          userId: input.userId,
+          role: input.role,
+          content: input.content,
+          citations: toJson(input.citations),
+          source: input.source,
+          createdAt: now(),
+          turnId: input.turnId ?? null,
+        });
+        return toPersonalAgentMessage(q.personalMessageById.get(id) as PersonalAgentMessageRow);
+      });
+    },
+
+    listPersonalAgentMessages(userId, options) {
+      const requested = options?.limit;
+      const limit = requested === undefined || !Number.isFinite(requested) ? -1 : Math.max(0, Math.floor(requested));
+      return (q.listPersonalMessages.all(userId, limit) as PersonalAgentMessageRow[]).map(toPersonalAgentMessage);
     },
   };
 

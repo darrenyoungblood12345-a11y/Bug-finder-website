@@ -269,6 +269,24 @@ export interface AssistantMessage {
   turnId?: string | null;
 }
 
+/**
+ * One message of a user's conversation with their personal agent. Unlike an AssistantMessage it
+ * belongs to the user alone, not to one project: the personal agent talks about all of the
+ * user's projects.
+ */
+export interface PersonalAgentMessage {
+  id: string; // msg_…
+  userId: string;
+  role: 'user' | 'assistant';
+  content: string;
+  /** Runs and findings of the user's own projects that the content refers to. */
+  citations: Citation[];
+  source: AssistantSource;
+  createdAt: string;
+  /** Shared by a question and its answers. */
+  turnId: string | null;
+}
+
 export interface ProjectNote {
   id: string; // note_…
   userId: string;

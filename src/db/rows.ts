@@ -2,6 +2,7 @@ import type {
   AccessState,
   AssistantMessage,
   AssistantSource,
+  PersonalAgentMessage,
   CheckKind,
   CheckOutcome,
   CheckResultRecord,
@@ -174,6 +175,17 @@ export interface AssistantMessageRow {
   id: string;
   user_id: string;
   project_id: string;
+  role: string;
+  content: string;
+  citations: string;
+  source: string;
+  created_at: string;
+  turn_id: string | null;
+}
+
+export interface PersonalAgentMessageRow {
+  id: string;
+  user_id: string;
   role: string;
   content: string;
   citations: string;
@@ -386,5 +398,18 @@ export function toProjectNote(row: ProjectNoteRow): ProjectNote {
     body: row.body,
     author: row.author as 'user' | 'assistant',
     createdAt: row.created_at,
+  };
+}
+
+export function toPersonalAgentMessage(row: PersonalAgentMessageRow): PersonalAgentMessage {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    role: row.role as 'user' | 'assistant',
+    content: row.content,
+    citations: parseJson<Citation[]>(row.citations),
+    source: row.source as AssistantSource,
+    createdAt: row.created_at,
+    turnId: row.turn_id ?? null,
   };
 }

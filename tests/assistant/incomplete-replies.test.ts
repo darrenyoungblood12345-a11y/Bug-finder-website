@@ -60,7 +60,7 @@ describe('cut-off and blank replies', () => {
   it("treats an agent's cut-off reply the same way", async () => {
     const w = world();
     const client = cuttable(() => 'half an answ');
-    const agents: AgentDirectory = { describe: () => ({ configured: true, kind: 'hermes' }), available: async () => true, clientFor: async () => client };
+    const agents: AgentDirectory = { describe: () => ({ configured: true, kind: 'hermes' }), available: async () => true, clientFor: async () => client, personalClientFor: async () => client };
     const assistant = createAssistantService({ store: w.store, model: fakeModel(), agents, reviews: fakeReviews(w.store), mode: 'live' });
     const [reply] = await assistant.ask(w.alice, w.project.id, 'Anything?');
     expect(reply!.source).toBe('records');

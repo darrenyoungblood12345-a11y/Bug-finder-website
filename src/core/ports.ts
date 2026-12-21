@@ -24,6 +24,7 @@ import type {
   Mode,
   ObservationWithEvidence,
   Project,
+  PersonalAgentMessage,
   ProjectNote,
   Run,
   RunReport,
@@ -247,6 +248,20 @@ export interface Store {
   /** Oldest first. Scoped by BOTH user and project. */
   listProjectNotes(userId: string, projectId: string): ProjectNote[];
   deleteProjectNote(userId: string, noteId: string): boolean;
+
+  // ---- personal agent -----------------------------------------------------------------
+  /** Stores one message of the user's conversation with their personal agent. Throws NotFoundError when the user does not exist. */
+  addPersonalAgentMessage(input: {
+    userId: string;
+    role: 'user' | 'assistant';
+    content: string;
+    citations: Citation[];
+    source: AssistantSource;
+    /** Shared by a question and its answers. */
+    turnId?: string | null;
+  }): PersonalAgentMessage;
+  /** Oldest first; with a limit, the newest `limit` messages, still oldest first. Scoped by user. */
+  listPersonalAgentMessages(userId: string, options?: { limit?: number }): PersonalAgentMessage[];
 }
 
 // =======================================================================================
@@ -414,6 +429,15 @@ export interface AgentDirectory {
    * the agent manager is reachable to create it on the first question, else "unavailable".
    */
   readiness?(userId: string, projectId: string): Promise<AgentReadiness>;
+  /**
+   * The chat client of this user's personal agent: one agent per user, shared by all of the
+   * user's projects and separate from every per-project agent. Creates the agent's home first
+   * when it does not exist yet. Throws InferenceUnavailableError when the agent cannot be
+   * reached or created.
+   */
+  personalClientFor(userId: string): Promise<ModelClient>;
+  /** As `readiness`, for the user's personal agent. Never creates anything and never throws. */
+  personalReadiness?(userId: string): Promise<AgentReadiness>;
 }
 
 export interface AgentReadiness {
@@ -573,6 +597,50 @@ export interface AssistantService {
   addNote(user: User, projectId: string, body: string): ProjectNote;
   listNotes(userId: string, projectId: string): ProjectNote[];
   deleteNote(userId: string, noteId: string): boolean;
+}
+
+// =======================================================================================
+// Personal agent (src/personal-agent)
+// =======================================================================================
+
+/** Who answers in the personal agent section, and whether they can answer now. */
+export interface PersonalAgentStatus {
+  mode: Mode;
+  /** "agent": the user's own Hermes agent answers. "none": no agent host, so answers come from the records. */
+  backend: 'agent' | 'none';
+  /** True when an agent host is configured. Always false in fixture mode. */
+  configured: boolean;
+  /** True when the user's personal agent can answer now, or can be created on the first question. */
+  available: boolean;
+  /** For the agent backend, when the directory can tell (see AgentDirectory.personalReadiness). */
+  agent?: AgentReadiness['agent'];
+  gateway?: boolean;
+}
+
+/** One of the user's projects as the personal agent section lists it. */
+export interface PersonalAgentProject {
+  project: Project;
+  latestRun: Run | null;
+  openFindings: number;
+}
+
+/**
+ * The user's own agent for all of their projects. Each question is answered from the records
+ * of every project the user owns (in the site's current mode) and from nobody else's.
+ */
+export interface PersonalAgentService {
+  /** Never throws for an agent outage. */
+  status(userId: string): Promise<PersonalAgentStatus>;
+  /**
+   * Stores the question and its answer or answers, and returns the answers. Never throws for
+   * an agent outage: the reply then has source "outage" plus a "records" answer. Throws
+   * ValidationError when the question is not text of 1 to 2000 characters.
+   */
+  ask(user: User, question: unknown): Promise<PersonalAgentMessage[]>;
+  /** The conversation as it is shown: oldest first, each question followed by its own answers. */
+  history(userId: string): PersonalAgentMessage[];
+  /** The projects whose records the agent is given, in the order the projects page lists them. */
+  projects(userId: string): PersonalAgentProject[];
 }
 
 export type { Finding, FindingEvent, FindingWithEvents, Project, Run, RunReport, User };

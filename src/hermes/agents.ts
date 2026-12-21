@@ -276,6 +276,11 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
       return (await keepsAgentsApart()) === 'yes';
     },
 
+    // Placeholder until the personal agent is built in this module.
+    async personalClientFor() {
+      throw new InferenceUnavailableError('Personal agents are not built yet');
+    },
+
     async clientFor(userId, projectId) {
       if (!configured) throw new InferenceUnavailableError('No agent host is configured');
       const name = agentNameFor(userId, projectId);
