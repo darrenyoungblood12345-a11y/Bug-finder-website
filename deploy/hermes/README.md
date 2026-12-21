@@ -1,4 +1,4 @@
-# Personal agents with Hermes
+# Hermes agents
 
 In live mode the website can use [Hermes Agents](https://github.com/NousResearch/hermes-agent)
 of two kinds. Each agent is its own Hermes profile, with its own home directory and memory:

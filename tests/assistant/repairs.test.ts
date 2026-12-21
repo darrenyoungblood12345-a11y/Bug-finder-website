@@ -15,7 +15,8 @@ describe('model citations', () => {
     expect(performance.now() - started).toBeLessThan(1000);
     expect(checked.content.length).toBeLessThanOrEqual(MAX_REPLY_CHARS);
     expect(checked.content).toContain(`[${run.id}]`);
-    expect(checked.content).not.toMatch(/run_q/);
+    // The invented ids are ten characters long; a real one is longer (and may itself start with "q").
+    expect(checked.content).not.toMatch(/run_[0-9a-z]{10}(?![0-9a-z])/);
     expect(checked.content).toMatch(/\(\d+ reference\(s\) removed: not found in this project's records\.\)$/);
     expect(checked.citations).toEqual([{ type: 'run', id: run.id }]);
   });

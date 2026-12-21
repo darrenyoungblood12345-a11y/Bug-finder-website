@@ -15,10 +15,10 @@ The styling in `public/style.css` is a deliberate placeholder.
 
 | | |
 |---|---|
-| Works today, tested here | Fixture mode end to end: sign-in, projects, reviews, findings, comparison, assistant answers from records, JSON API. 628 automated tests. The demo path below was also clicked through in headless Chrome. |
+| Works today, tested here | Fixture mode end to end: sign-in, projects, reviews, findings, comparison, assistant and personal agent answers from records, JSON API. 1,569 automated tests. The demo path below was also clicked through in headless Chrome. |
 | Built and unit tested, not yet run for real | Live mode: GitHub App sign-in and snapshots (tested against a fake GitHub), the HTTP lab worker (tested over real local HTTP), the Docker executor (tested with a fake `docker` command; no Docker daemon was available), the local model client and model source review (tested against a local fake server). The input-logging check runs the real demo apps in tests, but with stand-in writers instead of local models. |
 | Built and unit tested, never run against a real Hermes or a real model | The Personal agent section: one personal agent per user, a Hermes agent about all of their projects. The section also works without an agent, with answers from the records. |
-| Built, and run against a real Hermes with a stand-in model | Project agents, behind the per-project assistant: one Hermes agent per user and project, each with its own home and memory. Twelve more tests drive a real Hermes Agent 0.19.0 gateway (run them with `REAL_HERMES_BIN`). Not yet run against a real model. See [deploy/hermes](deploy/hermes/README.md). |
+| Built, and run against a real Hermes with a stand-in model | Project agents, behind the per-project assistant: one Hermes agent per user and project, each with its own home and memory. Twelve more tests drive a real Hermes Agent 0.19.0 gateway (run them with `REAL_HERMES_BIN`); a thirteenth, for a personal agent, is written but has not been run. Not yet run against a real model. See [deploy/hermes](deploy/hermes/README.md). |
 | Not built | Deployment scripts, a reverse proxy or TLS setup, clean-up of old snapshots, any check beyond the four listed below. |
 
 ## Requirements
@@ -64,7 +64,7 @@ for the input-logging check (see the last step of the demo path). Every page car
 "Fixture mode" banner, and fixture records are kept in their own database file.
 
 ```sh
-npm test             # 628 tests, about 8 seconds
+npm test             # 1,569 tests, about 40 seconds
 npm run typecheck
 ```
 
@@ -168,9 +168,11 @@ change a result.
   citation check the assistant uses.
 - Each of those links also names the project its record belongs to, taken from the stored record
   and not from the agent's words. The site checks that every cited record is the user's own, and
-  checks stated results against the cited records. It does not check which project a sentence is
-  about: an answer can name one project and cite a run of another, so compare the project in the
-  sentence with the one on the link.
+  checks stated results against the cited records. It cannot reliably read which project a
+  sentence is about, so repository names never support or contradict a statement. They only add
+  doubt: a statement that names a project (or follows the mention of one) and rests on another
+  project's record is kept with the "not checked" note. A project named only after the statement
+  is not seen, so compare the project in the sentence with the one on the link.
 - In fixture mode, and in live mode without an agent host, the page says that no personal agent
   answers, and answers come straight from the records. The bare local model never answers here.
 - When the agent gives no reply, the conversation shows an outage notice and then an answer from
@@ -442,6 +444,10 @@ Every value in `.env.example` is a placeholder.
 
 ## Known limits
 
+- The personal agent's answers are checked record by record, not project by project. A sentence
+  that states one project's result and names a different project only afterwards ("Every check
+  passed in [run]. Next is demo/shop.") is stored without the "not checked" note. The link shows
+  the record's real project. Some true sentences that name two projects get a needless note.
 - An input-logging finding omitted from both compared runs may also be omitted from their
   comparison when its discovery and an earlier run share a timestamp. It remains visible
   in the project's findings; the comparison does not assume an order it cannot establish.
