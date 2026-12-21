@@ -259,6 +259,8 @@ export interface AssistantMessage {
   citations: Citation[];
   source: AssistantSource;
   createdAt: string;
+  /** Shared by a question and its answers. Null for messages stored before turns existed. */
+  turnId?: string | null;
 }
 
 export interface ProjectNote {

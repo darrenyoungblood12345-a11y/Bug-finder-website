@@ -1,4 +1,5 @@
 import type { Clock } from '../core/clock.ts';
+import { newId } from '../core/ids.ts';
 import { InferenceUnavailableError, NotFoundError, ValidationError } from '../core/errors.ts';
 import type { AgentDirectory, AssistantService, ModelClient, ReviewService, Store } from '../core/ports.ts';
 import type { AssistantMessage, Citation, Mode, Project, RunReport, User } from '../core/types.ts';
@@ -28,21 +29,55 @@ function requireText(value: unknown, what: string): string {
 }
 
 /**
- * Earlier conversation as complete exchanges only: a user question immediately followed by
- * a model or agent answer. Questions that got only outage/records answers are left out, so the chat
- * strictly alternates user/assistant. Keeps the last MAX_HISTORY_PAIRS exchanges, oldest first.
+ * Earlier conversation as complete exchanges only: a user question and the model or agent
+ * answer to that same question. A question and its answers share a turn id, so questions
+ * asked side by side (two tabs) are never paired with each other's answers. Messages stored
+ * before turn ids existed have none; among those, a question immediately followed by an
+ * answer still counts as an exchange. Questions that got only outage/records answers are left
+ * out, so the chat strictly alternates user/assistant. Keeps the last MAX_HISTORY_PAIRS
+ * exchanges, oldest first.
  */
 export function completePairs(messages: AssistantMessage[]): AssistantMessage[] {
+  const answered = (m: AssistantMessage) => m.role === 'assistant' && (m.source === 'model' || m.source === 'agent');
+  const answers = new Map<string, AssistantMessage>();
+  for (const m of messages) if (m.turnId && answered(m) && !answers.has(m.turnId)) answers.set(m.turnId, m);
   const out: AssistantMessage[] = [];
-  for (let i = 0; i + 1 < messages.length; i++) {
+  for (let i = 0; i < messages.length; i++) {
     const question = messages[i]!;
-    const answer = messages[i + 1]!;
-    if (question.role === 'user' && answer.role === 'assistant' && (answer.source === 'model' || answer.source === 'agent')) {
-      out.push(question, answer);
+    if (question.role !== 'user') continue;
+    if (question.turnId) {
+      const answer = answers.get(question.turnId);
+      if (answer) out.push(question, answer);
+      continue;
+    }
+    const next = messages[i + 1];
+    if (next && !next.turnId && answered(next)) {
+      out.push(question, next);
       i += 1;
     }
   }
   return out.slice(-MAX_HISTORY_PAIRS * 2);
+}
+
+/**
+ * The conversation as it is shown: each question followed by its own answers, whatever order
+ * the answers were stored in. Messages without a turn id (stored before turns existed), and
+ * answers whose question is not in the list, stay where they are.
+ */
+export function transcript(messages: AssistantMessage[]): AssistantMessage[] {
+  const questions = new Set(messages.filter((m) => m.role === 'user' && m.turnId).map((m) => m.turnId as string));
+  const answersOf = new Map<string, AssistantMessage[]>();
+  for (const m of messages) {
+    if (m.role !== 'assistant' || !m.turnId || !questions.has(m.turnId)) continue;
+    answersOf.set(m.turnId, [...(answersOf.get(m.turnId) ?? []), m]);
+  }
+  const out: AssistantMessage[] = [];
+  for (const m of messages) {
+    if (m.role === 'assistant' && m.turnId && questions.has(m.turnId)) continue;
+    out.push(m);
+    if (m.role === 'user' && m.turnId) out.push(...(answersOf.get(m.turnId) ?? []));
+  }
+  return out;
 }
 
 function mergeCitations(lines: SummaryLine[]): Citation[] {
@@ -116,24 +151,25 @@ export function createAssistantService(deps: {
     return { text: lines.map((l) => l.text).join('\n'), citations: mergeCitations(lines) };
   }
 
-  function addAssistant(user: User, projectId: string, content: string, citations: Citation[], source: AssistantMessage['source']) {
-    return store.addAssistantMessage({ userId: user.id, projectId, role: 'assistant', content, citations, source });
+  function addAssistant(user: User, projectId: string, turnId: string, content: string, citations: Citation[], source: AssistantMessage['source']) {
+    return store.addAssistantMessage({ userId: user.id, projectId, role: 'assistant', content, citations, source, turnId });
   }
 
   async function ask(user: User, projectId: string, question: unknown): Promise<AssistantMessage[]> {
     const project = ownedProject(user.id, projectId);
     const text = requireText(question, 'The question');
-    const asked = store.addAssistantMessage({ userId: user.id, projectId, role: 'user', content: text, citations: [], source: 'user' });
+    const turnId = newId('msg');
+    const asked = store.addAssistantMessage({ userId: user.id, projectId, role: 'user', content: text, citations: [], source: 'user', turnId });
 
     if (mode === 'fixture') {
       const answer = recordsAnswer(user.id, projectId, text);
-      return [addAssistant(user, projectId, `${FIXTURE_PREFIX}\n\n${answer.text}`, answer.citations, 'records')];
+      return [addAssistant(user, projectId, turnId, `${FIXTURE_PREFIX}\n\n${answer.text}`, answer.citations, 'records')];
     }
 
     const outageAnswer = () => {
-      const outage = addAssistant(user, projectId, agents ? AGENT_OUTAGE_TEXT : OUTAGE_TEXT, [], 'outage');
+      const outage = addAssistant(user, projectId, turnId, agents ? AGENT_OUTAGE_TEXT : OUTAGE_TEXT, [], 'outage');
       const answer = recordsAnswer(user.id, projectId, text);
-      return [outage, addAssistant(user, projectId, answer.text, answer.citations, 'records')];
+      return [outage, addAssistant(user, projectId, turnId, answer.text, answer.citations, 'records')];
     };
 
     // With an agent host, the answer comes from this user's own agent for this project. Its
@@ -179,7 +215,7 @@ export function createAssistantService(deps: {
     }
 
     const checked = checkModelCitations(store, user.id, projectId, reply.trim() ? reply : EMPTY_MODEL_REPLY);
-    return [addAssistant(user, projectId, checked.content, checked.citations, agents ? 'agent' : 'model')];
+    return [addAssistant(user, projectId, turnId, checked.content, checked.citations, agents ? 'agent' : 'model')];
   }
 
   return {
@@ -194,7 +230,7 @@ export function createAssistantService(deps: {
     },
     ask,
     history(userId, projectId) {
-      return store.listAssistantMessages(userId, projectId, { limit: HISTORY_LIMIT });
+      return transcript(store.listAssistantMessages(userId, projectId, { limit: HISTORY_LIMIT }));
     },
     whatChanged,
     addNote(user, projectId, body) {

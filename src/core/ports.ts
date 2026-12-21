@@ -159,6 +159,8 @@ export interface Store {
     content: string;
     citations: Citation[];
     source: AssistantSource;
+    /** Shared by a question and its answers. */
+    turnId?: string | null;
   }): AssistantMessage;
   /** Oldest first. Scoped by BOTH user and project. */
   listAssistantMessages(userId: string, projectId: string, options?: { limit?: number }): AssistantMessage[];

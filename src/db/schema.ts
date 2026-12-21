@@ -211,6 +211,11 @@ export const MIGRATIONS: readonly string[] = [
   );
   CREATE INDEX project_notes_scope ON project_notes (user_id, project_id, created_at);
   `,
+  // An assistant question and its answers share a turn id, so overlapping questions are never
+  // paired with each other's answers. Rows written before this have none and are paired as before.
+  `
+  ALTER TABLE assistant_messages ADD COLUMN turn_id TEXT;
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;
