@@ -3,7 +3,7 @@ import { CHECK_CATALOG, catalogTitle } from '../checks/catalog.ts';
 import type { CheckComparison, ComparisonSideState, ObservationChange, RunComparison, Store } from '../core/ports.ts';
 import type { CheckRef, CheckResultWithObservations, CommitRelation, Finding, ObservationWithEvidence, Run, RunReport } from '../core/types.ts';
 import { commitsNotBehind, evidenceReader, observationPath, projectFinding, relationLookup, speaksFor } from './ledger.ts';
-import type { EvidenceReader } from './ledger.ts';
+import type { EvidenceReader, Relation } from './ledger.ts';
 import { clause, outcomeWords, relationWords, shortSha } from './text.ts';
 
 /**
@@ -22,12 +22,13 @@ const INVERSE:Record<CommitRelation, CommitRelation> = {
 
 /**
  * How head's commit relates to base's. A relation confirmed for the project (in either
- * direction) comes first; the maps stored on the runs are only a fallback, and an unknown in
- * one of them never hides a confirmed relation in the other.
+ * direction, or through a chain of confirmed relations) comes first; the maps stored on the
+ * runs are only a fallback, and an unknown in one of them never hides a confirmed relation in
+ * the other.
  */
-export function relationBetween(base: Run, head: Run, store?: Store): CommitRelation {
+export function relationBetween(base: Run, head: Run, relation?: Relation): CommitRelation {
   if (head.commitSha === base.commitSha) return 'identical';
-  const stored = store?.getCommitRelation(base.projectId, base.commitSha, head.commitSha) ?? 'unknown';
+  const stored = relation?.(base.commitSha, head.commitSha) ?? 'unknown';
   if (stored !== 'unknown') return stored;
   const direct = head.commitRelations[base.commitSha];
   if (direct && direct !== 'unknown') return direct;
@@ -168,8 +169,8 @@ function judge(
 }
 
 /** A pairwise fix whose finding is still open: say so, and why, instead of implying it is closed. */
-function stillOpenExplanation(store: Store, reader: EvidenceReader, head: Run, finding: Finding, change: 'fixed' | 'no_longer_flagged'): string {
-  const unsettled = commitsNotBehind(projectFinding(store, reader, finding), head.commitSha, relationLookup(store, finding.projectId));
+function stillOpenExplanation(store: Store, reader: EvidenceReader, relation: Relation, head: Run, finding: Finding, change: 'fixed' | 'no_longer_flagged'): string {
+  const unsettled = commitsNotBehind(projectFinding(store, reader, finding, relation), head.commitSha, relation);
   const headShort = shortSha(head.commitSha);
   const verb = change === 'fixed' ? 'Passed' : 'Not flagged';
   const seen = change === 'fixed' ? 'failed' : 'been flagged';
@@ -188,7 +189,8 @@ function findResult(report: RunReport, ref: CheckRef): CheckResultWithObservatio
 export function compareReports(store: Store, baseReport: RunReport, headReport: RunReport): RunComparison {
   const base = baseReport.run;
   const head = headReport.run;
-  const relation = relationBetween(base, head, store);
+  const lookup = relationLookup(store, base.projectId);
+  const relation = relationBetween(base, head, lookup);
   const reader = evidenceReader(store, base.projectId);
   const requestedIn = (run: Run, ref: CheckRef) => run.checksRequested.some((c) => checkRefKey(c) === checkRefKey(ref));
 
@@ -229,7 +231,7 @@ export function compareReports(store: Store, baseReport: RunReport, headReport: 
       let { change, explanation } = judged;
       // The pairwise result never stands in for the finding's status: an open finding is not fixed.
       if (finding && finding.status === 'open' && (change === 'fixed' || change === 'no_longer_flagged')) {
-        explanation = stillOpenExplanation(store, reader, head, finding, change);
+        explanation = stillOpenExplanation(store, reader, lookup, head, finding, change);
         change = change === 'fixed' ? 'passed_finding_open' : 'not_flagged_finding_open';
       }
       return {

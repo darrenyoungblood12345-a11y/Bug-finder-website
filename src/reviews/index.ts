@@ -198,8 +198,9 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
 
   /**
    * The commits a new run needs relations for: the most recent distinct run commits, plus
-   * every commit on which a currently open finding was observed since it was last resolved
-   * (reconciliation needs the new commit to be ahead of all of them).
+   * the commits on which a currently open finding was observed since it was last resolved,
+   * newest first (reconciliation needs the new commit to be ahead of all of them, and a
+   * relation to the newest proves the older ones through the stored chain between them).
    */
   function relationCommits(user: User, project: Project): string[] {
     const shas: string[] = [];
@@ -209,7 +210,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     }
     for (const finding of store.listFindingsForProject(project.id)) {
       if (finding.status !== 'open') continue;
-      for (const sha of observedCommitsSinceResolved(store, user.id, finding)) {
+      for (const sha of observedCommitsSinceResolved(store, user.id, finding).reverse()) {
         if (shas.length >= MAX_RELATION_COMMITS) return shas;
         if (!shas.includes(sha)) shas.push(sha);
       }

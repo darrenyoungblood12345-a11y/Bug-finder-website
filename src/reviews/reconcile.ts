@@ -224,7 +224,8 @@ function reconcileVerdict(store: Store, run: Run, result: CheckResultWithObserva
  * not record itself: a pass imported before the failure it settles, or a relation that was
  * unknown when the resolving run was reconciled. The event names the run that resolves it.
  * A resolved finding whose earliest qualifying run changed (an earlier-created run arrived
- * later) gets that run as its resolving run, without a new event: its status is unchanged.
+ * later) gets that run as its resolving run, with an event that says so, so the latest
+ * resolving event always names the run the finding points at; its status is unchanged.
  * A resolved finding the rule does not resolve (resolved under an older rule) is left alone;
  * only a new observation of the problem reopens a finding.
  */
@@ -234,10 +235,12 @@ function settleProjections(store: Store, projectId: string, checkId: string, tit
     const { projection } = projectionOf(checkId, finding.key);
     const by = projection.resolver;
     if (!by) continue;
-    if (finding.status !== 'open') {
-      if (finding.resolvedRunId !== by.run.id) store.updateFinding(finding.id, { resolvedRunId: by.run.id });
+    if (finding.status !== 'open' && finding.resolvedRunId === by.run.id) continue;
+    if (finding.status !== 'open' && finding.resolvedRunId === null) {
+      store.updateFinding(finding.id, { resolvedRunId: by.run.id }); // no resolving run was recorded: nothing is replaced
       continue;
     }
+    const moved = finding.status !== 'open' ? finding.resolvedRunId : null;
     const satisfied = by.observation?.status === 'satisfied' ? by.observation : null;
     store.updateFinding(finding.id, { status: RESOLVED_STATUS[finding.kind], resolvedRunId: by.run.id });
     store.addFindingEvent({
@@ -246,7 +249,9 @@ function settleProjections(store: Store, projectId: string, checkId: string, tit
       runId: by.run.id,
       observationId: satisfied?.id ?? null,
       type: RESOLVED_STATUS[finding.kind],
-      detail: resolvedDetail(finding.kind, title, by, projection),
+      detail:
+        resolvedDetail(finding.kind, title, by, projection) +
+        (moved ? ` This is the earliest created run that qualifies, so it replaces run ${moved} as the run that resolves this finding.` : ''),
     });
   }
 }

@@ -233,9 +233,12 @@ describe('3. verified fixed must be ahead of every commit where the problem was 
   // Changed deliberately: every observation counts, whenever it was stored (one resolving run
   // must descend from all of them), so a pass on a commit not known to descend from C1 does
   // not resolve it even though C1 was settled once before.
+  // C3 is on another branch than C1 and C2 (a C3 descending from C2 would descend from C1 too:
+  // ancestry is chained). The pass on C3 is blocked by C1, observed before the resolution.
   it('every observation counts, also those before an earlier resolution', async () => {
     const ctx = setup();
     ctx.w.github.relationOverrides.set(`${C1}>${C3}`, 'diverged');
+    ctx.w.github.relationOverrides.set(`${C2}>${C3}`, 'diverged');
     await run(ctx, C1, [cookieResult('fail')]);
     await run(ctx, C2, [cookieResult('pass')]);
     expect(cookieFinding(ctx).status).toBe('verified_fixed');
@@ -244,7 +247,9 @@ describe('3. verified fixed must be ahead of every commit where the problem was 
     const onC3 = await run(ctx, C3, [cookieResult('pass')]);
     expect(onC3.commitRelations[C1]).toBe('diverged');
     expect(cookieFinding(ctx).status).toBe('open');
-    expect(types(ctx, cookieFinding(ctx).id)).toEqual(['opened', 'verified_fixed', 'reopened', 'passed_unrelated_commit']);
+    const events = eventsOf(ctx.w.store, ctx.w.alex.id, cookieFinding(ctx).id);
+    expect(events.map((e) => e.type)).toEqual(['opened', 'verified_fixed', 'reopened', 'passed_unrelated_commit']);
+    expect(events[3]!.detail).toContain(`commit ${C1.slice(0, 7)}`);
   });
 
   it('source suspicions follow the same rule', async () => {

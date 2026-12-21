@@ -1,7 +1,7 @@
 import type { GitHubProvider, RepoRef, Store } from '../core/ports.ts';
 import type { CommitRelation, Run } from '../core/types.ts';
-import { evidenceReader, hasVerdict, problemCommits, project, relationLookup } from './ledger.ts';
-import type { Projection } from './ledger.ts';
+import { evidenceReader, hasVerdict, problemFrontier, project, relationLookup } from './ledger.ts';
+import type { Projection, Relation } from './ledger.ts';
 
 /** GitHub comparisons asked for at most, before one run is reconciled. The rest wait for a later run. */
 export const MAX_RELATION_FETCHES = 60;
@@ -74,29 +74,44 @@ export function createRelationResolver(deps: { store: Store; github: GitHubProvi
     }
   }
 
-  /** How `sha` relates to each of `others`: stored relations first, GitHub for the rest. */
+  /**
+   * How `sha` relates to each of `others` (most useful first): stored (or chained) relations
+   * first, GitHub for the rest. The first commit is asked on its own: when `sha` descends
+   * from it, that proves its relation to every commit the first one is known to descend from,
+   * so on one line of history a new run asks one question, not one per commit.
+   */
   async function relationsFor(userId: string, projectId: string, repo: RepoRef, sha: string, others: string[]): Promise<Record<string, CommitRelation>> {
-    const entries = await Promise.all(
-      others.map(async (other): Promise<[string, CommitRelation]> => {
-        const known = store.getCommitRelation(projectId, other, sha);
-        if (known !== 'unknown') return [other, known];
-        return [other, await fetchRelation(userId, projectId, repo, other, sha)];
-      }),
-    );
-    return Object.fromEntries(entries);
+    const ask = async (relation: Relation, list: string[]) =>
+      Promise.all(
+        list.map(async (other): Promise<[string, CommitRelation]> => {
+          const known = relation(other, sha);
+          if (known !== 'unknown') return [other, known];
+          return [other, await fetchRelation(userId, projectId, repo, other, sha)];
+        }),
+      );
+    const first = await ask(relationLookup(store, projectId), others.slice(0, 1));
+    const rest = others.length > 1 ? await ask(relationLookup(store, projectId), others.slice(1)) : [];
+    return Object.fromEntries([...first, ...rest]);
   }
 
   /**
-   * The commit pairs reconciling `run` needs and the store does not know yet, most useful
-   * first, leaving out pairs GitHub recently could not answer. Only relations that can change
-   * a finding's status are asked: between a commit where the problem was seen and a commit
-   * whose result could resolve it (a "viable" candidate: no relation to a problem commit is
-   * confirmed other than ahead, or recently unanswerable).
-   *  1. open findings of the run's checks: each problem commit against the run's commit (the
-   *     run may resolve it), then against each viable candidate, newest first;
-   *  2. every finding of the run's checks: the run's commit against each viable candidate (the
+   * The commit pairs reconciling `run` needs and whose answer is not known yet, most useful
+   * first, leaving out pairs GitHub recently could not answer. A pair is known when it is
+   * stored or implied by a chain of stored relations (see relationLookup), and only the
+   * frontier of a finding's problem commits is asked about (those not proven ancestors of
+   * another problem commit): a commit descending from them descends from all. So on one line
+   * of history the questions do not grow with the number of commits the problem was seen on.
+   * Only relations that can change a finding's status are asked: between a frontier commit and
+   * a commit whose result could resolve it (a "viable" candidate: no relation to a frontier
+   * commit is known other than ahead, or recently unanswerable).
+   *  1. open findings of the run's checks: each frontier commit against the run's commit (the
+   *     run may resolve it), with at most half the budget;
+   *  2. open findings: each frontier commit against each viable candidate, oldest first. The
+   *     order is stable from run to run, so every run brings the same candidate closer to an
+   *     answer, however many commits are involved;
+   *  3. every finding of the run's checks: the run's commit against each viable candidate (the
    *     run may report the problem; the resolving run must then descend from it too);
-   *  3. the run's commit against each other commit with a verdict of its checks (a result that
+   *  4. the run's commit against each other commit with a verdict of its checks (a result that
    *     arrived before the finding it would resolve exists), newest first.
    */
   function missingPairs(run: Run): Array<[string, string]> {
@@ -134,7 +149,7 @@ export function createRelationResolver(deps: { store: Store; github: GitHubProvi
       const projection = () => {
         if (!cached) {
           const p = project(reader.samples(f.checkId, f.key), relation);
-          cached = { projection: p, problems: problemCommits(p).reverse() }; // newest problem first
+          cached = { projection: p, problems: problemFrontier(p, relation).reverse() }; // newest frontier commit first
         }
         return cached;
       };
@@ -146,7 +161,7 @@ export function createRelationResolver(deps: { store: Store; github: GitHubProvi
           const { projection: p, problems } = projection();
           viable = [];
           const checked = new Set<string>();
-          for (const candidate of [...p.candidates].reverse()) {
+          for (const candidate of p.candidates) {
             const head = candidate.run.commitSha;
             if (checked.has(head)) continue;
             checked.add(head);
@@ -157,9 +172,11 @@ export function createRelationResolver(deps: { store: Store; github: GitHubProvi
       };
     });
 
+    // The run's own commit may not resolve anything; it never takes the whole budget.
+    const firstStep = Math.floor(MAX_RELATION_FETCHES / 2);
     for (const f of projected) {
-      if (full()) return pairs;
-      if (f.open) for (const sha of f.projection().problems) add(sha, run.commitSha);
+      if (pairs.length >= firstStep) break;
+      if (f.open) for (const sha of f.projection().problems) if (pairs.length < firstStep) add(sha, run.commitSha);
     }
     for (const f of projected) {
       if (full()) return pairs;
