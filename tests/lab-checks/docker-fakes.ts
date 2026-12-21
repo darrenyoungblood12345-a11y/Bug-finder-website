@@ -62,6 +62,7 @@ export const PROBE_PASS_LINE = JSON.stringify({
     withoutHttpOnly: 0,
     cookies: [{ name: 'sid', valueLength: 43, attributes: ['Path=/', 'HttpOnly'], unknownAttributes: 0, httpOnly: true, secure: false, sameSite: null }],
   },
+  session: { target: 'redirect', withCookies: 200, withoutCookies: 302 },
   error: null,
 });
 
