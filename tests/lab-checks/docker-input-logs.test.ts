@@ -124,3 +124,16 @@ describe('docker executor: a password printed at start-up', () => {
     expect(quiet.calls.some((args) => args.includes('--until'))).toBe(false);
   });
 });
+
+describe('docker executor: an app that writes its log in batches', () => {
+  it('fails an entry the app printed after the lab first looked, and reads until the output is quiet', async () => {
+    let reads = 0;
+    const { result, calls } = await runCheck((_args, plan) => {
+      reads++;
+      // The batch with the entries lands between the first and second read.
+      return reads === 1 ? ok('listening\n') : ok(`listening\nbatch ${JSON.stringify(plan.submissions[0]!.fields)}\n`);
+    });
+    expect(result.outcome).toBe('fail');
+    expect(calls.filter((args) => args[0] === 'logs').length).toBe(3);
+  });
+});

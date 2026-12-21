@@ -2,7 +2,6 @@ import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { chmod, copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { setTimeout as sleepFor } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { CHECK_COOKIE_FLAGS_SOURCE, CHECK_INPUT_NOT_LOGGED, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../../checks/catalog.ts';
 import type { WorkerConfig } from '../../config.ts';
@@ -18,7 +17,7 @@ import { detectStack } from '../checks/stack.ts';
 import { extractSnapshot, readSourceFiles } from '../snapshots.ts';
 import type { SourceReadLimits } from '../snapshots.ts';
 import type { TrafficWriter } from '../traffic.ts';
-import { ALL_LAB_CHECKS, abortError, runChecksInOrder, untilAborted } from './common.ts';
+import { ALL_LAB_CHECKS, abortError, readWhenQuiet, runChecksInOrder, untilAborted } from './common.ts';
 import type { CheckHandler } from './common.ts';
 
 export interface DockerRunResult {
@@ -85,7 +84,6 @@ const ABORT_RECHECK_MS = 5_000;
 /** What defaultDockerRun appends when it killed the CLI. */
 const CLI_STOPPED = '[stopped:';
 const PROBE_REQUEST_TIMEOUT_MS = 5_000;
-const LOG_SETTLE_MS = 500;
 const INPUT_PLAN_FILE = 'inputs.json';
 const APP_PORT = 8080;
 const CONTAINER_USER = '10001:10001';
@@ -272,14 +270,6 @@ export function workerScope(owner: string): CleanupScope {
  */
 export async function sweepLabLeftovers(run: DockerRun, owner: string): Promise<CleanupOutcome> {
   return removeInScope(run, workerScope(owner));
-}
-
-async function sleep(ms: number, signal: AbortSignal): Promise<void> {
-  try {
-    await sleepFor(ms, undefined, { signal });
-  } catch {
-    throw abortError(signal);
-  }
 }
 
 function hardeningFlags(docker: WorkerConfig['docker']): string[] {
@@ -642,19 +632,26 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
         return fail('The input probe did not return a readable result, so the check did not run.', 'The probe container did not print a valid result, so the app logs were not checked.');
       }
 
+      // By the flag and by bytes, never by text: the app's own output could imitate the note
+      // the runner appends, and the cap counts bytes, not characters.
+      const isCutOff = (read: DockerRunResult) =>
+        read.cutOff === true || Buffer.byteLength(read.stdout) >= OUTPUT_CAP || Buffer.byteLength(read.stderr) >= OUTPUT_CAP;
+      const readLogs = () => cli(['logs', app], signal);
       let exitCode: number | null = null;
+      let logs: DockerRunResult;
       if (!result.reachable) {
         const state = await cli(['inspect', '--format', '{{.State.Status}} {{.State.ExitCode}}', app], signal);
         const match = /^(\w+) (-?\d+)\s*$/.exec(state.stdout.trim());
         if (match && match[1] === 'exited') exitCode = Number(match[2]);
+        logs = await readLogs();
       } else {
-        // Output written while handling the last request can arrive just after its response.
-        await sleep(LOG_SETTLE_MS, signal);
+        // Output written while handling the last requests can arrive after their responses, from
+        // an app that writes its log in batches too: read once it has stopped growing.
+        logs = await readWhenQuiet(readLogs, (read) => Buffer.byteLength(read.stdout) + Buffer.byteLength(read.stderr), signal, {
+          stop: (read) => read.code !== 0 || isCutOff(read),
+        });
       }
-      const logs = await cli(['logs', app], signal);
-      // By the flag and by bytes, never by text: the app's own output could imitate the note
-      // the runner appends, and the cap counts bytes, not characters.
-      const cutOff = logs.cutOff === true || Buffer.byteLength(logs.stdout) >= OUTPUT_CAP || Buffer.byteLength(logs.stderr) >= OUTPUT_CAP;
+      const cutOff = isCutOff(logs);
       if (logs.code !== 0 && !cutOff) return fail('The app logs could not be read, so the check has no verdict.', 'Reading the app container output failed.');
       const outputComplete = logs.code === 0 && !cutOff;
       const output = `${logs.stdout}\n${logs.stderr}`;

@@ -16,7 +16,7 @@ import { sessionCookieResult } from '../checks/session-cookie.ts';
 import { detectStack } from '../checks/stack.ts';
 import { readSourceFiles } from '../snapshots.ts';
 import type { SourceReadResult } from '../snapshots.ts';
-import { ALL_LAB_CHECKS, abortError, runChecksInOrder } from './common.ts';
+import { ALL_LAB_CHECKS, abortError, readWhenQuiet, runChecksInOrder } from './common.ts';
 import type { CheckHandler } from './common.ts';
 
 export interface FixtureExecutorOptions {
@@ -30,7 +30,6 @@ export interface FixtureExecutorOptions {
 const REQUEST_TIMEOUT_MS = 3_000;
 const STDERR_KEEP = 4 * 1024;
 const OUTPUT_KEEP = 256 * 1024;
-const LOG_SETTLE_MS = 250;
 
 function reservePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -193,10 +192,11 @@ async function runFixtureInputs(
       },
     });
     if (signal.aborted) throw abortError(signal);
-    // Output written while handling the last request can arrive just after its response.
-    if (probe.reachable) await new Promise((resolve) => setTimeout(resolve, LOG_SETTLE_MS));
-    if (signal.aborted) throw abortError(signal);
-    const output = app.output();
+    // Output written while handling the last requests can arrive after their responses, from an
+    // app that writes its log in batches too: read once it has stopped growing.
+    const output = probe.reachable
+      ? await readWhenQuiet(async () => app.output(), (read) => read.text.length, signal, { stop: (read) => !read.complete })
+      : app.output();
     return inputLoggingResult({
       ...plan,
       probe,
