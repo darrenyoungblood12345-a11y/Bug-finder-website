@@ -3,7 +3,7 @@ import { newId } from '../core/ids.ts';
 import { InferenceUnavailableError, NotFoundError, ValidationError } from '../core/errors.ts';
 import type { AgentDirectory, AssistantService, ModelChatResponse, ModelClient, ReviewService, Store } from '../core/ports.ts';
 import type { AssistantMessage, Citation, Mode, Project, RunReport, User } from '../core/types.ts';
-import { checkModelCitations, checkOutcomeClaims, markUnverified } from './citations.ts';
+import { checkModelCitations, checkOutcomeClaims, markUnverified, withoutUnverifiedNote } from './citations.ts';
 import { buildAssistantPrompt, DEFAULT_PROMPT_RUNS, MAX_HISTORY_PAIRS } from './prompt.ts';
 import { buildChangeSummary, openFindingLine, runOutcomeLine } from './summary.ts';
 import type { SummaryLine } from './summary.ts';
@@ -202,7 +202,10 @@ export function createAssistantService(deps: {
     const runIds = store.listRuns(user.id, projectId, { limit: DEFAULT_PROMPT_RUNS }).map((r) => r.id);
     for (const id of new Set(text.match(NAMED_RUN) ?? [])) if (!runIds.includes(id)) runIds.push(id);
     const reports = runIds.map((id) => store.getRunReport(user.id, id)).filter((r): r is RunReport => r !== null && r.run.projectId === projectId);
-    const history = completePairs(store.listAssistantMessages(user.id, projectId, { limit: HISTORY_SCAN }).filter((m) => m.id !== asked.id));
+    // The "not checked" note is for the reader; the model sees its earlier answers as written.
+    const history = completePairs(store.listAssistantMessages(user.id, projectId, { limit: HISTORY_SCAN }).filter((m) => m.id !== asked.id)).map((m) =>
+      m.role === 'assistant' ? { ...m, content: withoutUnverifiedNote(m.content) } : m,
+    );
     const prompt = buildAssistantPrompt(
       {
         project,
