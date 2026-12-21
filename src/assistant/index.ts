@@ -3,7 +3,7 @@ import { newId } from '../core/ids.ts';
 import { InferenceUnavailableError, NotFoundError, ValidationError } from '../core/errors.ts';
 import type { AgentDirectory, AssistantService, ModelChatResponse, ModelClient, ReviewService, Store } from '../core/ports.ts';
 import type { AssistantMessage, Citation, Mode, Project, RunReport, User } from '../core/types.ts';
-import { checkModelCitations } from './citations.ts';
+import { checkModelCitations, checkOutcomeClaims, markUnverified } from './citations.ts';
 import { buildAssistantPrompt, DEFAULT_PROMPT_RUNS, MAX_HISTORY_PAIRS } from './prompt.ts';
 import { buildChangeSummary, openFindingLine, runOutcomeLine } from './summary.ts';
 import type { SummaryLine } from './summary.ts';
@@ -22,6 +22,8 @@ export const CUT_OFF_TEXT = "The local model's answer was cut off by its output 
 export const AGENT_CUT_OFF_TEXT = "Your agent's answer was cut off before it finished, so it is not shown. This answer comes straight from the records.";
 export const TOO_LARGE_TEXT = "The question and the records it needs are too large for the local model's context window, so the model was not asked. This answer comes straight from the records.";
 export const AGENT_TOO_LARGE_TEXT = "The question and the records it needs are too large for your agent's context window, so it was not asked. This answer comes straight from the records.";
+export const CONTRADICTED_TEXT = "The local model's answer stated a verdict or a resolution that the records it cited do not show, so it is not shown. This answer comes straight from the records.";
+export const AGENT_CONTRADICTED_TEXT = "Your agent's answer stated a verdict or a resolution that the records it cited do not show, so it is not shown. This answer comes straight from the records.";
 const NAMED_RUN = /(?<![A-Za-z0-9_])run_[0-9a-z]{8,40}(?![A-Za-z0-9_])/g;
 
 const CHANGE_INTENT = /\b(chang\w*|since|differ\w*|compar\w*|fix\w*)\b/i;
@@ -235,8 +237,15 @@ export function createAssistantService(deps: {
     if (!reply.trim()) return [recordsInstead(agents ? AGENT_EMPTY_REPLY_TEXT : EMPTY_REPLY_TEXT)];
     if (response.truncated) return [recordsInstead(agents ? AGENT_CUT_OFF_TEXT : CUT_OFF_TEXT)];
 
+    // A statement about a verdict or a resolution must agree with the records it cites, among
+    // those sent with this question. One that the cited records contradict means the answer
+    // cannot be shown as resting on them: the records answer is given instead. One that cites
+    // no such record is kept, with a plain line saying it was not checked.
     const checked = checkModelCitations(store, user.id, projectId, reply);
-    return [addAssistant(user, projectId, turnId, checked.content, checked.citations, agents ? 'agent' : 'model')];
+    const claims = checkOutcomeClaims(checked.content, prompt.supplied);
+    if (claims.contradicted > 0) return [recordsInstead(agents ? AGENT_CONTRADICTED_TEXT : CONTRADICTED_TEXT)];
+    const marked = markUnverified(checked, claims.unverified);
+    return [addAssistant(user, projectId, turnId, marked.content, marked.citations, agents ? 'agent' : 'model')];
   }
 
   return {
