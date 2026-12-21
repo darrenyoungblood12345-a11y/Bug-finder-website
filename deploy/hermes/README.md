@@ -140,6 +140,17 @@ starts with an empty memory.
   one for the gateway; for that, set `HERMES_AGENT_KEY_SECRET` (the same value on the website
   and the agent manager) and leave `HERMES_API_KEY` empty. That mode is covered by unit tests
   only and has not been run against a Hermes version that works this way.
+  To rotate the secret: stop the website; set the new `HERMES_AGENT_KEY_SECRET` for the agent
+  manager and the website; restart the agent manager, which writes each existing agent's new
+  key into that agent's `.env` (its memory is left alone) and logs
+  `agent key settings checked in N agent home(s), M brought up to date`; then restart the
+  gateway (`hermes gateway run`) so it reads the new keys, and start the website. The manager
+  also brings an agent's key up to date whenever the website first asks for that agent after
+  a restart. To confirm the gateway picked the keys up, open the assistant page of a project
+  that already has an agent: it says "Your own agent for this project is available" only when
+  the gateway accepted that agent's new key; "not ready" means it did not (restart the
+  gateway). Switching back to one shared key works the same way and removes the per-agent
+  keys.
 - **Who can tell that an agent exists.** Hermes answers 404 for an unknown agent before it
   checks the key, so anyone who can reach the gateway can test whether a given name exists.
   Names are 96 random-looking bits derived from internal ids, and the gateway should not be

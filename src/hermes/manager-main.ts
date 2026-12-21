@@ -21,6 +21,10 @@ async function main(): Promise<void> {
     createTimeoutMs: config.createTimeoutMs,
     logger,
   });
+  // After the per-agent key secret was rotated (or the key mode changed), every existing agent
+  // home gets the new setting now; restart the gateway afterwards so it reads them.
+  const keys = await provisioner.reconcileAll();
+  logger.info(`agent key settings checked in ${keys.checked} agent home(s), ${keys.updated} brought up to date`);
   if (!provisioner.templatePresent()) logger.warn(`template profile "${config.templateProfile}" does not exist yet: no agent can be created until it does`);
 
   const server = createManagerServer({ provisioner, sharedSecret: config.sharedSecret, onError: (message) => logger.warn(message) });
