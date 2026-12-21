@@ -4,6 +4,7 @@ import {
   AccessRevokedError,
   AppError,
   AuthRequiredError,
+  GitHubAccessInconclusiveError,
   GitHubAuthRequiredError,
   InferenceUnavailableError,
   LabRejectedError,
@@ -36,6 +37,8 @@ function mapError(error: unknown): Mapped | null {
   if (error instanceof LabUnavailableError) return { status: 503, code: error.code, message: 'The lab is offline. Nothing was recorded as a run.' };
   if (error instanceof LabRejectedError) return { status: 502, code: error.code, message: `The lab refused the job (${error.labCode}).` };
   if (error instanceof InferenceUnavailableError) return { status: 503, code: error.code, message: 'The local model is unavailable. Reports are unaffected.' };
+  // Same code as an outage (nothing is recorded), but retrying will not help, so its own reason is shown.
+  if (error instanceof GitHubAccessInconclusiveError) return { status: 502, code: error.code, message: error.message };
   if (error instanceof AppError && error.code === GITHUB_UNAVAILABLE) return { status: 502, code: error.code, message: GITHUB_UNAVAILABLE_MESSAGE };
   if (error instanceof AppError) return null;
   const status = (error as { statusCode?: unknown } | null)?.statusCode;

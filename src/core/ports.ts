@@ -421,10 +421,13 @@ export interface CatalogEntry {
 
 /**
  * The project after an access recheck, and what the recheck found. `unavailable` means GitHub
- * could not answer (outage, or a walk cut short): the last known state and time are kept.
+ * could not answer (an outage), `inconclusive` that its answer was cut short by the walk's bounds
+ * before this repository: in both the last known state and time are kept.
  */
 export interface AccessRecheck extends Project {
-  recheck: 'confirmed' | 'revoked' | 'not_approved' | 'unavailable';
+  recheck: 'confirmed' | 'revoked' | 'not_approved' | 'unavailable' | 'inconclusive';
+  /** For `inconclusive`: why, in a sentence the person can act on. */
+  recheckDetail?: string;
 }
 
 export interface ReviewService {

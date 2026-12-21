@@ -5,7 +5,7 @@ import { z } from 'zod';
 import type { AppConfig } from '../config.ts';
 import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
-import { AppError, GitHubAuthRequiredError, RepoNotApprovedError, ValidationError } from '../core/errors.ts';
+import { AppError, GitHubAccessInconclusiveError, GitHubAuthRequiredError, RepoNotApprovedError, ValidationError } from '../core/errors.ts';
 import type { AuthorizedRepos, CommitInfo, GitHubProvider, RepoRef, Store } from '../core/ports.ts';
 import type { CommitRelation } from '../core/types.ts';
 import { API_TIMEOUT_MS, USER_AGENT, apiHeaders, githubUnavailable, requestUserToken } from './client.ts';
@@ -82,7 +82,9 @@ export function snapshotModes(config: AppConfig): { dir: number; file: number } 
 
 /** A walk cut short by its bounds cannot tell "not there" from "not reached". */
 function accessInconclusive(): AppError {
-  return githubUnavailable('GitHub lists more installations or repositories than this site checks, so access to this repository could not be confirmed.');
+  return new GitHubAccessInconclusiveError(
+    `GitHub lists more installations or repositories than this site checks (${MAX_INSTALLATIONS} installations, ${MAX_REPOS} repositories), so access to this repository could not be confirmed. Trying again will not help: remove the GitHub App from installations or repositories this site does not need.`,
+  );
 }
 
 /** An access token and the stored version it came from. A null version was never stored, so it is never deleted. */

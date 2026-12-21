@@ -14,7 +14,9 @@ export type CommitListState =
   | { state: 'not_loaded' }
   /** GitHub's complete answer no longer includes the repository for this user. */
   | { state: 'no_access' }
-  | { state: 'not_approved' };
+  | { state: 'not_approved' }
+  /** GitHub answered, but the walk was cut short before this repository: retrying gives the same answer. */
+  | { state: 'inconclusive'; reason: string };
 
 export interface ProjectView {
   project: Project;
@@ -85,6 +87,9 @@ function commitSelect(view: ProjectView): SafeHtml {
   }
   if (commits.state === 'not_approved') {
     return notice('warning', "This repository is not on the operator's approved list, so the commit list cannot be loaded. Ask the operator to approve it, then recheck access below.");
+  }
+  if (commits.state === 'inconclusive') {
+    return notice('warning', `The commit list cannot be loaded. ${commits.reason}`);
   }
   if (commits.state === 'unavailable' || commits.state === 'not_loaded') {
     return notice('warning', 'GitHub is unavailable right now, so the commit list cannot be loaded. Try again in a few minutes.');

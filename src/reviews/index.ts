@@ -6,6 +6,7 @@ import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
 import {
   AccessRevokedError,
+  GitHubAccessInconclusiveError,
   GitHubAuthRequiredError,
   LabRejectedError,
   LabUnavailableError,
@@ -361,6 +362,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       const project = store.getProject(user.id, projectId);
       if (!project || project.mode !== mode) return null;
       let recheck: AccessRecheck['recheck'];
+      let recheckDetail: string | undefined;
       try {
         const repo = await github.checkRepoAccess(user.id, project.repoId);
         store.setProjectAccess(project.id, repo ? 'ok' : 'revoked', now());
@@ -373,6 +375,10 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
         if (err instanceof RepoNotApprovedError) {
           store.setProjectAccess(project.id, 'revoked', now());
           recheck = 'not_approved';
+        } else if (err instanceof GitHubAccessInconclusiveError) {
+          // GitHub answered, but not about this repository: nothing is recorded, as for an outage.
+          recheck = 'inconclusive';
+          recheckDetail = err.message;
         } else {
           // Could not check: the last known state and the time it was checked stay as they were.
           logger.warn(`reviews: access check failed: ${errorLabel(err)}`);
@@ -380,7 +386,8 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
         }
       }
       const current = store.getProject(user.id, projectId);
-      return current ? { ...current, recheck } : null;
+      if (!current) return null;
+      return recheckDetail === undefined ? { ...current, recheck } : { ...current, recheck, recheckDetail };
     },
 
     startReview,

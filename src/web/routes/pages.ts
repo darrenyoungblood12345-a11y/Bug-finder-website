@@ -4,6 +4,7 @@ import { findCatalogEntry } from '../../checks/catalog.ts';
 import {
   AccessRevokedError,
   AppError,
+  GitHubAccessInconclusiveError,
   GitHubAuthRequiredError,
   LabRejectedError,
   LabUnavailableError,
@@ -67,6 +68,7 @@ export function reviewErrorMessage(err: unknown): { status: number; text: string
   if (err instanceof LabUnavailableError) return { status: 503, text: 'The lab is offline, so the review was not started and nothing was recorded. Reports stay readable.' };
   if (err instanceof LabRejectedError) return { status: 502, text: `The lab refused this review (${err.labCode}). Nothing was recorded.` };
   if (err instanceof GitHubAuthRequiredError) return { status: 401, text: 'Your GitHub sign-in has expired. Sign in with GitHub again to start a review.' };
+  if (err instanceof GitHubAccessInconclusiveError) return { status: 502, text: `The review was not started and nothing was recorded. ${err.message}` };
   if (err instanceof AppError && err.code === GITHUB_UNAVAILABLE) return { status: 502, text: 'GitHub could not be reached, so the review was not started and nothing was recorded. Try again shortly.' };
   return null;
 }
@@ -137,6 +139,7 @@ async function projectView(services: Services, user: User, stored: Project, mess
     } catch (err) {
       if (err instanceof GitHubAuthRequiredError) commits = { state: 'github_auth' };
       else if (err instanceof RepoNotApprovedError) commits = { state: 'not_approved' };
+      else if (err instanceof GitHubAccessInconclusiveError) commits = { state: 'inconclusive', reason: err.message };
       else commits = { state: 'unavailable' };
     }
   }
@@ -233,6 +236,10 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
     const project = ownedProject(services, user.id, params(request)['projectId']);
     const updated = await services.reviews.refreshAccess(user, project.id);
     if (!updated) throw new NotFoundError();
+    if (updated.recheck === 'inconclusive') {
+      const text = `Access was not rechecked and the state shown is the old one. ${updated.recheckDetail ?? new GitHubAccessInconclusiveError().message}`;
+      return sendProjectPage(services, request, reply, user, project.id, { kind: 'warning', text }, 502);
+    }
     if (updated.recheck === 'unavailable') {
       // Not a redirect: the person must see that nothing was checked, and that the state shown is the old one.
       const since = updated.accessCheckedAt ? ` The access shown is from the last check, ${formatTime(updated.accessCheckedAt)}.` : '';
