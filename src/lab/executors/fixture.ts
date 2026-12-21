@@ -23,6 +23,8 @@ export interface FixtureExecutorOptions {
   startupTimeoutMs?: number;
   /** Local models for the input-logging check. None, and that check is skipped. */
   trafficWriters?: readonly TrafficWriter[];
+  /** The most the models may take to write that check's input, all together. See trafficDeadlineMs. */
+  trafficDeadlineMs?: number;
 }
 
 const REQUEST_TIMEOUT_MS = 3_000;
@@ -162,9 +164,15 @@ async function runFixtureApp(dir: string, startupTimeoutMs: number, signal: Abor
   }
 }
 
-async function runFixtureInputs(dir: string, writers: readonly TrafficWriter[], startupTimeoutMs: number, signal: AbortSignal): Promise<CheckResultV1> {
+async function runFixtureInputs(
+  dir: string,
+  writers: readonly TrafficWriter[],
+  startupTimeoutMs: number,
+  signal: AbortSignal,
+  trafficDeadlineMs?: number,
+): Promise<CheckResultV1> {
   const started = performance.now();
-  const planned = await planInputLogging(dir, writers, signal, started);
+  const planned = await planInputLogging(dir, writers, signal, started, trafficDeadlineMs);
   if ('result' in planned) return planned.result;
   const { plan } = planned;
 
@@ -235,7 +243,7 @@ export function createFixtureExecutor(options: FixtureExecutorOptions = {}): Job
             return runFixtureApp(dir, startupTimeoutMs, ctx.signal);
           },
         ],
-        [checkRefKey(CHECK_INPUT_NOT_LOGGED), async () => runFixtureInputs(dir, trafficWriters, startupTimeoutMs, ctx.signal)],
+        [checkRefKey(CHECK_INPUT_NOT_LOGGED), async () => runFixtureInputs(dir, trafficWriters, startupTimeoutMs, ctx.signal, options.trafficDeadlineMs)],
         [
           checkRefKey(CHECK_COOKIE_FLAGS_SOURCE),
           async () => {

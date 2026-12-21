@@ -16,7 +16,7 @@ import type { DockerExecutor, DockerRun } from './executors/docker.ts';
 import { createFileJobStore } from './job-store.ts';
 import { createLabEngine } from './engine.ts';
 import type { LabEngine, SourceReviewer } from './ports.ts';
-import type { TrafficWriter } from './traffic.ts';
+import { trafficDeadlineMs, type TrafficWriter } from './traffic.ts';
 import { acquireWorkerLock, WorkerLockError } from './worker-lock.ts';
 import type { LockProbe, WorkerLock } from './worker-lock.ts';
 import { createWorkerServer } from './worker-server.ts';
@@ -73,6 +73,7 @@ export async function startWorker(options: WorkerStartOptions): Promise<RunningW
       ...(options.probeDir ? { probeDir: options.probeDir } : {}),
       sourceReviewer: options.sourceReviewer,
       trafficWriters: options.trafficWriters,
+      trafficDeadlineMs: trafficDeadlineMs(config.jobTimeoutMs),
       run: options.run ?? defaultDockerRun(config.docker.bin),
       owner: lock.ownerKey,
       logger,

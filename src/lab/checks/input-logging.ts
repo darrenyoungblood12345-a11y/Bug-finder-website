@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { CHECK_INPUT_NOT_LOGGED, SCENARIO_DECLARED_INPUT } from '../../checks/catalog.ts';
 import type { CheckResultV1, EvidenceV1, ObservationV1 } from '../contract.ts';
 import type { InputProbeResult } from '../../../lab-probe/probe.mjs';
-import { submissionsFrom, writeTraffic, type Submission, type TrafficWriter, type Writing } from '../traffic.ts';
+import { DEFAULT_TRAFFIC_DEADLINE_MS, submissionsFrom, writeTraffic, type Submission, type TrafficWriter, type Writing } from '../traffic.ts';
 import { redactClipped, redactText } from '../redact.ts';
 import { clipTail, clipText, elapsedMs, noVerdictResult, plainText } from './common.ts';
 import { readInputManifest, type InputManifest } from './input-manifest.ts';
@@ -156,6 +156,8 @@ export async function planInputLogging(
   writers: readonly TrafficWriter[],
   signal: AbortSignal,
   startedAt: number,
+  /** The most writing the traffic may take; see trafficDeadlineMs. */
+  trafficDeadlineMs: number = DEFAULT_TRAFFIC_DEADLINE_MS,
 ): Promise<{ plan: InputLoggingPlan } | { result: CheckResultV1 }> {
   const check = CHECK_INPUT_NOT_LOGGED;
   if (writers.length === 0) {
@@ -180,11 +182,12 @@ export async function planInputLogging(
       result: noVerdictResult(check, KIND, 'unsupported', 'The repository does not declare its inputs in bugfinder.json.', reading.reason, elapsedMs(startedAt)),
     };
   }
-  const written = await writeTraffic(writers, reading.manifest.inputs, signal);
+  const written = await writeTraffic(writers, reading.manifest.inputs, signal, trafficDeadlineMs);
   if (!written.ok) {
-    return {
-      result: noVerdictResult(check, KIND, 'error', 'A local model did not write its input, so the check did not run.', clipText(written.reason, 1000), elapsedMs(startedAt)),
-    };
+    const summary = written.timedOut
+      ? 'The local models took too long to write the input, so the check did not run.'
+      : 'A local model did not write its input, so the check did not run.';
+    return { result: noVerdictResult(check, KIND, 'error', summary, clipText(written.reason, 1000), elapsedMs(startedAt)) };
   }
   return { plan: { manifest: reading.manifest, writings: written.writings, submissions: submissionsFrom(written.writings) } };
 }

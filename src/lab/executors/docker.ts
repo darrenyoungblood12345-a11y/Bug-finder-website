@@ -43,6 +43,8 @@ export interface DockerExecutorOptions {
   sourceReviewer: SourceReviewer | null;
   /** Local models for the input-logging check. None, and that check is skipped. */
   trafficWriters?: readonly TrafficWriter[];
+  /** The most the models may take to write that check's input, all together. See trafficDeadlineMs. */
+  trafficDeadlineMs?: number;
   run?: DockerRun;
   /**
    * Owner label value for everything this executor creates, and the prefix of its scratch
@@ -569,7 +571,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
 
   async function inputLoggingCheck(check: CheckRef, appDir: string, probeMount: string, signal: AbortSignal): Promise<CheckResultV1> {
     const started = performance.now();
-    const planned = await planInputLogging(appDir, trafficWriters, signal, started);
+    const planned = await planInputLogging(appDir, trafficWriters, signal, started, options.trafficDeadlineMs);
     if ('result' in planned) return planned.result;
     const { plan } = planned;
 
