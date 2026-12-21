@@ -95,9 +95,15 @@ starts with an empty memory.
   in the address and every question would reach the default home and share one memory. The
   website checks for this before every question and shows the outage notice instead.
 - **The agent homes hold user data.** Each home keeps the notes its agent saved to memory.
-  Sessions are deleted after each question, but that delete is best effort: if the gateway
-  goes away at the wrong moment a session, with the records that were sent, stays in that
-  home's `state.db`. Protect and back up the Hermes home like the website's database. Nothing
+  Sessions are deleted after each question (also when the gateway has lost track of a run).
+  The website checks the answer to that delete and tries it three times; if the gateway still
+  does not confirm it, the session, with the records that were sent, stays in that home's
+  `state.db`, and the website's log says so with a warning that names only the agent and the
+  session: `hermes: agent <name>: session <id> could not be confirmed deleted (...)`. Look for
+  that line, and remove such a session once the gateway is back, for example with
+  `curl -X DELETE -H "Authorization: Bearer <key>" http://127.0.0.1:8642/p/<name>/api/sessions/<id>`
+  (the key the website uses for that agent). Nothing retries it later on its own.
+  Protect and back up the Hermes home like the website's database. Nothing
   removes an agent's home when its project goes away; remove it by hand with
   `hermes profile delete <name>` while the gateway is stopped.
 - **Changing the template does not change existing agents.** Each agent's settings are
