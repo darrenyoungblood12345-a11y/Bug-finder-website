@@ -21,12 +21,35 @@ export const MAX_DECLARED_INPUTS = 5;
 export const MAX_FIELDS_PER_INPUT = 5;
 export const MAX_DECLARED_FIELDS = 8;
 
-/** A same-origin path: no scheme, host, query, dot segments or empty segments. */
+export const MAX_ROUTE_PATH = 64;
+/** One path segment. No nested or optional repetition, so it runs in linear time. */
+const ROUTE_SEGMENT = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/;
+
+/**
+ * A same-origin path: no scheme, host, query, dot segments or empty segments; a trailing "/" is
+ * allowed. The length is checked first and each segment is tested on its own: a single pattern
+ * for the whole path with a repeated, optional "/" took time doubling with every character, and a
+ * repository's bugfinder.json could have frozen the lab worker with one path.
+ */
+export function isRoutePath(value: string): boolean {
+  if (value.length > MAX_ROUTE_PATH || !value.startsWith('/')) return false;
+  if (value === '/') return true;
+  const segments = value.slice(1).split('/');
+  if (segments.at(-1) === '') segments.pop();
+  return segments.every((segment) => ROUTE_SEGMENT.test(segment));
+}
+
 const routePath = z
   .string()
-  .max(64)
-  .regex(/^\/(?:[A-Za-z0-9_-][A-Za-z0-9._-]*\/?)*$/, 'must be a path such as "/notes", without a host, query, "." or ".." segments');
-const fieldName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_.-]{0,39}$/, 'must be a form field name such as "body" (letters, digits, "_", "." or "-")');
+  .max(MAX_ROUTE_PATH)
+  .refine(isRoutePath, 'must be a path such as "/notes", without a host, query, "." or ".." segments');
+/** Names that, as a key of an ordinary object, would set or shadow its prototype instead of naming a field. */
+export const RESERVED_FIELD_NAMES: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+
+const fieldName = z
+  .string()
+  .regex(/^[A-Za-z_][A-Za-z0-9_.-]{0,39}$/, 'must be a form field name such as "body" (letters, digits, "_", "." or "-")')
+  .refine((name) => !RESERVED_FIELD_NAMES.has(name), 'is a reserved name ("__proto__", "constructor" and "prototype" cannot be used); rename the field');
 
 const manifestSchema = z
   .strictObject({

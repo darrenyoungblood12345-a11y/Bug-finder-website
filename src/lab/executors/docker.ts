@@ -2,7 +2,6 @@ import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { chmod, copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { setTimeout as sleepFor } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { CHECK_COOKIE_FLAGS_SOURCE, CHECK_INPUT_NOT_LOGGED, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../../checks/catalog.ts';
 import type { WorkerConfig } from '../../config.ts';
@@ -18,13 +17,15 @@ import { detectStack } from '../checks/stack.ts';
 import { extractSnapshot, readSourceFiles } from '../snapshots.ts';
 import type { SourceReadLimits } from '../snapshots.ts';
 import type { TrafficWriter } from '../traffic.ts';
-import { ALL_LAB_CHECKS, abortError, runChecksInOrder, untilAborted } from './common.ts';
+import { ALL_LAB_CHECKS, abortError, readWhenQuiet, runChecksInOrder, untilAborted } from './common.ts';
 import type { CheckHandler } from './common.ts';
 
 export interface DockerRunResult {
   code: number;
   stdout: string;
   stderr: string;
+  /** Set by defaultDockerRun when it stopped the CLI (time limit) or its output passed the cap. */
+  cutOff?: boolean;
 }
 
 /** Runs the container CLI with an argument list. Never through a shell. */
@@ -41,6 +42,8 @@ export interface DockerExecutorOptions {
   sourceReviewer: SourceReviewer | null;
   /** Local models for the input-logging check. None, and that check is skipped. */
   trafficWriters?: readonly TrafficWriter[];
+  /** The most the models may take to write that check's input, all together. See trafficDeadlineMs. */
+  trafficDeadlineMs?: number;
   run?: DockerRun;
   /**
    * Owner label value for everything this executor creates, and the prefix of its scratch
@@ -81,7 +84,6 @@ const ABORT_RECHECK_MS = 5_000;
 /** What defaultDockerRun appends when it killed the CLI. */
 const CLI_STOPPED = '[stopped:';
 const PROBE_REQUEST_TIMEOUT_MS = 5_000;
-const LOG_SETTLE_MS = 500;
 const INPUT_PLAN_FILE = 'inputs.json';
 const APP_PORT = 8080;
 const CONTAINER_USER = '10001:10001';
@@ -107,8 +109,11 @@ export function defaultDockerRun(bin: string): DockerRun {
           const err = error as NodeJS.ErrnoException & { code?: unknown; killed?: boolean };
           if (err.code === 'ENOENT') return resolve({ code: 127, stdout: '', stderr: 'container CLI not found' });
           const code: number = typeof err.code === 'number' && err.code !== 0 ? err.code : 1;
-          const note = err.killed ? '\n[stopped: time limit or output limit reached]' : '';
-          resolve({ code, stdout: capOutput(stdout), stderr: capOutput(stderr) + note });
+          // On overflow Node sets this code and not `killed`; with multibyte text the kept part
+          // is also shorter than the cap in characters, so neither shows it otherwise.
+          const cutOff = err.killed === true || err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+          const note = cutOff ? '\n[stopped: time limit or output limit reached]' : '';
+          resolve({ code, stdout: capOutput(stdout), stderr: capOutput(stderr) + note, ...(cutOff ? { cutOff } : {}) });
         },
       );
     });
@@ -265,14 +270,6 @@ export function workerScope(owner: string): CleanupScope {
  */
 export async function sweepLabLeftovers(run: DockerRun, owner: string): Promise<CleanupOutcome> {
   return removeInScope(run, workerScope(owner));
-}
-
-async function sleep(ms: number, signal: AbortSignal): Promise<void> {
-  try {
-    await sleepFor(ms, undefined, { signal });
-  } catch {
-    throw abortError(signal);
-  }
 }
 
 function hardeningFlags(docker: WorkerConfig['docker']): string[] {
@@ -564,7 +561,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
 
   async function inputLoggingCheck(check: CheckRef, appDir: string, probeMount: string, signal: AbortSignal): Promise<CheckResultV1> {
     const started = performance.now();
-    const planned = await planInputLogging(appDir, trafficWriters, signal, started);
+    const planned = await planInputLogging(appDir, trafficWriters, signal, started, options.trafficDeadlineMs);
     if ('result' in planned) return planned.result;
     const { plan } = planned;
 
@@ -635,24 +632,42 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
         return fail('The input probe did not return a readable result, so the check did not run.', 'The probe container did not print a valid result, so the app logs were not checked.');
       }
 
+      // By the flag and by bytes, never by text: the app's own output could imitate the note
+      // the runner appends, and the cap counts bytes, not characters.
+      const isCutOff = (read: DockerRunResult) =>
+        read.cutOff === true || Buffer.byteLength(read.stdout) >= OUTPUT_CAP || Buffer.byteLength(read.stderr) >= OUTPUT_CAP;
+      const readLogs = () => cli(['logs', app], signal);
       let exitCode: number | null = null;
+      let logs: DockerRunResult;
       if (!result.reachable) {
         const state = await cli(['inspect', '--format', '{{.State.Status}} {{.State.ExitCode}}', app], signal);
         const match = /^(\w+) (-?\d+)\s*$/.exec(state.stdout.trim());
         if (match && match[1] === 'exited') exitCode = Number(match[2]);
+        logs = await readLogs();
       } else {
-        // Output written while handling the last request can arrive just after its response.
-        await sleep(LOG_SETTLE_MS, signal);
+        // Output written while handling the last requests can arrive after their responses, from
+        // an app that writes its log in batches too: read once it has stopped growing.
+        logs = await readWhenQuiet(readLogs, (read) => Buffer.byteLength(read.stdout) + Buffer.byteLength(read.stderr), signal, {
+          stop: (read) => read.code !== 0 || isCutOff(read),
+        });
       }
-      const logs = await cli(['logs', app], signal);
-      const cutOff = logs.stdout.length >= OUTPUT_CAP || logs.stderr.length >= OUTPUT_CAP || logs.stderr.includes('[stopped:');
+      const cutOff = isCutOff(logs);
       if (logs.code !== 0 && !cutOff) return fail('The app logs could not be read, so the check has no verdict.', 'Reading the app container output failed.');
       const outputComplete = logs.code === 0 && !cutOff;
+      const output = `${logs.stdout}\n${logs.stderr}`;
+      // Only when the password is in the output: what the app printed before the probe sent it.
+      // The probe and the Docker daemon read the same host clock.
+      let startupOutput: string | null = null;
+      if (result.signInSentAt !== undefined && output.toLowerCase().includes(password.toLowerCase())) {
+        const early = await cli(['logs', '--until', new Date(result.signInSentAt).toISOString(), app], signal);
+        if (early.code === 0) startupOutput = `${early.stdout}\n${early.stderr}`;
+      }
       return inputLoggingResult({
         ...plan,
         probe: result,
-        output: `${logs.stdout}\n${logs.stderr}`,
+        output,
         outputComplete,
+        startupOutput,
         password,
         startupTimeoutMs: docker.startupTimeoutMs,
         exitCode,

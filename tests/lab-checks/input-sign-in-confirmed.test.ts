@@ -1,0 +1,168 @@
+import { createServer } from 'node:http';
+import type { IncomingMessage, Server, ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { afterEach, describe, expect, it } from 'vitest';
+import { runInputProbe } from '../../lab-probe/probe.mjs';
+import { inputLoggingResult, parseInputProbeOutput } from '../../src/lab/checks/input-logging.ts';
+import type { InputManifest } from '../../src/lab/checks/input-manifest.ts';
+import { submissionsFrom, writeTraffic } from '../../src/lab/traffic.ts';
+import { expectValidResult } from './helpers.ts';
+import { fakeWriters } from './traffic-helpers.ts';
+
+const USER = 'synthetic-user';
+const PASSWORD = 'SyntheticPassword-0123456789abcd';
+const SESSION = 'SessionValue-never-reported-0123456789';
+const MANIFEST: InputManifest = {
+  signIn: { path: '/login', usernameField: 'username', passwordField: 'password' },
+  inputs: [{ path: '/notes', label: 'New note', fields: ['title', 'body'] }],
+};
+
+interface Request {
+  method: string;
+  path: string;
+  cookie: string;
+  form: URLSearchParams;
+}
+
+let server: Server | null = null;
+afterEach(async () => {
+  if (server) {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server!.close(() => resolve()));
+    server = null;
+  }
+});
+
+/** A real HTTP app: `answer` sets the status and headers, `log` collects what it "prints". */
+async function serve(answer: (req: Request, res: ServerResponse, log: (line: string) => void) => void): Promise<{ baseUrl: string; output: () => string }> {
+  const lines: string[] = [];
+  server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+      const url = new URL(req.url ?? '/', 'http://localhost');
+      answer({ method: req.method ?? '', path: url.pathname, cookie: req.headers.cookie ?? '', form: new URLSearchParams(body) }, res, (line) => lines.push(line));
+      if (!res.writableEnded) res.end();
+    });
+  });
+  await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+  return { baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, output: () => `${lines.join('\n')}\n` };
+}
+
+function redirect(res: ServerResponse, location: string, cookie?: string): void {
+  res.statusCode = 302;
+  res.setHeader('Location', location);
+  if (cookie) res.setHeader('Set-Cookie', cookie);
+}
+
+/** Runs the real probe against the app, then judges what it printed. */
+async function check(app: Parameters<typeof serve>[0]) {
+  const { baseUrl, output } = await serve(app);
+  const { writers } = fakeWriters();
+  const written = await writeTraffic(writers, MANIFEST.inputs, new AbortController().signal);
+  if (!written.ok) throw new Error(written.reason);
+  const submissions = submissionsFrom(written.writings);
+  const probe = await runInputProbe({ baseUrl, username: USER, password: PASSWORD, signIn: MANIFEST.signIn, submissions, startupTimeoutMs: 2000, requestTimeoutMs: 2000 });
+  // What the Docker executor would read back from the probe container.
+  expect(parseInputProbeOutput(JSON.stringify(probe))).toEqual(probe);
+  expect(JSON.stringify(probe)).not.toContain(SESSION);
+  const result = inputLoggingResult({
+    manifest: MANIFEST,
+    writings: written.writings,
+    submissions,
+    probe,
+    output: output(),
+    outputComplete: true,
+    password: PASSWORD,
+    startupTimeoutMs: 2000,
+    durationMs: 10,
+  });
+  expectValidResult(result);
+  return { result, probe };
+}
+
+const signedIn = (req: Request) => req.cookie.includes(`sid=${SESSION}`);
+const correctPassword = (req: Request) => req.form.get('username') === USER && req.form.get('password') === PASSWORD;
+
+describe('input-logging: a sign-in the lab cannot confirm gives no verdict', () => {
+  it("the reviewer's app: sign-in always redirects to /login?error=1 without a cookie, posts redirect to /login", async () => {
+    const { result, probe } = await check((req, res) => {
+      if (req.method === 'POST' && req.path === '/login') return redirect(res, '/login?error=1');
+      if (req.method === 'POST') return redirect(res, '/login');
+    });
+    expect(probe.signIn).toEqual({ status: 302, cookieCount: 0 });
+    expect(result.outcome).toBe('error');
+    expect(result.outcome).not.toBe('pass');
+    expect(result.summary).toBe('The declared sign-in set no cookie, so the check did not run.');
+    expect(result.reason).toContain('answered HTTP 302 without setting a cookie');
+  });
+
+  it('a failed sign-in that sets a flash cookie and redirects back to the form', async () => {
+    const { result } = await check((req, res) => {
+      if (req.method === 'POST' && req.path === '/login') return redirect(res, '/login?error=1', 'flash=wrong-password; Path=/');
+      if (req.method === 'POST') return redirect(res, '/login');
+    });
+    // A post without the cookie is turned away, but so is every post with it: nothing was processed.
+    expect(result.outcome).toBe('error');
+    expect(result.reason).toContain('with a redirect to the sign-in (/login)');
+  });
+
+  it('a sign-in that sets a cookie the app never asks for, on an app that takes posts from anyone', async () => {
+    const { result } = await check((req, res) => {
+      if (req.method === 'POST' && req.path === '/login') return redirect(res, '/', 'theme=dark; Path=/');
+      if (req.method === 'POST') res.statusCode = 200;
+    });
+    expect(result.outcome).toBe('error');
+    expect(result.summary).toBe('The lab could not confirm the declared sign-in, so the check did not run.');
+  });
+
+  it('a working sign-in whose posts are still sent back to the sign-in page', async () => {
+    const { result } = await check((req, res) => {
+      if (req.method === 'POST' && req.path === '/login') return correctPassword(req) ? redirect(res, '/', `sid=${SESSION}; Path=/; HttpOnly`) : redirect(res, '/login?error=1');
+      if (req.method === 'POST') return redirect(res, '/login?next=%2Fnotes');
+    });
+    expect(result.outcome).toBe('error');
+    expect(result.summary).toBe('The app did not accept every declared input, so the check has no verdict.');
+    expect(result.reason).toContain('answered HTTP 302 with a redirect to the sign-in (/login)');
+  });
+
+  it('passes an honest app with a public home page, confirming the session by a post without the cookie', async () => {
+    const { result, probe } = await check((req, res, log) => {
+      if (req.method === 'POST' && req.path === '/login') {
+        if (!correctPassword(req)) return redirect(res, '/login?error=1');
+        log(`sign-in ok for ${req.form.get('username')}`);
+        return redirect(res, '/', `sid=${SESSION}; Path=/; HttpOnly`);
+      }
+      if (req.method === 'POST' && req.path === '/notes') {
+        if (!signedIn(req)) return redirect(res, '/login');
+        log(`saved note { length: ${req.form.get('body')?.length} }`);
+        return redirect(res, '/');
+      }
+    });
+    expect(probe.session).toEqual({ target: 'redirect', withCookies: 200, withoutCookies: 200 });
+    expect(probe.control).toEqual({ status: 302, toSignIn: true });
+    expect(result.outcome).toBe('pass');
+  });
+
+  it('passes an honest app whose sign-in leads to a page that needs the session', async () => {
+    const { result, probe } = await check((req, res) => {
+      if (req.method === 'POST' && req.path === '/login') return correctPassword(req) ? redirect(res, '/dashboard', `sid=${SESSION}; Path=/`) : redirect(res, '/login');
+      if (req.method === 'GET' && req.path === '/dashboard' && !signedIn(req)) return redirect(res, '/login');
+      if (req.method === 'POST' && req.path === '/notes') res.statusCode = 201;
+    });
+    expect(probe.session).toEqual({ target: 'redirect', withCookies: 200, withoutCookies: 302 });
+    expect(result.outcome).toBe('pass');
+  });
+
+  it('fails an app with a confirmed session that logs the body', async () => {
+    const { result } = await check((req, res, log) => {
+      if (req.method === 'POST' && req.path === '/login') return correctPassword(req) ? redirect(res, '/', `sid=${SESSION}; Path=/; HttpOnly`) : redirect(res, '/login');
+      if (req.method === 'POST' && req.path === '/notes') {
+        if (!signedIn(req)) return void (res.statusCode = 401);
+        log(`note ${req.form.get('title')} / ${req.form.get('body')}`);
+        return redirect(res, '/');
+      }
+    });
+    expect(result.outcome).toBe('fail');
+  });
+});

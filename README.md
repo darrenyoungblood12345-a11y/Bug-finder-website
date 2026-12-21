@@ -172,17 +172,32 @@ unsupported.
 ```
 
 - `signIn` is `null` for an app without sign-in. Otherwise the app must accept the synthetic
-  account it gets in `LAB_SYNTHETIC_USER` and `LAB_SYNTHETIC_PASSWORD`.
+  account it gets in `LAB_SYNTHETIC_USER` and `LAB_SYNTHETIC_PASSWORD`, set a session cookie,
+  and let the lab confirm that the cookie signs it in: either the page the sign-in leads to
+  accepts the cookie and turns a request without it away (a redirect, 401 or 403), or the first
+  declared route turns away a post without it (401, 403 or a redirect to the sign-in path; the
+  lab sends one such post, with the text `lab control request`). Otherwise the check has no
+  verdict, since the posts may never have been processed.
 - Paths are same-origin paths such as `/notes`: no host, query, `.` or `..`. At most 5 inputs
-  and 8 fields in all. Every input is posted as a form (`application/x-www-form-urlencoded`)
-  with the session cookies from the sign-in, once per kind of user.
-- Every declared route must answer with a success or a redirect. If one does not and nothing
-  leaked, the check has no verdict. A model that fails or writes nothing also ends the check
-  with no verdict, instead of testing with less traffic.
+  and 8 fields in all. Field names `__proto__`, `constructor` and `prototype` are refused.
+  Every input is posted as a form (`application/x-www-form-urlencoded`) with the session
+  cookies from the sign-in, once per kind of user.
+- Every declared route must answer with a success or a redirect, other than a redirect to the
+  sign-in path. If one does not and nothing leaked, the check has no verdict. A model that
+  fails or writes nothing also ends the check with no verdict, instead of testing with less
+  traffic, and so does writing that takes longer than its own deadline (a third of the job's
+  time limit, at most five minutes); the job's other checks still run.
 
-The models are dealt the kinds of users in turn, so two models share the four kinds two each.
-Each entry is the model's text followed by `ref bfm-<16 hex digits>`. Only the marker and the
-password are searched for, so the result does not depend on how the app formats its logs.
+Entries are dealt to the models field by field, so every configured model writes some of them
+and each field gets text from several models; with fewer entries than models, the kinds of
+users come round again. Each entry is `bfm-<8 hex digits>`, the model's text, then
+`ref bfm-<16 hex digits>`: the short marker at the start survives an app that logs only the
+beginning of a value. Both markers are searched for in any case, and so are the first 24
+characters of a text at least that long (as typed, form-encoded, percent-encoded or
+JSON-escaped), as is the password. The result does not depend on how the app formats its logs.
+A password found in what the app printed before the lab sent the sign-in is reported as a
+secret the app printed from its environment at start-up, not as a logged sign-in. Log lines
+kept as evidence have the markers, the password, cookie values and tokens removed.
 
 ## Job contract v1 (website ↔ lab)
 
@@ -386,6 +401,12 @@ Every value in `.env.example` is a placeholder.
 - The input-logging check reads only what the app prints to stdout and stderr, at most 256 KB.
   Log files written to disk, logs sent to other services and stored data are not examined, and
   an app that prints more than that ends with no verdict unless an entry was already found.
+- The input-logging check cannot detect an app that logs a hash, an encryption or another
+  encoding (base64, for example) of what users type, or only a piece of it that holds neither
+  marker and is shorter than 24 characters. Such an app passes.
+- The input-logging check reads the output once it has stayed the same for half a second, at
+  most three seconds after the last response. Logs an app writes later than that (a batch
+  flushed every minute, for example) are not seen, and the app passes.
 - Personal agents: agent homes are never cleaned up, a change to the template does not reach
   existing agents, and the whole path has only been run with a stand-in model. More in
   [deploy/hermes/README.md](deploy/hermes/README.md).
