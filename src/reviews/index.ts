@@ -16,6 +16,7 @@ import {
 import type { CatalogEntry, GitHubProvider, LabAdapter, ReviewService, RunPatch, StartReviewInput, Store } from '../core/ports.ts';
 import type { CommitRelation, Mode, Project, Run, User } from '../core/types.ts';
 import { compareReports } from './compare.ts';
+import { createRelationResolver } from './relations.ts';
 import { observedCommitsSinceResolved, reconcileCompletedRun, reconcileFailedRun } from './reconcile.ts';
 
 export interface ReviewLogger {
@@ -81,6 +82,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
   const clock = deps.clock ?? systemClock;
   const logger = deps.logger ?? silentLogger;
   const now = (): string => clock.now().toISOString();
+  const relations = createRelationResolver({ store, github, logger });
 
   /** A snapshot can be shared by runs of the same commit: keep it while one of them is still active. */
   async function discardSnapshot(snapshotId: string): Promise<void> {
@@ -113,20 +115,9 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     return shas;
   }
 
+  /** Stored relations first; GitHub only for pairs not confirmed yet (see relations.ts). */
   async function commitRelations(user: User, project: Project, repo: Parameters<GitHubProvider['compareCommits']>[1], sha: string) {
-    const shas = relationCommits(user, project);
-    const entries = await Promise.all(
-      shas.map(async (other): Promise<[string, CommitRelation]> => {
-        if (other === sha) return [other, 'identical'];
-        try {
-          return [other, await github.compareCommits(user.id, repo, other, sha)];
-        } catch (err) {
-          logger.warn(`reviews: commit comparison failed: ${errorLabel(err)}`);
-          return [other, 'unknown'];
-        }
-      }),
-    );
-    return Object.fromEntries(entries) as Record<string, CommitRelation>;
+    return relations.relationsFor(user.id, project.id, repo, sha, relationCommits(user, project));
   }
 
   /** Concurrent requests with the same key in this process share one submission. */
@@ -333,6 +324,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       const failure = status.failure ?? { code: 'internal', message: 'The lab reported a failure without details.' };
       finished = failRun(run, { code: failure.code, message: failure.message }, status.finished_at ?? now());
     } else {
+      await relations.resolveForRun(run); // relations the reconciliation needs, fetched outside its transaction
       finished = completeRun(run, status);
     }
 

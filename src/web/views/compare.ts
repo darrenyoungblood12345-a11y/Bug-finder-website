@@ -2,7 +2,7 @@ import type { RunComparison } from '../../core/ports.ts';
 import type { ObservationWithEvidence, Run } from '../../core/types.ts';
 import { html } from '../html.ts';
 import type { SafeHtml } from '../html.ts';
-import { changeBadge, outcomeBadge, relationSentence, shortSha } from '../labels.ts';
+import { SIDE_STATE_LABELS, changeBadge, findingStatusBadge, outcomeBadge, relationSentence, shortSha } from '../labels.ts';
 import { layout } from '../layout.ts';
 import type { PageContext } from '../layout.ts';
 
@@ -25,8 +25,13 @@ function side(label: string, o: ObservationWithEvidence | null): SafeHtml {
   </div>`;
 }
 
-function outcomeCell(entry: RunComparison['checks'][number]['base']): SafeHtml {
-  if (!entry) return html`<span class="muted">not part of this run</span>`;
+type CheckEntry = RunComparison['checks'][number];
+
+function outcomeCell(entry: CheckEntry['base'], state: CheckEntry['baseState']): SafeHtml {
+  if (!entry) {
+    const why = state && state !== 'result' ? state : 'not_requested';
+    return html`<span class="muted">${SIDE_STATE_LABELS[why]}</span>`;
+  }
   return html`${outcomeBadge(entry.outcome)} ${entry.summary}${entry.reason ? html` <span class="muted">(${entry.reason})</span>` : ''}`;
 }
 
@@ -42,16 +47,18 @@ export function renderCompare(ctx: PageContext, projectId: string, repoFullName:
       ${cmp.checks.map(
         (c) => html`<section class="card">
           <h2>${c.title}</h2>
-          <table class="table">
-            <thead><tr><th>Base</th><th>Head</th></tr></thead>
-            <tbody><tr><td>${outcomeCell(c.base)}</td><td>${outcomeCell(c.head)}</td></tr></tbody>
-          </table>
+          <div class="table-scroll" role="region" aria-label="${c.title}: base and head results" tabindex="0">
+            <table class="table table--outcomes">
+              <thead><tr><th scope="col">Base</th><th scope="col">Head</th></tr></thead>
+              <tbody><tr><td>${outcomeCell(c.base, c.baseState)}</td><td>${outcomeCell(c.head, c.headState)}</td></tr></tbody>
+            </table>
+          </div>
           ${c.observations.map(
             (o) => html`<div class="observation">
               <h4>${o.title} ${changeBadge(o.change)}</h4>
               <p>${o.explanation}</p>
               <div class="compare">${side('Base', o.base)}${side('Head', o.head)}</div>
-              ${o.findingId ? html`<p><a href="/findings/${o.findingId}">View the finding</a></p>` : ''}
+              ${o.findingId ? html`<p>${o.findingStatus ? html`Finding status now: ${findingStatusBadge(o.findingStatus)} ` : ''}<a href="/findings/${o.findingId}">View the finding</a></p>` : ''}
             </div>`,
           )}
         </section>`,

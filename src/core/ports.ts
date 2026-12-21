@@ -151,6 +151,15 @@ export interface Store {
   /** Events for one run, across findings (for the report page). Owner-scoped. */
   listFindingEventsForRun(userId: string, runId: string): FindingEvent[];
 
+  // ---- commit relations (system use) --------------------------------------------------
+  /**
+   * How `headSha` relates to `baseSha` in this project, from a relation confirmed in either
+   * direction: `ahead` means head descends from base. `unknown` when none is stored.
+   */
+  getCommitRelation(projectId: string, baseSha: string, headSha: string): CommitRelation;
+  /** Records a relation confirmed by GitHub. `unknown` is never stored, so it never masks a confirmed one. */
+  putCommitRelation(projectId: string, baseSha: string, headSha: string, relation: CommitRelation): void;
+
   // ---- assistant ----------------------------------------------------------------------
   addAssistantMessage(input: {
     userId: string;
@@ -346,13 +355,24 @@ export type ObservationChange =
   | 'no_longer_flagged' // suspected in base, head's source check completed on a newer commit without it
   | 'not_flagged_not_newer' // suspected in base, not in head, but head is not a descendant commit
   | 'unchanged_ok' // satisfied in both
-  | 'not_evaluated'; // one side has no verdict (not requested, skipped, unsupported, error, failed run)
+  | 'not_evaluated' // one side has no verdict (not requested, skipped, unsupported, error, failed run)
+  | 'passed_finding_open' // as 'fixed' between these two runs, but the project's finding is still open
+  | 'not_flagged_finding_open'; // as 'no_longer_flagged' between these two runs, but the finding is still open
+
+/**
+ * Why a side of a comparison has the result it has: the run did not request the check, has
+ * not finished, did not finish, finished without a result for it, or has a stored result.
+ */
+export type ComparisonSideState = 'not_requested' | 'pending' | 'incomplete' | 'missing' | 'result';
 
 export interface CheckComparison {
   check: CheckRef;
   title: string;
   base: { outcome: CheckOutcome; summary: string; reason: string | null } | null; // null: not part of that run
   head: { outcome: CheckOutcome; summary: string; reason: string | null } | null;
+  /** Set by the review service; tells apart the reasons a side has no result. */
+  baseState?: ComparisonSideState;
+  headState?: ComparisonSideState;
   observations: Array<{
     key: string;
     title: string;
@@ -360,6 +380,8 @@ export interface CheckComparison {
     base: ObservationWithEvidence | null;
     head: ObservationWithEvidence | null;
     findingId: string | null;
+    /** The stored status of that finding now, apart from what these two runs show. */
+    findingStatus?: FindingStatus | null;
     /** One plain sentence explaining the change, e.g. why it does not count as fixed. */
     explanation: string;
   }>;

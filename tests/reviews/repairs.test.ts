@@ -193,10 +193,11 @@ describe('3. verified fixed must be ahead of every commit where the problem was 
     expect(detail).toContain(C3.slice(0, 7));
     expect(detail).toContain('behind');
 
-    // Pairwise C1 -> C2 is labelled fixed, but the explanation says the finding is still open.
+    // Pairwise C1 -> C2 passed on a newer commit, but the finding is still open, so it is not "fixed".
     const cmp = ctx.reviews.compareRuns(ctx.w.alex.id, onC1.id, onC2.id)!;
     const obs = cmp.checks[0]!.observations.find((o) => o.key === COOKIE_KEY)!;
-    expect(obs.change).toBe('fixed');
+    expect(obs.change).toBe('passed_finding_open');
+    expect(obs.findingStatus).toBe('open');
     expect(obs.findingId).toBe(f.id);
     expect(obs.explanation).toMatch(/still open/);
     expect(obs.explanation).toContain(C3.slice(0, 7));
@@ -244,7 +245,9 @@ describe('3. verified fixed must be ahead of every commit where the problem was 
     const ctx = setup();
     await run(ctx, C3, [sourceResult('flagged')]);
     const onC1 = await run(ctx, C1, [sourceResult('flagged')]);
-    const onC2 = await run(ctx, C2, [sourceResult('nothing_flagged')]);
+    // A source review that read every file; without coverage, not flagging proves nothing.
+    const reviewed = { ...sourceResult('nothing_flagged'), coverage: { complete: true, unreviewed_paths: [], indeterminate: false } };
+    const onC2 = await run(ctx, C2, [reviewed]);
     const f = ctx.w.store.findFinding(ctx.w.shop.id, SOURCE.id, SOURCE_KEY)!;
     expect(f.status).toBe('open');
     const events = eventsOf(ctx.w.store, ctx.w.alex.id, f.id);
@@ -252,7 +255,8 @@ describe('3. verified fixed must be ahead of every commit where the problem was 
     expect(events[2]!.detail).toContain(C3.slice(0, 7));
     expect(events[2]!.detail).not.toMatch(/\bpassed\b|\bfixed\b/i);
     const obs = ctx.reviews.compareRuns(ctx.w.alex.id, onC1.id, onC2.id)!.checks[0]!.observations[0]!;
-    expect(obs.change).toBe('no_longer_flagged');
+    // Pairwise C1 -> C2 is not flagged on a newer commit, but the finding is still open.
+    expect(obs.change).toBe('not_flagged_finding_open');
     expect(obs.explanation).toMatch(/still open/);
     expect(obs.explanation).toContain(C3.slice(0, 7));
   });

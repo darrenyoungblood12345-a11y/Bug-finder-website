@@ -211,6 +211,25 @@ export const MIGRATIONS: readonly string[] = [
   );
   CREATE INDEX project_notes_scope ON project_notes (user_id, project_id, created_at);
   `,
+  // Commit relations confirmed by GitHub, per project and commit pair, so that a relation
+  // learned for one run serves every run (in both directions). Unknown is never stored.
+  // Each check result keeps the coverage its source review reported (NULL: none reported).
+  `
+  CREATE TABLE commit_relations (
+    project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+    base_sha   TEXT NOT NULL,
+    head_sha   TEXT NOT NULL,
+    relation   TEXT NOT NULL CHECK (relation IN ('ahead', 'behind', 'diverged')),
+    checked_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, base_sha, head_sha)
+  );
+  INSERT OR IGNORE INTO commit_relations (project_id, base_sha, head_sha, relation, checked_at)
+    SELECT r.project_id, j.key, r.commit_sha, j.value, r.created_at
+    FROM runs r, json_each(r.commit_relations) j
+    WHERE j.value IN ('ahead', 'behind', 'diverged') AND j.key <> r.commit_sha;
+
+  ALTER TABLE check_results ADD COLUMN coverage TEXT;
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

@@ -4,6 +4,7 @@ import { createLabEngine } from '../../src/lab/engine.ts';
 import { createMemoryJobStore } from '../../src/lab/job-store.ts';
 import { createFixtureExecutor } from '../../src/lab/executors/fixture.ts';
 import type { LabEngine } from '../../src/lab/ports.ts';
+import { coverageReviewed } from '../../src/reviews/ledger.ts';
 import type { ReviewService } from '../../src/core/ports.ts';
 import type { Run } from '../../src/core/types.ts';
 import { ALL_CHECKS, C1, C2, C3, COOKIE, MODEL, SOURCE, eventsOf, quietLogger, service, token, world } from './helpers.ts';
@@ -74,12 +75,22 @@ describe('demo path with the real fixture lab', () => {
     expect(fixed.finding.status).toBe('verified_fixed');
     expect(fixed.finding.resolvedRunId).toBe(second.id);
     expect(fixed.events.map((e) => e.type)).toEqual(['opened', 'verified_fixed']);
+    // A suspicion is no longer flagged only when the second review shows it read the file; a
+    // result without coverage leaves it open as not evaluated.
+    const secondSource = w.store.getRunReport(w.alex.id, second.id)!.checks.find((c) => c.checkId === SOURCE.id)!;
     for (const s of suspicion) {
       const after = w.store.getFinding(w.alex.id, s.id)!;
-      expect(after.finding.status).toBe('no_longer_flagged');
-      expect(after.finding.resolvedRunId).toBe(second.id);
+      const location = w.store.getRunReport(w.alex.id, first.id)!.checks.flatMap((c) => c.observations).find((o) => o.key === s.key)!.location;
+      const reviewed = coverageReviewed(secondSource.coverage, location.type === 'source' ? location.path : null);
       const last = after.events.at(-1)!;
-      expect(last.type).toBe('no_longer_flagged');
+      if (reviewed) {
+        expect(after.finding.status).toBe('no_longer_flagged');
+        expect(after.finding.resolvedRunId).toBe(second.id);
+        expect(last.type).toBe('no_longer_flagged');
+      } else {
+        expect(after.finding.status).toBe('open');
+        expect(last.type).toBe('not_evaluated');
+      }
       expect(last.detail).not.toMatch(/passed|fixed\b/i);
     }
 
@@ -89,7 +100,10 @@ describe('demo path with the real fixture lab', () => {
     const [cookieCmp, sourceCmp, modelCmp] = cmp.checks;
     expect(cookieCmp!.observations.find((o) => o.findingId === cookieFinding.id)?.change).toBe('fixed');
     expect(sourceCmp!.observations.length).toBeGreaterThanOrEqual(1);
-    expect(sourceCmp!.observations.every((o) => o.change === 'no_longer_flagged')).toBe(true);
+    for (const o of sourceCmp!.observations) {
+      const reviewed = coverageReviewed(secondSource.coverage, o.base?.location.type === 'source' ? o.base.location.path : null);
+      expect(o.change).toBe(reviewed ? 'no_longer_flagged' : 'not_evaluated');
+    }
     expect(modelCmp!.base?.outcome).toBe('skipped');
     expect(modelCmp!.observations.length).toBeGreaterThan(0);
     for (const o of modelCmp!.observations) {
@@ -131,14 +145,18 @@ describe('demo path with the real fixture lab', () => {
     const onOne = await runOn(ctx, C1);
     expect(onOne.commitRelations[C2]).toBe('behind');
     const finding = w.store.listFindings(w.alex.id, w.shop.id).find((f) => f.kind === 'failed_assertion')!;
-    expect(finding.status).toBe('open');
+    // The pass on C2 is stored and C2 descends from C1, so the failure that arrived later is
+    // already settled by it: the order the results arrived in does not matter.
+    expect(finding.status).toBe('verified_fixed');
+    expect(finding.resolvedRunId).toBe(onTwo.id);
 
     const again = await runOn(ctx, C2);
     expect(again.commitRelations[C1]).toBe('ahead');
     expect(again.commitRelations[C2]).toBe('identical');
     const after = w.store.getFinding(w.alex.id, finding.id)!;
-    // C2 is a descendant of C1, so the assertion now verifies; the earlier run on C2 did not.
     expect(after.finding.status).toBe('verified_fixed');
+    expect(after.finding.resolvedRunId).toBe(onTwo.id);
+    expect(after.events.map((e) => e.type)).toEqual(['opened', 'verified_fixed']);
 
     const cmp = reviews.compareRuns(w.alex.id, onOne.id, onTwo.id)!;
     expect(cmp.relation).toBe('ahead');

@@ -185,7 +185,8 @@ describe('finding reconciliation with a scripted lab', () => {
     expect(f.kind).toBe('source_suspicion');
     expect(f.status).toBe('open');
     await run(ctx, C3, [sourceResult('skipped')]);
-    const head = await run(ctx, C3, [sourceResult('nothing_flagged')]);
+    // Only a review that shows it read the file can stop flagging it.
+    const head = await run(ctx, C3, [{ ...sourceResult('nothing_flagged'), coverage: { complete: true, unreviewed_paths: [], indeterminate: false } }]);
     const after = ctx.w.store.getFinding(ctx.w.alex.id, f.id)!;
     expect(after.finding.status).toBe('no_longer_flagged');
     expect(after.finding.resolvedRunId).toBe(head.id);

@@ -8,6 +8,7 @@ import { newId } from '../core/ids.ts';
 import type { FindingPatch, NewFinding, NewFindingEvent, NewProject, NewRun, RunPatch, Store } from '../core/ports.ts';
 import type {
   CheckResultWithObservations,
+  CommitRelation,
   EvidenceRecord,
   Finding,
   FindingStatus,
@@ -53,6 +54,7 @@ import { migrate } from './schema.ts';
 export { MIGRATIONS, SCHEMA_VERSION } from './schema.ts';
 
 const DEFAULT_RUN_LIMIT = 50;
+const INVERSE_RELATION: Record<CommitRelation, CommitRelation> = { ahead: 'behind', behind: 'ahead', identical: 'identical', diverged: 'diverged', unknown: 'unknown' };
 const MAX_RUN_LIMIT = 200;
 
 const RUN_PATCH_KEYS = [
@@ -184,8 +186,8 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     deleteObservationsForRun: db.prepare('DELETE FROM observations WHERE run_id = ?'),
     deleteCheckResultsForRun: db.prepare('DELETE FROM check_results WHERE run_id = ?'),
     insertCheckResult: db.prepare(
-      `INSERT INTO check_results (id, run_id, project_id, check_id, check_version, kind, outcome, summary, reason, duration_ms, position)
-       VALUES (@id, @runId, @projectId, @checkId, @checkVersion, @kind, @outcome, @summary, @reason, @durationMs, @position)`,
+      `INSERT INTO check_results (id, run_id, project_id, check_id, check_version, kind, outcome, summary, reason, duration_ms, position, coverage)
+       VALUES (@id, @runId, @projectId, @checkId, @checkVersion, @kind, @outcome, @summary, @reason, @durationMs, @position, @coverage)`,
     ),
     insertObservation: db.prepare(
       `INSERT INTO observations (id, check_result_id, run_id, project_id, key, title, status, severity, expected, observed, location, remediation, position)
@@ -231,6 +233,11 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     ),
     findingEventById: db.prepare('SELECT * FROM finding_events WHERE id = ?'),
     eventsForFinding: db.prepare('SELECT * FROM finding_events WHERE finding_id = ? ORDER BY created_at, rowid'),
+    commitRelation: db.prepare('SELECT relation FROM commit_relations WHERE project_id = ? AND base_sha = ? AND head_sha = ?'),
+    putCommitRelation: db.prepare(
+      `INSERT INTO commit_relations (project_id, base_sha, head_sha, relation, checked_at) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (project_id, base_sha, head_sha) DO UPDATE SET relation = excluded.relation, checked_at = excluded.checked_at`,
+    ),
     eventsForRunOwned: db.prepare(
       `SELECT e.* FROM finding_events e
        JOIN runs r ON r.id = e.run_id AND r.project_id = e.project_id
@@ -314,6 +321,12 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       startedAt: run.startedAt,
       finishedAt: run.finishedAt,
     });
+  }
+
+  /** Stores a confirmed relation of `headSha` to `baseSha`. Unknown (and identical) is never stored. */
+  function putRelation(projectId: string, baseSha: string, headSha: string, relation: CommitRelation): void {
+    if (relation === 'unknown' || relation === 'identical' || baseSha === headSha) return;
+    q.putCommitRelation.run(projectId, baseSha, headSha, relation, now());
   }
 
   function findingUnscoped(findingId: string): Finding | null {
@@ -466,6 +479,9 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
             commitRelations: toJson(input.commitRelations),
             createdAt: now(),
           });
+          for (const [other, relation] of Object.entries(input.commitRelations)) {
+            if (other !== input.commitSha) putRelation(input.projectId, other, input.commitSha, relation);
+          }
         } catch (err) {
           if (isDuplicateIdempotencyKey(err)) {
             const error = new ValidationError('A run with this idempotency key already exists');
@@ -531,6 +547,7 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
             reason: result.reason,
             durationMs: result.duration_ms,
             position: checkPosition,
+            coverage: result.coverage ? toJson(result.coverage) : null,
           });
           result.observations.forEach((observation, observationPosition) => {
             const observationId = newId('obs');
@@ -668,6 +685,17 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     listFindingEventsForRun(userId, runId) {
       return (q.eventsForRunOwned.all(runId, userId) as FindingEventRow[]).map(toFindingEvent);
     },
+
+    // ---- commit relations -------------------------------------------------------------
+    getCommitRelation(projectId, baseSha, headSha) {
+      if (baseSha === headSha) return 'identical';
+      const direct = q.commitRelation.get(projectId, baseSha, headSha) as { relation: CommitRelation } | undefined;
+      if (direct) return direct.relation;
+      const inverse = q.commitRelation.get(projectId, headSha, baseSha) as { relation: CommitRelation } | undefined;
+      return inverse ? INVERSE_RELATION[inverse.relation] : 'unknown';
+    },
+
+    putCommitRelation: (projectId, baseSha, headSha, relation) => putRelation(projectId, baseSha, headSha, relation),
 
     // ---- assistant --------------------------------------------------------------------
     addAssistantMessage(input) {
