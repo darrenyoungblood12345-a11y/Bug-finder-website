@@ -131,10 +131,14 @@ export interface Store {
   // ---- operator approvals of named repositories ----------------------------------------
   /**
    * The repository id an approved `owner/name` (lower case) was first seen with on this GitHub
-   * instance. Records `repoId` when the name has no binding yet, and returns the bound id.
+   * instance. When the name has no binding yet, records the repository id of the oldest live project
+   * with that name, or `repoId` if there is none. Returns the bound id.
    */
   bindApprovedRepo(instance: string, fullName: string, repoId: number): number;
-  /** Forgets the binding, so the next repository seen under that name is approved. True if one existed. */
+  /**
+   * Forgets the binding, so the next repository seen under that name is approved (existing projects
+   * are not consulted again). True if a repository was bound.
+   */
   forgetApprovedRepo(instance: string, fullName: string): boolean;
 
   // ---- runs ---------------------------------------------------------------------------

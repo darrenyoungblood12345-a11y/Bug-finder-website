@@ -161,7 +161,16 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     updateProjectRepo: db.prepare('UPDATE projects SET repo_full_name = ?, default_branch = ?, installation_id = ? WHERE id = ?'),
     bindApprovedRepo: db.prepare('INSERT INTO approved_repo_bindings (instance, full_name, repo_id, bound_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING'),
     approvedRepoBinding: db.prepare('SELECT repo_id FROM approved_repo_bindings WHERE instance = ? AND full_name = ?'),
-    forgetApprovedRepo: db.prepare('DELETE FROM approved_repo_bindings WHERE instance = ? AND full_name = ?'),
+    oldestLiveProjectRepoId: db.prepare(
+      "SELECT repo_id FROM projects WHERE mode = 'live' AND lower(repo_full_name) = ? ORDER BY created_at, rowid LIMIT 1",
+    ),
+    // Forgetting keeps a row whose id is 0 (never a GitHub id): "bind the next repository seen", so
+    // the first-sight lookup of existing projects below does not bring the old binding back.
+    forgetApprovedRepo: db.prepare(
+      `INSERT INTO approved_repo_bindings (instance, full_name, repo_id, bound_at) VALUES (?, ?, 0, ?)
+       ON CONFLICT (instance, full_name) DO UPDATE SET repo_id = 0, bound_at = excluded.bound_at`,
+    ),
+    rebindForgottenRepo: db.prepare('UPDATE approved_repo_bindings SET repo_id = ?, bound_at = ? WHERE instance = ? AND full_name = ? AND repo_id = 0'),
 
     insertRun: db.prepare(
       `INSERT INTO runs (id, project_id, user_id, mode, commit_sha, commit_summary, commit_committed_at, checks_requested,
@@ -492,13 +501,26 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
 
     bindApprovedRepo(instance, fullName, repoId) {
       return tx(() => {
-        q.bindApprovedRepo.run(instance, fullName, repoId, now());
+        const bound = q.approvedRepoBinding.get(instance, fullName) as { repo_id: number } | undefined;
+        if (bound === undefined) {
+          // First sight since bindings began (for example just after an upgrade): if a project was
+          // already made from a repository with this name, that is the one the operator approved,
+          // even if a newcomer has taken the name since.
+          const existing = q.oldestLiveProjectRepoId.get(fullName) as { repo_id: number } | undefined;
+          q.bindApprovedRepo.run(instance, fullName, existing?.repo_id ?? repoId, now());
+        } else if (bound.repo_id === 0) {
+          q.rebindForgottenRepo.run(repoId, now(), instance, fullName);
+        }
         return (q.approvedRepoBinding.get(instance, fullName) as { repo_id: number }).repo_id;
       });
     },
 
     forgetApprovedRepo(instance, fullName) {
-      return q.forgetApprovedRepo.run(instance, fullName).changes > 0;
+      return tx(() => {
+        const bound = q.approvedRepoBinding.get(instance, fullName) as { repo_id: number } | undefined;
+        q.forgetApprovedRepo.run(instance, fullName, now());
+        return bound !== undefined && bound.repo_id !== 0;
+      });
     },
 
     // ---- runs -------------------------------------------------------------------------

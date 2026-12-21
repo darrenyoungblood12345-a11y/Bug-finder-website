@@ -260,7 +260,8 @@ export function createRealGitHubProvider(deps: { config: AppConfig; store: Store
 
   /**
    * `*` approves whatever the app can see. A named entry approves the repository the name was
-   * first seen with on this GitHub instance: names can be reused, so the same name on another
+   * first seen with on this GitHub instance (or, on first sight, the repository an existing project
+   * with that name was made from): names can be reused, so the same name on another
    * repository id is not approved until the operator forgets the binding on purpose
    * (src/github/forget-approval.ts).
    */

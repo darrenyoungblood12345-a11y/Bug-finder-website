@@ -35,7 +35,7 @@ function main(): number {
   const store = openStore({ path: config.databasePath });
   try {
     const forgot = store.forgetApprovedRepo(approvalInstance(config), name);
-    console.log(forgot ? `${name}: forgotten. The next repository seen under this name is approved.` : `${name}: was not bound to a repository yet. Nothing to do.`);
+    console.log(forgot ? `${name}: forgotten. The next repository seen under this name is approved.` : `${name}: was not bound to a repository yet. The next repository seen under this name is approved.`);
     return 0;
   } finally {
     store.close();

@@ -251,7 +251,7 @@ Every value in `.env.example` is a placeholder.
 | `GITHUB_APP_SLUG`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | website | The GitHub App. Required in live mode |
 | `GITHUB_API_BASE_URL`, `GITHUB_WEB_BASE_URL` | website | Only for GitHub Enterprise |
 | `ALLOWED_GITHUB_LOGINS` | website | Invite list: comma-separated GitHub user names. When set, only these accounts can sign in, and the sessions of an account that is off the list are refused. Empty means any GitHub account |
-| `APPROVED_REPOS` | website | Comma-separated `owner/name` list. Only these can be reviewed. `*` on its own means any repository the GitHub App is installed on and the signed-in account can read; it needs `ALLOWED_GITHUB_LOGINS` to be set. A listed name approves the repository it is first seen with; if the name later belongs to a different repository, that one is refused until you run `node --env-file=.env src/github/forget-approval.ts owner/name` |
+| `APPROVED_REPOS` | website | Comma-separated `owner/name` list. Only these can be reviewed. `*` on its own means any repository the GitHub App is installed on and the signed-in account can read; it needs `ALLOWED_GITHUB_LOGINS` to be set. On first sight a listed name is bound to the repository id of the oldest existing project with that name, or, if there is none, to the repository it is seen with. If the name later belongs to a different repository, that one is refused until you run `node --env-file=.env src/github/forget-approval.ts owner/name` |
 | `MAX_SNAPSHOT_BYTES` | website | Largest snapshot download accepted |
 | `LAB_URL` | website | Base URL of the lab worker. Required in live mode |
 | `LAB_SHARED_SECRET` | both | At least 32 characters |
