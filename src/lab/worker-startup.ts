@@ -17,7 +17,7 @@ import { createFileJobStore } from './job-store.ts';
 import { createLabEngine } from './engine.ts';
 import type { LabEngine, SourceReviewer } from './ports.ts';
 import type { TrafficWriter } from './traffic.ts';
-import { acquireWorkerLock } from './worker-lock.ts';
+import { acquireWorkerLock, WorkerLockError } from './worker-lock.ts';
 import type { LockProbe, WorkerLock } from './worker-lock.ts';
 import { createWorkerServer } from './worker-server.ts';
 
@@ -56,6 +56,12 @@ export async function startWorker(options: WorkerStartOptions): Promise<RunningW
   const releaseOnExit = () => lock.release();
   process.once('exit', releaseOnExit);
 
+  // Another starter can take the lock over just after we took it (see breakStaleLock in
+  // worker-lock.ts). Checked before each step that touches job records or Docker.
+  const stillHeld = () => {
+    if (!lock.held()) throw new WorkerLockError(`Another lab worker took over the lock ${lock.path} while this one was starting; this one is not starting.`);
+  };
+
   let executor: DockerExecutor | null = null;
   let engine: LabEngine | null = null;
   let server: FastifyInstance | null = null;
@@ -71,6 +77,8 @@ export async function startWorker(options: WorkerStartOptions): Promise<RunningW
       owner: lock.ownerKey,
       logger,
     });
+    // The job store removes leftover temp files as it opens.
+    stillHeld();
     engine = createLabEngine({
       executor,
       jobs: createFileJobStore(config.jobsDir, { logger }),
@@ -86,6 +94,7 @@ export async function startWorker(options: WorkerStartOptions): Promise<RunningW
     // Containers, networks and scratch directories a crashed or killed run of this worker
     // left behind are removed before any job runs. Only this worker's: another worker's
     // live review on the same Docker host is left alone.
+    stillHeld();
     const recovered = await executor.recoverLeftovers();
     const { found, removed } = recovered.docker;
     if (found.containers > 0 || found.networks > 0) {
@@ -94,7 +103,7 @@ export async function startWorker(options: WorkerStartOptions): Promise<RunningW
     if (!recovered.docker.confirmed) logger.warn(`not ready: ${executor.readiness().detail ?? 'cleanup unconfirmed'}`);
     if (recovered.scratchRemoved > 0) logger.warn(`removed ${recovered.scratchRemoved} stale scratch director${recovered.scratchRemoved === 1 ? 'y' : 'ies'}`);
 
-    if (!lock.held()) throw new Error(`the lock ${lock.path} was taken over while the worker was starting`);
+    stillHeld();
     engine.start();
   } catch (err) {
     executor?.close();

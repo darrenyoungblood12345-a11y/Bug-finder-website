@@ -35,7 +35,7 @@ export class WorkerLockError extends Error {
   }
 }
 
-interface LockRecord {
+export interface LockRecord {
   pid: number;
   token: string;
   bootId: string | null;
@@ -152,7 +152,10 @@ export function acquireWorkerLock(dir: string, probe: LockProbe = systemProbe): 
   };
 
   for (let attempt = 0; attempt < 5; attempt++) {
-    if (tryCreate(lockPath, record)) return lock;
+    if (tryCreate(lockPath, record)) {
+      removeStaleTemps(dir, token, probe);
+      return lock;
+    }
 
     const text = readText(lockPath);
     if (text === null) continue; // Removed between our attempt and the read: try again.
@@ -164,12 +167,45 @@ export function acquireWorkerLock(dir: string, probe: LockProbe = systemProbe): 
     }
     if (lockOwnerAlive(existing, probe)) {
       throw new WorkerLockError(
-        `Another lab worker (process ${existing.pid}) holds ${lockPath}. Only one worker may use a jobs directory; this one is not starting.`,
+        `Another lab worker (process ${existing.pid}) holds ${lockPath}. Only one worker may use a jobs directory; this one is not starting. ` +
+          `If no lab worker is running on this jobs directory (process ${existing.pid} is then another program that reused the number), delete ${lockPath} and start again.`,
       );
     }
     breakStaleLock(lockPath, existing);
   }
   throw new WorkerLockError(`Could not take the lock ${lockPath}: other workers kept starting at the same time.`);
+}
+
+const TEMP_FILE = /^worker\.lock\.([0-9a-f]{32})\.tmp$/;
+/** An unreadable temp file this old is not one a starter is writing right now. */
+const UNREADABLE_TEMP_AGE_MS = 60_000;
+
+/**
+ * Removes temp files that a start killed between writing and removing them left behind:
+ * those naming a process that is gone, and unreadable ones too old to be mid-write. A temp
+ * file of a starter that may still be running is kept. Never throws.
+ */
+function removeStaleTemps(dir: string, ownToken: string, probe: LockProbe): void {
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    const match = TEMP_FILE.exec(name);
+    if (!match || match[1] === ownToken) continue;
+    const file = path.join(dir, name);
+    try {
+      const record = parseRecord(readText(file));
+      const stale = record
+        ? record.token === match[1] && !lockOwnerAlive(record, probe)
+        : Date.now() - fs.statSync(file).mtimeMs > UNREADABLE_TEMP_AGE_MS;
+      if (stale) fs.rmSync(file, { force: true });
+    } catch {
+      // Gone already, or not ours to remove.
+    }
+  }
 }
 
 /** Creates the lock file complete or not at all. False when one already exists. */
@@ -192,8 +228,14 @@ function tryCreate(lockPath: string, record: LockRecord): boolean {
  * rename is atomic, and the content check afterwards makes sure we moved the stale lock and
  * not a fresh one another worker created in between. If we did move a fresh one, it is put
  * back and we give up.
+ *
+ * One interleaving still leaves two workers believing they hold the lock: A takes over the
+ * stale lock; B, acting on its older reading, moves A's new lock aside; C creates a lock in
+ * that gap, so B cannot put A's back. C's lock is then the one on disk, and A finds out
+ * through held(). The start code checks held() before each step that touches jobs or
+ * Docker (src/lab/worker-startup.ts), so A stops there.
  */
-function breakStaleLock(lockPath: string, stale: LockRecord): void {
+export function breakStaleLock(lockPath: string, stale: LockRecord): void {
   const aside = `${lockPath}.stale-${randomBytes(6).toString('hex')}`;
   try {
     fs.renameSync(lockPath, aside);

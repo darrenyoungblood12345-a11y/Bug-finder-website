@@ -1,19 +1,21 @@
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import fs, { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CHECK_SESSION_COOKIE_HTTPONLY } from '../../src/checks/catalog.ts';
 import { loadWorkerConfig } from '../../src/config.ts';
 import type { WorkerConfig } from '../../src/config.ts';
 import { startWorker } from '../../src/lab/worker-startup.ts';
 import type { RunningWorker } from '../../src/lab/worker-startup.ts';
-import { systemProbe, WorkerLockError } from '../../src/lab/worker-lock.ts';
+import { acquireWorkerLock, systemProbe, WorkerLockError } from '../../src/lab/worker-lock.ts';
+import type { LockProbe } from '../../src/lab/worker-lock.ts';
 import { makeJob } from '../lab-checks/helpers.ts';
 import { makeTempDirs, stateDocker, writeProbeDir, writeSnapshot } from '../lab-checks/docker-fakes.ts';
 
 const temps = makeTempDirs();
 const workers: RunningWorker[] = [];
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const worker of workers.splice(0)) await worker.stop();
   temps.cleanup();
 });
@@ -136,5 +138,38 @@ describe('lab worker startup', () => {
     first.release();
     await first.worker.engine.idle();
     expect(first.worker.engine.status(first.jobId)?.state).toBe('complete');
+  });
+
+  it('regression: a start whose lock another starter takes over right after it took it stops before touching jobs or Docker', async () => {
+    const config = configFor(temps.make());
+    mkdirSync(config.jobsDir, { recursive: true });
+    const lockPath = path.join(config.jobsDir, 'worker.lock');
+    const machine = (pid: number): LockProbe => ({ pid, bootId: () => 'boot-a', procStart: (p) => (p === 100 ? null : String(p)), pidExists: (p) => p !== 100 });
+    // A stale lock from process 100, which is gone, and a temp file the job store would remove as it opens.
+    acquireWorkerLock(config.jobsDir, { ...machine(100), pidExists: () => true });
+    const leftover = '.job_abcdefgh12.ab12.tmp';
+    writeFileSync(path.join(config.jobsDir, leftover), '{}');
+
+    // As soon as this worker (A) has linked its lock into place: B, acting on its older
+    // reading of the stale lock, moves A's lock aside, C creates its own in the gap, and B
+    // cannot put A's back.
+    const link = fs.linkSync.bind(fs);
+    vi.spyOn(fs, 'linkSync').mockImplementation((from, to) => {
+      link(from, to);
+      if (to !== lockPath) return;
+      vi.mocked(fs.linkSync).mockRestore();
+      const aside = `${lockPath}.stale-bbbbbbbbbbbb`;
+      fs.renameSync(lockPath, aside);
+      acquireWorkerLock(config.jobsDir, machine(400));
+      fs.rmSync(aside);
+    });
+
+    const docker = stateDocker();
+    const attempt = startWorker({ config, logger: quiet, sourceReviewer: null, trafficWriters: [], run: docker.run, lockProbe: machine(200) });
+    await expect(attempt).rejects.toThrow(WorkerLockError);
+    expect(docker.calls).toEqual([]);
+    expect(readdirSync(config.jobsDir)).toContain(leftover);
+    // C's lock is left alone.
+    expect(JSON.parse(readFileSync(lockPath, 'utf8')).pid).toBe(400);
   });
 });

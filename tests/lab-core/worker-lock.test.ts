@@ -1,9 +1,9 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { acquireWorkerLock, ownerKeyFor, systemProbe, WorkerLockError } from '../../src/lab/worker-lock.ts';
-import type { LockProbe } from '../../src/lab/worker-lock.ts';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { acquireWorkerLock, breakStaleLock, ownerKeyFor, systemProbe, WorkerLockError } from '../../src/lab/worker-lock.ts';
+import type { LockProbe, LockRecord } from '../../src/lab/worker-lock.ts';
 
 const temps: string[] = [];
 function tempDir(): string {
@@ -12,6 +12,7 @@ function tempDir(): string {
   return dir;
 }
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const dir of temps.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -90,5 +91,74 @@ describe('worker lock', () => {
     expect(lock.ownerKey).toMatch(/^[0-9a-f]{16}$/);
     expect(ownerKeyFor(tempDir())).not.toBe(lock.ownerKey);
     lock.release();
+  });
+
+  it('regression: without /proc, a reused pid is refused with a message saying the lock file can be deleted', () => {
+    const dir = tempDir();
+    // No process start times (macOS): only whether the pid exists can be told.
+    const noProc = (pid: number, running: number[]): LockProbe => ({ pid, bootId: () => null, procStart: () => null, pidExists: (p) => running.includes(p) });
+    acquireWorkerLock(dir, noProc(100, [100]));
+    const lockPath = path.join(dir, 'worker.lock');
+    // Process 100 is gone, but another program now has that number.
+    const err = (() => {
+      try {
+        acquireWorkerLock(dir, noProc(200, [100, 200]));
+      } catch (e) {
+        return e as Error;
+      }
+      throw new Error('expected a refusal');
+    })();
+    expect(err).toBeInstanceOf(WorkerLockError);
+    expect(err.message).toContain('process 100');
+    expect(err.message).toContain(`If no lab worker is running on this jobs directory`);
+    expect(err.message).toContain(`delete ${lockPath}`);
+  });
+
+  it('regression: removes a temp file a killed start left behind, but not one a live starter may be writing', () => {
+    const dir = tempDir();
+    const record = (pid: number, token: string) => `${JSON.stringify({ pid, token, bootId: 'boot-a', procStart: '1', startedAt: '' })}\n`;
+    const dead = `worker.lock.${'a'.repeat(32)}.tmp`;
+    const live = `worker.lock.${'b'.repeat(32)}.tmp`;
+    const unreadableOld = `worker.lock.${'c'.repeat(32)}.tmp`;
+    const unreadableNew = `worker.lock.${'d'.repeat(32)}.tmp`;
+    writeFileSync(path.join(dir, dead), record(300, 'a'.repeat(32)));
+    writeFileSync(path.join(dir, live), record(400, 'b'.repeat(32)));
+    writeFileSync(path.join(dir, unreadableOld), '');
+    const old = new Date(Date.now() - 10 * 60_000);
+    utimesSync(path.join(dir, unreadableOld), old, old);
+    writeFileSync(path.join(dir, unreadableNew), '');
+
+    const lock = acquireWorkerLock(dir, probe(200, { 200: '6000', 400: '1' }));
+    expect(lock.held()).toBe(true);
+    expect(readdirSync(dir).sort()).toEqual([live, unreadableNew, 'worker.lock'].sort());
+  });
+
+  it('regression: A takes over a stale lock, B moves it aside on an old reading, C locks in the gap -> A sees it no longer holds the lock', () => {
+    const dir = tempDir();
+    const lockPath = path.join(dir, 'worker.lock');
+    // A stale lock from process 100, which is gone.
+    acquireWorkerLock(dir, probe(100, { 100: '5000' }));
+    const stale = JSON.parse(readFileSync(lockPath, 'utf8')) as LockRecord;
+
+    // A finds it stale and takes over.
+    const a = acquireWorkerLock(dir, probe(200, { 200: '6000' }));
+    expect(a.held()).toBe(true);
+
+    // B read the stale lock before A replaced it, and now breaks it. C creates its lock in
+    // the gap between B's rename and B's attempt to put A's lock back.
+    let c: ReturnType<typeof acquireWorkerLock> | null = null;
+    const rename = fs.renameSync.bind(fs);
+    vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      rename(from, to);
+      vi.mocked(fs.renameSync).mockRestore();
+      c = acquireWorkerLock(dir, probe(400, { 200: '6000', 300: '7000', 400: '8000' }));
+    });
+    expect(() => breakStaleLock(lockPath, stale)).toThrow(WorkerLockError);
+
+    expect(c).not.toBeNull();
+    expect(c!.held()).toBe(true);
+    // A's lock is gone from disk, and A can tell: the start code stops on this.
+    expect(a.held()).toBe(false);
+    expect(readdirSync(dir)).toEqual(['worker.lock']);
   });
 });
