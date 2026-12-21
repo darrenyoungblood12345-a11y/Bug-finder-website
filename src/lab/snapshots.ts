@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, realpath } from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import { entries } from 'tar';
 import { JobFailure } from './ports.ts';
@@ -14,6 +15,34 @@ export interface SourceReadLimits {
   maxFileBytes?: number;
   maxTotalBytes?: number;
   maxFiles?: number;
+}
+
+function abortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? new DOMException('The job was aborted.', 'AbortError');
+}
+
+/**
+ * Settles with `work`, or rejects as soon as `signal` aborts. A stalled file system can leave
+ * a read or write pending for ever; the caller must not wait for it past its job's timeout.
+ * The work itself checks the signal between steps, so it stops at its next step and closes
+ * what it opened.
+ */
+function untilAborted<T>(work: () => Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return work();
+  if (signal.aborted) return Promise.reject(abortReason(signal));
+  const running = work();
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      running.catch(() => {});
+      reject(abortReason(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    running.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+  });
+}
+
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw abortReason(signal);
 }
 
 export interface SourceReadResult {
@@ -45,9 +74,14 @@ function isLockFile(name: string): boolean {
 
 /**
  * Reads the text files of a directory for source checks. Symbolic links are never
- * followed. Returns paths relative to `dir`, with forward slashes, sorted.
+ * followed. Returns paths relative to `dir`, with forward slashes, sorted. Rejects as soon as
+ * `signal` aborts.
  */
-export async function readSourceFiles(dir: string, limits: SourceReadLimits = {}): Promise<SourceReadResult> {
+export function readSourceFiles(dir: string, limits: SourceReadLimits = {}, signal?: AbortSignal): Promise<SourceReadResult> {
+  return untilAborted(() => readSourceFilesUnguarded(dir, limits, signal), signal);
+}
+
+async function readSourceFilesUnguarded(dir: string, limits: SourceReadLimits, signal: AbortSignal | undefined): Promise<SourceReadResult> {
   const maxFileBytes = limits.maxFileBytes ?? 256 * 1024;
   const maxTotalBytes = limits.maxTotalBytes ?? 20 * 1024 * 1024;
   const maxFiles = limits.maxFiles ?? 5000;
@@ -60,6 +94,7 @@ export async function readSourceFiles(dir: string, limits: SourceReadLimits = {}
     const names = (await readdir(absDir)).sort();
     for (const name of names) {
       if (stopped) return;
+      throwIfAborted(signal);
       const rel = relDir ? `${relDir}/${name}` : name;
       const abs = path.join(absDir, name);
       const info = await lstat(abs);
@@ -132,6 +167,8 @@ export interface ExtractOptions {
   snapshotId: string;
   destDir: string;
   limits?: ExtractLimits;
+  /** The job's signal: extraction rejects as soon as it aborts, even if a read or write is stuck. */
+  signal?: AbortSignal;
 }
 
 export interface ExtractSummary {
@@ -162,12 +199,41 @@ function invalid(message: string, cause?: unknown): JobFailure {
   return new JobFailure('snapshot_invalid', message, cause === undefined ? undefined : { cause });
 }
 
+function diskWriteFailed(message: string, cause?: unknown): JobFailure {
+  // Not the snapshot's fault: the lab's own disk did not take the bytes.
+  return new JobFailure('internal', message, cause === undefined ? undefined : { cause });
+}
+
+/**
+ * Writes all of `chunk`. One write call may take fewer bytes than it was given (a full disk,
+ * a signal); the rest is written again, and a write that makes no progress is an error.
+ */
+async function writeFully(out: FileHandle, chunk: Uint8Array): Promise<number> {
+  let offset = 0;
+  while (offset < chunk.length) {
+    let bytesWritten: number;
+    try {
+      ({ bytesWritten } = await out.write(chunk, offset, chunk.length - offset));
+    } catch (err) {
+      throw diskWriteFailed('The lab could not write a snapshot file to disk.', err);
+    }
+    if (!Number.isInteger(bytesWritten) || bytesWritten <= 0) throw diskWriteFailed('The lab could not write a snapshot file to disk (no progress).');
+    offset += bytesWritten;
+  }
+  return offset;
+}
+
 /**
  * Verifies and extracts `<snapshotDir>/<snapshotId>.tar.gz` into `destDir` (created if
- * missing; it must be empty). Only regular files and directories are written.
+ * missing; it must be empty). Only regular files and directories are written. Rejects as soon
+ * as `options.signal` aborts.
  */
-export async function extractSnapshot(options: ExtractOptions): Promise<ExtractSummary> {
-  const { snapshotDir, snapshotId, destDir } = options;
+export function extractSnapshot(options: ExtractOptions): Promise<ExtractSummary> {
+  return untilAborted(() => extractSnapshotUnguarded(options), options.signal);
+}
+
+async function extractSnapshotUnguarded(options: ExtractOptions): Promise<ExtractSummary> {
+  const { snapshotDir, snapshotId, destDir, signal } = options;
   const maxEntries = options.limits?.maxEntries ?? 20_000;
   const maxTotalBytes = options.limits?.maxTotalBytes ?? 200 * 1024 * 1024;
   if (!SNAPSHOT_ID.test(snapshotId)) throw invalid('The snapshot id is not a sha256 digest.');
@@ -187,7 +253,11 @@ export async function extractSnapshot(options: ExtractOptions): Promise<ExtractS
     if (!stat.isFile()) throw invalid('The snapshot is not a regular file.');
 
     const hash = createHash('sha256');
-    for await (const chunk of handle.createReadStream({ start: 0, autoClose: false })) hash.update(chunk as Buffer);
+    for await (const chunk of handle.createReadStream({ start: 0, autoClose: false })) {
+      throwIfAborted(signal);
+      hash.update(chunk as Buffer);
+    }
+    throwIfAborted(signal);
     if (hash.digest('hex') !== snapshotId) throw invalid('The snapshot file does not match its sha256 id.');
 
     await mkdir(destDir, { recursive: true, mode: DIR_MODE });
@@ -203,6 +273,7 @@ export async function extractSnapshot(options: ExtractOptions): Promise<ExtractS
     const input = handle.createReadStream({ start: 0, autoClose: false });
     try {
       for await (const entry of entries(input, { strict: true })) {
+        throwIfAborted(signal);
         summary.entries++;
         if (summary.entries > maxEntries) throw invalid(`The snapshot has more than ${maxEntries} entries.`);
         const isFile = FILE_TYPES.has(entry.type);
@@ -233,9 +304,14 @@ export async function extractSnapshot(options: ExtractOptions): Promise<ExtractS
         try {
           let written = 0;
           for await (const chunk of entry.body) {
-            written += chunk.length;
-            if (summary.bytes + written > maxTotalBytes) throw invalid(`The snapshot holds more than ${maxTotalBytes} bytes.`);
-            await out.write(chunk);
+            throwIfAborted(signal);
+            if (summary.bytes + written + chunk.length > maxTotalBytes) throw invalid(`The snapshot holds more than ${maxTotalBytes} bytes.`);
+            written += await writeFully(out, chunk);
+          }
+          // The archive's header says how long the file is; anything else is a truncated copy.
+          const onDisk = (await out.stat()).size;
+          if (written !== entry.size || onDisk !== entry.size) {
+            throw diskWriteFailed(`The lab wrote ${onDisk} of ${entry.size} bytes of a snapshot file, so the extracted copy is not used.`);
           }
           summary.bytes += written;
           await out.chmod(FILE_MODE);
@@ -246,12 +322,16 @@ export async function extractSnapshot(options: ExtractOptions): Promise<ExtractS
       }
     } catch (err) {
       if (err instanceof JobFailure) throw err;
+      if (signal?.aborted) throw abortReason(signal);
       throw invalid('The snapshot could not be read as a tar archive.', err);
     } finally {
       input.destroy();
     }
     // Explicit modes, so the umask cannot hide the tree from the unprivileged container user.
-    for (const dir of madeDirs) await chmod(dir, DIR_MODE);
+    for (const dir of madeDirs) {
+      throwIfAborted(signal);
+      await chmod(dir, DIR_MODE);
+    }
     return summary;
   } finally {
     await handle.close();
