@@ -39,7 +39,7 @@ describe('model source review coverage', () => {
     expect(result.coverage).toEqual({ complete: true, unreviewed_paths: [], indeterminate: false });
   });
 
-  it('files left out by the reader are listed; skipped directories and lock files are out of scope', async () => {
+  it('files left out by the reader are listed; skipped directories, lock files and binary assets are out of scope', async () => {
     const model = fakeModel({ reply: () => JSON.stringify({ findings: [FINDING] }) });
     const omitted = [
       { path: 'big.js', reason: 'larger than 256 KB' },
@@ -49,7 +49,7 @@ describe('model source review coverage', () => {
     ];
     const result = valid(await createModelSourceReviewer({ model })(input([SERVER, UTIL], omitted)));
     expect(result.outcome).toBe('flagged');
-    expect(result.coverage).toEqual({ complete: false, unreviewed_paths: ['big.js', 'logo.png'], indeterminate: false });
+    expect(result.coverage).toEqual({ complete: false, unreviewed_paths: ['big.js'], indeterminate: false });
   });
 
   it('files dropped to fit the prompt are listed', async () => {

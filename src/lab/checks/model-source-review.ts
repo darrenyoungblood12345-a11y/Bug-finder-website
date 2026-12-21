@@ -15,6 +15,40 @@ const PROMPT_MARGIN_TOKENS = 2000;
 const EXCERPT_MAX = 300;
 const EXPECTED = 'No security concern at this location.';
 
+/**
+ * Files that are clearly not source: images, fonts, archives, media, compiled files and PDFs. The
+ * reader leaves them out as binary or oversized and the model could not read them anyway, so they
+ * are out of scope for this review's coverage. Anything else the reader left out is listed.
+ */
+const ASSET_EXTENSIONS = new Set([
+  'png', 'jpg', 'jpeg', 'gif', 'bmp', 'ico', 'webp', 'avif', 'tif', 'tiff', 'psd', 'heic',
+  'woff', 'woff2', 'ttf', 'otf', 'eot',
+  'zip', 'gz', 'tgz', 'bz2', 'xz', 'zst', '7z', 'rar', 'tar', 'jar', 'war',
+  'mp3', 'mp4', 'm4a', 'aac', 'wav', 'flac', 'ogg', 'oga', 'ogv', 'webm', 'mov', 'avi', 'mkv',
+  'exe', 'dll', 'so', 'dylib', 'o', 'a', 'obj', 'lib', 'class', 'pyc', 'pyo', 'wasm', 'node',
+  'pdf',
+]);
+/** Names a symbolic link may have and still be taken for a source file rather than a directory. */
+const SOURCE_EXTENSIONS = new Set([
+  'js', 'mjs', 'cjs', 'ts', 'mts', 'cts', 'jsx', 'tsx', 'vue', 'svelte', 'html', 'htm', 'css', 'scss',
+  'py', 'rb', 'go', 'rs', 'java', 'kt', 'scala', 'swift', 'php', 'cs', 'c', 'h', 'cc', 'cpp', 'hpp', 'sh', 'sql',
+  'json', 'yml', 'yaml', 'toml', 'xml', 'md', 'txt',
+]);
+
+function extensionOf(filePath: string): string {
+  const name = filePath.split('/').at(-1) ?? '';
+  const dot = name.lastIndexOf('.');
+  return dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
+}
+
+function inReviewScope(filePath: string): boolean {
+  return !ASSET_EXTENSIONS.has(extensionOf(filePath));
+}
+
+function isSourceFileName(filePath: string): boolean {
+  return SOURCE_EXTENSIONS.has(extensionOf(filePath));
+}
+
 const REASON_NO_FILES = 'There were no readable source files to review.';
 const REASON_TOO_LARGE = "None of the source files fit in the local model's context window.";
 const REASON_UNAVAILABLE = 'The local model was unavailable, so the review did not run.';
@@ -333,10 +367,11 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
       }
 
       const omittedTotal = input.omitted.length + ownOmitted;
-      // Every file the reader passed in is in scope: left out by the reader, unreadable, or
-      // dropped to fit the prompt, it was not reviewed. A cut-off reply, or verified suspicions
-      // over the report cap, leave a gap that no file list describes.
-      const left = omittedCoverage(input.omitted, () => true);
+      // Every file the reader passed in is in scope: unreadable, or dropped to fit the prompt, it
+      // was not reviewed. So is every file the reader left out, except binary assets named as
+      // such. A cut-off reply, or verified suspicions over the report cap, leave a gap that no
+      // file list describes.
+      const left = omittedCoverage(input.omitted, inReviewScope, isSourceFileName);
       const unreadable = input.files.filter((f) => typeof f.content !== 'string').map((f) => f.path);
       const coverage = sourceCoverage([...left.paths, ...unreadable, ...droppedPaths], left.indeterminate || truncated || overCap > 0);
       const summary = clipText(

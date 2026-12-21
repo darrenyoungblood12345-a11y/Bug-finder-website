@@ -598,7 +598,7 @@ export async function cookieFlagsSourceResult(files: readonly SourceFile[], opti
   }
   for (; next < sources.length; next++) unreviewed.push((sources[next] as SourceFile).path);
   throwIfAborted();
-  const left = omittedCoverage(omitted, isSourceCodePath);
+  const left = omittedCoverage(omitted, isSourceCodePath, isSourceCodePath);
   // A report cap is not tied to the files listed: what it hid is unknown.
   const coverage = sourceCoverage([...unreviewed, ...left.paths], left.indeterminate || capReached);
   const notFullyRead = sources.length - filesRead;

@@ -62,13 +62,14 @@ export function sourceCoverage(unreviewed: Iterable<string>, indeterminate: bool
  * Which files the snapshot reader left out count against a review's coverage. Directories the
  * reader always skips (.git, node_modules) and lock files are never reviewed by any check, so
  * they are out of scope. Every other entry is in scope when `inScope` accepts its path. A
- * symbolic link without a file extension may stand for a directory of unknown files, and a
- * reader that stopped at its source budget did not list what came after: both make the
- * coverage indeterminate.
+ * symbolic link is taken for a file only when `linkedFile` accepts its path (a source file
+ * name); any other link may stand for a directory of unknown files. That, and a reader that
+ * stopped at its source budget without listing what came after, make the coverage indeterminate.
  */
 export function omittedCoverage(
   omitted: ReadonlyArray<{ path: string; reason?: string }>,
   inScope: (path: string) => boolean,
+  linkedFile: (path: string) => boolean = () => false,
 ): { paths: string[]; indeterminate: boolean } {
   const paths: string[] = [];
   let indeterminate = false;
@@ -76,7 +77,7 @@ export function omittedCoverage(
     const reason = entry.reason ?? '';
     if (reason.endsWith('directory skipped') || reason === 'lock file') continue;
     if (reason.startsWith('source budget reached')) indeterminate = true;
-    if (reason.startsWith('symbolic link') && !/\.[A-Za-z0-9]+$/.test(entry.path.split('/').at(-1) ?? '')) indeterminate = true;
+    if (reason.startsWith('symbolic link') && !linkedFile(entry.path)) indeterminate = true;
     if (inScope(entry.path)) paths.push(entry.path);
   }
   return { paths, indeterminate };
