@@ -562,7 +562,7 @@ describe('docker executor: user input stays out of logs', () => {
         if (args[0] === 'run' && args.includes('--rm')) {
           const dir = args[args.indexOf('-v') + 1]!.replace(/:\/probe:ro$/, '');
           plan = JSON.parse(readFileSync(path.join(dir, 'inputs.json'), 'utf8')) as Plan;
-          const line = { reachable: true, signIn: { status: 302, cookieCount: 1 }, submissions: plan.submissions.map(() => ({ status: probeStatus })), error: null };
+          const line = { reachable: true, signIn: { status: 302, cookieCount: 1 }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, submissions: plan.submissions.map(() => ({ status: probeStatus })), error: null };
           return { code: 0, stdout: `${JSON.stringify(line)}\n`, stderr: '' };
         }
         if (args[0] === 'logs') return { code: 0, stdout: appOutput(plan!, password), stderr: '' };

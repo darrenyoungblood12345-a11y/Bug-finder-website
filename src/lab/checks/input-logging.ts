@@ -6,15 +6,19 @@ import { submissionsFrom, writeTraffic, type Submission, type TrafficWriter, typ
 import { redactClipped, redactText } from '../redact.ts';
 import { clipTail, clipText, elapsedMs, noVerdictResult, plainText } from './common.ts';
 import { readInputManifest, type InputManifest } from './input-manifest.ts';
+import { sessionEstablished } from './session-cookie.ts';
 import { detectStack } from './stack.ts';
 
 export type { InputProbeResult } from '../../../lab-probe/probe.mjs';
 
 /** Shape of what the probe prints with --inputs. Anything else coming out of a container is rejected. */
+const httpStatus = z.number().int().min(0).max(999);
 export const inputProbeResultSchema = z.strictObject({
   reachable: z.boolean(),
-  signIn: z.strictObject({ status: z.number().int().min(0).max(999), cookieCount: z.number().int().min(0).max(100_000) }).nullable(),
-  submissions: z.array(z.strictObject({ status: z.number().int().min(0).max(999) })).max(100),
+  signIn: z.strictObject({ status: httpStatus, cookieCount: z.number().int().min(0).max(100_000) }).nullable(),
+  session: z.strictObject({ target: z.enum(['redirect', 'root']), withCookies: httpStatus, withoutCookies: httpStatus }).optional(),
+  control: z.strictObject({ status: httpStatus, toSignIn: z.boolean() }).optional(),
+  submissions: z.array(z.strictObject({ status: httpStatus, toSignIn: z.boolean().optional() })).max(100),
   error: z.string().max(1000).nullable(),
 });
 
@@ -68,6 +72,25 @@ const PASSWORD_REMEDIATION =
 
 function accepted(status: number | undefined): boolean {
   return status !== undefined && status >= 200 && status <= 399;
+}
+
+type ProbeAnswer = { status: number; toSignIn?: boolean } | undefined;
+
+/** A post the app processed: a success or redirect status, but not a redirect to the sign-in page. */
+function processed(answer: ProbeAnswer): boolean {
+  return answer !== undefined && accepted(answer.status) && answer.toSignIn !== true;
+}
+
+/**
+ * Whether the sign-in's cookies carry a session: the page it led to accepts them and turns a
+ * request without them away (as the session-cookie check confirms a session), or the first
+ * declared route, posted without them, is turned away (401, 403 or a redirect to the sign-in).
+ * The second only counts together with the posts made with the cookies being processed.
+ */
+function sessionConfirmed(probe: InputProbeResult): boolean {
+  if (sessionEstablished(probe.session)) return true;
+  const control = probe.control;
+  return control !== undefined && (control.status === 401 || control.status === 403 || control.toSignIn);
 }
 
 function plural(count: number, one: string, many: string = `${one}s`): string {
@@ -179,24 +202,55 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
         durationMs,
       );
     }
+    // A redirect is how many apps answer a wrong password too: without a session cookie, and a
+    // session the lab can confirm, the posts may never have been processed.
+    if (probe.signIn.cookieCount === 0) {
+      return noVerdictResult(
+        check,
+        KIND,
+        'error',
+        'The declared sign-in set no cookie, so the check did not run.',
+        `The sign-in declared in bugfinder.json (${where}) answered HTTP ${probe.signIn.status} without setting a cookie, so the lab had no session to post the inputs with. ` +
+          'The app must accept the synthetic account it is given in LAB_SYNTHETIC_USER and LAB_SYNTHETIC_PASSWORD and keep the session in a cookie.',
+        durationMs,
+      );
+    }
+    if (!sessionConfirmed(probe)) {
+      const first = manifest.inputs[0]?.path ?? '/';
+      return noVerdictResult(
+        check,
+        KIND,
+        'error',
+        'The lab could not confirm the declared sign-in, so the check did not run.',
+        `The sign-in declared in bugfinder.json (${where}) set a cookie, but nothing showed that it signed the lab in: the page it led to answered the same with and without the cookie, ` +
+          `and a post to ${first} without the cookie was not turned away (HTTP 401, 403 or a redirect to ${manifest.signIn.path}). ` +
+          'Without a confirmed session the posts may never have been processed.',
+        durationMs,
+      );
+    }
   }
 
-  const statusOf = (writing: Writing): number | undefined => {
+  const answerTo = (writing: Writing): ProbeAnswer => {
     const index = submissions.findIndex((s) => s.fields[writing.field] === writing.value);
-    return index === -1 ? undefined : probe.submissions[index]?.status;
+    return index === -1 ? undefined : probe.submissions[index];
   };
   const found = new Set(writings.filter((w) => input.output.includes(w.marker)).map((w) => w.marker));
   const passwordFound = checkPassword && input.output.includes(password);
 
   const rejected = submissions
-    .map((submission, index) => ({ path: submission.path, status: probe.submissions[index]?.status }))
-    .filter((s) => !accepted(s.status));
+    .map((submission, index) => ({ path: submission.path, answer: probe.submissions[index] }))
+    .filter((s) => !processed(s.answer));
+  const describeAnswer = (answer: ProbeAnswer): string => {
+    if (answer === undefined || answer.status === 0) return 'got no response';
+    if (answer.toSignIn && manifest.signIn) return `answered HTTP ${answer.status} with a redirect to the sign-in (${manifest.signIn.path})`;
+    return `answered HTTP ${answer.status}`;
+  };
 
   if (found.size === 0 && !passwordFound) {
     if (rejected.length > 0) {
       const listed = rejected
         .slice(0, 3)
-        .map((s) => `POST ${s.path} ${s.status === undefined || s.status === 0 ? 'got no response' : `answered HTTP ${s.status}`}`)
+        .map((s) => `POST ${s.path} ${describeAnswer(s.answer)}`)
         .join('; ');
       const detail = probe.error ? ` (${clipText(plainText(probe.error), 200)})` : '';
       return noVerdictResult(
@@ -206,7 +260,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
         'The app did not accept every declared input, so the check has no verdict.',
         clipText(
           `${plural(rejected.length, 'submission')} of ${submissions.length} were not accepted: ${listed}${detail}. ` +
-            'Every route in bugfinder.json must accept a form post (application/x-www-form-urlencoded) with a success or redirect status.',
+            'Every route in bugfinder.json must accept a form post (application/x-www-form-urlencoded) with a success or redirect status, other than a redirect to the sign-in.',
           1000,
         ),
         durationMs,
@@ -251,7 +305,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
       const own = writings.filter((w) => w.path === declared.path && w.field === field);
       if (own.length === 0) continue;
       const leaked = own.filter((w) => found.has(w.marker));
-      const acceptedCount = own.filter((w) => accepted(statusOf(w))).length;
+      const acceptedCount = own.filter((w) => processed(answerTo(w))).length;
       if (leaked.length === 0 && acceptedCount < own.length) {
         unconfirmed++;
         continue;

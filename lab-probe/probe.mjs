@@ -278,9 +278,10 @@ function cookieHeader(jar) {
   return Array.from(jar, ([name, value]) => `${name}=${value}`).join('; ');
 }
 
+/** Posts a form with the cookies in `jar` (none when it is null), keeping what the app sets. */
 async function postForm(base, routePath, fields, jar, requestTimeoutMs, signal) {
   const headers = { 'Content-Type': 'application/x-www-form-urlencoded' };
-  if (jar.size > 0) headers.Cookie = cookieHeader(jar);
+  if (jar && jar.size > 0) headers.Cookie = cookieHeader(jar);
   const response = await fetch(new URL(routePath, base), {
     method: 'POST',
     redirect: 'manual',
@@ -288,18 +289,36 @@ async function postForm(base, routePath, fields, jar, requestTimeoutMs, signal) 
     body: new URLSearchParams(fields).toString(),
     signal: requestSignal(requestTimeoutMs, signal),
   });
-  keepCookies(jar, response);
+  if (jar) keepCookies(jar, response);
+  const location = response.headers.get('location');
   await discardBody(response);
-  return response.status;
+  return { status: response.status, location };
 }
+
+/**
+ * Whether a response redirects to the declared sign-in page: how many apps answer a request
+ * without a valid session. Such an answer means the post was not processed.
+ */
+function redirectsTo(base, signInPath, status, location) {
+  if (!signInPath || status < 300 || status > 399 || !location) return false;
+  try {
+    const url = new URL(location, base);
+    return url.origin === base.origin && url.pathname === signInPath;
+  } catch {
+    return false;
+  }
+}
+
+const CONTROL_VALUE = 'lab control request';
 
 function accepted(status) {
   return status >= 200 && status <= 399;
 }
 
 /**
- * Signs in as declared (when the app has a sign-in), then posts every submission as a form with
- * the session cookies the app set. Reports status codes only: no cookie, body or value text.
+ * Signs in as declared (when the app has a sign-in), confirms the session, then posts every
+ * submission as a form with the session cookies the app set. Reports status codes and whether a
+ * response redirected to the sign-in only: no cookie, body or value text.
  *
  * @param {{ baseUrl: string, username: string, password: string,
  *   signIn: { path: string, usernameField: string, passwordField: string } | null,
@@ -325,14 +344,32 @@ export async function runInputProbe({ baseUrl, username, password, signIn, submi
 
   const jar = new Map();
   let signedIn = null;
+  let session;
+  let control;
   if (signIn) {
+    let answer;
     try {
       const fields = { [signIn.usernameField]: String(username ?? ''), [signIn.passwordField]: String(password ?? '') };
-      signedIn = { status: await postForm(base, signIn.path, fields, jar, requestTimeoutMs, signal), cookieCount: jar.size };
+      answer = await postForm(base, signIn.path, fields, jar, requestTimeoutMs, signal);
+      signedIn = { status: answer.status, cookieCount: jar.size };
     } catch (err) {
       return { reachable: true, signIn: null, submissions: [], error: `sign-in request failed: ${describeError(err)}` };
     }
-    if (!accepted(signedIn.status)) return { reachable: true, signIn: signedIn, submissions: [], error: null };
+    // Without a session cookie the posts would only reach the app as a stranger: none is made.
+    if (!accepted(signedIn.status) || jar.size === 0) return { reachable: true, signIn: signedIn, submissions: [], error: null };
+    // Two ways to confirm that the cookies carry a session: the page the sign-in led to, with
+    // and without them, as the sign-in probe does; and the first declared route, posted once
+    // without them (with a fixed value and no marker), which an app with a working sign-in
+    // turns away.
+    session = await checkSession(base, signedIn.status, answer.location, jar, requestTimeoutMs, signal);
+    const first = submissions[0];
+    const controlFields = Object.fromEntries(Object.keys(first.fields).map((name) => [name, CONTROL_VALUE]));
+    try {
+      const answered = await postForm(base, first.path, controlFields, null, requestTimeoutMs, signal);
+      control = { status: answered.status, toSignIn: redirectsTo(base, signIn.path, answered.status, answered.location) };
+    } catch {
+      control = { status: 0, toSignIn: false };
+    }
   }
 
   const results = [];
@@ -340,13 +377,17 @@ export async function runInputProbe({ baseUrl, username, password, signIn, submi
   for (const submission of submissions) {
     if (signal?.aborted) break;
     try {
-      results.push({ status: await postForm(base, submission.path, submission.fields, jar, requestTimeoutMs, signal) });
+      const answered = await postForm(base, submission.path, submission.fields, jar, requestTimeoutMs, signal);
+      results.push({ status: answered.status, toSignIn: redirectsTo(base, signIn?.path, answered.status, answered.location) });
     } catch (err) {
-      results.push({ status: 0 });
+      results.push({ status: 0, toSignIn: false });
       error ??= `a submission to ${submission.path} failed: ${describeError(err)}`;
     }
   }
-  return { reachable: true, signIn: signedIn, submissions: results, error: error && clip(error, MAX_ERROR) };
+  const result = { reachable: true, signIn: signedIn };
+  if (session) result.session = session;
+  if (control) result.control = control;
+  return { ...result, submissions: results, error: error && clip(error, MAX_ERROR) };
 }
 
 function positiveInt(raw, fallback) {

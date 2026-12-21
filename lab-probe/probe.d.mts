@@ -61,10 +61,20 @@ export interface InputSubmission {
 
 export interface InputProbeResult {
   reachable: boolean;
-  /** Null when the app declares no sign-in or the sign-in request got no response. */
+  /** Null when the app declares no sign-in or the sign-in request got no response. `cookieCount`: cookies kept with a value. */
   signIn: { status: number; cookieCount: number } | null;
-  /** One entry per submission made, in order. Status 0 means no response. Empty when sign-in failed. */
-  submissions: Array<{ status: number }>;
+  /** After a sign-in that answered 2xx/3xx and set a cookie: the page it led to, with and without the cookies. */
+  session?: ProbeSession;
+  /**
+   * After the same sign-in: the first declared route posted once without the cookies, with a
+   * fixed value and no marker. `toSignIn`: answered with a redirect to the declared sign-in path.
+   */
+  control?: { status: number; toSignIn: boolean };
+  /**
+   * One entry per submission made, in order. Status 0 means no response. `toSignIn`: answered
+   * with a redirect to the declared sign-in path. Empty when the sign-in failed or set no cookie.
+   */
+  submissions: Array<{ status: number; toSignIn?: boolean }>;
   error: string | null;
 }
 
