@@ -210,14 +210,23 @@ async function checkSession(base, status, location, jar, requestTimeoutMs, signa
   return { target, withCookies, withoutCookies };
 }
 
-const ROUTE_PATH = /^\/(?:[A-Za-z0-9_-][A-Za-z0-9._-]*\/?)*$/;
+const MAX_ROUTE = 64;
+const ROUTE_SEGMENT = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/;
 const FIELD_NAME = /^[A-Za-z_][A-Za-z0-9_.-]{0,39}$/;
 const MAX_SUBMISSIONS = 40;
 const MAX_FIELDS = 5;
 const MAX_VALUE = 1000;
 
+/**
+ * A same-origin path such as "/notes" or "/a/b/": length first, then each segment on its own, so
+ * the check takes linear time (one pattern with a repeated, optional "/" can take exponential time).
+ */
 function isRoute(value) {
-  return typeof value === 'string' && value.length <= 64 && ROUTE_PATH.test(value);
+  if (typeof value !== 'string' || value.length > MAX_ROUTE || !value.startsWith('/')) return false;
+  if (value === '/') return true;
+  const segments = value.slice(1).split('/');
+  if (segments.at(-1) === '') segments.pop();
+  return segments.every((segment) => ROUTE_SEGMENT.test(segment));
 }
 
 function isField(value) {
