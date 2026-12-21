@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { CHECK_COOKIE_FLAGS_SOURCE } from '../../checks/catalog.ts';
 import type { CheckResultV1, ObservationV1 } from '../contract.ts';
 import type { SourceFile } from '../ports.ts';
+import { redactText } from '../redact.ts';
 import { clipText, elapsedMs, noVerdictResult, plainText } from './common.ts';
 
 const KIND = 'source_review' as const;
@@ -500,7 +501,9 @@ const NOT_RUN = ' This is a suspicion from reading the source; the code was not 
 function toObservation(hit: CookieRuleHit, key: string): ObservationV1 {
   const filePath = plainText(hit.path);
   const where = `Line ${hit.line} of ${clipText(filePath, 300)}`;
-  const excerpt = clipText(plainText(hit.text.trim()), EXCERPT_MAX);
+  // The flagged line is repository text: hard-coded values in it are removed before it is kept.
+  const redacted = redactText(hit.text.trim(), 'source');
+  const excerpt = clipText(plainText(redacted.text), EXCERPT_MAX);
   return {
     key,
     title: RULE_TEXT[hit.rule].title,
@@ -517,7 +520,7 @@ function toObservation(hit: CookieRuleHit, key: string): ObservationV1 {
         type: 'source_excerpt',
         summary: clipText(`${filePath}, line ${hit.line}`, 500),
         data: { path: clipText(filePath, 400), line: hit.line, text: excerpt },
-        redactions: [],
+        redactions: redacted.redactions,
       },
     ],
   };

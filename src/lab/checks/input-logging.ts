@@ -3,6 +3,7 @@ import { CHECK_INPUT_NOT_LOGGED, SCENARIO_DECLARED_INPUT } from '../../checks/ca
 import type { CheckResultV1, EvidenceV1, ObservationV1 } from '../contract.ts';
 import type { InputProbeResult } from '../../../lab-probe/probe.mjs';
 import { submissionsFrom, writeTraffic, type Submission, type TrafficWriter, type Writing } from '../traffic.ts';
+import { redactText } from '../redact.ts';
 import { clipTail, clipText, elapsedMs, noVerdictResult, plainText } from './common.ts';
 import { readInputManifest, type InputManifest } from './input-manifest.ts';
 import { detectStack } from './stack.ts';
@@ -126,12 +127,20 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
   const check = CHECK_INPUT_NOT_LOGGED;
   const checkPassword = manifest.signIn !== null && password.length > 0;
 
-  /** Output as shown in reports: markers and the password replaced, plain text. */
+  /** What the redactor removed from the output shown in this result, by kind. */
+  const removedKinds = new Set<string>();
+  /**
+   * Output as shown in reports: markers and the password replaced, then anything that looks like
+   * a secret the app printed (a token, a credential in a URL, a value after a secret-like name)
+   * removed by the shared redactor, as plain text.
+   */
   const mask = (text: string): string => {
     let masked = text;
     for (const writing of writings) masked = masked.split(writing.marker).join('[marker]');
     if (password) masked = masked.split(password).join('[password]');
-    return plainText(masked);
+    const redacted = redactText(masked, 'output');
+    for (const kind of redacted.redactions) removedKinds.add(kind.replace(/^\d+ /, ''));
+    return plainText(redacted.text);
   };
 
   if (!probe.reachable) {
@@ -139,8 +148,10 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     let reason = `The app did not start within ${seconds} seconds`;
     if (typeof input.exitCode === 'number') reason += ` (it exited with code ${input.exitCode})`;
     reason += '.';
-    const tail = clipTail(mask(input.output).trim(), 500);
-    if (tail) reason += ` Last output: ${tail}`;
+    // Only the last lines are shown; the first of them is dropped when it would be cut in two.
+    const recent = input.output.length > 4000 ? input.output.slice(input.output.indexOf('\n', input.output.length - 4000) + 1 || input.output.length) : input.output;
+    const tail = clipTail(mask(recent).trim(), 500);
+    if (tail) reason += ` Last output (secret-like values removed): ${tail}`;
     return noVerdictResult(check, KIND, 'error', 'The app could not be started, so the check did not run.', clipText(reason, 1000), durationMs);
   }
 
@@ -220,12 +231,17 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
       .slice(0, MAX_LOG_LINES)
       .map((line) => clipText(mask(line).trim(), MAX_LOG_LINE));
 
-  const logEvidence = (needles: string[], what: string, redactions: string[]): EvidenceV1 => ({
-    type: 'process_log',
-    summary: clipText(`Lines the app printed that contain ${what}, with ${redactions.join(' and ')} masked.`, 500),
-    data: { lines: linesWith(needles) },
-    redactions: redactions.map((r) => clipText(`${r} replaced by [${r === 'test markers' ? 'marker' : 'password'}]`, 200)),
-  });
+  const logEvidence = (needles: string[], what: string, redactions: string[]): EvidenceV1 => {
+    removedKinds.clear();
+    const lines = linesWith(needles);
+    const removed = [...removedKinds].map((kind) => clipText(`${kind} removed by the redactor`, 200));
+    return {
+      type: 'process_log',
+      summary: clipText(`Lines the app printed that contain ${what}, with ${redactions.join(' and ')} masked${removed.length > 0 ? ' and secret-like values removed' : ''}.`, 500),
+      data: { lines },
+      redactions: [...redactions.map((r) => clipText(`${r} replaced by [${r === 'test markers' ? 'marker' : 'password'}]`, 200)), ...removed].slice(0, 20),
+    };
+  };
 
   const observations: ObservationV1[] = [];
   let unconfirmed = 0;

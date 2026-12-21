@@ -5,6 +5,7 @@ import type { ModelClient } from '../../core/ports.ts';
 import { checkResultSchema, SEVERITIES } from '../contract.ts';
 import type { CheckRef, CheckResultV1, ObservationV1, Severity } from '../contract.ts';
 import type { SourceFile, SourceReviewer, SourceReviewInput } from '../ports.ts';
+import { redactText, scrubValues } from '../redact.ts';
 import { clipText, elapsedMs, noVerdictResult } from './common.ts';
 
 const KIND = 'source_review' as const;
@@ -147,6 +148,19 @@ interface ReviewedFile {
   lines: string[];
   /** Whitespace-normalized lines, computed once on first use for quote matching. */
   normalized: string[] | null;
+  /** Values the redactor removes from this file, computed once on first use. Never stored. */
+  secrets: string[] | null;
+}
+
+/**
+ * Model text about a file, with every value the redactor would remove from that file taken out:
+ * a model explaining a hard-coded secret tends to repeat it.
+ */
+function safeProse(text: string, file: ReviewedFile): { text: string; changed: boolean } {
+  file.secrets ??= redactText(file.lines.join('\n'), 'source').removed;
+  const scrubbed = scrubValues(text, file.secrets);
+  const redacted = redactText(scrubbed.text, 'source');
+  return { text: redacted.text, changed: scrubbed.count > 0 || redacted.removed.length > 0 };
 }
 
 function verifyClaim(claim: Claim, files: Map<string, ReviewedFile>): ObservationV1 | null {
@@ -167,10 +181,18 @@ function verifyClaim(claim: Claim, files: Map<string, ReviewedFile>): Observatio
   if (best === null) return null;
 
   const category = kebab(claim.category);
-  const realLine = lines[best - 1] ?? '';
-  const title = clipText(normalizeSpace(claim.title ?? '') || category, 200);
-  const observed = clipText((claim.explanation ?? '').trim() || title, 1000);
-  const remediation = (claim.remediation ?? '').trim();
+  // The cited line is repository text and the rest is model text about it: both may repeat a
+  // value hard-coded in the file, so both go through the shared redactor before they are kept.
+  const line = redactText(lines[best - 1] ?? '', 'source');
+  let proseChanged = false;
+  const prose = (text: string): string => {
+    const safe = safeProse(text, file);
+    proseChanged ||= safe.changed;
+    return safe.text;
+  };
+  const title = clipText(prose(normalizeSpace(claim.title ?? '')) || category, 200);
+  const observed = clipText(prose((claim.explanation ?? '').trim()) || title, 1000);
+  const remediation = prose((claim.remediation ?? '').trim());
   return {
     key: observationKey(claim.path, category, claim.quote),
     title,
@@ -184,8 +206,8 @@ function verifyClaim(claim: Claim, files: Map<string, ReviewedFile>): Observatio
       {
         type: 'source_excerpt',
         summary: clipText(`${claim.path}, line ${best}`, 500),
-        data: { path: clipText(claim.path, 400), line: best, text: clipText(realLine, EXCERPT_MAX) },
-        redactions: [],
+        data: { path: clipText(claim.path, 400), line: best, text: clipText(line.text, EXCERPT_MAX) },
+        redactions: [...line.redactions, ...(proseChanged ? ["secret-like values in the model's text about this line"] : [])],
       },
     ],
   };
@@ -287,7 +309,7 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
       if (input.signal.aborted) return cancelled();
       if (claims === null) return fail('The model source review did not produce a result.', truncated ? REASON_TRUNCATED : REASON_UNREADABLE);
 
-      const fileLines = new Map<string, ReviewedFile>(included.map((f) => [f.path, { lines: f.lines, normalized: null }] as const));
+      const fileLines = new Map<string, ReviewedFile>(included.map((f) => [f.path, { lines: f.lines, normalized: null, secrets: null }] as const));
       const observations: ObservationV1[] = [];
       const seen = new Set<string>();
       let unmatched = 0;

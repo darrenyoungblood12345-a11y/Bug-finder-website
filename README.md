@@ -275,7 +275,12 @@ Every value in `.env.example` is a placeholder.
 - The app under test runs in a container with no outside network, a read-only file system,
   dropped capabilities, and memory, CPU and process limits. Repository content and model
   output are treated as data and are escaped wherever they are shown.
-- Evidence is redacted before it is stored, and each record says what was removed.
+- Evidence is redacted before it is stored, and each record says what was removed. App output
+  (a startup log tail, logged lines) and source lines kept by a check go through one shared
+  redactor (`src/lab/redact.ts`) that removes values after secret-like names, credentials in
+  URLs, authorization values, cookie values, tokens in known formats, long token-like strings
+  and email addresses. It is conservative but pattern based: a secret in an unusual shape can
+  still get through, so checks prefer a file and line or a count to raw text.
 - A personal agent is named by the website from ids it has already authorized, never from
   anything a user sent. The agent manager can only create a home with such a name from the
   operator's template; neither the browser nor an agent can choose a path, a command, a
@@ -294,6 +299,9 @@ Every value in `.env.example` is a placeholder.
   resolved automatically, because commit relations are only computed for a bounded set.
 - Old snapshots are not cleaned up yet.
 - Only one application stack is supported by the assertion checks.
+- The session-cookie check gives a verdict only when the page the sign-in leads to (its
+  redirect target, else `/`) accepts the request with the sign-in's cookies and turns it away
+  without them. An app that signs in without such a page gets no verdict.
 - The input-logging check reads only what the app prints to stdout and stderr, at most 256 KB.
   Log files written to disk, logs sent to other services and stored data are not examined, and
   an app that prints more than that ends with no verdict unless an entry was already found.

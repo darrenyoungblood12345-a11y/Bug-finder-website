@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { CHECK_SESSION_COOKIE_HTTPONLY, SCENARIO_SYNTHETIC_SIGN_IN } from '../../checks/catalog.ts';
 import type { CheckResultV1, EvidenceV1, JsonValue } from '../contract.ts';
 import type { ProbeResult, ProbeSession } from '../../../lab-probe/probe.mjs';
+import { redactText } from '../redact.ts';
 import { clipText, noVerdictResult, plainText } from './common.ts';
 
 export type { ProbeResult, ProbeCookie, ProbeSession } from '../../../lab-probe/probe.mjs';
@@ -61,6 +62,18 @@ export function sessionEstablished(session: ProbeSession | undefined): boolean {
   return withCookies >= 200 && withCookies <= 299 && turnedAway;
 }
 
+/**
+ * App output for a reason: redacted, as plain text, and without a first line that clipping cut
+ * in two (its start, perhaps a name that marks a secret, is gone).
+ */
+function safeLogTail(tail: string): string {
+  let text = tail;
+  if (text.startsWith('...')) {
+    const newline = text.indexOf('\n');
+    text = newline === -1 ? '' : text.slice(newline + 1);
+  }
+  return plainText(redactText(text, 'output').text).trim();
+}
 
 /** Parses probe stdout: the last non-empty line must be one JSON object of the right shape. */
 export function parseProbeOutput(stdout: string): ProbeResult | null {
@@ -114,7 +127,7 @@ export function sessionCookieResult(input: SessionCookieInput): CheckResultV1 {
   // Cookie names and attributes are chosen by the app under test: show them as plain text.
   const probe: ProbeResult = {
     ...input.probe,
-    error: input.probe.error === null ? null : plainText(input.probe.error),
+    error: input.probe.error === null ? null : plainText(redactText(input.probe.error, 'output').text),
     signIn: input.probe.signIn && {
       ...input.probe.signIn,
       cookies: input.probe.signIn.cookies.map((cookie) => ({
@@ -131,7 +144,8 @@ export function sessionCookieResult(input: SessionCookieInput): CheckResultV1 {
     let reason = `The app did not start within ${seconds} seconds`;
     if (typeof input.exitCode === 'number') reason += ` (it exited with code ${input.exitCode})`;
     reason += '.';
-    if (input.logTail) reason += ` Last output: ${clipText(input.logTail, 500)}`;
+    const tail = input.logTail ? safeLogTail(input.logTail) : '';
+    if (tail) reason += ` Last output (secret-like values removed): ${clipText(tail, 500)}`;
     return noVerdictResult(check, KIND, 'error', 'The app could not be started, so the check did not run.', reason, durationMs);
   }
 
