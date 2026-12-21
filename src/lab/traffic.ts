@@ -85,10 +85,21 @@ export const MAX_WRITING_CHARS = 300;
 
 /**
  * A marker is letters, digits and a dash, so it reads the same in a log line whether the app
- * printed the raw value, its URL encoding or its JSON escaping.
+ * printed the raw value, its URL encoding or its JSON escaping. Lowercase hex: the check
+ * matches it in any case, so an app that upper-cases what it logs is still caught.
  */
 export function newMarker(): string {
   return MARKER_PREFIX + randomBytes(8).toString('hex');
+}
+
+/** The short marker at the start of a value, so it survives an app that logs only the start. */
+export function newHeadMarker(): string {
+  return MARKER_PREFIX + randomBytes(4).toString('hex');
+}
+
+/** What is submitted for `text`: a short marker, the text, and the full marker at the end. */
+export function submittedValue(headMarker: string, text: string, marker: string): string {
+  return `${headMarker} ${text} ref ${marker}`;
 }
 
 /** One line of plain text, with no marker the model may have copied, or '' when nothing is left. */
@@ -106,10 +117,13 @@ export interface Writing {
   path: string;
   inputLabel: string;
   field: string;
-  /** The model's text as written, without the marker. */
+  /** The model's text as written, without the markers. */
   text: string;
+  /** The full marker, at the end of the value. */
   marker: string;
-  /** What is submitted: the text followed by the marker. */
+  /** A short marker at the start of the value. */
+  headMarker: string;
+  /** What is submitted: see submittedValue. */
   value: string;
 }
 
@@ -140,7 +154,9 @@ export async function writeTraffic(writers: readonly TrafficWriter[], inputs: re
         const text = cleanWriting(reply);
         if (!text) return { ok: false, reason: `The local model "${writer.model}" returned no usable text for ${where}.` };
         const marker = newMarker();
-        writings.push({ model: writer.model, userType, inputIndex, path: input.path, inputLabel: input.label, field, text, marker, value: `${text} ref ${marker}` });
+        const headMarker = newHeadMarker();
+        const value = submittedValue(headMarker, text, marker);
+        writings.push({ model: writer.model, userType, inputIndex, path: input.path, inputLabel: input.label, field, text, marker, headMarker, value });
       }
     }
   }

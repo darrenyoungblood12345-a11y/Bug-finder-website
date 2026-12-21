@@ -74,6 +74,31 @@ function accepted(status: number | undefined): boolean {
   return status !== undefined && status >= 200 && status <= 399;
 }
 
+/** Text of an entry at least this long (in characters) is also looked for by its start. */
+export const MIN_TEXT_PIECE = 24;
+const ANY_MARKER = /bfm-[0-9a-f]+/gi;
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Lowercase strings whose presence in the lowercased output means the entry reached the logs:
+ * its markers (the short one at the start survives an app that logs only the start of a
+ * value), and, when the text is long enough to be distinctive, its first MIN_TEXT_PIECE
+ * characters as typed, form-encoded, percent-encoded and JSON-escaped. Lowercase, so an app
+ * that changes the case of what it logs is still caught.
+ */
+export function leakNeedles(writing: Pick<Writing, 'marker' | 'headMarker' | 'text'>): string[] {
+  const needles = [writing.marker, writing.headMarker];
+  const chars = Array.from(writing.text);
+  if (chars.length >= MIN_TEXT_PIECE) {
+    const piece = chars.slice(0, MIN_TEXT_PIECE).join('');
+    needles.push(piece, new URLSearchParams({ v: piece }).toString().slice(2), encodeURIComponent(piece), JSON.stringify(piece).slice(1, -1));
+  }
+  return [...new Set(needles.map((needle) => needle.toLowerCase()))];
+}
+
 type ProbeAnswer = { status: number; toSignIn?: boolean } | undefined;
 
 /** A post the app processed: a success or redirect status, but not a redirect to the sign-in page. */
@@ -149,6 +174,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
   const { manifest, writings, submissions, probe, password, durationMs } = input;
   const check = CHECK_INPUT_NOT_LOGGED;
   const checkPassword = manifest.signIn !== null && password.length > 0;
+  const passwordPattern = password ? new RegExp(escapeRegExp(password), 'gi') : null;
 
   /** What the redactor removed from the output shown in this result, by kind. */
   const removedKinds = new Set<string>();
@@ -158,9 +184,9 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
    * removed by the shared redactor, as plain text.
    */
   const mask = (text: string, max?: number): string => {
-    let masked = text;
-    for (const writing of writings) masked = masked.split(writing.marker).join('[marker]');
-    if (password) masked = masked.split(password).join('[password]');
+    // Any case, and any piece of a marker an app that shortens its lines left behind.
+    let masked = text.replace(ANY_MARKER, '[marker]');
+    if (password) masked = masked.replace(passwordPattern!, '[password]');
     // A line can be 256 KB: it is clipped first and only the part that is kept is redacted.
     const redacted = max === undefined ? redactText(masked, 'output') : redactClipped(masked.trim(), max, 'output');
     for (const kind of redacted.redactions) removedKinds.add(kind.replace(/^\d+ /, ''));
@@ -234,8 +260,10 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     const index = submissions.findIndex((s) => s.fields[writing.field] === writing.value);
     return index === -1 ? undefined : probe.submissions[index];
   };
-  const found = new Set(writings.filter((w) => input.output.includes(w.marker)).map((w) => w.marker));
-  const passwordFound = checkPassword && input.output.includes(password);
+  const lowerOutput = input.output.toLowerCase();
+  const needlesOf = new Map(writings.map((w) => [w.marker, leakNeedles(w)]));
+  const found = new Set(writings.filter((w) => needlesOf.get(w.marker)!.some((needle) => lowerOutput.includes(needle))).map((w) => w.marker));
+  const passwordFound = checkPassword && lowerOutput.includes(password.toLowerCase());
 
   const rejected = submissions
     .map((submission, index) => ({ path: submission.path, answer: probe.submissions[index] }))
@@ -278,11 +306,14 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     }
   }
 
-  /** Lines of output holding any of `needles`, masked and clipped. */
+  /** Lines of output holding any of `needles` (lowercase), masked and clipped. */
   const linesWith = (needles: string[]): string[] =>
     input.output
       .split('\n')
-      .filter((line) => needles.some((needle) => line.includes(needle)))
+      .filter((line) => {
+        const lower = line.toLowerCase();
+        return needles.some((needle) => lower.includes(needle));
+      })
       .slice(0, MAX_LOG_LINES)
       .map((line) => clipText(mask(line, MAX_LOG_LINE).trim(), MAX_LOG_LINE));
 
@@ -325,7 +356,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
         },
         redactions: [],
       }));
-      if (violated) evidence.push(logEvidence(leaked.map((w) => w.marker), 'a test entry', ['test markers', ...(password ? ['synthetic password'] : [])]));
+      if (violated) evidence.push(logEvidence(leaked.flatMap((w) => needlesOf.get(w.marker)!), 'a test entry', ['test markers', ...(password ? ['synthetic password'] : [])]));
       observations.push({
         key: clipText(`input:${declared.path}:${field}`, 120),
         title: violated ? `Input "${name}" written to the logs` : `Input "${name}" kept out of the logs`,
@@ -357,7 +388,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
         : `The synthetic password sent to POST ${manifest.signIn.path} did not appear in the ${input.output.length} characters the app printed.`,
       location: { type: 'scenario', scenario: SCENARIO_DECLARED_INPUT, step: clipText(`POST ${manifest.signIn.path}`, 100) },
       remediation: passwordFound ? PASSWORD_REMEDIATION : null,
-      evidence: passwordFound ? [logEvidence([password], 'the synthetic password', ['synthetic password', 'test markers'])] : [],
+      evidence: passwordFound ? [logEvidence([password.toLowerCase()], 'the synthetic password', ['synthetic password', 'test markers'])] : [],
     });
   }
 

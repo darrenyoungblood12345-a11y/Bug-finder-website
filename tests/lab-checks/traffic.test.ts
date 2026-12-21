@@ -35,7 +35,8 @@ describe('writing traffic with local models', () => {
     expect(new Set(markers).size).toBe(markers.length);
     for (const w of outcome.writings) {
       expect(w.marker).toMatch(/^bfm-[0-9a-f]{16}$/);
-      expect(w.value).toBe(`${w.text} ref ${w.marker}`);
+      expect(w.headMarker).toMatch(/^bfm-[0-9a-f]{8}$/);
+      expect(w.value).toBe(`${w.headMarker} ${w.text} ref ${w.marker}`);
       expect(w.text).not.toContain('bfm-');
     }
   });
