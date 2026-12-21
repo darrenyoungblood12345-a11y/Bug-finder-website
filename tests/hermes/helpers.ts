@@ -52,6 +52,8 @@ export interface FakeHost {
   serveAfterAttempts: number | null;
   managerUp: boolean;
   managerStatus: number | null;
+  /** What the manager can do about personal agents: create them, not create them (no instructions), or not know them at all (an older version). */
+  personal: 'ready' | 'no-instructions' | 'unknown';
   gatewayUp: boolean;
   /** False imitates a gateway with profile multiplexing off: every name reaches the same default home. */
   multiplex: boolean;
@@ -83,6 +85,7 @@ export function fakeHost(): FakeHost {
     serveAfterAttempts: null,
     managerUp: true,
     managerStatus: null,
+    personal: 'ready',
     gatewayUp: true,
     multiplex: true,
     toolsets: () => ['memory'],
@@ -113,10 +116,13 @@ export function fakeHost(): FakeHost {
         if (call.authorization !== `Bearer ${MANAGER_SECRET}`) return json({ error: { code: 'unauthorized' } }, 401);
         if (host.managerStatus !== null) return json({ error: { code: 'template_missing' } }, host.managerStatus);
         if (call.path === '/v1/health' && call.method === 'GET') return json({ ok: true, template_present: true });
+        if (call.path === '/v1/health/personal' && call.method === 'GET' && host.personal !== 'unknown') return json({ ok: host.personal === 'ready' });
         const match = /^\/v1\/agents\/([^/]+)$/.exec(call.path);
         if (!match || call.method !== 'PUT') return json({ error: { code: 'not_found' } }, 404);
         const name = decodeURIComponent(match[1] as string);
         const created = !host.homes.has(name);
+        if (name.startsWith('bfp-') && host.personal === 'unknown') return json({ error: { code: 'invalid_name' } }, 400);
+        if (name.startsWith('bfp-') && created && host.personal === 'no-instructions') return json({ error: { code: 'personal_instructions_missing' } }, 503);
         host.homes.add(name);
         if (host.serveAfterAttempts === null) host.served.add(name);
         return json({ name, created }, created ? 201 : 200);

@@ -4,7 +4,7 @@
  *   node src/hermes/manager-main.ts
  */
 import { ConfigError, loadAgentManagerConfig } from '../config.ts';
-import { createAgentProvisioner, createManagerServer, defaultHermesRun } from './manager.ts';
+import { PERSONAL_INSTRUCTIONS_FILE, createAgentProvisioner, createManagerServer, defaultHermesRun } from './manager.ts';
 
 const logger = {
   info: (msg: string) => console.log(`[agents] ${msg}`),
@@ -26,6 +26,7 @@ async function main(): Promise<void> {
   const keys = await provisioner.reconcileAll();
   logger.info(`agent key settings checked in ${keys.checked} agent home(s), ${keys.updated} brought up to date`);
   if (!provisioner.templatePresent()) logger.warn(`template profile "${config.templateProfile}" does not exist yet: no agent can be created until it does`);
+  else if (!provisioner.templatePresent('personal')) logger.warn(`template profile "${config.templateProfile}" has no ${PERSONAL_INSTRUCTIONS_FILE}: no personal agent can be created until it does (project agents are not affected)`);
 
   const server = createManagerServer({ provisioner, sharedSecret: config.sharedSecret, onError: (message) => logger.warn(message) });
   await server.listen({ host: config.host, port: config.port });
