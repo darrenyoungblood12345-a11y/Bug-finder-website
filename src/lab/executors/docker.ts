@@ -16,6 +16,7 @@ import { inputLoggingResult, parseInputProbeOutput, planInputLogging } from '../
 import { parseProbeOutput, sessionCookieResult } from '../checks/session-cookie.ts';
 import { detectStack } from '../checks/stack.ts';
 import { extractSnapshot, readSourceFiles } from '../snapshots.ts';
+import type { SourceReadLimits } from '../snapshots.ts';
 import type { TrafficWriter } from '../traffic.ts';
 import { ALL_LAB_CHECKS, abortError, runChecksInOrder, untilAborted } from './common.ts';
 import type { CheckHandler } from './common.ts';
@@ -304,6 +305,13 @@ export function dockerVersionSupported(version: string): boolean {
   const [major, minor] = [Number(match[1]), Number(match[2])];
   return major > MIN_DOCKER_VERSION[0] || (major === MIN_DOCKER_VERSION[0] && minor >= MIN_DOCKER_VERSION[1]);
 }
+
+/**
+ * readSourceFiles, given the job's signal so an abort stops the read. The signal parameter
+ * is optional in readSourceFiles (src/lab/snapshots.ts); a version without it still fits
+ * this type and ignores the extra argument.
+ */
+const readSourcesUntilAborted: (dir: string, limits: SourceReadLimits | undefined, signal?: AbortSignal) => ReturnType<typeof readSourceFiles> = readSourceFiles;
 
 /** Scratch directories of the layout before owner prefixes: `job-` and mkdtemp's six characters. */
 const LEGACY_SCRATCH = /^job-[0-9A-Za-z]{6}$/;
@@ -749,7 +757,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
           }
         }
         let sources: ReturnType<typeof readSourceFiles> | null = null;
-        const readSources = () => (sources ??= readSourceFiles(appDir));
+        const readSources = () => (sources ??= readSourcesUntilAborted(appDir, undefined, signal));
 
         /** An ordinary error inside one check becomes that check's error result; an abort still rejects. */
         const guarded =
