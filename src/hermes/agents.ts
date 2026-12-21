@@ -4,7 +4,7 @@ import { InferenceUnavailableError } from '../core/errors.ts';
 import type { Logger } from '../compose.ts';
 import type { AgentDirectory, AgentReadiness, ModelChatRequest, ModelChatResponse, ModelClient } from '../core/ports.ts';
 import { AgentHttpError, AgentRunAbandonedError, agentPath, createHermesAgentClient } from './client.ts';
-import type { HermesClientDeps } from './client.ts';
+import type { HermesAgentClient, HermesClientDeps } from './client.ts';
 import { MANAGER_ROUTES } from './manager.ts';
 import { agentKeyFor, agentNameFor } from './names.ts';
 
@@ -63,7 +63,13 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
 
   const keyFor = (name: string) => (hermes.agentKeySecret ? agentKeyFor(hermes.agentKeySecret, name) : (hermes.apiKey as string));
 
-  function oneAtATime<T>(name: string, work: () => Promise<T>): Promise<T> {
+  /**
+   * `cleanup` resolves once the work's background tasks are done. The line waits for it: a
+   * session delete still writes to the agent's home after the answer has been returned, and
+   * the next question must not run beside it. The user who asked is not kept waiting by this;
+   * only a next question to the same agent is.
+   */
+  function oneAtATime<T>(name: string, work: () => Promise<T>, cleanup: () => Promise<void>): Promise<T> {
     const line = lines.get(name) ?? { tail: Promise.resolve(), count: 0 };
     if (line.count >= MAX_IN_LINE_PER_AGENT) return Promise.reject(new InferenceUnavailableError('The agent is busy with an earlier question'));
     lines.set(name, line);
@@ -72,9 +78,9 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
     // The line moves on when the turn is over. For a turn that was given up on, that is not
     // when the caller got its error but when Hermes has stopped working on it.
     const over = result.then(
-      () => undefined,
-      (error: unknown) => (error instanceof AgentRunAbandonedError ? error.settled : undefined),
-    );
+      () => cleanup(),
+      (error: unknown) => (error instanceof AgentRunAbandonedError ? error.settled : cleanup()),
+    ).catch(() => undefined);
     line.tail = over;
     void over.then(() => {
       line.count -= 1;
@@ -176,7 +182,7 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
     }
   }
 
-  function clientFor(name: string): ModelClient {
+  function clientFor(name: string): HermesAgentClient {
     return createHermesAgentClient(
       {
         baseUrl: hermes.baseUrl as string,
@@ -305,7 +311,7 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
         describe: inner.describe,
         available: inner.available,
         estimateTokens: inner.estimateTokens,
-        chat: (request) => oneAtATime(name, () => chat(request)),
+        chat: (request) => oneAtATime(name, () => chat(request), () => inner.cleanupDone()),
       };
     },
   };

@@ -71,6 +71,7 @@ describe('Hermes agent client: a question is one run', () => {
     expect(host.deletedSessions).toEqual([]);
     release('a late answer');
     expect((await pending).content).toBe('a late answer');
+    await client.cleanupDone(); // the delete runs after the answer is returned
     expect(host.deletedSessions).toEqual([run!.id]);
     expect(host.stops).toEqual([]);
   });
@@ -99,6 +100,7 @@ describe('Hermes agent client: anything but a real answer is an outage', () => {
     expect((error as Error).message).not.toContain('continue');
     // The run did end, so there is nothing left to stop, and its stored copy is removed.
     expect(error).not.toBeInstanceOf(AgentRunAbandonedError);
+    await client.cleanupDone();
     expect(host.deletedSessions).toHaveLength(1);
     expect(host.stops).toEqual([]);
   });
@@ -109,6 +111,7 @@ describe('Hermes agent client: anything but a real answer is an outage', () => {
     const error = await client.chat(CHAT).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(InferenceUnavailableError);
     expect((error as Error).message).not.toMatch(/401|sk-example/);
+    await client.cleanupDone();
     expect(host.deletedSessions).toHaveLength(1);
   });
 

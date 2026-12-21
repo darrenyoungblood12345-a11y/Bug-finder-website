@@ -37,6 +37,7 @@ describe('Hermes session cleanup', () => {
   it('tries a failed delete again and is quiet once it is confirmed', async () => {
     const { host, client, warnings, deletes } = setup((attempt) => (attempt === 1 ? 503 : null));
     const reply = await client.chat({ system: 'rules', messages: [{ role: 'user', content: SECRET_QUESTION }] });
+    await client.cleanupDone(); // the delete runs after the answer is returned
     expect(reply.content).toBe(`answer from ${AGENT}`);
     expect(deletes).toHaveLength(2);
     expect(host.deletedSessions).toHaveLength(1);
@@ -46,6 +47,7 @@ describe('Hermes session cleanup', () => {
   it('stops after a bounded number of tries and leaves a log line without the prompt or the answer', async () => {
     const { client, warnings, deletes } = setup(() => 503);
     const reply = await client.chat({ system: 'rules', messages: [{ role: 'user', content: SECRET_QUESTION }] });
+    await client.cleanupDone(); // the delete runs after the answer is returned
     expect(reply.content).toBe(`answer from ${AGENT}`);
     expect(deletes).toHaveLength(3);
     expect(warnings).toHaveLength(1);
@@ -58,6 +60,7 @@ describe('Hermes session cleanup', () => {
   it('treats an unreachable gateway like a failed delete', async () => {
     const { client, warnings, deletes } = setup(() => 'throw');
     await client.chat(CHAT);
+    await client.cleanupDone();
     expect(deletes).toHaveLength(3);
     expect(warnings[0]).toMatch(/could not be confirmed deleted \(no answer\)/);
   });
@@ -65,6 +68,7 @@ describe('Hermes session cleanup', () => {
   it('counts "no such session" as deleted', async () => {
     const { client, warnings, deletes } = setup(() => 404);
     await client.chat(CHAT);
+    await client.cleanupDone();
     expect(deletes).toHaveLength(1);
     expect(warnings).toEqual([]);
   });
@@ -78,6 +82,7 @@ describe('Hermes session cleanup', () => {
     };
     forgetRuns(host);
     await expect(client.chat(CHAT)).rejects.toThrow(InferenceUnavailableError);
+    await client.cleanupDone();
     expect(host.deletedSessions).toEqual(['run_test0001']);
   });
 });
