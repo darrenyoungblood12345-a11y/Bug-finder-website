@@ -23,12 +23,24 @@ export interface LabEngineOptions {
   logger?: EngineLogger;
   /** How long stop() waits for a running job to settle after aborting it. Default 10 s. */
   stopTimeoutMs?: number;
+  /** After the first quick retries, how often an unsaved final state is tried again. Default 5 s. */
+  saveRetryIntervalMs?: number;
+  /** While the executor is not ready and jobs wait, how often its readiness is asked again. Default 1 s. */
+  readinessPollMs?: number;
 }
 
 const silentLogger: EngineLogger = { info() {}, warn() {}, error() {} };
 
-/** After a timeout aborts the signal, how long the job may take to settle before it is reported failed anyway. */
+/**
+ * After a timeout aborts the signal, how long the job may take to settle before it is reported
+ * failed anyway. Past it the executor is overdue: the worker reports itself not ready, so a
+ * supervisor can restart it, and starts nothing on top of the unfinished job.
+ */
 const MAX_TIMEOUT_GRACE_MS = 30_000;
+
+const DEFAULT_SAVE_RETRY_INTERVAL_MS = 5_000;
+const DEFAULT_READINESS_POLL_MS = 1_000;
+const DETAIL_MAX = 500;
 
 const DEFAULT_STOP_TIMEOUT_MS = 10_000;
 
@@ -36,6 +48,9 @@ const DEFAULT_STOP_TIMEOUT_MS = 10_000;
 const SAVE_RETRY_DELAYS_MS = [25, 100, 250];
 
 const UNRECORDED_MESSAGE = 'The lab could not record the result';
+
+const OVERDUE_DETAIL = 'A timed-out job has not stopped; the lab worker needs a restart.';
+const UNSAVED_DETAIL = 'The lab could not save a job result; it starts no new job until the result is saved or the worker restarts.';
 
 const FAILURE_MESSAGE_MAX = 1000;
 
@@ -52,7 +67,7 @@ function errorText(err: unknown): string {
 }
 
 function validateOptions(options: LabEngineOptions): void {
-  const { maxAttempts, jobTimeoutMs, workerId, stopTimeoutMs } = options;
+  const { maxAttempts, jobTimeoutMs, workerId, stopTimeoutMs, saveRetryIntervalMs, readinessPollMs } = options;
   if (typeof maxAttempts !== 'number' || !Number.isInteger(maxAttempts) || maxAttempts < 1) {
     throw new Error('lab engine option maxAttempts must be an integer of at least 1');
   }
@@ -65,6 +80,11 @@ function validateOptions(options: LabEngineOptions): void {
   if (stopTimeoutMs !== undefined && (typeof stopTimeoutMs !== 'number' || !Number.isFinite(stopTimeoutMs) || stopTimeoutMs <= 0)) {
     throw new Error('lab engine option stopTimeoutMs must be a number greater than 0');
   }
+  for (const [name, value] of [['saveRetryIntervalMs', saveRetryIntervalMs], ['readinessPollMs', readinessPollMs]] as const) {
+    if (value !== undefined && (typeof value !== 'number' || !Number.isFinite(value) || value <= 0)) {
+      throw new Error(`lab engine option ${name} must be a number greater than 0`);
+    }
+  }
 }
 
 interface RunningJob {
@@ -74,8 +94,10 @@ interface RunningJob {
   /** Set when stop() aborted the job: nothing more is recorded for it. */
   abandoned: boolean;
   timedOut: boolean;
-  /** Set when the outcome was already recorded (timeout grace ran out). */
+  /** Set once the outcome is being recorded: from then on status comes from the job store. */
   recorded: boolean;
+  /** Set when the grace after a timeout ran out and the executor still had not settled. */
+  overdue: boolean;
 }
 
 function short(text: string, max: number): string {
@@ -127,18 +149,26 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
   const clock = options.clock ?? systemClock;
   const log = options.logger ?? silentLogger;
   const stopTimeoutMs = options.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS;
+  const saveRetryIntervalMs = options.saveRetryIntervalMs ?? DEFAULT_SAVE_RETRY_INTERVAL_MS;
+  const readinessPollMs = options.readinessPollMs ?? DEFAULT_READINESS_POLL_MS;
 
   let started = false;
   let stopped = false;
   let running: RunningJob | null = null;
   let idleWaiters: Array<() => void> = [];
   /**
-   * Final states not (yet) in the job store: being saved, or kept here because every save
-   * failed. They win over the store's copy in this process. On disk such a job is still
-   * queued or running, so a restart handles it by the normal interruption rule.
+   * Final states not (yet) in the job store. They are never shown: until a final state is
+   * durable, status shows the job's last durable state (queued or running), which is also what
+   * a restart finds on disk and handles by the normal interruption rule. So the website never
+   * imports an outcome that the worker could later replace.
    */
   const unsaved = new Map<string, StoredJob>();
+  /** Saves in their first quick attempts. */
   let pendingSaves = 0;
+  /** Jobs whose first attempts all failed; retried every saveRetryIntervalMs. */
+  const stuck = new Set<string>();
+  let saveRetryTimer: NodeJS.Timeout | undefined;
+  let readinessTimer: NodeJS.Timeout | undefined;
 
   const now = () => clock.now().toISOString();
 
@@ -146,8 +176,31 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
     return jobs.list().filter((j) => j.state === 'queued' && !unsaved.has(j.job_id));
   }
 
+  function executorReadiness(): { ok: boolean; detail: string | null } {
+    if (!executor.readiness) return { ok: true, detail: null };
+    try {
+      const answer = executor.readiness();
+      if (answer.ok) return { ok: true, detail: null };
+      const detail = typeof answer.detail === 'string' && answer.detail ? answer.detail : 'The lab executor is not ready.';
+      return { ok: false, detail: short(detail, DETAIL_MAX) };
+    } catch (err) {
+      log.error(`could not ask the executor whether it is ready: ${short(errorText(err), 500)}`);
+      return { ok: false, detail: 'The lab executor could not say whether it is ready.' };
+    }
+  }
+
+  /** Why no new job may start now, or null when one may. */
+  function blockedReason(): string | null {
+    if (running?.overdue) return OVERDUE_DETAIL;
+    if (stuck.size > 0) return UNSAVED_DETAIL;
+    const readiness = executorReadiness();
+    return readiness.ok ? null : readiness.detail;
+  }
+
+  /** Busy while something is in progress, or while a queued job can start. A blocked queue is not progress. */
   function busy(): boolean {
-    return running !== null || pendingSaves > 0 || queuedJobs().length > 0;
+    if (running !== null || pendingSaves > 0) return true;
+    return queuedJobs().length > 0 && blockedReason() === null;
   }
 
   function notifyIdleIfIdle(): void {
@@ -187,6 +240,12 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
     record.progress = { ...record.progress, phase: 'failed' };
   }
 
+  function finalFailed(record: StoredJob, code: unknown, message: unknown): StoredJob {
+    const final = structuredClone(record);
+    markFailed(final, code, message);
+    return final;
+  }
+
   function fail(record: StoredJob, code: FailureCode, message: string): void {
     markFailed(record, code, message);
     jobs.save(record);
@@ -201,8 +260,9 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
   }
 
   /**
-   * Saves a final state, retrying a few times. Until it is saved the state is served from
-   * `unsaved`; if every attempt fails, a failed/internal record stays there instead. Never throws.
+   * Saves a final state, retrying a few times. Until it is saved, status keeps showing the
+   * job's last durable state. If every quick attempt fails the job is `stuck`: the worker
+   * reports itself not ready, starts no new job, and keeps trying in the background. Never throws.
    */
   async function persistFinal(record: StoredJob): Promise<void> {
     const id = record.job_id;
@@ -212,6 +272,7 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
       let lastError: unknown;
       for (let attempt = 0; attempt <= SAVE_RETRY_DELAYS_MS.length; attempt++) {
         if (attempt > 0) await delay(SAVE_RETRY_DELAYS_MS[attempt - 1] ?? 0);
+        if (stopped) return;
         try {
           jobs.save(record);
           unsaved.delete(id);
@@ -220,14 +281,45 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
           lastError = err;
         }
       }
-      log.error(`job ${id}: could not record its outcome: ${short(errorText(lastError), 500)}`);
-      const fallback = structuredClone(record);
-      markFailed(fallback, 'internal', UNRECORDED_MESSAGE);
-      unsaved.set(id, fallback);
+      log.error(`job ${id}: could not record its outcome; will keep trying: ${short(errorText(lastError), 500)}`);
+      stuck.add(id);
+      scheduleSaveRetry();
     } finally {
       pendingSaves -= 1;
       notifyIdleIfIdle();
     }
+  }
+
+  function scheduleSaveRetry(): void {
+    if (saveRetryTimer || stopped || stuck.size === 0) return;
+    saveRetryTimer = setTimeout(() => {
+      saveRetryTimer = undefined;
+      if (stopped) return;
+      for (const id of [...stuck]) {
+        const record = unsaved.get(id);
+        try {
+          if (record) jobs.save(record);
+          stuck.delete(id);
+          unsaved.delete(id);
+          log.info(`job ${id}: outcome recorded after earlier failures${record ? `: ${record.state}` : ''}`);
+        } catch {
+          // Still failing; tried again on the next round.
+        }
+      }
+      if (stuck.size > 0) scheduleSaveRetry();
+      else pump();
+    }, saveRetryIntervalMs);
+    saveRetryTimer.unref?.();
+  }
+
+  /** Asks the executor again later, so the queue moves once it is ready. */
+  function scheduleReadinessPoll(): void {
+    if (readinessTimer || stopped) return;
+    readinessTimer = setTimeout(() => {
+      readinessTimer = undefined;
+      pump();
+    }, readinessPollMs);
+    readinessTimer.unref?.();
   }
 
   function pump(): void {
@@ -243,6 +335,16 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
       notifyIdleIfIdle();
       return;
     }
+    // An unsaved result is retried on its own timer, which pumps once it is saved.
+    if (stuck.size > 0) {
+      notifyIdleIfIdle();
+      return;
+    }
+    if (!executorReadiness().ok) {
+      scheduleReadinessPoll();
+      notifyIdleIfIdle();
+      return;
+    }
     runJob(next);
   }
 
@@ -255,15 +357,14 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
       jobs.save(record);
     } catch (err) {
       log.error(`job ${record.job_id}: could not record its start: ${short(errorText(err), 500)}`);
-      markFailed(record, 'internal', UNRECORDED_MESSAGE);
       // Registered in `unsaved` synchronously, so the next pump skips this job.
-      void persistFinal(record);
+      void persistFinal(finalFailed(record, 'internal', UNRECORDED_MESSAGE));
       pump();
       return;
     }
 
     const controller = new AbortController();
-    const job: RunningJob = { record, controller, settled: Promise.resolve(), abandoned: false, timedOut: false, recorded: false };
+    const job: RunningJob = { record, controller, settled: Promise.resolve(), abandoned: false, timedOut: false, recorded: false, overdue: false };
     running = job;
     log.info(`job ${record.job_id} started (attempt ${record.attempt})`);
 
@@ -272,11 +373,13 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
       job.timedOut = true;
       controller.abort(new Error('job timed out'));
       graceTimer = setTimeout(() => {
-        if (job.abandoned || job.recorded) return;
+        if (job.abandoned) return;
+        // The slot stays taken: nothing may start on top of work that is still going.
+        job.overdue = true;
+        log.error(`job ${record.job_id} did not stop after its timeout; the worker reports not ready until it does`);
+        if (job.recorded) return;
         job.recorded = true;
-        log.error(`job ${record.job_id} did not stop after its timeout; recorded as failed`);
-        markFailed(record, 'timeout', `The job did not finish within ${jobTimeoutMs} ms.`);
-        void persistFinal(record);
+        void persistFinal(finalFailed(record, 'timeout', `The job did not finish within ${jobTimeoutMs} ms.`));
       }, Math.min(jobTimeoutMs, MAX_TIMEOUT_GRACE_MS));
     }, jobTimeoutMs);
 
@@ -307,27 +410,30 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
         log.info(`job ${record.job_id} aborted by shutdown; left as running`);
         return;
       }
+      if (job.overdue) log.warn(`job ${record.job_id} stopped long after its timeout; the worker is ready again`);
       try {
         if (!job.recorded) {
           job.recorded = true;
+          // The running record stays as it is: status shows it until the final state is durable.
+          const final = structuredClone(record);
           if (job.timedOut) {
-            markFailed(record, 'timeout', `The job did not finish within ${jobTimeoutMs} ms.`);
+            markFailed(final, 'timeout', `The job did not finish within ${jobTimeoutMs} ms.`);
           } else if (outcome.ok) {
             const checked = resultsProblem(record.request, outcome.output);
             if ('results' in checked) {
-              markComplete(record, checked.results);
+              markComplete(final, checked.results);
             } else {
               log.error(`job ${record.job_id}: invalid executor output: ${checked.problem}`);
-              markFailed(record, 'internal', 'The lab produced an invalid result, so the job was not completed.');
+              markFailed(final, 'internal', 'The lab produced an invalid result, so the job was not completed.');
             }
           } else if (outcome.error instanceof JobFailure) {
-            markFailed(record, outcome.error.code, outcome.error.message);
+            markFailed(final, outcome.error.code, outcome.error.message);
           } else {
             log.error(`job ${record.job_id}: executor error: ${short(errorText(outcome.error), 500)}`);
-            markFailed(record, 'internal', 'The lab hit an internal error while running the checks.');
+            markFailed(final, 'internal', 'The lab hit an internal error while running the checks.');
           }
-          await persistFinal(record);
-          log.info(`job ${record.job_id} finished: ${unsaved.get(record.job_id)?.state ?? record.state}`);
+          await persistFinal(final);
+          log.info(`job ${record.job_id} finished: ${final.state}${unsaved.has(record.job_id) ? ' (not yet saved)' : ''}`);
         }
       } catch (err) {
         log.error(`job ${record.job_id}: could not record its outcome: ${short(errorText(err), 500)}`);
@@ -366,6 +472,10 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
         return;
       }
       stopped = true;
+      clearTimeout(saveRetryTimer);
+      clearTimeout(readinessTimer);
+      saveRetryTimer = undefined;
+      readinessTimer = undefined;
       const current = running;
       if (current) {
         current.abandoned = true;
@@ -379,16 +489,16 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
     },
 
     health(): LabHealthV1 {
-      const ok = started && !stopped;
+      const detail = stopped ? 'worker is stopping' : !started ? 'worker has not started' : blockedReason();
       return {
         contract_version: CONTRACT_VERSION,
-        ok,
+        ok: detail === null,
         worker_id: workerId,
         runner: executor.runner,
         checks: executor.supportedChecks().map((c) => ({ id: c.id, version: c.version })),
         queued: queuedJobs().length,
         running: running ? 1 : 0,
-        detail: ok ? null : stopped ? 'worker is stopping' : 'worker has not started',
+        detail,
       };
     },
 
@@ -418,7 +528,8 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
         if (!sameRequestIgnoringTime(existing.request, request)) {
           throw new LabContractError('idempotency_conflict', 'This idempotency key was already used for a different request.');
         }
-        return { contract_version: CONTRACT_VERSION, job_id: existing.job_id, state: currentState(existing), duplicate: true };
+        // The store holds the last durable state, which is what status shows too.
+        return { contract_version: CONTRACT_VERSION, job_id: existing.job_id, state: existing.state, duplicate: true };
       }
 
       const record: StoredJob = {
@@ -447,7 +558,10 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
 
     status(jobId: string): JobStatusV1 | null {
       if (!isId(jobId, 'job')) return null;
-      const job = running && running.record.job_id === jobId ? running.record : (unsaved.get(jobId) ?? jobs.get(jobId));
+      // The live record (for its progress) only while no final state is being recorded;
+      // otherwise the store's durable copy, never an unsaved final state.
+      const live = running && running.record.job_id === jobId && !running.recorded ? running.record : null;
+      const job = live ?? jobs.get(jobId);
       if (!job) return null;
       const status = toStatus(structuredClone(job));
       const check = jobStatusSchema.safeParse(status);
@@ -463,11 +577,6 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
       return new Promise((resolve) => idleWaiters.push(resolve));
     },
   };
-
-  function currentState(job: StoredJob) {
-    if (running && running.record.job_id === job.job_id) return running.record.state;
-    return unsaved.get(job.job_id)?.state ?? job.state;
-  }
 
   /** Waits for the job to settle, but no longer than stopTimeoutMs. */
   async function settledOrTimeout(job: RunningJob): Promise<void> {
