@@ -165,6 +165,8 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
   const unsaved = new Map<string, StoredJob>();
   /** Saves in their first quick attempts. */
   let pendingSaves = 0;
+  /** Of those, saves of a job whose start could not be recorded: no other job starts meanwhile. */
+  let startSaving = 0;
   /** Jobs whose first attempts all failed; retried every saveRetryIntervalMs. */
   const stuck = new Set<string>();
   let saveRetryTimer: NodeJS.Timeout | undefined;
@@ -323,7 +325,7 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
   }
 
   function pump(): void {
-    if (!started || stopped || running) return;
+    if (!started || stopped || running || startSaving > 0) return;
     let next: StoredJob | undefined;
     try {
       next = queuedJobs()[0];
@@ -357,9 +359,13 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
       jobs.save(record);
     } catch (err) {
       log.error(`job ${record.job_id}: could not record its start: ${short(errorText(err), 500)}`);
-      // Registered in `unsaved` synchronously, so the next pump skips this job.
-      void persistFinal(finalFailed(record, 'internal', UNRECORDED_MESSAGE));
-      pump();
+      // Registered in `unsaved` synchronously, so the next pump skips this job. The queue waits
+      // until that save is done or stuck: a disk that fails briefly must not fail the jobs after it.
+      startSaving += 1;
+      void persistFinal(finalFailed(record, 'internal', UNRECORDED_MESSAGE)).then(() => {
+        startSaving -= 1;
+        pump();
+      });
       return;
     }
 
