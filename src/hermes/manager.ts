@@ -8,7 +8,9 @@
  * so every agent starts as a copy of a template the operator prepared (model endpoint, tools,
  * SOUL.md), with an empty memory. Before a home is marked ready, the manager itself writes
  * the template's settings and identity into it. Nothing in the request chooses a path, a
- * flag, a template or a command.
+ * flag, a template or a command. The one thing that depends on the request is which of the
+ * template's two sets of standing instructions a new home gets, and that follows from the
+ * kind of the validated name alone (see names.ts).
  *
  * It must run as the same account, with the same HERMES_HOME, as the Hermes gateway.
  */
@@ -18,18 +20,30 @@ import fs from 'node:fs';
 import path from 'node:path';
 import Fastify from 'fastify';
 import type { FastifyInstance, FastifyReply } from 'fastify';
-import { agentKeyFor, isAgentName } from './names.ts';
+import { agentKeyFor, agentKindOf, isAgentName } from './names.ts';
+import type { AgentKind } from './names.ts';
 
 export const MANAGER_ROUTES = {
   health: '/v1/health',
+  /** Whether a personal agent could be created. Apart from `health`, which is about project agents. */
+  personalHealth: '/v1/health/personal',
   agent: (name: string) => `/v1/agents/${encodeURIComponent(name)}`,
 } as const;
 
 /** Written into an agent's home once it is fully set up. */
 export const AGENT_MARKER_FILE = '.bug-finder-agent';
 const MIN_SECRET_LENGTH = 32;
-/** What every agent home must share with the template: its settings (model, tools) and its identity. */
-const TEMPLATE_FILES = ['config.yaml', 'SOUL.md'];
+/** The template's file with the standing instructions of a personal agent. */
+export const PERSONAL_INSTRUCTIONS_FILE = 'SOUL.personal.md';
+/**
+ * What every agent home must share with the template: its settings (model, tools) and its
+ * identity. `from` is the file in the template, `to` the file in the agent's home. Hermes
+ * reads the identity from SOUL.md in either kind of home.
+ */
+const TEMPLATE_FILES: Record<AgentKind, ReadonlyArray<{ from: string; to: string }>> = {
+  project: [{ from: 'config.yaml', to: 'config.yaml' }, { from: 'SOUL.md', to: 'SOUL.md' }],
+  personal: [{ from: 'config.yaml', to: 'config.yaml' }, { from: PERSONAL_INSTRUCTIONS_FILE, to: 'SOUL.md' }],
+};
 /** Hermes' memory files, which `profile create --clone-from` copies along with the rest. */
 const MEMORY_FILES = ['MEMORY.md', 'USER.md'];
 /** Settings that belong to the shared gateway listener, never to a single agent's home. */
@@ -38,7 +52,7 @@ const LISTENER_ENV_KEYS = /^\s*(?:export\s+)?API_SERVER_(?:ENABLED|KEY|PORT|HOST
 export type HermesRun = (args: string[], options: { timeoutMs: number }) => Promise<{ code: number; stdout: string; stderr: string }>;
 
 export class AgentProvisionError extends Error {
-  readonly code: 'invalid_name' | 'template_missing' | 'create_failed';
+  readonly code: 'invalid_name' | 'template_missing' | 'personal_instructions_missing' | 'create_failed';
   constructor(code: AgentProvisionError['code'], message: string) {
     super(message);
     this.name = 'AgentProvisionError';
@@ -63,7 +77,8 @@ export interface ProvisionerOptions {
 }
 
 export interface AgentProvisioner {
-  templatePresent(): boolean;
+  /** Whether the template has every file an agent of this kind is set up from. A project's agent when no kind is given. */
+  templatePresent(kind?: AgentKind): boolean;
   /**
    * Makes sure the agent's home exists and is set up. Safe to repeat. One creation runs at a
    * time. For a home that exists already, brings its key settings in line with the current
@@ -149,14 +164,17 @@ export function createAgentProvisioner(options: ProvisionerOptions): AgentProvis
    * creation left behind (Hermes rewrites the file when it clones, and a creation that was
    * cut short can leave it missing or half written): this process writes them itself.
    */
-  function installTemplateFiles(agentDir: string): void {
-    for (const file of TEMPLATE_FILES) {
-      const target = path.join(agentDir, file);
+  function installTemplateFiles(agentDir: string, kind: AgentKind): void {
+    for (const { from, to } of TEMPLATE_FILES[kind]) {
+      const target = path.join(agentDir, to);
       const staged = `${target}.new`;
-      fs.copyFileSync(path.join(templateDir, file), staged);
+      fs.copyFileSync(path.join(templateDir, from), staged);
       fs.chmodSync(staged, 0o600);
       fs.renameSync(staged, target);
     }
+    // A home has one set of instructions, its SOUL.md. A copy of the template's other file
+    // that the clone may have brought along has no use there.
+    fs.rmSync(path.join(agentDir, PERSONAL_INSTRUCTIONS_FILE), { force: true });
   }
 
   /** A new agent starts with no memory of its own, whatever the template's memory holds. */
@@ -164,19 +182,32 @@ export function createAgentProvisioner(options: ProvisionerOptions): AgentProvis
     for (const file of MEMORY_FILES) fs.rmSync(path.join(agentDir, 'memories', file), { force: true });
   }
 
-  function templatePresent(): boolean {
-    return TEMPLATE_FILES.every((file) => fs.statSync(path.join(templateDir, file), { throwIfNoEntry: false })?.isFile() === true);
+  function inTemplate(file: string): boolean {
+    return fs.statSync(path.join(templateDir, file), { throwIfNoEntry: false })?.isFile() === true;
   }
 
-  async function ensureNow(name: string): Promise<{ created: boolean }> {
+  function templatePresent(kind: AgentKind = 'project'): boolean {
+    return TEMPLATE_FILES[kind].every(({ from }) => inTemplate(from));
+  }
+
+  /** Refuses to set up a home the template cannot fully supply. The other kind's instructions never stand in. */
+  function requireTemplate(kind: AgentKind): void {
+    if (templatePresent(kind)) return;
+    if (kind === 'personal' && templatePresent('project')) {
+      const message = `The template profile "${options.templateProfile}" lacks ${PERSONAL_INSTRUCTIONS_FILE}, so no personal agent can be created. Copy it there from deploy/hermes.`;
+      options.logger?.warn(message);
+      throw new AgentProvisionError('personal_instructions_missing', message);
+    }
+    throw new AgentProvisionError('template_missing', `The template profile "${options.templateProfile}" does not exist on the agent host, or lacks ${TEMPLATE_FILES[kind].map(({ from }) => from).join(' or ')}.`);
+  }
+
+  async function ensureNow(name: string, kind: AgentKind): Promise<{ created: boolean }> {
     const agentDir = path.join(profilesDir, name);
     if (fs.existsSync(path.join(agentDir, AGENT_MARKER_FILE))) {
       reconcile(name, agentDir);
       return { created: false };
     }
-    if (!templatePresent()) {
-      throw new AgentProvisionError('template_missing', `The template profile "${options.templateProfile}" does not exist on the agent host, or lacks ${TEMPLATE_FILES.join(' or ')}.`);
-    }
+    requireTemplate(kind);
 
     let created = false;
     if (!fs.existsSync(agentDir)) {
@@ -190,7 +221,7 @@ export function createAgentProvisioner(options: ProvisionerOptions): AgentProvis
     // Reached for a new home, and for one left behind by a creation that was cut short. Such a
     // home has never been used (the site only talks to an agent after this call succeeds), so
     // it is brought to a known state here, and only then marked ready.
-    installTemplateFiles(agentDir);
+    installTemplateFiles(agentDir, kind);
     clearMemory(agentDir);
     writeAgentEnv(agentDir, name);
     fs.writeFileSync(path.join(agentDir, AGENT_MARKER_FILE), `${JSON.stringify({ version: 1, template: options.templateProfile })}\n`, { mode: 0o600 });
@@ -230,8 +261,9 @@ export function createAgentProvisioner(options: ProvisionerOptions): AgentProvis
   return {
     templatePresent,
     ensure(name) {
-      if (!isAgentName(name)) return Promise.reject(new AgentProvisionError('invalid_name', 'Not an agent name.'));
-      return inTurn(() => ensureNow(name));
+      const kind = agentKindOf(name);
+      if (kind === null) return Promise.reject(new AgentProvisionError('invalid_name', 'Not an agent name.'));
+      return inTurn(() => ensureNow(name, kind));
     },
     reconcileAll: () => inTurn(reconcileAllNow),
   };
@@ -273,6 +305,8 @@ export function createManagerServer(options: { provisioner: AgentProvisioner; sh
   });
 
   app.get(MANAGER_ROUTES.health, async () => ({ ok: options.provisioner.templatePresent(), template_present: options.provisioner.templatePresent() }));
+
+  app.get(MANAGER_ROUTES.personalHealth, async () => ({ ok: options.provisioner.templatePresent('personal') }));
 
   app.put<{ Params: { name: string } }>('/v1/agents/:name', async (request, reply) => {
     const { name } = request.params;

@@ -6,7 +6,7 @@ import type { AgentDirectory, AgentReadiness, ModelChatRequest, ModelChatRespons
 import { AgentHttpError, AgentRunAbandonedError, agentPath, createHermesAgentClient } from './client.ts';
 import type { HermesAgentClient, HermesClientDeps } from './client.ts';
 import { MANAGER_ROUTES } from './manager.ts';
-import { agentKeyFor, agentNameFor } from './names.ts';
+import { agentKeyFor, agentKindOf, agentNameFor, personalAgentNameFor } from './names.ts';
 
 const ensureReplySchema = z.object({ name: z.string(), created: z.boolean() });
 const healthSchema = z.object({ ok: z.boolean() });
@@ -40,7 +40,8 @@ export interface HermesAgentsOptions {
 }
 
 /**
- * Finds, and when needed creates, the Hermes agent of one user for one project.
+ * Finds, and when needed creates, the Hermes agent of one user for one project, and the
+ * personal agent of one user. Both go through the same code: only the name differs.
  *
  * The website never creates an agent home itself and holds no access to the agent host's
  * files: it asks the agent manager (src/hermes/manager.ts) to make sure a home with a given
@@ -182,7 +183,7 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
     }
   }
 
-  function clientFor(name: string): HermesAgentClient {
+  function gatewayClient(name: string): HermesAgentClient {
     return createHermesAgentClient(
       {
         baseUrl: hermes.baseUrl as string,
@@ -196,10 +197,15 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
     );
   }
 
-  /** True when the agent manager answers its health route and has its template. Creates nothing. */
-  async function managerHealthy(signal: AbortSignal): Promise<boolean> {
+  /**
+   * True when the agent manager answers the health route for this kind of agent and has what it
+   * needs to create one. A manager from before personal agents has no route for them, and so
+   * counts as unable to create one. Creates nothing.
+   */
+  async function managerHealthy(name: string, signal: AbortSignal): Promise<boolean> {
+    const route = agentKindOf(name) === 'personal' ? MANAGER_ROUTES.personalHealth : MANAGER_ROUTES.health;
     try {
-      const response = await doFetch(`${hermes.managerUrl}${MANAGER_ROUTES.health}`, {
+      const response = await doFetch(`${hermes.managerUrl}${route}`, {
         method: 'GET',
         headers: { accept: 'application/json', authorization: `Bearer ${hermes.managerSecret}` },
         signal,
@@ -244,7 +250,7 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
         return 'refused';
       }
     })();
-    const manager = managerHealthy(signal);
+    const manager = managerHealthy(name, signal);
 
     const decide = async (): Promise<AgentReadiness> => {
       if ((await apart) !== 'yes') return { gateway: false, agent: 'unavailable' };
@@ -266,59 +272,58 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
     }
   }
 
+  /** The chat client of one agent, with every check, the line and the retries around it. */
+  async function clientFor(name: string): Promise<ModelClient> {
+    if (!configured) throw new InferenceUnavailableError('No agent host is configured');
+    const inner = gatewayClient(name);
+
+    async function chat(request: ModelChatRequest): Promise<ModelChatResponse> {
+      await requireSeparation();
+      let fresh = ensured.has(name) ? false : await ensure(name);
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await requireMemoryOnly(name);
+          return await inner.chat(request);
+        } catch (error) {
+          // 404: the host does not serve this agent. Either this process's memory of it is
+          // stale (the home was removed), or the host has not picked up a new home yet.
+          if (!(error instanceof AgentHttpError) || error.status !== 404 || request.signal?.aborted) throw error;
+          if (!fresh) {
+            ensured.delete(name);
+            await ensure(name);
+            fresh = true;
+            continue;
+          }
+          if (attempt >= NEW_AGENT_ATTEMPTS) {
+            options.logger?.warn(`hermes: agent ${name} is still not served after ${attempt} attempts`);
+            throw new InferenceUnavailableError('The agent was created but its host is not serving it yet');
+          }
+          await sleep(NEW_AGENT_WAIT_MS);
+        }
+      }
+    }
+
+    return {
+      describe: inner.describe,
+      available: inner.available,
+      estimateTokens: inner.estimateTokens,
+      chat: (request) => oneAtATime(name, () => chat(request), () => inner.cleanupDone()),
+    };
+  }
+
   return {
     describe: () => ({ configured, kind: 'hermes' }),
-
-    readiness: (userId, projectId) => readiness(agentNameFor(userId, projectId)),
 
     async available() {
       if (!configured) return false;
       return (await keepsAgentsApart()) === 'yes';
     },
 
-    // Placeholder until the personal agent is built in this module.
-    async personalClientFor() {
-      throw new InferenceUnavailableError('Personal agents are not built yet');
-    },
+    readiness: (userId, projectId) => readiness(agentNameFor(userId, projectId)),
+    clientFor: (userId, projectId) => clientFor(agentNameFor(userId, projectId)),
 
-    async clientFor(userId, projectId) {
-      if (!configured) throw new InferenceUnavailableError('No agent host is configured');
-      const name = agentNameFor(userId, projectId);
-      const inner = clientFor(name);
-
-      async function chat(request: ModelChatRequest): Promise<ModelChatResponse> {
-        await requireSeparation();
-        let fresh = ensured.has(name) ? false : await ensure(name);
-        for (let attempt = 1; ; attempt++) {
-          try {
-            await requireMemoryOnly(name);
-            return await inner.chat(request);
-          } catch (error) {
-            // 404: the host does not serve this agent. Either this process's memory of it is
-            // stale (the home was removed), or the host has not picked up a new home yet.
-            if (!(error instanceof AgentHttpError) || error.status !== 404 || request.signal?.aborted) throw error;
-            if (!fresh) {
-              ensured.delete(name);
-              await ensure(name);
-              fresh = true;
-              continue;
-            }
-            if (attempt >= NEW_AGENT_ATTEMPTS) {
-              options.logger?.warn(`hermes: agent ${name} is still not served after ${attempt} attempts`);
-              throw new InferenceUnavailableError('The agent was created but its host is not serving it yet');
-            }
-            await sleep(NEW_AGENT_WAIT_MS);
-          }
-        }
-      }
-
-      return {
-        describe: inner.describe,
-        available: inner.available,
-        estimateTokens: inner.estimateTokens,
-        chat: (request) => oneAtATime(name, () => chat(request), () => inner.cleanupDone()),
-      };
-    },
+    personalReadiness: (userId) => readiness(personalAgentNameFor(userId)),
+    personalClientFor: (userId) => clientFor(personalAgentNameFor(userId)),
   };
 }
 

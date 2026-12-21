@@ -412,7 +412,7 @@ export function loadAgentManagerConfig(env: Env = process.env): AgentManagerConf
   const templateProfile = str(env, 'HERMES_TEMPLATE_PROFILE') ?? 'bugfinder-template';
   if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(templateProfile)) throw new ConfigError('HERMES_TEMPLATE_PROFILE must be a Hermes profile name');
   // "default" is Hermes' own home, with its full set of tools: never a template for agents.
-  if (templateProfile === 'default' || /^bf-/.test(templateProfile)) throw new ConfigError('HERMES_TEMPLATE_PROFILE must name a profile made for this purpose, not "default" or an agent');
+  if (templateProfile === 'default' || /^bfp?-/.test(templateProfile)) throw new ConfigError('HERMES_TEMPLATE_PROFILE must name a profile made for this purpose, not "default" or an agent');
   return {
     host: str(env, 'AGENT_MANAGER_HOST') ?? '127.0.0.1',
     port: int(env, 'AGENT_MANAGER_PORT', 3200, 1, 65535),

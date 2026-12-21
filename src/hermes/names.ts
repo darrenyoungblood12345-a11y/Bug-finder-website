@@ -2,12 +2,24 @@ import { createHash, createHmac } from 'node:crypto';
 
 /**
  * Names of the Hermes agents the site uses. Hermes accepts `[a-z0-9][a-z0-9_-]{0,63}`; the
- * site only ever uses this narrower shape, and the agent manager refuses anything else.
+ * site only ever uses these two narrower shapes, and the agent manager refuses anything else:
+ *   `bf-` + 24 hex   the agent of one user for one project
+ *   `bfp-` + 24 hex  the personal agent of one user, for all of their projects
+ * The prefixes differ, so no name can ever be of both kinds, whatever the digests are.
  */
-export const AGENT_NAME_PATTERN = /^bf-[0-9a-f]{24}$/;
+export const AGENT_NAME_PATTERN = /^(bfp?)-[0-9a-f]{24}$/;
+
+export type AgentKind = 'project' | 'personal';
+
+/** Which kind of agent a name belongs to, or null when it is not an agent name at all. */
+export function agentKindOf(value: unknown): AgentKind | null {
+  const prefix = typeof value === 'string' ? AGENT_NAME_PATTERN.exec(value)?.[1] : undefined;
+  if (prefix === undefined) return null;
+  return prefix === 'bfp' ? 'personal' : 'project';
+}
 
 export function isAgentName(value: unknown): value is string {
-  return typeof value === 'string' && AGENT_NAME_PATTERN.test(value);
+  return agentKindOf(value) !== null;
 }
 
 /**
@@ -17,6 +29,15 @@ export function isAgentName(value: unknown): value is string {
 export function agentNameFor(userId: string, projectId: string): string {
   const digest = createHash('sha256').update(`bug-finder-agent:v1:${userId.length}:${userId}:${projectId}`, 'utf8').digest('hex');
   return `bf-${digest.slice(0, 24)}`;
+}
+
+/**
+ * The personal agent of one user. Stable for as long as the user exists, different for every
+ * other user, never the name of a project's agent, and it does not reveal the user id.
+ */
+export function personalAgentNameFor(userId: string): string {
+  const digest = createHash('sha256').update(`bug-finder-personal-agent:v1:${userId}`, 'utf8').digest('hex');
+  return `bfp-${digest.slice(0, 24)}`;
 }
 
 /**
