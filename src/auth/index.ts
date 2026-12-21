@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { FIXTURE_USERS } from '../../fixtures/manifest.ts';
+import { ConfigError } from '../config.ts';
 import type { AppConfig } from '../config.ts';
 import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
@@ -41,6 +42,12 @@ function isHttps(url: string): boolean {
   return url.toLowerCase().startsWith('https:');
 }
 
+/** The GitHub instance accounts come from, in one spelling: the API address without a trailing slash. */
+export function githubIssuer(apiBaseUrl: string): string {
+  const url = new URL(apiBaseUrl);
+  return `${url.origin}${url.pathname.replace(/\/+$/, '')}`;
+}
+
 export function createAuthService(deps: { config: AppConfig; store: Store; clock?: Clock; fetch?: typeof fetch }): AuthService {
   const { config, store } = deps;
   const clock = deps.clock ?? systemClock;
@@ -57,6 +64,17 @@ export function createAuthService(deps: { config: AppConfig; store: Store; clock
    * taking the last tester off the list must lock them out, not open the site.
    */
   const invited = (login: string): boolean => anyAccount || inviteList.has(login.toLowerCase());
+  if (live) {
+    // Users are matched by GitHub's numeric account id, which is only unique within one GitHub
+    // instance. A database that met one instance must never take accounts from another.
+    const issuer = githubIssuer(config.github.apiBaseUrl);
+    const bound = store.bindGitHubIssuer(issuer);
+    if (bound !== issuer) {
+      throw new ConfigError(
+        `This database belongs to the GitHub instance at ${bound}, but GITHUB_API_BASE_URL is now ${issuer}. GitHub account ids are only unique within one instance, so existing users could be matched to other people. Set GITHUB_API_BASE_URL back, or give the new instance its own DATA_DIR.`,
+      );
+    }
+  }
   const vault = createTokenVault({ config, store, clock });
   let lastPurgeMs = Number.NEGATIVE_INFINITY;
 

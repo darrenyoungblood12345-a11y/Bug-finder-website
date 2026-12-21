@@ -98,6 +98,11 @@ export interface Store {
   /** Creates the fixture user if missing. Keyed by login among fixture users. */
   ensureFixtureUser(input: { login: string; displayName: string }): User;
   getUser(userId: string): User | null;
+  /**
+   * Ties the database to one GitHub instance: records `issuer` if none is recorded yet, and
+   * returns the recorded one (equal to `issuer` the first time).
+   */
+  bindGitHubIssuer(issuer: string): string;
 
   // ---- sessions -----------------------------------------------------------------------
   insertSession(session: Session): void;

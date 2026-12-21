@@ -211,6 +211,15 @@ export const MIGRATIONS: readonly string[] = [
   );
   CREATE INDEX project_notes_scope ON project_notes (user_id, project_id, created_at);
   `,
+  // Settings that belong to the database itself. `github_issuer` ties a live database to one
+  // GitHub instance, because users are keyed by GitHub's numeric account id, which is only
+  // unique within one instance. An existing database records the instance it next starts with.
+  `
+  CREATE TABLE instance_settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;
