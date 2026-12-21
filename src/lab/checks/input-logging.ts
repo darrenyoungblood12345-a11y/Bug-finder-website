@@ -15,7 +15,13 @@ export type { InputProbeResult } from '../../../lab-probe/probe.mjs';
 const httpStatus = z.number().int().min(0).max(999);
 export const inputProbeResultSchema = z.strictObject({
   reachable: z.boolean(),
-  signIn: z.strictObject({ status: httpStatus, cookieCount: z.number().int().min(0).max(100_000) }).nullable(),
+  signIn: z
+    .strictObject({
+      status: httpStatus,
+      cookieCount: z.number().int().min(0).max(100_000),
+      cookieNames: z.array(z.string().regex(/^[A-Za-z0-9_.-]{2,64}$/)).max(8).optional(),
+    })
+    .nullable(),
   session: z.strictObject({ target: z.enum(['redirect', 'root']), withCookies: httpStatus, withoutCookies: httpStatus }).optional(),
   control: z.strictObject({ status: httpStatus, toSignIn: z.boolean() }).optional(),
   submissions: z.array(z.strictObject({ status: httpStatus, toSignIn: z.boolean().optional() })).max(100),
@@ -106,6 +112,16 @@ function removeCookieAssignments(text: string): { text: string; count: number } 
   return { text: cleaned, count };
 }
 
+/**
+ * Matches the value that follows one of the session's cookie names, however the app wrote it:
+ * `sid=...`, `sid: '...'`, `"sid":"..."`. The value is one run of characters, so this is linear.
+ * Null when the probe reported no name.
+ */
+function cookieValuePattern(names: readonly string[]): RegExp | null {
+  if (names.length === 0) return null;
+  return new RegExp(`(?<![A-Za-z0-9_.-])(${names.map(escapeRegExp).join('|')})(["']?\\s{0,20}[=:]\\s{0,20}["']?)([^\\s"',;}&]+)`, 'gi');
+}
+
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -120,8 +136,9 @@ function escapeRegExp(text: string): string {
 export function leakNeedles(writing: Pick<Writing, 'marker' | 'headMarker' | 'text'>): string[] {
   const needles = [writing.marker, writing.headMarker];
   const chars = Array.from(writing.text);
-  if (chars.length >= MIN_TEXT_PIECE) {
-    const piece = chars.slice(0, MIN_TEXT_PIECE).join('');
+  const piece = chars.slice(0, MIN_TEXT_PIECE).join('');
+  // A piece of rules or spaces is not distinctive: an app's own output can hold the same run.
+  if (chars.length >= MIN_TEXT_PIECE && (piece.match(/[\p{L}\p{N}]/gu)?.length ?? 0) >= MIN_TEXT_PIECE / 2) {
     needles.push(piece, new URLSearchParams({ v: piece }).toString().slice(2), encodeURIComponent(piece), JSON.stringify(piece).slice(1, -1));
   }
   return [...new Set(needles.map((needle) => needle.toLowerCase()))];
@@ -137,13 +154,20 @@ function processed(answer: ProbeAnswer): boolean {
 /**
  * Whether the sign-in's cookies carry a session: the page it led to accepts them and turns a
  * request without them away (as the session-cookie check confirms a session), or the first
- * declared route, posted without them, is turned away (401, 403 or a redirect to the sign-in).
- * The second only counts together with the posts made with the cookies being processed.
+ * declared route, posted without them, is turned away: a redirect to the sign-in, a client
+ * error other than "too many requests" (401 and 403, and also the 400, 404, 405 or 422 some
+ * apps answer a stranger with), or a redirect where the same post with the cookies got a
+ * success status. The cookies made the difference in each case. The second way only counts
+ * together with the posts made with the cookies being processed, which the caller requires.
  */
 function sessionConfirmed(probe: InputProbeResult): boolean {
   if (sessionEstablished(probe.session)) return true;
   const control = probe.control;
-  return control !== undefined && (control.status === 401 || control.status === 403 || control.toSignIn);
+  if (control === undefined) return false;
+  if (control.toSignIn) return true;
+  if (control.status >= 400 && control.status < 500 && control.status !== 429) return true;
+  const withCookies = probe.submissions[0];
+  return control.status >= 300 && control.status < 400 && withCookies !== undefined && withCookies.status >= 200 && withCookies.status < 300;
 }
 
 function plural(count: number, one: string, many: string = `${one}s`): string {
@@ -206,6 +230,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
   const check = CHECK_INPUT_NOT_LOGGED;
   const checkPassword = manifest.signIn !== null && password.length > 0;
   const passwordPattern = password ? new RegExp(escapeRegExp(password), 'gi') : null;
+  const sessionCookieValue = cookieValuePattern(probe.signIn?.cookieNames ?? []);
 
   /** What the redactor removed from the output shown in this result, by kind. */
   const removedKinds = new Set<string>();
@@ -220,7 +245,16 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     if (password) masked = masked.replace(passwordPattern!, '[password]');
     const cookies = removeCookieAssignments(masked);
     masked = cookies.text;
-    if (cookies.count > 0) removedKinds.add('cookie values');
+    let cookieValues = cookies.count;
+    // The session's own cookies by name, for lines that print them without a `cookie` label.
+    if (sessionCookieValue) {
+      masked = masked.replace(sessionCookieValue, (match, name: string, between: string, value: string) => {
+        if (value.startsWith('[redacted]') || value.startsWith('[marker]') || value.startsWith('[password]')) return match;
+        cookieValues++;
+        return `${name}${between}[redacted]`;
+      });
+    }
+    if (cookieValues > 0) removedKinds.add('cookie values');
     // A line can be 256 KB: it is clipped first and only the part that is kept is redacted.
     const redacted = max === undefined ? redactText(masked, 'output') : redactClipped(masked.trim(), max, 'output');
     for (const kind of redacted.redactions) removedKinds.add(kind.replace(/^\d+ /, ''));
@@ -298,7 +332,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
         'error',
         'The lab could not confirm the declared sign-in, so the check did not run.',
         `The sign-in declared in bugfinder.json (${where}) set a cookie, but nothing showed that it signed the lab in: the page it led to answered the same with and without the cookie, ` +
-          `and a post to ${first} without the cookie was not turned away (HTTP 401, 403 or a redirect to ${manifest.signIn.path}). ` +
+          `and a post to ${first} without the cookie was not turned away (a client error such as HTTP 401 or 403, or a redirect to ${manifest.signIn.path}). ` +
           'Without a confirmed session the posts may never have been processed.',
         durationMs,
       );

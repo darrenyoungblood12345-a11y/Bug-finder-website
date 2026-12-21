@@ -312,6 +312,9 @@ function redirectsTo(base, signInPath, status, location) {
 }
 
 const CONTROL_VALUE = 'lab control request';
+/** Cookie names the input probe reports: plain token names only, and only a few. */
+const COOKIE_NAME = /^[A-Za-z0-9_.-]{2,64}$/;
+const MAX_COOKIE_NAMES = 8;
 
 function accepted(status) {
   return status >= 200 && status <= 399;
@@ -358,7 +361,9 @@ export async function runInputProbe({ baseUrl, username, password, signIn, submi
     try {
       const fields = { [signIn.usernameField]: String(username ?? ''), [signIn.passwordField]: String(password ?? '') };
       answer = await postForm(base, signIn.path, fields, jar, requestTimeoutMs, signal);
-      signedIn = { status: answer.status, cookieCount: jar.size };
+      // Names only, never values: the lab uses them to remove `name=value` from stored log lines.
+      const cookieNames = [...jar.keys()].filter((name) => COOKIE_NAME.test(name)).slice(0, MAX_COOKIE_NAMES);
+      signedIn = { status: answer.status, cookieCount: jar.size, cookieNames };
     } catch (err) {
       return { reachable: true, signIn: null, submissions: [], error: `sign-in request failed: ${describeError(err)}` };
     }

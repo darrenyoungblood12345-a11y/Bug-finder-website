@@ -90,7 +90,7 @@ describe('input-logging: a sign-in the lab cannot confirm gives no verdict', () 
       if (req.method === 'POST' && req.path === '/login') return redirect(res, '/login?error=1');
       if (req.method === 'POST') return redirect(res, '/login');
     });
-    expect(probe.signIn).toEqual({ status: 302, cookieCount: 0 });
+    expect(probe.signIn).toEqual({ status: 302, cookieCount: 0, cookieNames: [] });
     expect(result.outcome).toBe('error');
     expect(result.outcome).not.toBe('pass');
     expect(result.summary).toBe('The declared sign-in set no cookie, so the check did not run.');
@@ -152,6 +152,44 @@ describe('input-logging: a sign-in the lab cannot confirm gives no verdict', () 
     });
     expect(probe.session).toEqual({ target: 'redirect', withCookies: 200, withoutCookies: 302 });
     expect(result.outcome).toBe('pass');
+  });
+
+  it.each([404, 405, 400, 422])('passes an honest app with a public home page that answers a stranger with HTTP %i', async (status) => {
+    const { result, probe } = await check((req, res) => {
+      if (req.method === 'POST' && req.path === '/login') return correctPassword(req) ? redirect(res, '/', `sid=${SESSION}; Path=/; HttpOnly`) : redirect(res, '/login?error=1');
+      if (req.method === 'POST' && req.path === '/notes') res.statusCode = signedIn(req) ? 201 : status;
+    });
+    expect(probe.control).toEqual({ status, toSignIn: false });
+    expect(result.outcome).toBe('pass');
+  });
+
+  it('passes an honest app that sends a stranger to a page other than the declared sign-in, when the signed-in post got a success status', async () => {
+    const { result, probe } = await check((req, res) => {
+      if (req.method === 'POST' && req.path === '/login') return correctPassword(req) ? redirect(res, '/', `sid=${SESSION}; Path=/; HttpOnly`) : redirect(res, '/login?error=1');
+      if (req.method === 'POST' && req.path === '/notes') {
+        if (!signedIn(req)) return redirect(res, '/welcome');
+        res.statusCode = 201;
+      }
+    });
+    expect(probe.control).toEqual({ status: 302, toSignIn: false });
+    expect(result.outcome).toBe('pass');
+  });
+
+  it('gives no verdict when a stranger is rate limited: that says nothing about the session', async () => {
+    const { result } = await check((req, res) => {
+      if (req.method === 'POST' && req.path === '/login') return redirect(res, '/', 'theme=dark; Path=/');
+      if (req.method === 'POST') res.statusCode = req.cookie ? 200 : 429;
+    });
+    expect(result.outcome).toBe('error');
+    expect(result.summary).toBe('The lab could not confirm the declared sign-in, so the check did not run.');
+  });
+
+  it('reports the names of the cookies the sign-in set, and never a value', async () => {
+    const { probe } = await check((req, res) => {
+      if (req.method === 'POST' && req.path === '/login') return redirect(res, '/', `sid=${SESSION}; Path=/; HttpOnly`);
+      if (req.method === 'POST' && req.path === '/notes') res.statusCode = signedIn(req) ? 201 : 401;
+    });
+    expect(probe.signIn).toEqual({ status: 302, cookieCount: 1, cookieNames: ['sid'] });
   });
 
   it('fails an app with a confirmed session that logs the body', async () => {

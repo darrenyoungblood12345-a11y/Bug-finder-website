@@ -175,9 +175,11 @@ unsupported.
   account it gets in `LAB_SYNTHETIC_USER` and `LAB_SYNTHETIC_PASSWORD`, set a session cookie,
   and let the lab confirm that the cookie signs it in: either the page the sign-in leads to
   accepts the cookie and turns a request without it away (a redirect, 401 or 403), or the first
-  declared route turns away a post without it (401, 403 or a redirect to the sign-in path; the
-  lab sends one such post, with the text `lab control request`). Otherwise the check has no
-  verdict, since the posts may never have been processed.
+  declared route turns away a post without it (a redirect to the sign-in path, a client error
+  such as 401, 403, 404 or 422, or a redirect where the signed-in post got a success status).
+  The lab always sends one such post, with the text `lab control request` in every field; a
+  route that takes posts from anyone will store it. Otherwise the check has no verdict, since
+  the posts may never have been processed.
 - Paths are same-origin paths such as `/notes`: no host, query, `.` or `..`. At most 5 inputs
   and 8 fields in all. Field names `__proto__`, `constructor` and `prototype` are refused.
   Every input is posted as a form (`application/x-www-form-urlencoded`) with the session
@@ -197,7 +199,9 @@ characters of a text at least that long (as typed, form-encoded, percent-encoded
 JSON-escaped), as is the password. The result does not depend on how the app formats its logs.
 A password found in what the app printed before the lab sent the sign-in is reported as a
 secret the app printed from its environment at start-up, not as a logged sign-in. Log lines
-kept as evidence have the markers, the password, cookie values and tokens removed.
+kept as evidence have the markers and the password removed, and cookie values and tokens
+where the lab can recognise them: after a `cookie` or `authorization` label, after the name
+of a cookie the sign-in set, or in a known token format.
 
 ## Job contract v1 (website ↔ lab)
 
@@ -404,6 +408,12 @@ Every value in `.env.example` is a placeholder.
 - The input-logging check cannot detect an app that logs a hash, an encryption or another
   encoding (base64, for example) of what users type, or only a piece of it that holds neither
   marker and is shorter than 24 characters. Such an app passes.
+- The input-logging check gives no verdict for an app with a declared sign-in whose first
+  declared route takes posts from anyone and whose landing page is public, or which sends a
+  stranger to a page other than the declared sign-in path with the same kind of redirect a
+  signed-in post gets. A route that always redirects to the sign-in path (a sign-up form, for
+  example) counts as not accepted. Without a declared sign-in nothing is confirmed: a post
+  that is answered with a success or a redirect counts as processed.
 - The input-logging check reads the output once it has stayed the same for half a second, at
   most three seconds after the last response. Logs an app writes later than that (a batch
   flushed every minute, for example) are not seen, and the app passes.

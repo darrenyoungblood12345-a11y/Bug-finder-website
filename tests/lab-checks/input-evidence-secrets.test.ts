@@ -60,6 +60,49 @@ describe('input-logging: stored log lines keep no cookie value or token', () => 
     expect(everything).not.toContain(writings[0]!.marker);
   });
 
+  // Shapes with no `cookie` label: only the cookie names the probe reports tell the lab what they are.
+  const UNLABELLED: Array<(ref: string) => string> = [
+    (ref) => `req {"cookies":{"sid":"${COOKIE}"},"body":"hi ref ${ref}"}`,
+    (ref) => `req { cookies: { sid: '${COOKIE}' }, body: 'hi ref ${ref}' }`,
+    (ref) => `connect.sid=s%3A${COOKIE}.abc body=hi ref ${ref}`,
+    (ref) => `POST /notes sid=${COOKIE} body=hi ref ${ref}`,
+    (ref) => `POST /notes SID: ${COOKIE} body=hi ref ${ref}`,
+  ];
+  it.each(UNLABELLED.map((line, index) => [index, line] as const))('a session cookie printed without a label, shape %i', async (_index, line) => {
+    const { writings, submissions } = await plan();
+    const manifest: InputManifest = { ...MANIFEST, signIn: { path: '/login', usernameField: 'username', passwordField: 'password' } };
+    const result = inputLoggingResult({
+      manifest,
+      writings,
+      submissions,
+      probe: {
+        reachable: true,
+        signIn: { status: 302, cookieCount: 2, cookieNames: ['sid', 'connect.sid'] },
+        session: { target: 'redirect', withCookies: 200, withoutCookies: 302 },
+        submissions: submissions.map(() => ({ status: 201 })),
+        error: null,
+      },
+      output: `listening\n${line(writings[0]!.marker)}\n`,
+      outputComplete: true,
+      password: 'synthetic-password-for-this-test',
+      startupTimeoutMs: 1000,
+      durationMs: 1,
+    });
+    expectValidResult(result);
+    expect(result.outcome).toBe('fail');
+    const everything = JSON.stringify(result);
+    expect(everything).not.toContain(COOKIE);
+    expect(everything).toContain('cookie values');
+  });
+
+  it('a piece of text made of rules or spaces is not taken for the entry', async () => {
+    const { leakNeedles } = await import('../../src/lab/checks/input-logging.ts');
+    const marker = 'bfm-0123456789abcdef';
+    const headMarker = 'bfm-01234567';
+    expect(leakNeedles({ marker, headMarker, text: '-'.repeat(40) })).toEqual([marker, headMarker]);
+    expect(leakNeedles({ marker, headMarker, text: 'I could not find my order history page' })).toContain('i could not find my orde');
+  });
+
   it('handles a long hostile line quickly', async () => {
     const { writings, submissions } = await plan();
     for (const filler of ['cookie=a;'.repeat(20_000), 'cookie="'.repeat(20_000), 'Cookie= '.repeat(20_000), "cookie='a;b ".repeat(20_000)]) {

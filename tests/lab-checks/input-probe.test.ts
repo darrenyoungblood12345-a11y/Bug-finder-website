@@ -81,7 +81,7 @@ describe('runInputProbe', () => {
     });
     expect(result).toEqual({
       reachable: true,
-      signIn: { status: 302, cookieCount: 2 },
+      signIn: { status: 302, cookieCount: 2, cookieNames: expect.any(Array) },
       signInSentAt: expect.any(Number),
       session: { target: 'root', withCookies: 200, withoutCookies: 200 },
       control: { status: 401, toSignIn: false },
@@ -105,7 +105,7 @@ describe('runInputProbe', () => {
       res.end();
     });
     const result = await runInputProbe({ baseUrl, username: 'u', password: 'p', signIn: SIGN_IN, submissions: [{ path: '/notes', fields: { body: 'x' } }], startupTimeoutMs: 2000 });
-    expect(result).toEqual({ reachable: true, signIn: { status: 401, cookieCount: 0 }, signInSentAt: expect.any(Number), submissions: [], error: null });
+    expect(result).toEqual({ reachable: true, signIn: { status: 401, cookieCount: 0, cookieNames: [] }, signInSentAt: expect.any(Number), submissions: [], error: null });
     expect(seen).toHaveLength(1);
   });
 
@@ -158,7 +158,7 @@ describe('runInputProbe', () => {
     expect(code).toBe(0);
     expect(parseInputProbeOutput(stdout)).toEqual({
       reachable: true,
-      signIn: { status: 302, cookieCount: 2 },
+      signIn: { status: 302, cookieCount: 2, cookieNames: expect.any(Array) },
       signInSentAt: expect.any(Number),
       session: { target: 'root', withCookies: 200, withoutCookies: 200 },
       control: { status: 401, toSignIn: false },

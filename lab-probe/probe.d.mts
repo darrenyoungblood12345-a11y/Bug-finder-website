@@ -61,8 +61,11 @@ export interface InputSubmission {
 
 export interface InputProbeResult {
   reachable: boolean;
-  /** Null when the app declares no sign-in or the sign-in request got no response. `cookieCount`: cookies kept with a value. */
-  signIn: { status: number; cookieCount: number } | null;
+  /**
+   * Null when the app declares no sign-in or the sign-in request got no response. `cookieCount`:
+   * cookies kept with a value. `cookieNames`: the names of up to 8 of them, never a value.
+   */
+  signIn: { status: number; cookieCount: number; cookieNames?: string[] } | null;
   /** When the sign-in request was sent (milliseconds since the epoch), when one was. */
   signInSentAt?: number;
   /** After a sign-in that answered 2xx/3xx and set a cookie: the page it led to, with and without the cookies. */
