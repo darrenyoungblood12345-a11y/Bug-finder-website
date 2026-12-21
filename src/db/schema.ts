@@ -257,6 +257,11 @@ export const MIGRATIONS: readonly string[] = [
   ALTER TABLE check_results ADD COLUMN coverage TEXT;
   CREATE INDEX check_results_project_check ON check_results (project_id, check_id);
   `,
+  // An assistant question and its answers share a turn id, so overlapping questions are never
+  // paired with each other's answers. Rows written before this have none and are paired as before.
+  `
+  ALTER TABLE assistant_messages ADD COLUMN turn_id TEXT;
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

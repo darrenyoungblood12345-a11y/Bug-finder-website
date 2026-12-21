@@ -179,6 +179,7 @@ export interface AssistantMessageRow {
   citations: string;
   source: string;
   created_at: string;
+  turn_id: string | null;
 }
 
 export interface ProjectNoteRow {
@@ -373,6 +374,7 @@ export function toAssistantMessage(row: AssistantMessageRow): AssistantMessage {
     citations: parseJson<Citation[]>(row.citations),
     source: row.source as AssistantSource,
     createdAt: row.created_at,
+    turnId: row.turn_id ?? null,
   };
 }
 

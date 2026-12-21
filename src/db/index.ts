@@ -302,8 +302,8 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     ),
 
     insertMessage: db.prepare(
-      `INSERT INTO assistant_messages (id, user_id, project_id, role, content, citations, source, created_at)
-       VALUES (@id, @userId, @projectId, @role, @content, @citations, @source, @createdAt)`,
+      `INSERT INTO assistant_messages (id, user_id, project_id, role, content, citations, source, created_at, turn_id)
+       VALUES (@id, @userId, @projectId, @role, @content, @citations, @source, @createdAt, @turnId)`,
     ),
     messageById: db.prepare('SELECT * FROM assistant_messages WHERE id = ?'),
     listMessages: db.prepare(
@@ -872,6 +872,7 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
           citations: toJson(input.citations),
           source: input.source,
           createdAt: now(),
+          turnId: input.turnId ?? null,
         });
         return toAssistantMessage(q.messageById.get(id) as AssistantMessageRow);
       });

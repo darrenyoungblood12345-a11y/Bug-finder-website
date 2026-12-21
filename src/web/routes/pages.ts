@@ -305,7 +305,7 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
       reply,
       renderAssistant(pageContext(services, request), {
         project,
-        status: await assistant.status(),
+        status: await assistant.status(user.id, project.id),
         changes: assistant.whatChanged(user.id, project.id),
         messages: assistant.history(user.id, project.id),
         notes: assistant.listNotes(user.id, project.id),

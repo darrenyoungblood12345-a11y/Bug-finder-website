@@ -43,6 +43,9 @@ export const HERMES_SETTLE_MS = 120_000;
 const POLL_FIRST_MS = 200;
 const POLL_MAX_MS = 1500;
 const CONTROL_TIMEOUT_MS = 5000;
+/** How often removing a run's session is tried, and the wait before the next try (times the attempt). */
+const DELETE_ATTEMPTS = 3;
+const DELETE_WAIT_MS = 500;
 /** Status reads that may fail in a row (a blip, a restart) before the run is given up. */
 const MAX_FAILED_POLLS = 4;
 
@@ -104,7 +107,15 @@ export interface HermesClientDeps {
   logger?: { warn(msg: string): void };
 }
 
-export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesClientDeps = {}): ModelClient {
+export interface HermesAgentClient extends ModelClient {
+  /**
+   * Resolves, and never rejects, once every session delete this client started in the
+   * background has been confirmed or given up (with its warning logged).
+   */
+  cleanupDone(): Promise<void>;
+}
+
+export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesClientDeps = {}): HermesAgentClient {
   const doFetch = deps.fetch ?? globalThis.fetch;
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const now = deps.now ?? Date.now;
@@ -136,13 +147,42 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
     }
   }
 
-  /** Removes what Hermes stored of the run: the question, the records sent with it, the answer. */
+  /**
+   * Removes what Hermes stored of the run: the question, the records sent with it, the answer.
+   * Deleted is confirmed by a 2xx, or by a 404 (there is no such session). Anything else is
+   * tried again a few times; if it is still not confirmed, the operator's log says which
+   * agent and session to remove by hand. The log line names ids only, never the content.
+   */
   async function forget(runId: string): Promise<void> {
-    try {
-      await discard(await control('DELETE', `/api/sessions/${runId}`));
-    } catch {
-      // Best effort: the conversation then stays in the agent's own home.
+    let last = 'no answer';
+    for (let attempt = 1; attempt <= DELETE_ATTEMPTS; attempt++) {
+      try {
+        const response = await control('DELETE', `/api/sessions/${runId}`);
+        await discard(response);
+        if (response.ok || response.status === 404) return;
+        last = `status ${response.status}`;
+        // A refusal that will not change on its own (bad key, bad route) is not tried again.
+        if (response.status < 500 && response.status !== 408 && response.status !== 429) break;
+      } catch {
+        last = 'no answer';
+      }
+      if (attempt < DELETE_ATTEMPTS) await sleep(DELETE_WAIT_MS * attempt);
     }
+    deps.logger?.warn(
+      `hermes: agent ${endpoint.agentName}: session ${runId} could not be confirmed deleted (${last}). It may still hold a question and the records sent with it; remove it by hand (see deploy/hermes/README.md).`,
+    );
+  }
+
+  const cleanups = new Set<Promise<void>>();
+
+  /**
+   * Removes the run's session in the background, so the user's answer (or the records answer
+   * after a failed run) is not held up by the delete and its retries. Never rejects.
+   */
+  function forgetLater(runId: string): void {
+    const cleanup = forget(runId).catch(() => undefined);
+    cleanups.add(cleanup);
+    void cleanup.then(() => cleanups.delete(cleanup));
   }
 
   /** Asks Hermes to stop the run, then watches until it has ended or the watch gives up. */
@@ -156,7 +196,7 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
     let wait = POLL_FIRST_MS;
     for (;;) {
       const status = await readStatus(runId);
-      if (status === 'gone') return; // the host restarted or forgot the run: nothing is running
+      if (status === 'gone') break; // the host restarted or forgot the run: nothing is running, but its session may remain
       if (status && ENDED.has(status.status)) break;
       if (now() >= giveUpAt) {
         deps.logger?.warn(`hermes: agent ${endpoint.agentName} did not confirm that a stopped run ended`);
@@ -211,14 +251,18 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
     let failedPolls = 0;
     for (;;) {
       const status = await readStatus(runId);
-      if (status === 'gone') throw new InferenceUnavailableError('The agent host lost track of the answer (it may have restarted)');
+      if (status === 'gone') {
+        // The run is gone, but its session (with the records sent) may still be stored.
+        forgetLater(runId);
+        throw new InferenceUnavailableError('The agent host lost track of the answer (it may have restarted)');
+      }
       if (status === null) {
         failedPolls += 1;
         if (failedPolls >= MAX_FAILED_POLLS) throw abandon('The agent could no longer be reached');
       } else {
         failedPolls = 0;
         if (status.status === 'completed') {
-          await forget(runId);
+          forgetLater(runId);
           const content = status.output ?? '';
           if (!content.trim()) throw new InferenceUnavailableError('The agent returned an empty answer');
           // Hermes puts this notice first when the model said nothing, and after a blank line when
@@ -227,7 +271,7 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
           return { content, model: endpoint.agentName, usage: null };
         }
         if (status.status === 'failed' || status.status === 'cancelled') {
-          await forget(runId);
+          forgetLater(runId);
           // The run's own error text is not passed on: it can quote the model server's reply.
           throw new InferenceUnavailableError('The agent could not finish an answer (its model may be unavailable)');
         }
@@ -264,6 +308,9 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
     },
     chat,
     estimateTokens,
+    async cleanupDone() {
+      while (cleanups.size > 0) await Promise.all([...cleanups]);
+    },
   };
 }
 

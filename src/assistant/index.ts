@@ -1,8 +1,9 @@
 import type { Clock } from '../core/clock.ts';
+import { newId } from '../core/ids.ts';
 import { InferenceUnavailableError, NotFoundError, ValidationError } from '../core/errors.ts';
-import type { AgentDirectory, AssistantService, ModelClient, ReviewService, Store } from '../core/ports.ts';
+import type { AgentDirectory, AssistantService, ModelChatResponse, ModelClient, ReviewService, Store } from '../core/ports.ts';
 import type { AssistantMessage, Citation, Mode, Project, RunReport, User } from '../core/types.ts';
-import { checkModelCitations } from './citations.ts';
+import { checkModelCitations, checkOutcomeClaims, markUnverified, withoutUnverifiedNote } from './citations.ts';
 import { buildAssistantPrompt, DEFAULT_PROMPT_RUNS, MAX_HISTORY_PAIRS } from './prompt.ts';
 import { buildChangeSummary, openFindingLine, runOutcomeLine } from './summary.ts';
 import type { SummaryLine } from './summary.ts';
@@ -15,7 +16,15 @@ const HISTORY_SCAN = 50;
 export const FIXTURE_PREFIX = 'Fixture mode has no model, so this answer comes straight from the records.';
 export const OUTAGE_TEXT = "The local model is unavailable, so I can't answer in my own words right now. Reports and findings are unaffected.";
 export const AGENT_OUTAGE_TEXT = "Your agent for this project is unavailable, so I can't answer in my own words right now. Reports and findings are unaffected.";
-const EMPTY_MODEL_REPLY = 'The local model returned an empty answer.';
+export const EMPTY_REPLY_TEXT = 'The local model returned an empty answer, so this answer comes straight from the records.';
+export const AGENT_EMPTY_REPLY_TEXT = 'Your agent for this project returned an empty answer, so this answer comes straight from the records.';
+export const CUT_OFF_TEXT = "The local model's answer was cut off by its output limit before it finished, so it is not shown. This answer comes straight from the records.";
+export const AGENT_CUT_OFF_TEXT = "Your agent's answer was cut off before it finished, so it is not shown. This answer comes straight from the records.";
+export const TOO_LARGE_TEXT = "The question and the records it needs are too large for the local model's context window, so the model was not asked. This answer comes straight from the records.";
+export const AGENT_TOO_LARGE_TEXT = "The question and the records it needs are too large for your agent's context window, so it was not asked. This answer comes straight from the records.";
+export const CONTRADICTED_TEXT = "The local model's answer stated a verdict or a resolution that the records it cited do not show, so it is not shown. This answer comes straight from the records.";
+export const AGENT_CONTRADICTED_TEXT = "Your agent's answer stated a verdict or a resolution that the records it cited do not show, so it is not shown. This answer comes straight from the records.";
+const NAMED_RUN = /(?<![A-Za-z0-9_])run_[0-9a-z]{8,40}(?![A-Za-z0-9_])/g;
 
 const CHANGE_INTENT = /\b(chang\w*|since|differ\w*|compar\w*|fix\w*)\b/i;
 const FINDING_INTENT = /\b(open\w*|findings?|bugs?|issues?|problems?)\b/i;
@@ -28,21 +37,55 @@ function requireText(value: unknown, what: string): string {
 }
 
 /**
- * Earlier conversation as complete exchanges only: a user question immediately followed by
- * a model or agent answer. Questions that got only outage/records answers are left out, so the chat
- * strictly alternates user/assistant. Keeps the last MAX_HISTORY_PAIRS exchanges, oldest first.
+ * Earlier conversation as complete exchanges only: a user question and the model or agent
+ * answer to that same question. A question and its answers share a turn id, so questions
+ * asked side by side (two tabs) are never paired with each other's answers. Messages stored
+ * before turn ids existed have none; among those, a question immediately followed by an
+ * answer still counts as an exchange. Questions that got only outage/records answers are left
+ * out, so the chat strictly alternates user/assistant. Keeps the last MAX_HISTORY_PAIRS
+ * exchanges, oldest first.
  */
 export function completePairs(messages: AssistantMessage[]): AssistantMessage[] {
+  const answered = (m: AssistantMessage) => m.role === 'assistant' && (m.source === 'model' || m.source === 'agent');
+  const answers = new Map<string, AssistantMessage>();
+  for (const m of messages) if (m.turnId && answered(m) && !answers.has(m.turnId)) answers.set(m.turnId, m);
   const out: AssistantMessage[] = [];
-  for (let i = 0; i + 1 < messages.length; i++) {
+  for (let i = 0; i < messages.length; i++) {
     const question = messages[i]!;
-    const answer = messages[i + 1]!;
-    if (question.role === 'user' && answer.role === 'assistant' && (answer.source === 'model' || answer.source === 'agent')) {
-      out.push(question, answer);
+    if (question.role !== 'user') continue;
+    if (question.turnId) {
+      const answer = answers.get(question.turnId);
+      if (answer) out.push(question, answer);
+      continue;
+    }
+    const next = messages[i + 1];
+    if (next && !next.turnId && answered(next)) {
+      out.push(question, next);
       i += 1;
     }
   }
   return out.slice(-MAX_HISTORY_PAIRS * 2);
+}
+
+/**
+ * The conversation as it is shown: each question followed by its own answers, whatever order
+ * the answers were stored in. Messages without a turn id (stored before turns existed), and
+ * answers whose question is not in the list, stay where they are.
+ */
+export function transcript(messages: AssistantMessage[]): AssistantMessage[] {
+  const questions = new Set(messages.filter((m) => m.role === 'user' && m.turnId).map((m) => m.turnId as string));
+  const answersOf = new Map<string, AssistantMessage[]>();
+  for (const m of messages) {
+    if (m.role !== 'assistant' || !m.turnId || !questions.has(m.turnId)) continue;
+    answersOf.set(m.turnId, [...(answersOf.get(m.turnId) ?? []), m]);
+  }
+  const out: AssistantMessage[] = [];
+  for (const m of messages) {
+    if (m.role === 'assistant' && m.turnId && questions.has(m.turnId)) continue;
+    out.push(m);
+    if (m.role === 'user' && m.turnId) out.push(...(answersOf.get(m.turnId) ?? []));
+  }
+  return out;
 }
 
 function mergeCitations(lines: SummaryLine[]): Citation[] {
@@ -116,24 +159,30 @@ export function createAssistantService(deps: {
     return { text: lines.map((l) => l.text).join('\n'), citations: mergeCitations(lines) };
   }
 
-  function addAssistant(user: User, projectId: string, content: string, citations: Citation[], source: AssistantMessage['source']) {
-    return store.addAssistantMessage({ userId: user.id, projectId, role: 'assistant', content, citations, source });
+  function addAssistant(user: User, projectId: string, turnId: string, content: string, citations: Citation[], source: AssistantMessage['source']) {
+    return store.addAssistantMessage({ userId: user.id, projectId, role: 'assistant', content, citations, source, turnId });
   }
 
   async function ask(user: User, projectId: string, question: unknown): Promise<AssistantMessage[]> {
     const project = ownedProject(user.id, projectId);
     const text = requireText(question, 'The question');
-    const asked = store.addAssistantMessage({ userId: user.id, projectId, role: 'user', content: text, citations: [], source: 'user' });
+    const turnId = newId('msg');
+    const asked = store.addAssistantMessage({ userId: user.id, projectId, role: 'user', content: text, citations: [], source: 'user', turnId });
 
     if (mode === 'fixture') {
       const answer = recordsAnswer(user.id, projectId, text);
-      return [addAssistant(user, projectId, `${FIXTURE_PREFIX}\n\n${answer.text}`, answer.citations, 'records')];
+      return [addAssistant(user, projectId, turnId, `${FIXTURE_PREFIX}\n\n${answer.text}`, answer.citations, 'records')];
     }
 
     const outageAnswer = () => {
-      const outage = addAssistant(user, projectId, agents ? AGENT_OUTAGE_TEXT : OUTAGE_TEXT, [], 'outage');
+      const outage = addAssistant(user, projectId, turnId, agents ? AGENT_OUTAGE_TEXT : OUTAGE_TEXT, [], 'outage');
       const answer = recordsAnswer(user.id, projectId, text);
-      return [outage, addAssistant(user, projectId, answer.text, answer.citations, 'records')];
+      return [outage, addAssistant(user, projectId, turnId, answer.text, answer.citations, 'records')];
+    };
+
+    const recordsInstead = (why: string) => {
+      const answer = recordsAnswer(user.id, projectId, text);
+      return addAssistant(user, projectId, turnId, `${why}\n\n${answer.text}`, answer.citations, 'records');
     };
 
     // With an agent host, the answer comes from this user's own agent for this project. Its
@@ -149,11 +198,14 @@ export function createAssistantService(deps: {
     }
 
     const changes = buildChangeSummary(store, reviews, user.id, projectId).lines;
-    const reports = store
-      .listRuns(user.id, projectId, { limit: DEFAULT_PROMPT_RUNS })
-      .map((r) => store.getRunReport(user.id, r.id))
-      .filter((r): r is RunReport => r !== null && r.run.projectId === projectId);
-    const history = completePairs(store.listAssistantMessages(user.id, projectId, { limit: HISTORY_SCAN }).filter((m) => m.id !== asked.id));
+    // The newest runs, plus any older run of this project that the question names.
+    const runIds = store.listRuns(user.id, projectId, { limit: DEFAULT_PROMPT_RUNS }).map((r) => r.id);
+    for (const id of new Set(text.match(NAMED_RUN) ?? [])) if (!runIds.includes(id)) runIds.push(id);
+    const reports = runIds.map((id) => store.getRunReport(user.id, id)).filter((r): r is RunReport => r !== null && r.run.projectId === projectId);
+    // The "not checked" note is for the reader; the model sees its earlier answers as written.
+    const history = completePairs(store.listAssistantMessages(user.id, projectId, { limit: HISTORY_SCAN }).filter((m) => m.id !== asked.id)).map((m) =>
+      m.role === 'assistant' ? { ...m, content: withoutUnverifiedNote(m.content) } : m,
+    );
     const prompt = buildAssistantPrompt(
       {
         project,
@@ -169,32 +221,57 @@ export function createAssistantService(deps: {
       chatModel,
     );
 
-    let reply: string;
+    // Not even the question and the records it names fit the model's context window: asking
+    // would only be refused, so the model is not asked.
+    if (!prompt.fits) return [recordsInstead(agents ? AGENT_TOO_LARGE_TEXT : TOO_LARGE_TEXT)];
+
+    let response: ModelChatResponse;
     try {
-      const response = await chatModel.chat({ system: prompt.system, messages: prompt.messages });
-      reply = response.content;
+      response = await chatModel.chat({ system: prompt.system, messages: prompt.messages });
     } catch (error) {
       if (!(error instanceof InferenceUnavailableError)) throw error;
       return outageAnswer();
     }
+    const reply = response.content;
 
-    const checked = checkModelCitations(store, user.id, projectId, reply.trim() ? reply : EMPTY_MODEL_REPLY);
-    return [addAssistant(user, projectId, checked.content, checked.citations, agents ? 'agent' : 'model')];
+    // A blank reply, or one the server says stopped at its output limit, is not an answer: a
+    // cut-off one can stop before its qualifications. It is not stored as the model's words
+    // (so it is never shown as such, nor sent back as earlier conversation): the records answer.
+    if (!reply.trim()) return [recordsInstead(agents ? AGENT_EMPTY_REPLY_TEXT : EMPTY_REPLY_TEXT)];
+    if (response.truncated) return [recordsInstead(agents ? AGENT_CUT_OFF_TEXT : CUT_OFF_TEXT)];
+
+    // A statement about a verdict or a resolution must agree with the records it cites, among
+    // those sent with this question. One that the cited records contradict means the answer
+    // cannot be shown as resting on them: the records answer is given instead. One that cites
+    // no such record is kept, with a plain line saying it was not checked.
+    const checked = checkModelCitations(store, user.id, projectId, reply);
+    const claims = checkOutcomeClaims(checked.content, prompt.supplied);
+    if (claims.contradicted > 0) return [recordsInstead(agents ? AGENT_CONTRADICTED_TEXT : CONTRADICTED_TEXT)];
+    const marked = markUnverified(checked, claims.unverified);
+    return [addAssistant(user, projectId, turnId, marked.content, marked.citations, agents ? 'agent' : 'model')];
   }
 
   return {
-    async status() {
+    async status(userId, projectId) {
       if (mode === 'fixture') return { available: false, configured: false, model: null, mode, backend: 'none' as const };
       if (agents) {
         const configured = agents.describe().configured;
-        return { available: await agents.available(), configured, model: null, mode, backend: configured ? ('agent' as const) : ('none' as const) };
+        const backend = configured ? ('agent' as const) : ('none' as const);
+        // For one project, say whether that project's own agent can answer, not only whether
+        // the agent host's gateway is reachable.
+        if (userId !== undefined && projectId !== undefined && configured && agents.readiness) {
+          ownedProject(userId, projectId);
+          const ready = await agents.readiness(userId, projectId);
+          return { available: ready.gateway && ready.agent !== 'unavailable', configured, model: null, mode, backend, agent: ready.agent, gateway: ready.gateway };
+        }
+        return { available: await agents.available(), configured, model: null, mode, backend };
       }
       const description = model.describe();
       return { available: await model.available(), configured: description.configured, model: description.model, mode, backend: description.configured ? ('model' as const) : ('none' as const) };
     },
     ask,
     history(userId, projectId) {
-      return store.listAssistantMessages(userId, projectId, { limit: HISTORY_LIMIT });
+      return transcript(store.listAssistantMessages(userId, projectId, { limit: HISTORY_LIMIT }));
     },
     whatChanged,
     addNote(user, projectId, body) {
