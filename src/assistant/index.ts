@@ -1,7 +1,7 @@
 import type { Clock } from '../core/clock.ts';
 import { newId } from '../core/ids.ts';
 import { InferenceUnavailableError, NotFoundError, ValidationError } from '../core/errors.ts';
-import type { AgentDirectory, AssistantService, ModelClient, ReviewService, Store } from '../core/ports.ts';
+import type { AgentDirectory, AssistantService, ModelChatResponse, ModelClient, ReviewService, Store } from '../core/ports.ts';
 import type { AssistantMessage, Citation, Mode, Project, RunReport, User } from '../core/types.ts';
 import { checkModelCitations } from './citations.ts';
 import { buildAssistantPrompt, DEFAULT_PROMPT_RUNS, MAX_HISTORY_PAIRS } from './prompt.ts';
@@ -16,7 +16,10 @@ const HISTORY_SCAN = 50;
 export const FIXTURE_PREFIX = 'Fixture mode has no model, so this answer comes straight from the records.';
 export const OUTAGE_TEXT = "The local model is unavailable, so I can't answer in my own words right now. Reports and findings are unaffected.";
 export const AGENT_OUTAGE_TEXT = "Your agent for this project is unavailable, so I can't answer in my own words right now. Reports and findings are unaffected.";
-const EMPTY_MODEL_REPLY = 'The local model returned an empty answer.';
+export const EMPTY_REPLY_TEXT = 'The local model returned an empty answer, so this answer comes straight from the records.';
+export const AGENT_EMPTY_REPLY_TEXT = 'Your agent for this project returned an empty answer, so this answer comes straight from the records.';
+export const CUT_OFF_TEXT = "The local model's answer was cut off by its output limit before it finished, so it is not shown. This answer comes straight from the records.";
+export const AGENT_CUT_OFF_TEXT = "Your agent's answer was cut off before it finished, so it is not shown. This answer comes straight from the records.";
 
 const CHANGE_INTENT = /\b(chang\w*|since|differ\w*|compar\w*|fix\w*)\b/i;
 const FINDING_INTENT = /\b(open\w*|findings?|bugs?|issues?|problems?)\b/i;
@@ -172,6 +175,11 @@ export function createAssistantService(deps: {
       return [outage, addAssistant(user, projectId, turnId, answer.text, answer.citations, 'records')];
     };
 
+    const recordsInstead = (why: string) => {
+      const answer = recordsAnswer(user.id, projectId, text);
+      return addAssistant(user, projectId, turnId, `${why}\n\n${answer.text}`, answer.citations, 'records');
+    };
+
     // With an agent host, the answer comes from this user's own agent for this project. Its
     // name is derived here from the ids just authorized above, never from anything the user sent.
     let chatModel = model;
@@ -205,16 +213,22 @@ export function createAssistantService(deps: {
       chatModel,
     );
 
-    let reply: string;
+    let response: ModelChatResponse;
     try {
-      const response = await chatModel.chat({ system: prompt.system, messages: prompt.messages });
-      reply = response.content;
+      response = await chatModel.chat({ system: prompt.system, messages: prompt.messages });
     } catch (error) {
       if (!(error instanceof InferenceUnavailableError)) throw error;
       return outageAnswer();
     }
+    const reply = response.content;
 
-    const checked = checkModelCitations(store, user.id, projectId, reply.trim() ? reply : EMPTY_MODEL_REPLY);
+    // A blank reply, or one the server says stopped at its output limit, is not an answer: a
+    // cut-off one can stop before its qualifications. It is not stored as the model's words
+    // (so it is never shown as such, nor sent back as earlier conversation): the records answer.
+    if (!reply.trim()) return [recordsInstead(agents ? AGENT_EMPTY_REPLY_TEXT : EMPTY_REPLY_TEXT)];
+    if (response.truncated) return [recordsInstead(agents ? AGENT_CUT_OFF_TEXT : CUT_OFF_TEXT)];
+
+    const checked = checkModelCitations(store, user.id, projectId, reply);
     return [addAssistant(user, projectId, turnId, checked.content, checked.citations, agents ? 'agent' : 'model')];
   }
 
