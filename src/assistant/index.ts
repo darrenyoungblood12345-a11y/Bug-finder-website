@@ -232,7 +232,13 @@ export function createAssistantService(deps: {
       if (!(error instanceof InferenceUnavailableError)) throw error;
       return outageAnswer();
     }
-    const reply = response.content;
+    // A copy of the "not checked" note in the reply itself is the model's, not the checker's:
+    // it is taken off, so the stored reply carries the note only when the checker adds it.
+    let reply = response.content.trim();
+    for (let before = ''; before !== reply; ) {
+      before = reply;
+      reply = withoutUnverifiedNote(reply).trimEnd();
+    }
 
     // A blank reply, or one the server says stopped at its output limit, is not an answer: a
     // cut-off one can stop before its qualifications. It is not stored as the model's words
