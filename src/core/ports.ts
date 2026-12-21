@@ -115,6 +115,14 @@ export interface Store {
   putGitHubToken(token: StoredGitHubToken): void;
   getGitHubToken(userId: string): StoredGitHubToken | null;
   deleteGitHubToken(userId: string): void;
+  /**
+   * Compare-and-set: replaces the stored token only while its access token ciphertext is still
+   * `expectedAccessTokenEnc` (each save encrypts with a fresh IV, so the ciphertext names one save).
+   * False when the row was replaced or removed in the meantime.
+   */
+  replaceGitHubTokenIf(token: StoredGitHubToken, expectedAccessTokenEnc: string): boolean;
+  /** Compare-and-delete, with the same meaning as `replaceGitHubTokenIf`. */
+  deleteGitHubTokenIf(userId: string, expectedAccessTokenEnc: string): boolean;
 
   // ---- projects -----------------------------------------------------------------------
   /** One project per (user, mode, repoId). Returns the existing one if it is already there. */
@@ -122,6 +130,21 @@ export interface Store {
   listProjects(userId: string, mode: Mode): Project[];
   getProject(userId: string, projectId: string): Project | null;
   setProjectAccess(projectId: string, state: AccessState, checkedAt: string): void;
+  /** Records the repository's current name, default branch and installation. The project id and its history stay. */
+  updateProjectRepo(projectId: string, repo: { repoFullName: string; defaultBranch: string; installationId: number | null }): void;
+
+  // ---- operator approvals of named repositories ----------------------------------------
+  /**
+   * The repository id an approved `owner/name` (lower case) was first seen with on this GitHub
+   * instance. When the name has no binding yet, records the repository id of the oldest live project
+   * with that name, or `repoId` if there is none. Returns the bound id.
+   */
+  bindApprovedRepo(instance: string, fullName: string, repoId: number): number;
+  /**
+   * Forgets the binding, so the next repository seen under that name is approved (existing projects
+   * are not consulted again). True if a repository was bound.
+   */
+  forgetApprovedRepo(instance: string, fullName: string): boolean;
 
   // ---- runs ---------------------------------------------------------------------------
   createRun(input: NewRun): Run;
@@ -130,6 +153,13 @@ export interface Store {
   getRun(userId: string, runId: string): Run | null;
   /** Newest first. */
   listRuns(userId: string, projectId: string, options?: { limit?: number }): Run[];
+  /**
+   * One page of a project's runs, newest first. `before` is the id of the last run of the previous
+   * page; `nextBefore` is set when older runs exist. An unknown or foreign `before` gives an empty page.
+   */
+  listRunsPage(userId: string, projectId: string, options?: { limit?: number; before?: string }): { runs: Run[]; nextBefore: string | null };
+  /** The run of the same project just before this one in the listing order, or null. */
+  getPreviousRun(userId: string, runId: string): Run | null;
   /** System use (poller): every run that is queued or running, oldest first. */
   listActiveRuns(): Run[];
   /** System use. */
@@ -233,6 +263,8 @@ export interface AuthorizedRepos {
   repos: RepoRef[];
   /** Installed but not on the operator's approved list. Shown greyed out, cannot be reviewed. */
   notApproved: RepoRef[];
+  /** True when GitHub listed more installations or repositories than are walked, so the lists are incomplete. */
+  partial?: boolean;
 }
 
 export interface GitHubProvider {
@@ -243,8 +275,11 @@ export interface GitHubProvider {
   listAuthorizedRepos(userId: string): Promise<AuthorizedRepos>;
   /**
    * Fresh check, made before every job: can this user still read this repository through
-   * the app, and is it approved? Returns null when not. Throws GitHubAuthRequiredError
-   * when the token is gone, RepoNotApprovedError when installed but not approved.
+   * the app, and is it approved? Returns null only when GitHub's complete answer does not
+   * include it. Throws GitHubAuthRequiredError when the token is gone, RepoNotApprovedError
+   * when installed but not approved, and an AppError with code `github_unavailable` when the
+   * answer could not be had or was cut short by the walk's bounds ("could not tell"), which
+   * must never be recorded as a revocation.
    */
   checkRepoAccess(userId: string, repoId: number): Promise<RepoRef | null>;
   /** Newest first, from the default branch. */
@@ -389,6 +424,17 @@ export interface CatalogEntry {
   needsModel: boolean;
 }
 
+/**
+ * The project after an access recheck, and what the recheck found. `unavailable` means GitHub
+ * could not answer (an outage), `inconclusive` that its answer was cut short by the walk's bounds
+ * before this repository: in both the last known state and time are kept.
+ */
+export interface AccessRecheck extends Project {
+  recheck: 'confirmed' | 'revoked' | 'not_approved' | 'unavailable' | 'inconclusive';
+  /** For `inconclusive`: why, in a sentence the person can act on. */
+  recheckDetail?: string;
+}
+
 export interface ReviewService {
   /** Operator-approved checks, in display order. */
   listChecks(): CatalogEntry[];
@@ -397,7 +443,7 @@ export interface ReviewService {
    * Rechecks repository access with GitHub and records the result on the project.
    * Returns the updated project, or null if the user does not own it.
    */
-  refreshAccess(user: User, projectId: string): Promise<Project | null>;
+  refreshAccess(user: User, projectId: string): Promise<AccessRecheck | null>;
   /**
    * Starts a review. In order: check the project is the user's (NotFoundError), validate
    * the input against the catalog (ValidationError), return the existing run for a

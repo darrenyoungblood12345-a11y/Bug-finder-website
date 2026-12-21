@@ -6,6 +6,7 @@ import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
 import {
   AccessRevokedError,
+  GitHubAccessInconclusiveError,
   GitHubAuthRequiredError,
   LabRejectedError,
   LabUnavailableError,
@@ -13,7 +14,7 @@ import {
   RepoNotApprovedError,
   ValidationError,
 } from '../core/errors.ts';
-import type { CatalogEntry, GitHubProvider, LabAdapter, ReviewService, RunPatch, StartReviewInput, Store } from '../core/ports.ts';
+import type { AccessRecheck, CatalogEntry, GitHubProvider, LabAdapter, ReviewService, RunPatch, StartReviewInput, Store } from '../core/ports.ts';
 import type { CommitRelation, Mode, Project, Run, User } from '../core/types.ts';
 import { compareReports } from './compare.ts';
 import { observedCommitsSinceResolved, reconcileCompletedRun, reconcileFailedRun } from './reconcile.ts';
@@ -160,12 +161,16 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
   }
 
   async function submitReview(user: User, project: Project, commitSha: string, checks: CheckRef[], idempotencyKey: string): Promise<Run> {
+    // An inconclusive answer throws (github_unavailable) and records nothing; only a complete "no" revokes.
     const repo = await github.checkRepoAccess(user.id, project.repoId);
     if (!repo) {
       store.setProjectAccess(project.id, 'revoked', now());
       throw new AccessRevokedError();
     }
     store.setProjectAccess(project.id, 'ok', now());
+    // The repository is resolved by id: keep a renamed repository's name and a new default branch.
+    store.updateProjectRepo(project.id, { repoFullName: repo.fullName, defaultBranch: repo.defaultBranch, installationId: repo.installationId });
+    project = store.getProject(user.id, project.id) ?? project;
 
     const commit = await github.getCommit(user.id, repo, commitSha);
     if (!commit) throw new ValidationError('Unknown commit');
@@ -353,21 +358,36 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       return { online: true, detail: null };
     },
 
-    async refreshAccess(user: User, projectId: string): Promise<Project | null> {
+    async refreshAccess(user: User, projectId: string): Promise<AccessRecheck | null> {
       const project = store.getProject(user.id, projectId);
       if (!project || project.mode !== mode) return null;
+      let recheck: AccessRecheck['recheck'];
+      let recheckDetail: string | undefined;
       try {
         const repo = await github.checkRepoAccess(user.id, project.repoId);
         store.setProjectAccess(project.id, repo ? 'ok' : 'revoked', now());
+        if (repo) {
+          store.updateProjectRepo(project.id, { repoFullName: repo.fullName, defaultBranch: repo.defaultBranch, installationId: repo.installationId });
+        }
+        recheck = repo ? 'confirmed' : 'revoked';
       } catch (err) {
         if (err instanceof GitHubAuthRequiredError) throw err;
         if (err instanceof RepoNotApprovedError) {
           store.setProjectAccess(project.id, 'revoked', now());
+          recheck = 'not_approved';
+        } else if (err instanceof GitHubAccessInconclusiveError) {
+          // GitHub answered, but not about this repository: nothing is recorded, as for an outage.
+          recheck = 'inconclusive';
+          recheckDetail = err.message;
         } else {
+          // Could not check: the last known state and the time it was checked stay as they were.
           logger.warn(`reviews: access check failed: ${errorLabel(err)}`);
+          recheck = 'unavailable';
         }
       }
-      return store.getProject(user.id, projectId);
+      const current = store.getProject(user.id, projectId);
+      if (!current) return null;
+      return recheckDetail === undefined ? { ...current, recheck } : { ...current, recheck, recheckDetail };
     },
 
     startReview,

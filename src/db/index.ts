@@ -140,6 +140,12 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     ),
     getToken: db.prepare('SELECT * FROM github_tokens WHERE user_id = ?'),
     deleteToken: db.prepare('DELETE FROM github_tokens WHERE user_id = ?'),
+    replaceTokenIf: db.prepare(
+      `UPDATE github_tokens SET access_token_enc = @accessTokenEnc, refresh_token_enc = @refreshTokenEnc,
+         access_expires_at = @accessExpiresAt, refresh_expires_at = @refreshExpiresAt, updated_at = @updatedAt
+       WHERE user_id = @userId AND access_token_enc = @expected`,
+    ),
+    deleteTokenIf: db.prepare('DELETE FROM github_tokens WHERE user_id = ? AND access_token_enc = ?'),
 
     upsertProject: db.prepare(
       `INSERT INTO projects (id, user_id, mode, repo_id, repo_full_name, installation_id, default_branch, access_state, access_checked_at, created_at)
@@ -154,6 +160,19 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     projectById: db.prepare('SELECT * FROM projects WHERE id = ?'),
     listProjects: db.prepare('SELECT * FROM projects WHERE user_id = ? AND mode = ? ORDER BY created_at, rowid'),
     setProjectAccess: db.prepare('UPDATE projects SET access_state = ?, access_checked_at = ? WHERE id = ?'),
+    updateProjectRepo: db.prepare('UPDATE projects SET repo_full_name = ?, default_branch = ?, installation_id = ? WHERE id = ?'),
+    bindApprovedRepo: db.prepare('INSERT INTO approved_repo_bindings (instance, full_name, repo_id, bound_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING'),
+    approvedRepoBinding: db.prepare('SELECT repo_id FROM approved_repo_bindings WHERE instance = ? AND full_name = ?'),
+    oldestLiveProjectRepoId: db.prepare(
+      "SELECT repo_id FROM projects WHERE mode = 'live' AND lower(repo_full_name) = ? ORDER BY created_at, rowid LIMIT 1",
+    ),
+    // Forgetting keeps a row whose id is 0 (never a GitHub id): "bind the next repository seen", so
+    // the first-sight lookup of existing projects below does not bring the old binding back.
+    forgetApprovedRepo: db.prepare(
+      `INSERT INTO approved_repo_bindings (instance, full_name, repo_id, bound_at) VALUES (?, ?, 0, ?)
+       ON CONFLICT (instance, full_name) DO UPDATE SET repo_id = 0, bound_at = excluded.bound_at`,
+    ),
+    rebindForgottenRepo: db.prepare('UPDATE approved_repo_bindings SET repo_id = ?, bound_at = ? WHERE instance = ? AND full_name = ? AND repo_id = 0'),
 
     insertRun: db.prepare(
       `INSERT INTO runs (id, project_id, user_id, mode, commit_sha, commit_summary, commit_committed_at, checks_requested,
@@ -173,6 +192,20 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       `SELECT r.* FROM runs r JOIN projects p ON p.id = r.project_id AND p.user_id = r.user_id
        WHERE r.project_id = ? AND r.user_id = ?
        ORDER BY r.created_at DESC, r.rowid DESC LIMIT ?`,
+    ),
+    // Keyset pages in the same order as listRuns: everything strictly after the cursor run.
+    listRunsBefore: db.prepare(
+      `SELECT r.* FROM runs r JOIN projects p ON p.id = r.project_id AND p.user_id = r.user_id
+       JOIN runs c ON c.id = ? AND c.project_id = r.project_id AND c.user_id = r.user_id
+       WHERE r.project_id = ? AND r.user_id = ?
+         AND (r.created_at < c.created_at OR (r.created_at = c.created_at AND r.rowid < c.rowid))
+       ORDER BY r.created_at DESC, r.rowid DESC LIMIT ?`,
+    ),
+    previousRun: db.prepare(
+      `SELECT r.* FROM runs r JOIN projects p ON p.id = r.project_id AND p.user_id = r.user_id
+       JOIN runs c ON c.id = ? AND c.user_id = ? AND c.project_id = r.project_id AND c.user_id = r.user_id
+       WHERE r.created_at < c.created_at OR (r.created_at = c.created_at AND r.rowid < c.rowid)
+       ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1`,
     ),
     listActiveRuns: db.prepare(`SELECT * FROM runs WHERE state IN ('queued', 'running') ORDER BY created_at, rowid`),
     updateRun: db.prepare(
@@ -424,6 +457,23 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       q.deleteToken.run(userId);
     },
 
+    replaceGitHubTokenIf(token, expectedAccessTokenEnc) {
+      const result = q.replaceTokenIf.run({
+        userId: token.userId,
+        accessTokenEnc: token.accessTokenEnc,
+        refreshTokenEnc: token.refreshTokenEnc,
+        accessExpiresAt: token.accessExpiresAt,
+        refreshExpiresAt: token.refreshExpiresAt,
+        updatedAt: token.updatedAt,
+        expected: expectedAccessTokenEnc,
+      });
+      return result.changes > 0;
+    },
+
+    deleteGitHubTokenIf(userId, expectedAccessTokenEnc) {
+      return q.deleteTokenIf.run(userId, expectedAccessTokenEnc).changes > 0;
+    },
+
     // ---- projects ---------------------------------------------------------------------
     createProject(input: NewProject) {
       return tx(() => {
@@ -452,6 +502,34 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
 
     setProjectAccess(projectId, state, checkedAt) {
       q.setProjectAccess.run(state, checkedAt, projectId);
+    },
+
+    updateProjectRepo(projectId, repo) {
+      q.updateProjectRepo.run(repo.repoFullName, repo.defaultBranch, repo.installationId, projectId);
+    },
+
+    bindApprovedRepo(instance, fullName, repoId) {
+      return tx(() => {
+        const bound = q.approvedRepoBinding.get(instance, fullName) as { repo_id: number } | undefined;
+        if (bound === undefined) {
+          // First sight since bindings began (for example just after an upgrade): if a project was
+          // already made from a repository with this name, that is the one the operator approved,
+          // even if a newcomer has taken the name since.
+          const existing = q.oldestLiveProjectRepoId.get(fullName) as { repo_id: number } | undefined;
+          q.bindApprovedRepo.run(instance, fullName, existing?.repo_id ?? repoId, now());
+        } else if (bound.repo_id === 0) {
+          q.rebindForgottenRepo.run(repoId, now(), instance, fullName);
+        }
+        return (q.approvedRepoBinding.get(instance, fullName) as { repo_id: number }).repo_id;
+      });
+    },
+
+    forgetApprovedRepo(instance, fullName) {
+      return tx(() => {
+        const bound = q.approvedRepoBinding.get(instance, fullName) as { repo_id: number } | undefined;
+        q.forgetApprovedRepo.run(instance, fullName, now());
+        return bound !== undefined && bound.repo_id !== 0;
+      });
     },
 
     // ---- runs -------------------------------------------------------------------------
@@ -502,6 +580,22 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       const limit = Number.isFinite(requested) ? Math.min(MAX_RUN_LIMIT, Math.floor(requested)) : DEFAULT_RUN_LIMIT;
       if (limit <= 0) return [];
       return (q.listRuns.all(projectId, userId, limit) as RunRow[]).map(toRun);
+    },
+
+    listRunsPage(userId, projectId, options) {
+      const requested = options?.limit ?? DEFAULT_RUN_LIMIT;
+      const limit = Number.isFinite(requested) ? Math.max(1, Math.min(MAX_RUN_LIMIT, Math.floor(requested))) : DEFAULT_RUN_LIMIT;
+      const before = options?.before;
+      const rows = (
+        before === undefined ? q.listRuns.all(projectId, userId, limit + 1) : q.listRunsBefore.all(before, projectId, userId, limit + 1)
+      ) as RunRow[];
+      const runs = rows.slice(0, limit).map(toRun);
+      return { runs, nextBefore: rows.length > limit ? (runs.at(-1)?.id ?? null) : null };
+    },
+
+    getPreviousRun(userId, runId) {
+      const row = q.previousRun.get(runId, userId) as RunRow | undefined;
+      return row ? toRun(row) : null;
     },
 
     listActiveRuns() {
