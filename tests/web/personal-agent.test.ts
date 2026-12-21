@@ -2,8 +2,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { ValidationError } from '../../src/core/errors.ts';
 import type { PersonalAgentProject, PersonalAgentService, PersonalAgentStatus } from '../../src/core/ports.ts';
 import type { PersonalAgentMessage, Project, Run } from '../../src/core/types.ts';
-import { personalStatusLine } from '../../src/web/views/personal-agent.ts';
-import { C1, Client, SHOP, addProject, closeWorlds, finishRun, formValue, makeWorld, signIn, startReview, userIdOf } from './helpers.ts';
+import { linkCitations } from '../../src/web/views/assistant.ts';
+import { CITATION_NOTE, personalStatusLine } from '../../src/web/views/personal-agent.ts';
+import { C1, Client, NOTES, SHOP, addProject, closeWorlds, finishRun, formValue, makeWorld, signIn, startReview, userIdOf } from './helpers.ts';
 import type { World } from './helpers.ts';
 
 afterEach(closeWorlds);
@@ -170,6 +171,113 @@ describe('personal agent: the conversation', () => {
     expect(body.split(`href="/runs/${RUN_ID}"`)).toHaveLength(2); // the second mention has no citation
     expect(body).toContain(`href="/findings/${FINDING_ID}"`);
     expect(body).toContain('not [run_00000000dddd].');
+  });
+});
+
+describe('personal agent: the project of each cited record', () => {
+  const label = (path: string, id: string, project: string) => `[<a href="/${path}/${id}">${id} <span class="citation__project">· ${project}</span></a>]`;
+
+  it('is shown on the link for a run and a finding of different projects, from the records and not the message', async () => {
+    const world = makeWorld();
+    const fake = install(world);
+    const alex = await signIn(world.app);
+    const userId = userIdOf(world, alex);
+    const shop = await addProject(alex, SHOP.id);
+    const shopRun = await startReview(alex, shop, C1);
+    await finishRun(world, alex, shopRun);
+    const finding = world.services.store.listFindings(userId, shop)[0]!.id;
+    const notes = await addProject(alex, NOTES.id);
+    const notesRun = await startReview(alex, notes, NOTES.commits[0]!.sha);
+    fake.conversations.set(userId, [
+      message('agent', `In ${SHOP.fullName}, all passed in [${notesRun}], unlike [${finding}].`, [
+        { type: 'run', id: notesRun },
+        { type: 'finding', id: finding },
+      ]),
+    ]);
+    const { body } = await alex.get('/agent');
+    expect(body).toContain(`In ${SHOP.fullName}, all passed in ${label('runs', notesRun, NOTES.fullName)}, unlike ${label('findings', finding, SHOP.fullName)}.`);
+  });
+
+  it("is left out for another user's record, whose project is not named", async () => {
+    const world = makeWorld();
+    const fake = install(world);
+    const alex = await signIn(world.app, 'fixture-alex');
+    const blake = await signIn(world.app, 'fixture-blake');
+    const project = await addProject(alex, SHOP.id);
+    const run = await startReview(alex, project, C1);
+    await finishRun(world, alex, run);
+    const finding = world.services.store.listFindings(userIdOf(world, alex), project)[0]!.id;
+    fake.conversations.set(userIdOf(world, blake), [
+      message('agent', `See [${run}] and [${finding}].`, [
+        { type: 'run', id: run },
+        { type: 'finding', id: finding },
+      ]),
+    ]);
+    const { body } = await blake.get('/agent');
+    expect(body).toContain(`See [<a href="/runs/${run}">${run}</a>] and [<a href="/findings/${finding}">${finding}</a>].`);
+    expect(body).not.toContain('citation__project');
+    expect(body).not.toContain(SHOP.fullName);
+  });
+
+  it('is left out for a project of the other mode, and is escaped', async () => {
+    const world = makeWorld();
+    const fake = install(world);
+    const alex = await signIn(world.app);
+    const userId = userIdOf(world, alex);
+    const { store } = world.services;
+    const runIn = (mode: 'fixture' | 'live', repoFullName: string) => {
+      const project = store.createProject({ userId, mode, repoId: 991, repoFullName, installationId: null, defaultBranch: 'main' });
+      return store.createRun({ projectId: project.id, userId, mode, commitSha: C1, commitSummary: '', commitCommittedAt: null, checksRequested: [], idempotencyKey: `key-${mode}`, snapshotId: `snap-${mode}`, commitRelations: {} }).id;
+    };
+    const here = runIn('fixture', 'example-org/<b>"one"</b>');
+    const elsewhere = runIn('live', 'example-org/other-mode');
+    fake.conversations.set(userId, [
+      message('agent', `[${here}] [${elsewhere}]`, [
+        { type: 'run', id: here },
+        { type: 'run', id: elsewhere },
+      ]),
+    ]);
+    const { body } = await alex.get('/agent');
+    expect(body).toContain(`${label('runs', here, 'example-org/&lt;b&gt;&quot;one&quot;&lt;/b&gt;')} [<a href="/runs/${elsewhere}">${elsewhere}</a>]`);
+    expect(body).not.toContain('other-mode');
+  });
+
+  it('changes nothing on the per-project assistant page', async () => {
+    const world = makeWorld();
+    const alex = await signIn(world.app);
+    const projectId = await addProject(alex, SHOP.id);
+    const citations: PersonalAgentMessage['citations'] = [
+      { type: 'run', id: RUN_ID },
+      { type: 'finding', id: FINDING_ID },
+    ];
+    const content = `<b>See</b> [${RUN_ID}],\n[${FINDING_ID}] & [run_00000000dddd].`;
+    // What the page rendered for this text before links could name a project.
+    const before =
+      '&lt;b&gt;See&lt;/b&gt; [<a href="/runs/run_00000000aaaa">run_00000000aaaa</a>],\n[<a href="/findings/fnd_00000000bbbb">fnd_00000000bbbb</a>] &amp; [run_00000000dddd].';
+    expect(linkCitations(content, citations).value).toBe(before);
+    world.services.assistant.history = () => [{ ...message('agent', content, citations), projectId }];
+    const { body } = await alex.get(`/projects/${projectId}/assistant`);
+    expect(body).toContain(`<div class="message message--assistant">
+            <p class="message__meta"><strong>Your agent</strong> <span class="muted">2026-12-19 12:00:00 UTC</span></p>
+            <div class="prewrap">${before}</div>
+          </div>`);
+    expect(body).not.toContain(CITATION_NOTE);
+  });
+
+  it('is explained wherever an agent can answer or has answered', async () => {
+    const world = makeWorld();
+    const fake = install(world);
+    const alex = await signIn(world.app);
+    const shown = async () => (await alex.get('/agent')).body.includes(CITATION_NOTE);
+    fake.conversations.set(userIdOf(world, alex), [message('records', 'Nothing yet.')]);
+    expect(await shown()).toBe(false);
+    fake.current = READY;
+    expect(await shown()).toBe(true);
+    fake.current = { ...READY, available: false, agent: 'unavailable' };
+    expect(await shown()).toBe(true);
+    fake.current = FIXTURE;
+    fake.conversations.set(userIdOf(world, alex), [message('agent', 'An earlier answer.'), message('records', 'Nothing yet.')]);
+    expect(await shown()).toBe(true);
   });
 });
 

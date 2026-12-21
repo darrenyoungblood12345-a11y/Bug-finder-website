@@ -166,6 +166,11 @@ change a result.
 - Each question is sent with the records of every project the user owns, as far as they fit in
   the agent's context budget. Run and finding ids in an answer become links only after the same
   citation check the assistant uses.
+- Each of those links also names the project its record belongs to, taken from the stored record
+  and not from the agent's words. The site checks that every cited record is the user's own, and
+  checks stated results against the cited records. It does not check which project a sentence is
+  about: an answer can name one project and cite a run of another, so compare the project in the
+  sentence with the one on the link.
 - In fixture mode, and in live mode without an agent host, the page says that no personal agent
   answers, and answers come straight from the records. The bare local model never answers here.
 - When the agent gives no reply, the conversation shows an outage notice and then an answer from

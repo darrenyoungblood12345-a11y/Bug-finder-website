@@ -83,6 +83,10 @@ per-project assistant (`/projects/:projectId/assistant`) and does not change it.
 - **What it is given.** Every question goes out with the records of every project the user owns
   in the site's current mode, inside the agent's context budget. Citations are checked as the
   assistant checks them, and the page links only ids that passed.
+- **What is not checked.** The site checks that every cited record is the user's own, and checks
+  stated results against the cited records. It does not check which project a sentence is about,
+  so an answer can name one project and cite a run of another. To make that visible, each link
+  names its record's project, looked up in the user's stored records when the page is rendered.
 - **Storage.** The conversation is stored per user in `personal_agent_messages`.
 - **No agent.** In fixture mode, and in live mode without an agent host, answers come straight
   from the records and the page says so. There is no fallback to the bare model, because the

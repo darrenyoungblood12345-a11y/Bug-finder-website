@@ -34,8 +34,15 @@ export const SOURCE_LABELS: Record<AssistantMessage['source'], string> = {
 
 const CITED_ID = /\[((?:run|fnd)_[0-9a-z]{8,40})\]/g;
 
-/** Escapes the text and turns `[run_…]` / `[fnd_…]` into links, but only for ids among the citations. */
-export function linkCitations(text: string, citations: Citation[]): SafeHtml {
+/** The repository a cited record belongs to, or null when that is not known. */
+export type CitationProject = (citation: Citation) => string | null;
+
+/**
+ * Escapes the text and turns `[run_…]` / `[fnd_…]` into links, but only for ids among the citations.
+ * With `projectOf`, a link also names its record's project. The name is inside the link, where
+ * the message's own words can never be, so a message cannot imitate it.
+ */
+export function linkCitations(text: string, citations: Citation[], projectOf?: CitationProject): SafeHtml {
   const allowed = new Map(citations.map((c) => [c.id, c.type]));
   const parts: SafeHtml[] = [];
   let last = 0;
@@ -45,7 +52,9 @@ export function linkCitations(text: string, citations: Citation[]): SafeHtml {
     if (!type) continue;
     const start = match.index ?? 0;
     parts.push(html`${text.slice(last, start)}`);
-    parts.push(html`[<a href="/${type === 'run' ? 'runs' : 'findings'}/${id}">${id}</a>]`);
+    const project = projectOf?.({ type, id });
+    const label = project ? html` <span class="citation__project">· ${project}</span>` : '';
+    parts.push(html`[<a href="/${type === 'run' ? 'runs' : 'findings'}/${id}">${id}${label}</a>]`);
     last = start + match[0].length;
   }
   parts.push(html`${text.slice(last)}`);
