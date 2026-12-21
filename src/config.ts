@@ -16,6 +16,12 @@ export interface AppConfig {
   databasePath: string;
   /** Where prepared snapshots are written for the lab to read. */
   snapshotDir: string;
+  /**
+   * SNAPSHOT_SHARED_GROUP: when true, snapshots are group-readable (directory 2750, archives 0640)
+   * so a worker running under another account in the directory's group can read them. Off (or
+   * absent): directory 0700, archives 0600, for a worker under the website's own account.
+   */
+  snapshotSharedGroup?: boolean;
   /** Signs the short-lived sign-in state cookie. */
   sessionSecret: string;
   sessionTtlSeconds: number;
@@ -136,6 +142,14 @@ type Env = Record<string, string | undefined>;
 function str(env: Env, key: string): string | null {
   const value = env[key]?.trim();
   return value ? value : null;
+}
+
+/** An on/off setting: `true`/`1` or `false`/`0`; absent means off. */
+function flag(env: Env, key: string): boolean {
+  const value = str(env, key)?.toLowerCase() ?? null;
+  if (value === null || value === 'false' || value === '0') return false;
+  if (value === 'true' || value === '1') return true;
+  throw new ConfigError(`${key} must be true or false`);
 }
 
 function int(env: Env, key: string, fallback: number, min: number, max: number): number {
@@ -269,6 +283,7 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
     dataDir,
     databasePath: path.join(dataDir, mode === 'fixture' ? 'fixture.db' : 'app.db'),
     snapshotDir: path.resolve(str(env, 'SNAPSHOT_DIR') ?? path.join(dataDir, 'snapshots')),
+    snapshotSharedGroup: flag(env, 'SNAPSHOT_SHARED_GROUP'),
     sessionSecret,
     sessionTtlSeconds: int(env, 'SESSION_TTL_SECONDS', 60 * 60 * 12, 300, 60 * 60 * 24 * 30),
     tokenEncryptionKey,

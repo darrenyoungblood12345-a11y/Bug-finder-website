@@ -70,6 +70,27 @@ function clampLimit(limit: number | undefined): number {
   return Math.min(PAGE_SIZE, Math.max(1, Math.floor(limit)));
 }
 
+/** The GitHub instance an operator approval is bound to: the API base URL, without a trailing slash. */
+export function approvalInstance(config: AppConfig): string {
+  return config.github.apiBaseUrl.replace(/\/+$/, '');
+}
+
+/** Directory and archive modes for snapshots: private to this account, or shared with the worker's group. */
+export function snapshotModes(config: AppConfig): { dir: number; file: number } {
+  return config.snapshotSharedGroup === true ? { dir: 0o2750, file: 0o640 } : { dir: 0o700, file: 0o600 };
+}
+
+/** A walk cut short by its bounds cannot tell "not there" from "not reached". */
+function accessInconclusive(): AppError {
+  return githubUnavailable('GitHub lists more installations or repositories than this site checks, so access to this repository could not be confirmed.');
+}
+
+/** An access token and the stored version it came from. A null version was never stored, so it is never deleted. */
+interface Credential {
+  token: string;
+  version: string | null;
+}
+
 export function createRealGitHubProvider(deps: { config: AppConfig; store: Store; clock?: Clock; fetch?: typeof fetch }): GitHubProvider {
   const { config } = deps;
   const clock = deps.clock ?? systemClock;
@@ -79,65 +100,70 @@ export function createRealGitHubProvider(deps: { config: AppConfig; store: Store
   const apiOrigin = new URL(apiBase).origin;
   const allowHttp = new URL(apiBase).protocol === 'http:';
   const approved = new Set(config.github.approvedRepos.map((r) => r.toLowerCase()));
-  const refreshing = new Map<string, Promise<string>>();
+  const instance = approvalInstance(config);
+  const refreshing = new Map<string, Promise<Credential>>();
 
-  function authRequired(userId: string): GitHubAuthRequiredError {
-    vault.remove(userId);
+  /**
+   * Forgets the token GitHub refused, but only if it is still the stored one: a slow answer about
+   * an old token must not delete the token a refresh or a new sign-in saved since.
+   */
+  function authRequired(userId: string, version: string | null): GitHubAuthRequiredError {
+    if (version !== null) vault.removeIf(userId, version);
     return new GitHubAuthRequiredError();
   }
 
-  async function refresh(userId: string, refreshToken: string, previousRefreshExpiresAt: string | null): Promise<string> {
-    try {
-      const tokens = await requestUserToken({ config, fetch: doFetch, now: () => clock.now() }, { refreshToken });
-      vault.save(userId, {
-        ...tokens,
-        refreshToken: tokens.refreshToken ?? refreshToken,
-        refreshExpiresAt: tokens.refreshToken === null ? previousRefreshExpiresAt : tokens.refreshExpiresAt,
-      });
-      return tokens.accessToken;
-    } catch (err) {
-      if (err instanceof GitHubAuthRequiredError) throw authRequired(userId);
-      throw err;
-    }
-  }
-
-  async function accessToken(userId: string): Promise<string> {
-    const pending = refreshing.get(userId);
-    if (pending) return pending;
+  async function refresh(userId: string, version: string, refreshToken: string, previousRefreshExpiresAt: string | null): Promise<Credential> {
     let tokens;
     try {
-      tokens = vault.load(userId);
-    } catch {
-      throw authRequired(userId);
+      tokens = await requestUserToken({ config, fetch: doFetch, now: () => clock.now() }, { refreshToken });
+    } catch (err) {
+      if (err instanceof GitHubAuthRequiredError) throw authRequired(userId, version);
+      throw err;
     }
-    if (tokens === null) throw new GitHubAuthRequiredError();
+    // Compare-and-set: if a sign-in (or another process's refresh) stored a newer token meanwhile,
+    // that one stays. This answer's token is still good for the request that asked for it.
+    const saved = vault.saveIf(userId, version, {
+      ...tokens,
+      refreshToken: tokens.refreshToken ?? refreshToken,
+      refreshExpiresAt: tokens.refreshToken === null ? previousRefreshExpiresAt : tokens.refreshExpiresAt,
+    });
+    return { token: tokens.accessToken, version: saved };
+  }
+
+  async function accessToken(userId: string): Promise<Credential> {
+    const pending = refreshing.get(userId);
+    if (pending) return pending;
+    const stored = vault.loadVersioned(userId);
+    if (stored === null) throw new GitHubAuthRequiredError();
+    const { version, tokens } = stored;
+    if (tokens === null) throw authRequired(userId, version);
     const nowMs = clock.now().getTime();
     const expiresAt = tokens.accessExpiresAt === null ? null : Date.parse(tokens.accessExpiresAt);
-    if (expiresAt === null || Number.isNaN(expiresAt) || expiresAt - nowMs > REFRESH_MARGIN_MS) return tokens.accessToken;
+    if (expiresAt === null || Number.isNaN(expiresAt) || expiresAt - nowMs > REFRESH_MARGIN_MS) return { token: tokens.accessToken, version };
     if (tokens.refreshToken === null) {
-      if (expiresAt <= nowMs) throw authRequired(userId);
-      return tokens.accessToken;
+      if (expiresAt <= nowMs) throw authRequired(userId, version);
+      return { token: tokens.accessToken, version };
     }
-    if (tokens.refreshExpiresAt !== null && Date.parse(tokens.refreshExpiresAt) <= nowMs) throw authRequired(userId);
-    const promise = refresh(userId, tokens.refreshToken, tokens.refreshExpiresAt).finally(() => refreshing.delete(userId));
+    if (tokens.refreshExpiresAt !== null && Date.parse(tokens.refreshExpiresAt) <= nowMs) throw authRequired(userId, version);
+    const promise = refresh(userId, version, tokens.refreshToken, tokens.refreshExpiresAt).finally(() => refreshing.delete(userId));
     refreshing.set(userId, promise);
     return promise;
   }
 
   /** GET on the API with the user's token. Statuses in `pass` are returned to the caller. */
   async function apiGet(userId: string, pathAndQuery: string, pass: number[] = []): Promise<Response> {
-    const token = await accessToken(userId);
+    const credential = await accessToken(userId);
     let response: Response;
     try {
       response = await doFetch(`${apiBase}${pathAndQuery}`, {
-        headers: apiHeaders(token),
+        headers: apiHeaders(credential.token),
         redirect: 'error',
         signal: AbortSignal.timeout(API_TIMEOUT_MS),
       });
     } catch {
       throw githubUnavailable();
     }
-    if (response.status === 401) throw authRequired(userId);
+    if (response.status === 401) throw authRequired(userId, credential.version);
     if (response.ok || pass.includes(response.status)) return response;
     if (response.status === 403 || response.status === 429) throw githubUnavailable('GitHub is limiting requests right now. Try again shortly.');
     throw githubUnavailable();
@@ -155,26 +181,43 @@ export function createRealGitHubProvider(deps: { config: AppConfig; store: Store
     return parsed.data;
   }
 
-  async function listInstallationIds(userId: string): Promise<number[]> {
+  /**
+   * The user's installations, within the caps. `complete` is true only when GitHub's list ended
+   * (a page shorter than PAGE_SIZE) before any cap was hit.
+   */
+  async function listInstallationIds(userId: string): Promise<{ ids: number[]; complete: boolean }> {
     const ids: number[] = [];
+    let complete = false;
     for (let page = 1; ids.length < MAX_INSTALLATIONS && page <= MAX_INSTALLATION_PAGES; page += 1) {
       const body = await readJson(await apiGet(userId, `/user/installations?per_page=${PAGE_SIZE}&page=${page}`), installationsSchema);
+      let dropped = false;
       for (const item of body.installations) {
         // One malformed item makes the whole answer untrustworthy: an outage must never look like "no access".
         const parsed = installationSchema.safeParse(item);
         if (!parsed.success) throw githubUnavailable('GitHub returned an unexpected response.');
-        if (!ids.includes(parsed.data.id) && ids.length < MAX_INSTALLATIONS) ids.push(parsed.data.id);
+        if (ids.includes(parsed.data.id)) continue;
+        if (ids.length < MAX_INSTALLATIONS) ids.push(parsed.data.id);
+        else dropped = true;
       }
-      if (body.installations.length < PAGE_SIZE) break;
+      if (body.installations.length < PAGE_SIZE) {
+        complete = !dropped;
+        break;
+      }
     }
-    return ids;
+    return { ids, complete };
   }
 
-  /** Walks every installed repository (within the caps). `visit` returning true stops the walk. */
-  async function walkRepos(userId: string, visit: (repo: RepoRef) => boolean): Promise<number> {
-    const installationIds = await listInstallationIds(userId);
+  /**
+   * Walks every installed repository (within the caps). `visit` returning true stops the walk.
+   * `complete` is false when a cap cut the walk short, so a repository not visited may still exist.
+   */
+  async function walkRepos(userId: string, visit: (repo: RepoRef) => boolean): Promise<{ installationCount: number; complete: boolean }> {
+    const installations = await listInstallationIds(userId);
+    const installationIds = installations.ids;
+    let complete = installations.complete;
     const seen = new Set<number>();
     outer: for (const installationId of installationIds) {
+      let listEnded = false;
       for (let page = 1; seen.size < MAX_REPOS && page <= MAX_REPO_PAGES; page += 1) {
         const response = await apiGet(userId, `/user/installations/${installationId}/repositories?per_page=${PAGE_SIZE}&page=${page}`);
         const body = await readJson(response, repositoriesSchema);
@@ -187,7 +230,10 @@ export function createRealGitHubProvider(deps: { config: AppConfig; store: Store
         }
         for (const data of items) {
           if (seen.has(data.id)) continue;
-          if (seen.size >= MAX_REPOS) break outer;
+          if (seen.size >= MAX_REPOS) {
+            complete = false;
+            break outer;
+          }
           seen.add(data.id);
           const ref: RepoRef = {
             id: data.id,
@@ -198,15 +244,31 @@ export function createRealGitHubProvider(deps: { config: AppConfig; store: Store
           };
           if (visit(ref)) break outer;
         }
-        if (body.repositories.length < PAGE_SIZE) break;
+        if (body.repositories.length < PAGE_SIZE) {
+          listEnded = true;
+          break;
+        }
       }
-      if (seen.size >= MAX_REPOS) break;
+      if (!listEnded) {
+        // A cap stopped this installation's list (and so every later one) before GitHub's list ended.
+        complete = false;
+        break;
+      }
     }
-    return installationIds.length;
+    return { installationCount: installationIds.length, complete };
   }
 
+  /**
+   * `*` approves whatever the app can see. A named entry approves the repository the name was
+   * first seen with on this GitHub instance: names can be reused, so the same name on another
+   * repository id is not approved until the operator forgets the binding on purpose
+   * (src/github/forget-approval.ts).
+   */
   function isApproved(repo: RepoRef): boolean {
-    return config.github.approveAnyRepo || approved.has(repo.fullName.toLowerCase());
+    if (config.github.approveAnyRepo) return true;
+    const name = repo.fullName.toLowerCase();
+    if (!approved.has(name)) return false;
+    return deps.store.bindApprovedRepo(instance, name, repo.id) === repo.id;
   }
 
   async function download(userId: string, firstUrl: URL): Promise<Response> {
@@ -215,8 +277,9 @@ export function createRealGitHubProvider(deps: { config: AppConfig; store: Store
       // The token goes only on the first request (to the API origin). After any redirect it is never
       // sent again, even if a later hop points back at the API origin on a path another host chose.
       const authed = hop === 0 && url.origin === apiOrigin;
-      const headers: Record<string, string> = authed
-        ? apiHeaders(await accessToken(userId))
+      const credential = authed ? await accessToken(userId) : null;
+      const headers: Record<string, string> = credential
+        ? apiHeaders(credential.token)
         : { Accept: 'application/octet-stream', 'User-Agent': USER_AGENT };
       let response: Response;
       try {
@@ -225,7 +288,7 @@ export function createRealGitHubProvider(deps: { config: AppConfig; store: Store
         throw githubUnavailable();
       }
       if (!REDIRECT_STATUSES.has(response.status)) {
-        if (response.status === 401 && authed) throw authRequired(userId);
+        if (response.status === 401 && credential) throw authRequired(userId, credential.version);
         if ((response.status === 404 || response.status === 422) && authed) {
           throw new ValidationError('The commit could not be downloaded from GitHub');
         }
@@ -245,6 +308,10 @@ export function createRealGitHubProvider(deps: { config: AppConfig; store: Store
       if (next.protocol !== 'https:' && !(allowHttp && next.protocol === 'http:')) {
         throw githubUnavailable('GitHub returned an invalid download redirect.');
       }
+      // Never from HTTPS down to plain HTTP, even when a plain-HTTP API base (a local stub) is configured.
+      if (url.protocol === 'https:' && next.protocol !== 'https:') {
+        throw githubUnavailable('GitHub returned an invalid download redirect.');
+      }
       url = next;
     }
   }
@@ -256,11 +323,17 @@ export function createRealGitHubProvider(deps: { config: AppConfig; store: Store
       await response.body?.cancel().catch(() => undefined);
       throw new ValidationError('The repository snapshot is too large');
     }
-    await fs.mkdir(config.snapshotDir, { recursive: true, mode: 0o700 });
+    const modes = snapshotModes(config);
+    // mkdir ignores the setgid bit and applies the umask, so a directory created here gets its mode
+    // set explicitly. An existing directory is left as the operator set it up.
+    const created = await fs.mkdir(config.snapshotDir, { recursive: true, mode: modes.dir });
+    if (created !== undefined) await fs.chmod(config.snapshotDir, modes.dir);
     const tmpPath = path.join(config.snapshotDir, `.download-${randomBytes(12).toString('hex')}.part`);
-    const handle = await fs.open(tmpPath, 'wx', 0o600);
+    const handle = await fs.open(tmpPath, 'wx', modes.file);
     let closed = false;
     try {
+      // The umask may have removed the group read bit a shared hand-off needs.
+      await handle.chmod(modes.file);
       const hash = createHash('sha256');
       let bytes = 0;
       for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
@@ -296,22 +369,25 @@ export function createRealGitHubProvider(deps: { config: AppConfig; store: Store
     async listAuthorizedRepos(userId): Promise<AuthorizedRepos> {
       const repos: RepoRef[] = [];
       const notApproved: RepoRef[] = [];
-      const installationCount = await walkRepos(userId, (repo) => {
+      const walk = await walkRepos(userId, (repo) => {
         (isApproved(repo) ? repos : notApproved).push(repo);
         return false;
       });
-      return { installationCount, repos, notApproved };
+      return { installationCount: walk.installationCount, repos, notApproved, ...(walk.complete ? {} : { partial: true }) };
     },
 
     async checkRepoAccess(userId, repoId) {
       let found: RepoRef | null = null;
-      await walkRepos(userId, (repo) => {
+      const walk = await walkRepos(userId, (repo) => {
         if (repo.id !== repoId) return false;
         found = repo;
         return true;
       });
       const repo = found as RepoRef | null;
-      if (repo === null) return null;
+      if (repo === null) {
+        if (!walk.complete) throw accessInconclusive();
+        return null;
+      }
       if (!isApproved(repo)) throw new RepoNotApprovedError();
       return repo;
     },

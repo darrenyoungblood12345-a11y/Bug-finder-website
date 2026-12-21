@@ -211,6 +211,17 @@ export const MIGRATIONS: readonly string[] = [
   );
   CREATE INDEX project_notes_scope ON project_notes (user_id, project_id, created_at);
   `,
+  // An operator approves repositories by owner/name; names can be reused, so each approved name is
+  // bound to the repository id it was first seen with on a GitHub instance (see src/github/real.ts).
+  `
+  CREATE TABLE approved_repo_bindings (
+    instance  TEXT NOT NULL,
+    full_name TEXT NOT NULL,
+    repo_id   INTEGER NOT NULL,
+    bound_at  TEXT NOT NULL,
+    PRIMARY KEY (instance, full_name)
+  );
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

@@ -202,7 +202,22 @@ Every request carries `Authorization: Bearer <shared secret>`.
    front and set `PUBLIC_BASE_URL` to the `https://` address, which also makes the cookies
    `Secure` and `__Host-` prefixed.
 5. The website writes snapshots to `SNAPSHOT_DIR`; the worker must be able to read the same
-   directory.
+   directory. Snapshots hold private source. By default the directory is `0700` and each
+   archive `0600`, which works when the website and the worker run under the same account.
+   If the worker runs under its own account, share the directory through a group that only
+   the two service accounts are in, and set `SNAPSHOT_SHARED_GROUP=true` on the website:
+
+   ```sh
+   groupadd bugfinder-snapshots                      # once; any name will do
+   usermod -aG bugfinder-snapshots <website account>
+   usermod -aG bugfinder-snapshots <worker account>
+   install -d -o <website account> -g bugfinder-snapshots -m 2750 <SNAPSHOT_DIR>
+   ```
+
+   The setgid bit gives every archive the directory's group, and the website then writes
+   archives as `0640`: readable by the worker, never writable by it, and closed to other
+   accounts. Restart both services after changing group membership. On a shared mount the
+   two accounts must see the same group id.
 
 6. Optional: personal agents. Follow [deploy/hermes/README.md](deploy/hermes/README.md) on the
    agent host, then set the `HERMES_` and `AGENT_MANAGER_` variables on the website.
@@ -229,13 +244,14 @@ Every value in `.env.example` is a placeholder.
 | `PUBLIC_BASE_URL` | website | Public origin of the site |
 | `DATA_DIR` | both | Database, job records, snapshots. Default `./data` |
 | `SNAPSHOT_DIR` | both | Where snapshots are written and read. Default inside `DATA_DIR` |
+| `SNAPSHOT_SHARED_GROUP` | website | `true` makes snapshots readable by the directory's group (directory `2750`, archives `0640`) for a worker under another account; see Live mode step 5. Default `false`: private to the website's account |
 | `SESSION_SECRET` | website | At least 32 characters. Required in live mode |
 | `SESSION_TTL_SECONDS` | website | Session lifetime |
 | `TOKEN_ENCRYPTION_KEY` | website | 32 random bytes, base64. Encrypts GitHub tokens at rest. Required in live mode |
 | `GITHUB_APP_SLUG`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | website | The GitHub App. Required in live mode |
 | `GITHUB_API_BASE_URL`, `GITHUB_WEB_BASE_URL` | website | Only for GitHub Enterprise |
 | `ALLOWED_GITHUB_LOGINS` | website | Invite list: comma-separated GitHub user names. When set, only these accounts can sign in, and the sessions of an account that is off the list are refused. Empty means any GitHub account |
-| `APPROVED_REPOS` | website | Comma-separated `owner/name` list. Only these can be reviewed. `*` on its own means any repository the GitHub App is installed on and the signed-in account can read; it needs `ALLOWED_GITHUB_LOGINS` to be set |
+| `APPROVED_REPOS` | website | Comma-separated `owner/name` list. Only these can be reviewed. `*` on its own means any repository the GitHub App is installed on and the signed-in account can read; it needs `ALLOWED_GITHUB_LOGINS` to be set. A listed name approves the repository it is first seen with; if the name later belongs to a different repository, that one is refused until you run `node --env-file=.env src/github/forget-approval.ts owner/name` |
 | `MAX_SNAPSHOT_BYTES` | website | Largest snapshot download accepted |
 | `LAB_URL` | website | Base URL of the lab worker. Required in live mode |
 | `LAB_SHARED_SECRET` | both | At least 32 characters |
