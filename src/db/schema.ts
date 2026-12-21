@@ -249,10 +249,14 @@ export const MIGRATIONS: readonly string[] = [
     checked_at TEXT NOT NULL,
     PRIMARY KEY (project_id, base_sha, head_sha)
   );
+  -- Only rows holding a JSON object are read (one malformed value must not stop the upgrade),
+  -- and only keys that are full lowercase commit ids.
   INSERT OR IGNORE INTO commit_relations (project_id, base_sha, head_sha, relation, checked_at)
     SELECT r.project_id, j.key, r.commit_sha, j.value, r.created_at
-    FROM runs r, json_each(r.commit_relations) j
-    WHERE j.value IN ('ahead', 'behind', 'diverged') AND j.key <> r.commit_sha;
+    FROM runs r,
+      json_each(CASE WHEN json_valid(r.commit_relations) AND json_type(r.commit_relations) = 'object' THEN r.commit_relations ELSE '{}' END) j
+    WHERE j.value IN ('ahead', 'behind', 'diverged') AND j.key <> r.commit_sha
+      AND length(j.key) = 40 AND j.key NOT GLOB '*[^0-9a-f]*';
 
   ALTER TABLE check_results ADD COLUMN coverage TEXT;
   CREATE INDEX check_results_project_check ON check_results (project_id, check_id);
