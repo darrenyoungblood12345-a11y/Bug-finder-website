@@ -55,19 +55,20 @@ function repoSection(ctx: PageContext, view: ProjectsView): SafeHtml {
         ${repos.installUrl ? html` <a href="${repos.installUrl}">Install the GitHub App</a>, then reload this page.` : ''}`,
     );
   }
-  const added = new Set(view.projects.map((p) => p.project.repoId));
+  const added = new Map(view.projects.map((p) => [p.project.repoId, p.project.id]));
   const approved = repos.repos.repos;
   const notApproved = repos.repos.notApproved;
   return html`<ul class="repo-list">
       ${approved.map((repo) =>
         added.has(repo.id)
-          ? html`<li class="repo-list__item"><span>${repo.fullName}</span> <span class="muted">already added</span></li>`
+          ? html`<li class="repo-list__item"><span>${repo.fullName}</span> <a href="/projects/${added.get(repo.id) as string}" class="muted">already added</a></li>`
           : html`<li class="repo-list__item"><span>${repo.fullName}</span>
               <form method="post" action="/projects" class="inline-form">${csrfField(ctx)}<input type="hidden" name="repoId" value="${repo.id}"><button type="submit" class="button button--small">Add</button></form></li>`,
       )}
       ${notApproved.map((repo) => html`<li class="repo-list__item repo-list__item--disabled"><span>${repo.fullName}</span> <span class="muted">not on the operator's approved list</span></li>`)}
     </ul>
-    ${approved.length === 0 && notApproved.length === 0 ? html`<p class="muted">The app is installed, but no repositories are visible to it.</p>` : ''}
+    ${repos.repos.partial ? notice('info', 'GitHub lists more installations or repositories than this page shows, so some are missing from this list.') : ''}
+    ${approved.length === 0 && notApproved.length === 0 && !repos.repos.partial ? html`<p class="muted">The app is installed, but no repositories are visible to it.</p>` : ''}
     ${repos.installUrl ? html`<p class="muted"><a href="${repos.installUrl}">Install the GitHub App on more repositories</a></p>` : ''}`;
 }
 

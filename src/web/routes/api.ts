@@ -5,7 +5,7 @@ import { isId } from '../../core/ids.ts';
 import type { StartReviewInput } from '../../core/ports.ts';
 import { idempotencyKeyFor } from '../../reviews/index.ts';
 import { CsrfError, idParam, requireAuth } from '../context.ts';
-import { ownedProject } from './pages.ts';
+import { ownedProject, runsCursor } from './pages.ts';
 
 function params(request: FastifyRequest): Record<string, string | undefined> {
   return (request.params ?? {}) as Record<string, string | undefined>;
@@ -24,7 +24,18 @@ export function registerApiRoutes(app: FastifyInstance, services: Services): voi
   app.get('/api/v1/projects/:projectId', async (request) => {
     const { user } = requireAuth(services, request);
     const project = ownedProject(services, user.id, params(request)['projectId']);
-    return { project, runs: store.listRuns(user.id, project.id), findings: store.listFindings(user.id, project.id) };
+    const query = (request.query ?? {}) as Record<string, unknown>;
+    const rawLimit = query['runs_limit'];
+    let limit: number | undefined;
+    if (rawLimit !== undefined) {
+      if (typeof rawLimit !== 'string' || !/^[0-9]{1,3}$/.test(rawLimit) || Number(rawLimit) < 1 || Number(rawLimit) > 200) {
+        throw new ValidationError('runs_limit must be a number from 1 to 200');
+      }
+      limit = Number(rawLimit);
+    }
+    // `runs` is one page, newest first; `nextRunsBefore` (when not null) is the `runs_before` of the next page.
+    const page = store.listRunsPage(user.id, project.id, { limit, before: runsCursor(request.query) });
+    return { project, runs: page.runs, nextRunsBefore: page.nextBefore, findings: store.listFindings(user.id, project.id) };
   });
 
   app.get('/api/v1/runs/:runId', async (request) => {
