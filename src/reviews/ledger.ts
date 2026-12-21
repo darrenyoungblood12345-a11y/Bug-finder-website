@@ -1,45 +1,44 @@
 import { NON_VERDICT_OUTCOMES, checkRefKey } from '../lab/contract.ts';
 import type { SourceCoverageV1 } from '../lab/contract.ts';
-import type { Store } from '../core/ports.ts';
-import type { CheckResultWithObservations, CommitRelation, Finding, ObservationWithEvidence, Run } from '../core/types.ts';
+import type { ItemObservation, StoredCheckResult, Store } from '../core/ports.ts';
+import type { CheckResultRecord, CheckResultWithObservations, CommitRelation, Finding, ObservationRecord, Run } from '../core/types.ts';
 
 /**
- * The evidence behind a finding, read from the stored runs rather than from the order in
- * which their results arrived. Runs and observations are never rewritten; a finding's status
- * is projected from them and from commit relations confirmed by GitHub, so importing the
- * same runs in any order gives the same status.
+ * The evidence behind a finding, read from the stored results rather than from the order in
+ * which they arrived. Runs and observations are never rewritten; a finding's status is
+ * projected from them and from commit relations confirmed by GitHub, so importing the same
+ * runs in any order gives the same status.
  *
- * The rule: every commit where the problem was observed must have a descendant commit on
- * which the same check gave a verdict that speaks for this item (a pass, a satisfied
- * observation, or a source review that read the file and did not flag it). A failure on the
- * same commit as a pass, or on a commit no pass descends from, keeps the finding open.
+ * The rule: a finding is resolved if and only if ONE stored result speaks for the item (a
+ * pass or a satisfied observation for an assertion; for a source review, satisfied, or not
+ * flagged with coverage showing the flagged file was reviewed) on a commit that is a proven
+ * descendant of every commit on which the problem was observed. A result on one of those
+ * commits, or on a commit whose relation to any of them is not confirmed, resolves nothing.
+ * When several results qualify, the earliest run (by creation time, then id) resolves it.
+ *
+ * Evidence is read with targeted queries for one check and one item of a project, with no
+ * window: however many other runs the project has, a finding's own evidence stays in reach.
  */
 
-/** Runs scanned for evidence, newest first. Matches the limit the review service uses. */
-export const RUNS_SCANNED_FOR_EVIDENCE = 200;
-
-/** One stored result of a requested check, with the run it belongs to. */
+/** One stored result of a requested check, with its observation of one item (if any). */
 export interface Sample {
-  run: Run;
-  result: CheckResultWithObservations;
+  run: StoredCheckResult['run'];
+  result: CheckResultRecord;
+  observation: ItemObservation | null;
 }
 
-/** An observation of the problem: violated or suspected. */
-export interface Problem {
-  sample: Sample;
-  observation: ObservationWithEvidence;
-}
+type Relation = (baseSha: string, headSha: string) => CommitRelation;
 
-export function isProblemObservation(o: ObservationWithEvidence | null | undefined): o is ObservationWithEvidence {
+export function isProblemObservation<T extends { status: string }>(o: T | null | undefined): o is T {
   return !!o && (o.status === 'violated' || o.status === 'suspected');
 }
 
-export function hasVerdict(result: CheckResultWithObservations): boolean {
+export function hasVerdict(result: Pick<CheckResultRecord, 'outcome'>): boolean {
   return !NON_VERDICT_OUTCOMES.includes(result.outcome);
 }
 
 /** The file an observation points at, for source locations; null for scenario steps. */
-export function observationPath(o: ObservationWithEvidence): string | null {
+export function observationPath(o: Pick<ObservationRecord, 'location'>): string | null {
   return o.location.type === 'source' ? o.location.path.replace(/^\.\//, '') : null;
 }
 
@@ -56,67 +55,95 @@ export function coverageReviewed(coverage: SourceCoverageV1 | null | undefined, 
 }
 
 /**
- * Whether `result` counts as "not observed" for this item, as evidence against an earlier
- * problem observed at `path`. A result that reports the problem itself never does.
+ * Whether a result counts as "not observed" for an item, given its own observation of that
+ * item (if any), as evidence against a problem observed at `path`. A result that reports the
+ * problem itself never does.
  */
-export function speaksFor(result: CheckResultWithObservations, key: string, path: string | null): boolean {
+export function speaksForItem(result: CheckResultRecord, own: Pick<ObservationRecord, 'status'> | null, path: string | null): boolean {
   if (!hasVerdict(result)) return false;
-  const own = result.observations.find((o) => o.key === key);
   if (own?.status === 'violated' || own?.status === 'suspected') return false;
   if (own?.status === 'satisfied') return true;
   if (result.kind === 'assertion') return result.outcome === 'pass';
   return coverageReviewed(result.coverage, path);
 }
 
+/** As speaksForItem, for a whole stored result (comparison). */
+export function speaksFor(result: CheckResultWithObservations, key: string, path: string | null): boolean {
+  return speaksForItem(result, result.observations.find((o) => o.key === key) ?? null, path);
+}
+
 /** Relations between commits of one project, from the store, asked once each. */
-export function relationLookup(store: Store, projectId: string): (baseSha: string, headSha: string) => CommitRelation {
-  const cache = new Map<string, CommitRelation>();
+export function relationLookup(store: Store, projectId: string): Relation {
+  const cache = new Map<string, Map<string, CommitRelation>>();
   return (baseSha, headSha) => {
-    const key = `${baseSha}>${headSha}`;
-    let relation = cache.get(key);
+    let byHead = cache.get(baseSha);
+    if (!byHead) cache.set(baseSha, (byHead = new Map()));
+    let relation = byHead.get(headSha);
     if (relation === undefined) {
       relation = store.getCommitRelation(projectId, baseSha, headSha);
-      cache.set(key, relation);
+      byHead.set(headSha, relation);
     }
     return relation;
   };
 }
 
-/**
- * Loads the stored results of a project's runs for one check at a time. Only finished runs
- * count, plus `current` (the run being reconciled, whose results are stored but whose state
- * is not yet complete). A result for a check its run did not request is never evidence.
- */
-export function evidenceReader(store: Store, owner: { userId: string; projectId: string }, current: Run | null = null) {
-  let runs: Run[] | null = null;
-  const reports = new Map<string, CheckResultWithObservations[]>();
+function byCreation(a: Sample, b: Sample): number {
+  return a.run.createdAt.localeCompare(b.run.createdAt) || a.run.id.localeCompare(b.run.id) || a.result.position - b.result.position;
+}
 
-  function usableRuns(): Run[] {
-    if (runs) return runs;
-    const listed = store.listRuns(owner.userId, owner.projectId, { limit: RUNS_SCANNED_FOR_EVIDENCE });
-    runs = listed.filter((r) => r.state === 'complete' || r.id === current?.id);
-    if (current && !runs.some((r) => r.id === current.id)) runs.unshift(current);
-    return runs;
+/**
+ * Reads the stored evidence of one project. Only finished runs count, plus `current` (the run
+ * being reconciled, whose results are stored but whose state is not yet complete). A result
+ * for a check its run did not request is never evidence. Everything is read once per reader.
+ */
+export function evidenceReader(store: Store, projectId: string, current: Pick<Run, 'id'> | null = null) {
+  const results = new Map<string, StoredCheckResult[]>();
+  const items = new Map<string, Sample[]>();
+  const observations = new Map<string, Map<string, Map<string, ItemObservation>>>();
+
+  function resultsOf(checkId: string): StoredCheckResult[] {
+    let list = results.get(checkId);
+    if (!list) {
+      list = store.listCheckResultsForProject(projectId, checkId).filter(({ run, result }) => {
+        if (run.state !== 'complete' && run.id !== current?.id) return false;
+        const ref = checkRefKey({ id: result.checkId, version: result.checkVersion });
+        return run.checksRequested.some((c) => checkRefKey(c) === ref);
+      });
+      results.set(checkId, list);
+    }
+    return list;
   }
 
-  function resultsOf(run: Run): CheckResultWithObservations[] {
-    let checks = reports.get(run.id);
-    if (!checks) {
-      const requested = new Set(run.checksRequested.map(checkRefKey));
-      checks = (store.getRunReportUnscoped(run.id)?.checks ?? []).filter((c) => requested.has(checkRefKey({ id: c.checkId, version: c.checkVersion })));
-      reports.set(run.id, checks);
+  /** The check's observations by item key, then by result (the first one of a result counts). */
+  function observationsOf(checkId: string): Map<string, Map<string, ItemObservation>> {
+    let byKey = observations.get(checkId);
+    if (!byKey) {
+      byKey = new Map();
+      for (const o of store.listItemObservations(projectId, checkId)) {
+        let byResult = byKey.get(o.key);
+        if (!byResult) byKey.set(o.key, (byResult = new Map()));
+        if (!byResult.has(o.checkResultId)) byResult.set(o.checkResultId, o);
+      }
+      observations.set(checkId, byKey);
     }
-    return checks;
+    return byKey;
   }
 
   return {
-    /** Every stored result of this check, newest run first. */
-    samples(checkId: string): Sample[] {
-      const out: Sample[] = [];
-      for (const run of usableRuns()) {
-        for (const result of resultsOf(run)) if (result.checkId === checkId) out.push({ run, result });
+    /** Every usable stored result of this check, oldest run first. */
+    results: resultsOf,
+    /** Every usable stored result of this check, with its observation of `key`, oldest run first. */
+    samples(checkId: string, key: string): Sample[] {
+      const id = `${checkId}\u0000${key}`;
+      let list = items.get(id);
+      if (!list) {
+        const byResult = observationsOf(checkId).get(key) ?? new Map<string, ItemObservation>();
+        list = resultsOf(checkId)
+          .map(({ run, result }) => ({ run, result, observation: byResult.get(result.id) ?? null }))
+          .sort(byCreation);
+        items.set(id, list);
       }
-      return out;
+      return list;
     },
   };
 }
@@ -124,100 +151,71 @@ export function evidenceReader(store: Store, owner: { userId: string; projectId:
 export type EvidenceReader = ReturnType<typeof evidenceReader>;
 
 export interface Projection {
-  problems: Problem[];
-  /** For each problem (same order): the samples that settle it. */
-  settledBy: Sample[][];
+  /**
+   * Where the problem was observed, oldest first. Only results with a verdict count: a
+   * skipped or errored result never opens or reports a finding (it is "not evaluated"), so
+   * its partial observations do not hold one open either, and every problem counted here is
+   * one the finding's own events record.
+   */
+  problems: Sample[];
+  /** Results that speak for the item for every problem (pass, satisfied, or reviewed and not flagged), oldest first. */
+  candidates: Sample[];
   resolved: boolean;
-  /** The run that resolves the finding, when resolved. */
+  /** The resolving result: the earliest candidate that is a proven descendant of every problem commit. */
   resolver: Sample | null;
 }
 
-/** Projects the status of the item (check, key) from the samples. */
-export function project(
-  samples: Sample[],
-  key: string,
-  relation: (baseSha: string, headSha: string) => CommitRelation,
-  preferredResolverRunId: string | null = null,
-): Projection {
-  const problems: Problem[] = [];
-  for (const sample of samples) {
-    const observation = sample.result.observations.find((o) => o.key === key);
-    if (isProblemObservation(observation)) problems.push({ sample, observation });
-  }
-  const settledBy = problems.map((p) => {
-    const path = observationPath(p.observation);
-    return samples.filter((q) => speaksFor(q.result, key, path) && relation(p.sample.run.commitSha, q.run.commitSha) === 'ahead');
-  });
-  const resolved = problems.length > 0 && settledBy.every((list) => list.length > 0);
-  if (!resolved) return { problems, settledBy, resolved, resolver: null };
-
-  // The resolving run: the one that settles the most observations; keep the stored one on a tie.
-  const counts = new Map<string, { sample: Sample; count: number }>();
-  for (const list of settledBy) {
-    for (const q of list) {
-      const entry = counts.get(q.run.id) ?? { sample: q, count: 0 };
-      entry.count += 1;
-      counts.set(q.run.id, entry);
+/** Projects the status of one item from its samples (see the rule at the top of this file). */
+export function project(samples: Sample[], relation: Relation): Projection {
+  const problems = samples.filter((s) => hasVerdict(s.result) && isProblemObservation(s.observation));
+  if (problems.length === 0) return { problems, candidates: [], resolved: false, resolver: null };
+  const paths = [...new Set(problems.map((p) => p.observation!.path))];
+  const candidates = samples.filter((s) => paths.every((path) => speaksForItem(s.result, s.observation, path)));
+  // Newest problem commit first: an older candidate fails on it at once.
+  const shas = problemCommits({ problems }).reverse();
+  const verdicts = new Map<string, boolean>();
+  const aheadOfAll = (sha: string): boolean => {
+    let ok = verdicts.get(sha);
+    if (ok === undefined) {
+      ok = shas.every((p) => relation(p, sha) === 'ahead');
+      verdicts.set(sha, ok);
     }
-  }
-  const ranked = [...counts.values()].sort((a, b) => {
-    if (a.count !== b.count) return b.count - a.count;
-    if (relation(a.sample.run.commitSha, b.sample.run.commitSha) === 'ahead') return 1;
-    if (relation(b.sample.run.commitSha, a.sample.run.commitSha) === 'ahead') return -1;
-    return a.sample.run.createdAt.localeCompare(b.sample.run.createdAt) || a.sample.run.id.localeCompare(b.sample.run.id);
-  });
-  const best = ranked[0]!.count;
-  const kept = preferredResolverRunId ? ranked.find((e) => e.sample.run.id === preferredResolverRunId && e.count === best) : undefined;
-  return { problems, settledBy, resolved, resolver: (kept ?? ranked[0]!).sample };
-}
-
-/** Distinct commits where the problem was observed and is not yet settled, oldest first. */
-export function unsettledCommits(p: Projection): string[] {
-  const shas: string[] = [];
-  for (let i = p.problems.length - 1; i >= 0; i--) {
-    if ((p.settledBy[i] ?? []).length > 0) continue;
-    const sha = p.problems[i]!.sample.run.commitSha;
-    if (!shas.includes(sha)) shas.push(sha);
-  }
-  return shas;
+    return ok;
+  };
+  const resolver = candidates.find((c) => aheadOfAll(c.run.commitSha)) ?? null;
+  return { problems, candidates, resolved: resolver !== null, resolver };
 }
 
 /** Distinct commits where the problem was observed, oldest first. */
-export function problemCommits(p: Projection): string[] {
-  const shas: string[] = [];
-  for (let i = p.problems.length - 1; i >= 0; i--) {
-    const sha = p.problems[i]!.sample.run.commitSha;
-    if (!shas.includes(sha)) shas.push(sha);
-  }
-  return shas;
+export function problemCommits(p: Pick<Projection, 'problems'>): string[] {
+  return [...new Set(p.problems.map((s) => s.run.commitSha))];
+}
+
+/** Distinct problem commits that `headSha` is not a proven descendant of, oldest first. */
+export function commitsNotBehind(p: Projection, headSha: string, relation: Relation): string[] {
+  return problemCommits(p).filter((sha) => relation(sha, headSha) !== 'ahead');
 }
 
 /**
- * Why `head` does not settle the item: the commit and how head relates to it. `uncovered`
- * means head is newer but its result does not show that the file was reviewed.
+ * Why `head` does not resolve the item: the first problem commit it is not a proven
+ * descendant of (and how it relates), or, when it descends from all of them, a problem whose
+ * file its result does not show was reviewed (`uncoveredPath`).
  */
-export function blockerFor(
-  p: Projection,
-  head: Sample,
-  key: string,
-  relation: (baseSha: string, headSha: string) => CommitRelation,
-): { sha: string; relation: CommitRelation; uncoveredPath: string | null } | null {
-  const open = p.problems.filter((_, i) => (p.settledBy[i] ?? []).length === 0).reverse();
-  const candidates = open.length > 0 ? open : [];
-  const identical = candidates.find((c) => c.sample.run.commitSha === head.run.commitSha);
-  if (identical) return { sha: identical.sample.run.commitSha, relation: 'identical', uncoveredPath: null };
-  for (const c of candidates) {
-    const r = relation(c.sample.run.commitSha, head.run.commitSha);
-    if (r !== 'ahead') return { sha: c.sample.run.commitSha, relation: r, uncoveredPath: null };
+export function blockerFor(p: Projection, head: Sample, relation: Relation): { sha: string; relation: CommitRelation; uncoveredPath: string | null } | null {
+  const identical = p.problems.find((c) => c.run.commitSha === head.run.commitSha);
+  if (identical) return { sha: identical.run.commitSha, relation: 'identical', uncoveredPath: null };
+  for (const c of p.problems) {
+    const r = relation(c.run.commitSha, head.run.commitSha);
+    if (r !== 'ahead') return { sha: c.run.commitSha, relation: r, uncoveredPath: null };
   }
-  for (const c of candidates) {
-    const path = observationPath(c.observation);
-    if (!speaksFor(head.result, key, path)) return { sha: c.sample.run.commitSha, relation: 'ahead', uncoveredPath: path ?? '(not tied to a file)' };
+  for (const c of p.problems) {
+    const path = c.observation!.path;
+    if (!speaksForItem(head.result, head.observation, path)) return { sha: c.run.commitSha, relation: 'ahead', uncoveredPath: path ?? '(not tied to a file)' };
   }
   return null;
 }
 
 /** Projects one stored finding, for comparison and the assistant. */
 export function projectFinding(store: Store, reader: EvidenceReader, finding: Finding): Projection {
-  return project(reader.samples(finding.checkId), finding.key, relationLookup(store, finding.projectId), finding.resolvedRunId);
+  return project(reader.samples(finding.checkId, finding.key), relationLookup(store, finding.projectId));
 }

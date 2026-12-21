@@ -2,7 +2,7 @@ import { NON_VERDICT_OUTCOMES, checkRefKey } from '../lab/contract.ts';
 import { CHECK_CATALOG, catalogTitle } from '../checks/catalog.ts';
 import type { CheckComparison, ComparisonSideState, ObservationChange, RunComparison, Store } from '../core/ports.ts';
 import type { CheckRef, CheckResultWithObservations, CommitRelation, Finding, ObservationWithEvidence, Run, RunReport } from '../core/types.ts';
-import { evidenceReader, observationPath, projectFinding, speaksFor, unsettledCommits } from './ledger.ts';
+import { commitsNotBehind, evidenceReader, observationPath, projectFinding, relationLookup, speaksFor } from './ledger.ts';
 import type { EvidenceReader } from './ledger.ts';
 import { clause, outcomeWords, relationWords, shortSha } from './text.ts';
 
@@ -169,7 +169,7 @@ function judge(
 
 /** A pairwise fix whose finding is still open: say so, and why, instead of implying it is closed. */
 function stillOpenExplanation(store: Store, reader: EvidenceReader, head: Run, finding: Finding, change: 'fixed' | 'no_longer_flagged'): string {
-  const unsettled = unsettledCommits(projectFinding(store, reader, finding));
+  const unsettled = commitsNotBehind(projectFinding(store, reader, finding), head.commitSha, relationLookup(store, finding.projectId));
   const headShort = shortSha(head.commitSha);
   const verb = change === 'fixed' ? 'Passed' : 'Not flagged';
   const seen = change === 'fixed' ? 'failed' : 'been flagged';
@@ -177,7 +177,8 @@ function stillOpenExplanation(store: Store, reader: EvidenceReader, head: Run, f
   if (unsettled.length === 0) {
     return `${verb} on commit ${headShort}, a newer commit than the base run's, but the finding is still open (last seen on ${shortSha(finding.lastSeenCommitSha)}).`;
   }
-  return `${verb} on commit ${headShort}, a newer commit than the base run's, but the finding is still open because it has also ${seen} on ${unsettled.map(shortSha).join(', ')}, and no run where the check ${settled} is known to descend from it.`;
+  const where = change === 'fixed' ? 'failed' : 'was flagged';
+  return `${verb} on commit ${headShort}, a newer commit than the base run's, but the finding is still open because it has also ${seen} on ${unsettled.map(shortSha).join(', ')}, which commit ${headShort} is not known to descend from, and no run where the check ${settled} is known to descend from every commit where it ${where}.`;
 }
 
 function findResult(report: RunReport, ref: CheckRef): CheckResultWithObservations | null {
@@ -188,7 +189,7 @@ export function compareReports(store: Store, baseReport: RunReport, headReport: 
   const base = baseReport.run;
   const head = headReport.run;
   const relation = relationBetween(base, head, store);
-  const reader = evidenceReader(store, { userId: base.userId, projectId: base.projectId });
+  const reader = evidenceReader(store, base.projectId);
   const requestedIn = (run: Run, ref: CheckRef) => run.checksRequested.some((c) => checkRefKey(c) === checkRefKey(ref));
 
   const checks: CheckComparison[] = orderedChecks(base, head).map((ref) => {

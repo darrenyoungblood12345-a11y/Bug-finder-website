@@ -5,7 +5,7 @@ import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
 import { NotFoundError, ValidationError } from '../core/errors.ts';
 import { newId } from '../core/ids.ts';
-import type { FindingPatch, NewFinding, NewFindingEvent, NewProject, NewRun, RunPatch, Store } from '../core/ports.ts';
+import type { FindingPatch, ItemObservation, NewFinding, NewFindingEvent, NewProject, NewRun, RunPatch, Store } from '../core/ports.ts';
 import type {
   CheckResultWithObservations,
   CommitRelation,
@@ -198,6 +198,20 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
        VALUES (@id, @observationId, @checkResultId, @runId, @projectId, @type, @summary, @data, @redactions, @position)`,
     ),
     checkResultsForRun: db.prepare('SELECT * FROM check_results WHERE run_id = ? ORDER BY position, rowid'),
+    checkResultsForProjectCheck: db.prepare(
+      `SELECT c.*, r.commit_sha AS run_commit_sha, r.state AS run_state, r.created_at AS run_created_at, r.checks_requested AS run_checks_requested
+       FROM check_results c JOIN runs r ON r.id = c.run_id AND r.project_id = c.project_id
+       WHERE c.project_id = ? AND c.check_id = ?
+       ORDER BY r.created_at, r.id, c.position`,
+    ),
+    itemObservationsForCheck: db.prepare(
+      `SELECT o.id, o.check_result_id, o.key, o.status,
+              CASE WHEN json_extract(o.location, '$.type') = 'source' THEN json_extract(o.location, '$.path') END AS path
+       FROM check_results c
+       JOIN observations o ON o.check_result_id = c.id
+       WHERE c.project_id = ? AND c.check_id = ?
+       ORDER BY o.rowid`,
+    ),
     observationsForRun: db.prepare('SELECT * FROM observations WHERE run_id = ? ORDER BY position, rowid'),
     evidenceForRun: db.prepare('SELECT * FROM evidence WHERE run_id = ? ORDER BY position, rowid'),
     evidenceOwned: db.prepare(
@@ -696,6 +710,34 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     },
 
     putCommitRelation: (projectId, baseSha, headSha, relation) => putRelation(projectId, baseSha, headSha, relation),
+
+    // ---- evidence for findings ---------------------------------------------------------
+    listCheckResultsForProject(projectId, checkId) {
+      const rows = q.checkResultsForProjectCheck.all(projectId, checkId) as Array<
+        CheckResultRow & { run_commit_sha: string; run_state: string; run_created_at: string; run_checks_requested: string }
+      >;
+      return rows.map((row) => ({
+        run: {
+          id: row.run_id,
+          commitSha: row.run_commit_sha,
+          state: row.run_state as Run['state'],
+          createdAt: row.run_created_at,
+          checksRequested: JSON.parse(row.run_checks_requested) as Run['checksRequested'],
+        },
+        result: toCheckResult(row),
+      }));
+    },
+
+    listItemObservations(projectId, checkId) {
+      const rows = q.itemObservationsForCheck.all(projectId, checkId) as Array<Pick<ObservationRow, 'id' | 'check_result_id' | 'key' | 'status'> & { path: string | null }>;
+      return rows.map((row) => ({
+        id: row.id,
+        checkResultId: row.check_result_id,
+        key: row.key,
+        status: row.status as ItemObservation['status'],
+        path: typeof row.path === 'string' ? row.path.replace(/^\.\//, '') : null,
+      }));
+    },
 
     // ---- assistant --------------------------------------------------------------------
     addAssistantMessage(input) {

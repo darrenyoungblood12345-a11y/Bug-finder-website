@@ -2,8 +2,8 @@ import { NON_VERDICT_OUTCOMES, checkRefKey } from '../lab/contract.ts';
 import { catalogTitle } from '../checks/catalog.ts';
 import type { Store } from '../core/ports.ts';
 import type { CheckResultWithObservations, CommitRelation, Finding, FindingEventType, FindingKind, FindingStatus, Run } from '../core/types.ts';
-import { blockerFor, evidenceReader, isProblemObservation, problemCommits, project, relationLookup } from './ledger.ts';
-import type { EvidenceReader } from './ledger.ts';
+import { blockerFor, evidenceReader, isProblemObservation, observationPath, problemCommits, project, relationLookup } from './ledger.ts';
+import type { EvidenceReader, Projection, Sample } from './ledger.ts';
 import { clause, outcomeWords, shortSha } from './text.ts';
 
 const OBSERVED_EVENTS: ReadonlySet<FindingEventType> = new Set<FindingEventType>(['opened', 'observed_again', 'reopened']);
@@ -38,19 +38,39 @@ function openFindingsOf(store: Store, projectId: string, checkId: string): Findi
   return store.listFindingsForProject(projectId).filter((f) => f.checkId === checkId && f.status === 'open');
 }
 
+type Relation = (baseSha: string, headSha: string) => CommitRelation;
+
+/** Projections of one reconciliation, computed once per item: the evidence does not change inside it. */
+function projector(reader: EvidenceReader, relation: Relation) {
+  const cache = new Map<string, Projection>();
+  return (checkId: string, key: string): { samples: Sample[]; projection: Projection } => {
+    const samples = reader.samples(checkId, key);
+    const id = `${checkId}\u0000${key}`;
+    let projection = cache.get(id);
+    if (!projection) {
+      projection = project(samples, relation);
+      cache.set(id, projection);
+    }
+    return { samples, projection };
+  };
+}
+
+type Projector = ReturnType<typeof projector>;
+
 /**
  * Updates findings from the stored results of a finished run. Must run inside a store
  * transaction, once per run. Every finding of a requested check is projected again from all
- * stored evidence (see ledger.ts), so the outcome does not depend on the order results arrive
- * in, and a commit relation learned since an earlier run counts as soon as it is known.
+ * of its stored evidence (see ledger.ts), so the outcome does not depend on the order results
+ * arrive in, and a commit relation learned since an earlier run counts as soon as it is known.
  */
 export function reconcileCompletedRun(store: Store, run: Run): void {
   const report = store.getRunReportUnscoped(run.id);
   if (!report) return;
   const short = shortSha(run.commitSha);
   const requested = new Set(run.checksRequested.map(checkRefKey));
-  const reader = evidenceReader(store, { userId: run.userId, projectId: run.projectId }, run);
+  const reader = evidenceReader(store, run.projectId, run);
   const relation = relationLookup(store, run.projectId);
+  const projectionOf = projector(reader, relation);
   const done = new Set<string>();
 
   for (const result of report.checks) {
@@ -69,16 +89,14 @@ export function reconcileCompletedRun(store: Store, run: Run): void {
         });
       }
     } else {
-      reconcileVerdict(store, run, result, title, short, reader, relation);
+      reconcileVerdict(store, run, result, title, short, projectionOf, relation);
     }
     if (!done.has(result.checkId)) {
       done.add(result.checkId);
-      settleProjections(store, run.projectId, result.checkId, title, reader, relation);
+      settleProjections(store, run.projectId, result.checkId, title, projectionOf);
     }
   }
 }
-
-type Relation = (baseSha: string, headSha: string) => CommitRelation;
 
 const RESOLVED_STATUS: Record<FindingKind, Exclude<FindingStatus, 'open'>> = {
   failed_assertion: 'verified_fixed',
@@ -89,18 +107,17 @@ function resolvedWords(kind: FindingKind): string {
   return kind === 'failed_assertion' ? 'verified fixed' : 'no longer flagged';
 }
 
-function reconcileVerdict(
-  store: Store,
-  run: Run,
-  result: CheckResultWithObservations,
-  title: string,
-  short: string,
-  reader: EvidenceReader,
-  relation: Relation,
-): void {
+/** The event text for a finding resolved by `by`; true because `by` descends from every problem commit. */
+function resolvedDetail(kind: FindingKind, title: string, by: Sample, projection: Projection): string {
+  const short = shortSha(by.run.commitSha);
+  const seenOn = problemCommits(projection).map(shortSha).join(', ');
+  return kind === 'failed_assertion'
+    ? `The check "${title}" passed on commit ${short}, a descendant of every commit where it failed (${seenOn}), so this is verified fixed.`
+    : `The check "${title}" did not flag this on commit ${short}, a descendant of every commit where it was flagged (${seenOn}), and ${by.observation?.status === 'satisfied' ? 'reported it satisfied' : 'its result shows the file was reviewed'}; it is no longer flagged, which does not prove the problem is gone.`;
+}
+
+function reconcileVerdict(store: Store, run: Run, result: CheckResultWithObservations, title: string, short: string, projectionOf: Projector, relation: Relation): void {
   const kind: FindingKind = result.kind === 'assertion' ? 'failed_assertion' : 'source_suspicion';
-  const samples = reader.samples(result.checkId);
-  const head = samples.find((s) => s.run.id === run.id && s.result.id === result.id) ?? { run, result };
   const seenKeys = new Set<string>();
 
   for (const observation of result.observations) {
@@ -137,19 +154,23 @@ function reconcileVerdict(
       store.addFindingEvent({ ...base, type: 'observed_again', detail: `"${observation.title}" ${word} again on commit ${short}.` });
       continue;
     }
-    const projection = project(samples, existing.key, relation, existing.resolvedRunId);
-    if (projection.resolved && projection.resolver) {
+    const { projection } = projectionOf(result.checkId, existing.key);
+    if (projection.resolver) {
       // An older commit the resolving run descends from: history, not a regression.
       const by = projection.resolver;
       store.updateFinding(existing.id, { ...seen, status: RESOLVED_STATUS[existing.kind], resolvedRunId: by.run.id });
       store.addFindingEvent({
         ...base,
         type: 'observed_again',
-        detail: `"${observation.title}" ${word} on commit ${short}, but commit ${shortSha(by.run.commitSha)}, where the check "${title}" ${existing.kind === 'failed_assertion' ? 'passed' : 'did not flag it'}, descends from it, so the finding stays ${resolvedWords(existing.kind)}.`,
+        detail: `"${observation.title}" ${word} on commit ${short}, but commit ${shortSha(by.run.commitSha)}, where the check "${title}" ${existing.kind === 'failed_assertion' ? 'passed' : 'did not flag it'}, descends from it and from every other commit where it ${word}, so the finding stays ${resolvedWords(existing.kind)}.`,
       });
     } else {
       store.updateFinding(existing.id, { ...seen, status: 'open', resolvedRunId: null });
-      store.addFindingEvent({ ...base, type: 'reopened', detail: `"${observation.title}" ${word} again on commit ${short}, so the finding is open again.` });
+      store.addFindingEvent({
+        ...base,
+        type: 'reopened',
+        detail: `"${observation.title}" ${word} again on commit ${short}, and no run where the check "${title}" ${existing.kind === 'failed_assertion' ? 'passed' : 'did not flag it'} is known to descend from every commit where it ${word}, so the finding is open again.`,
+      });
     }
   }
 
@@ -160,27 +181,19 @@ function reconcileVerdict(
     if (finding.kind === 'failed_assertion' && !(result.outcome === 'pass' || satisfied)) continue;
     if (finding.kind === 'source_suspicion' && result.outcome !== 'flagged' && result.outcome !== 'nothing_flagged') continue;
 
-    const projection = project(samples, finding.key, relation, null);
+    const { samples, projection } = projectionOf(result.checkId, finding.key);
     if (projection.problems.length === 0) continue;
+    const head = samples.find((s) => s.result.id === result.id) ?? { run, result, observation: own ? { ...own, path: observationPath(own) } : null };
     const base = { findingId: finding.id, projectId: run.projectId, runId: run.id, observationId: satisfied?.id ?? null };
-    if (projection.resolved && projection.resolver?.run.id === run.id) {
-      const seenOn = problemCommits(projection).map(shortSha).join(', ');
+    if (projection.resolver?.run.id === run.id) {
       store.updateFinding(finding.id, { status: RESOLVED_STATUS[finding.kind], resolvedRunId: run.id });
-      store.addFindingEvent({
-        ...base,
-        type: RESOLVED_STATUS[finding.kind],
-        detail:
-          finding.kind === 'failed_assertion'
-            ? `The check "${title}" passed on commit ${short}, a descendant of every commit where it failed (${seenOn}), so this is verified fixed.`
-            : `The check "${title}" did not flag this on commit ${short}, a descendant of every commit where it was flagged (${seenOn}); it is no longer flagged, which does not prove the problem is gone.`,
-      });
+      store.addFindingEvent({ ...base, type: RESOLVED_STATUS[finding.kind], detail: resolvedDetail(finding.kind, title, projection.resolver, projection) });
       continue;
     }
-    if (projection.resolved) continue; // settled by another run; recorded by settleProjections
-    const blocker = blockerFor(projection, head, finding.key, relation);
+    if (projection.resolved) continue; // resolved by an earlier run; recorded by settleProjections
+    const blocker = blockerFor(projection, head, relation);
     if (!blocker) continue;
     const verb = finding.kind === 'failed_assertion' ? 'passed' : 'did not flag this';
-    const where = finding.kind === 'failed_assertion' ? 'failed' : 'was flagged';
     if (blocker.uncoveredPath !== null) {
       store.addFindingEvent({
         ...base,
@@ -200,7 +213,7 @@ function reconcileVerdict(
       store.addFindingEvent({
         ...base,
         type: 'passed_unrelated_commit',
-        detail: `The check "${title}" ${verb} on commit ${short}, but it ${where === 'failed' ? 'also failed' : 'was also flagged'} on commit ${shortSha(blocker.sha)} and commit ${short} is not a known descendant of it (${blocker.relation}), so ${finding.kind === 'failed_assertion' ? 'this does not count as a fix and ' : ''}the finding stays open.`,
+        detail: `The check "${title}" ${verb} on commit ${short}, but it ${finding.kind === 'failed_assertion' ? 'also failed' : 'was also flagged'} on commit ${shortSha(blocker.sha)} and commit ${short} is not a known descendant of it (${blocker.relation}), so ${finding.kind === 'failed_assertion' ? 'this does not count as a fix and ' : ''}the finding stays open.`,
       });
     }
   }
@@ -209,18 +222,23 @@ function reconcileVerdict(
 /**
  * Brings each finding of the check in line with its projection, for changes this run did
  * not record itself: a pass imported before the failure it settles, or a relation that was
- * unknown when the resolving run was reconciled. The event names the run that settles it.
+ * unknown when the resolving run was reconciled. The event names the run that resolves it.
+ * A resolved finding whose earliest qualifying run changed (an earlier-created run arrived
+ * later) gets that run as its resolving run, without a new event: its status is unchanged.
+ * A resolved finding the rule does not resolve (resolved under an older rule) is left alone;
+ * only a new observation of the problem reopens a finding.
  */
-function settleProjections(store: Store, projectId: string, checkId: string, title: string, reader: EvidenceReader, relation: Relation): void {
-  const samples = reader.samples(checkId);
+function settleProjections(store: Store, projectId: string, checkId: string, title: string, projectionOf: Projector): void {
   for (const finding of store.listFindingsForProject(projectId)) {
-    if (finding.checkId !== checkId || finding.status !== 'open') continue;
-    const projection = project(samples, finding.key, relation, null);
-    if (!projection.resolved || !projection.resolver) continue;
+    if (finding.checkId !== checkId) continue;
+    const { projection } = projectionOf(checkId, finding.key);
     const by = projection.resolver;
-    const satisfied = by.result.observations.find((o) => o.key === finding.key && o.status === 'satisfied') ?? null;
-    const seenOn = problemCommits(projection).map(shortSha).join(', ');
-    const short = shortSha(by.run.commitSha);
+    if (!by) continue;
+    if (finding.status !== 'open') {
+      if (finding.resolvedRunId !== by.run.id) store.updateFinding(finding.id, { resolvedRunId: by.run.id });
+      continue;
+    }
+    const satisfied = by.observation?.status === 'satisfied' ? by.observation : null;
     store.updateFinding(finding.id, { status: RESOLVED_STATUS[finding.kind], resolvedRunId: by.run.id });
     store.addFindingEvent({
       findingId: finding.id,
@@ -228,10 +246,7 @@ function settleProjections(store: Store, projectId: string, checkId: string, tit
       runId: by.run.id,
       observationId: satisfied?.id ?? null,
       type: RESOLVED_STATUS[finding.kind],
-      detail:
-        finding.kind === 'failed_assertion'
-          ? `The check "${title}" passed on commit ${short}, a descendant of every commit where it failed (${seenOn}), so this is verified fixed.`
-          : `The check "${title}" did not flag this on commit ${short}, a descendant of every commit where it was flagged (${seenOn}); it is no longer flagged, which does not prove the problem is gone.`,
+      detail: resolvedDetail(finding.kind, title, by, projection),
     });
   }
 }

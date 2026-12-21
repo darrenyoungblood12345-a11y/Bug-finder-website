@@ -78,6 +78,18 @@ export interface NewFinding {
 
 export type FindingPatch = Partial<Pick<Finding, 'title' | 'severity' | 'status' | 'lastSeenRunId' | 'lastSeenCommitSha' | 'resolvedRunId'>>;
 
+/** A stored check result with the run fields the finding ledger needs (see listCheckResultsForProject). */
+export interface StoredCheckResult {
+  run: Pick<Run, 'id' | 'commitSha' | 'state' | 'createdAt' | 'checksRequested'>;
+  result: import('./types.ts').CheckResultRecord;
+}
+
+/**
+ * The fields of a stored observation the finding ledger needs (see listItemObservations).
+ * `path`: the file of a source location (without a leading "./"), null for other locations.
+ */
+export type ItemObservation = Pick<import('./types.ts').ObservationRecord, 'id' | 'checkResultId' | 'key' | 'status'> & { path: string | null };
+
 export interface NewFindingEvent {
   findingId: string;
   projectId: string;
@@ -159,6 +171,15 @@ export interface Store {
   getCommitRelation(projectId: string, baseSha: string, headSha: string): CommitRelation;
   /** Records a relation confirmed by GitHub. `unknown` is never stored, so it never masks a confirmed one. */
   putCommitRelation(projectId: string, baseSha: string, headSha: string, relation: CommitRelation): void;
+
+  // ---- evidence for findings (system use, reconciler) ----------------------------------
+  /**
+   * Every stored result of `checkId` in the project, with the few run fields the ledger
+   * needs, oldest run first. No limit: a finding's evidence must never fall out of reach.
+   */
+  listCheckResultsForProject(projectId: string, checkId: string): StoredCheckResult[];
+  /** Every stored observation in a result of `checkId` in the project, with only the fields the ledger needs. */
+  listItemObservations(projectId: string, checkId: string): ItemObservation[];
 
   // ---- assistant ----------------------------------------------------------------------
   addAssistantMessage(input: {

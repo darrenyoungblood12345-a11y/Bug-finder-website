@@ -32,6 +32,8 @@ function setup(): { w: World; engine: LabEngine; reviews: ReviewService } {
 }
 
 async function runOn(ctx: ReturnType<typeof setup>, sha: string): Promise<Run> {
+  // Runs are created at distinct times, as in real use: the earliest qualifying run resolves a finding.
+  ctx.w.clock.advance(1000);
   const run = await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: sha, checks: ALL_CHECKS, requestToken: token() });
   await ctx.engine.idle();
   const synced = await ctx.reviews.syncRun(ctx.w.alex.id, run.id);

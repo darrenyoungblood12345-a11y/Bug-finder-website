@@ -214,6 +214,7 @@ export const MIGRATIONS: readonly string[] = [
   // Commit relations confirmed by GitHub, per project and commit pair, so that a relation
   // learned for one run serves every run (in both directions). Unknown is never stored.
   // Each check result keeps the coverage its source review reported (NULL: none reported).
+  // The finding ledger reads one check's results of a project at a time (src/reviews/ledger.ts).
   `
   CREATE TABLE commit_relations (
     project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
@@ -229,6 +230,7 @@ export const MIGRATIONS: readonly string[] = [
     WHERE j.value IN ('ahead', 'behind', 'diverged') AND j.key <> r.commit_sha;
 
   ALTER TABLE check_results ADD COLUMN coverage TEXT;
+  CREATE INDEX check_results_project_check ON check_results (project_id, check_id);
   `,
 ];
 
