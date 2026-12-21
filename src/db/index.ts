@@ -117,6 +117,8 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
        VALUES (@id, @githubUserId, @login, @displayName, @isFixture, @createdAt)`,
     ),
     updateGitHubUser: db.prepare('UPDATE users SET login = @login, display_name = @displayName WHERE github_user_id = @githubUserId'),
+    insertSettingIfMissing: db.prepare('INSERT INTO instance_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING'),
+    settingByKey: db.prepare('SELECT value FROM instance_settings WHERE key = ?'),
 
     insertSession: db.prepare(
       `INSERT INTO sessions (token_hash, user_id, csrf_token, created_at, expires_at)
@@ -345,6 +347,13 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
           });
         }
         return toUser(q.userByGitHubId.get(input.githubUserId) as UserRow);
+      });
+    },
+
+    bindGitHubIssuer(issuer) {
+      return tx(() => {
+        q.insertSettingIfMissing.run('github_issuer', issuer);
+        return (q.settingByKey.get('github_issuer') as { value: string }).value;
       });
     },
 

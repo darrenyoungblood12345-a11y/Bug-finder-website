@@ -24,16 +24,38 @@ The styling in `public/style.css` is a deliberate placeholder.
 
 - Node.js 22.18 or newer in the 22 line (developed on 22.23). The code is TypeScript that Node
   runs directly; there is no build step.
-- A C++ toolchain is only needed if `better-sqlite3` has no prebuilt binary for your platform.
+- SQLite comes from `better-sqlite3` 13.2.0, which ships prebuilt binaries for Linux (glibc and
+  musl), macOS and Windows, each on x64 and arm64. The Linux glibc binaries need **glibc 2.34
+  or newer** and a `libstdc++` from GCC 11 or newer (`GLIBCXX_3.4.29`). Older hosts, such as
+  RHEL 8 with glibc 2.28, need the native build below.
 - Live mode only: a GitHub App, Docker on the lab machine, and optionally an OpenAI-compatible
   model server on your own hardware.
 
 ## Quick start (fixture mode)
 
 ```sh
-npm ci
+npm ci --ignore-scripts
+npm run check:sqlite # prints "SQLite loads on this machine"
 npm start            # http://127.0.0.1:3000, fixture mode, no configuration needed
 ```
+
+`--ignore-scripts` is deliberate. npm runs an implicit `node-gyp rebuild` for `better-sqlite3`
+even when a prebuilt binary is present. On a host with Python and a compiler that step builds
+nothing, but without Python it fails and stops the install. The only other package with an
+install script is `fsevents`, an optional macOS file watcher used by development tools in
+watch mode; neither the site nor `npm test` uses it.
+
+If `npm run check:sqlite` fails (for example `GLIBC_2.34' not found` on an older Linux), build
+SQLite on the machine instead. This needs Python 3, `make` and a C++ compiler that accepts
+`-std=c++20` (GCC 10 or newer), and takes a few minutes:
+
+```sh
+npm run build:sqlite # compiles node_modules/better-sqlite3/build/Release/better_sqlite3.node
+npm run check:sqlite
+```
+
+A compiled binary is used in place of the prebuilt one. Run `npm run build:sqlite` again after
+every `npm ci`, which removes it.
 
 Fixture mode has two built-in users (Alex and Blake), three demo repositories, an in-process lab
 that really starts the demo apps as local processes, and no model unless you name local models
@@ -195,20 +217,34 @@ Every request carries `Authorization: Bearer <shared secret>`.
 1. Create a GitHub App with **Contents: read-only** and **Metadata: read-only**, user-to-server
    tokens that expire, and the callback `<PUBLIC_BASE_URL>/auth/github/callback`. Install it
    only on the repositories you want reviewed.
-2. Copy `.env.example` to `.env` on each machine and fill it in. Do not commit it.
+2. Copy `.env.example` to `.env` in the checkout on each machine and fill it in. Do not
+   commit it. `npm start`, `npm run start:worker` and `npm run start:agents` read that file
+   (`node --env-file-if-exists=.env`); a variable already set in the shell wins over the file.
 3. On the lab machine, pull the runtime image once (`docker pull node:22-slim` or your own
    `LAB_RUNTIME_IMAGE`). The lab never pulls images itself. Then `npm run start:worker`.
-4. On the website machine, `APP_MODE=live npm start`. Put a TLS-terminating reverse proxy in
-   front and set `PUBLIC_BASE_URL` to the `https://` address, which also makes the cookies
-   `Secure` and `__Host-` prefixed.
+4. On the website machine, set `APP_MODE=live` in `.env` (or start with `APP_MODE=live npm
+   start`) and run `npm start`. Put a TLS-terminating reverse proxy in front and set
+   `PUBLIC_BASE_URL` to the `https://` address, which also makes the cookies `Secure` and
+   `__Host-` prefixed.
 5. The website writes snapshots to `SNAPSHOT_DIR`; the worker must be able to read the same
    directory.
 
 6. Optional: personal agents. Follow [deploy/hermes/README.md](deploy/hermes/README.md) on the
    agent host, then set the `HERMES_` and `AGENT_MANAGER_` variables on the website.
 
-Node does not read `.env` by itself. Use `node --env-file=.env src/server.ts`, or export the
-variables from your service manager.
+The npm scripts only read `.env` from the checkout they run in, and start without it when it
+is missing. To run the entry points directly, or from a service manager, name the file:
+
+```sh
+node --env-file=/path/to/.env src/server.ts            # website
+node --env-file=/path/to/.env src/lab/worker-main.ts   # lab worker
+node --env-file=/path/to/.env src/hermes/manager-main.ts # agent manager
+```
+
+or set the variables in the service manager itself (for systemd, `EnvironmentFile=`).
+`--env-file` stops with an error when the file is missing. When the website and the agent
+manager run from one checkout, they share its `.env`: the website then also needs
+`HERMES_BASE_URL`, because it refuses agent settings without it.
 
 Notes from a first install on a small Linux machine:
 
@@ -216,7 +252,12 @@ Notes from a first install on a small Linux machine:
   TypeScript support and fail with `ERR_UNKNOWN_FILE_EXTENSION` on `src/server.ts`.
 - Rootless Docker works for the lab worker. Run the worker as the account that owns the
   Docker socket and set `DOCKER_HOST` to it.
-- Before inviting people, set `ALLOWED_GITHUB_LOGINS` and read [docs/testers.md](docs/testers.md).
+- Live mode needs `ALLOWED_GITHUB_LOGINS`: the invite list, or `*` to let any GitHub account
+  sign in. Read [docs/testers.md](docs/testers.md) before inviting people.
+- A live database belongs to one GitHub instance. The first live start records
+  `GITHUB_API_BASE_URL` in it, and the website refuses to start if the setting later names
+  another instance, because GitHub account ids are only unique within one instance. Moving to
+  another instance needs a new `DATA_DIR`.
 
 ### Environment variables
 
@@ -233,12 +274,12 @@ Every value in `.env.example` is a placeholder.
 | `SESSION_TTL_SECONDS` | website | Session lifetime |
 | `TOKEN_ENCRYPTION_KEY` | website | 32 random bytes, base64. Encrypts GitHub tokens at rest. Required in live mode |
 | `GITHUB_APP_SLUG`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | website | The GitHub App. Required in live mode |
-| `GITHUB_API_BASE_URL`, `GITHUB_WEB_BASE_URL` | website | Only for GitHub Enterprise |
-| `ALLOWED_GITHUB_LOGINS` | website | Invite list: comma-separated GitHub user names. When set, only these accounts can sign in, and the sessions of an account that is off the list are refused. Empty means any GitHub account |
-| `APPROVED_REPOS` | website | Comma-separated `owner/name` list. Only these can be reviewed. `*` on its own means any repository the GitHub App is installed on and the signed-in account can read; it needs `ALLOWED_GITHUB_LOGINS` to be set |
+| `GITHUB_API_BASE_URL`, `GITHUB_WEB_BASE_URL` | website | Only for GitHub Enterprise. Must be `https://`; plain `http://` is only accepted for a loopback address. The API address cannot change once a live database has used it |
+| `ALLOWED_GITHUB_LOGINS` | website | Invite list: comma-separated GitHub user names. Only these accounts can sign in, and the sessions of an account that is off the list are refused. `*` on its own lets any GitHub account sign in. Required in live mode: an empty list is refused, it never means everyone |
+| `APPROVED_REPOS` | website | Comma-separated `owner/name` list. Only these can be reviewed. `*` on its own means any repository the GitHub App is installed on and the signed-in account can read; it needs `ALLOWED_GITHUB_LOGINS` to be a list of names |
 | `MAX_SNAPSHOT_BYTES` | website | Largest snapshot download accepted |
 | `LAB_URL` | website | Base URL of the lab worker. Required in live mode |
-| `LAB_SHARED_SECRET` | both | At least 32 characters |
+| `LAB_SHARED_SECRET` | both | At least 32 characters. Both the live website and the worker refuse to start with a shorter one. Not needed in fixture mode |
 | `LAB_REQUEST_TIMEOUT_MS`, `LAB_POLL_INTERVAL_MS` | website | Talking to the lab |
 | `LAB_HOST`, `LAB_PORT`, `LAB_WORKER_ID` | worker | Listen address and name |
 | `LAB_JOBS_DIR`, `LAB_WORK_DIR` | worker | Job records and scratch space |
@@ -269,8 +310,10 @@ Every value in `.env.example` is a placeholder.
   run, finding, evidence or note behaves exactly like one that does not exist.
 - GitHub tokens are encrypted at rest, stay on the website's server and are never sent to the
   browser, the lab or the model. A token is never resent after a redirect.
-- With `ALLOWED_GITHUB_LOGINS` set, a GitHub account that is not on the list is turned away at
-  sign-in and nothing about it is stored.
+- A GitHub account that is not on `ALLOWED_GITHUB_LOGINS` is turned away at sign-in and
+  nothing about it is stored. Unless the list is `*`, an account taken off it is signed out on
+  its next request.
+- GitHub client secrets and tokens are only sent over `https://` (or to a loopback address).
 - State-changing requests need a per-session CSRF token. Sessions are `HttpOnly` cookies.
 - The app under test runs in a container with no outside network, a read-only file system,
   dropped capabilities, and memory, CPU and process limits. Repository content and model

@@ -35,6 +35,8 @@ export function testConfig(overrides: { mode?: 'fixture' | 'live'; publicBaseUrl
       apiBaseUrl: API,
       webBaseUrl: WEB,
       allowedLogins: overrides.allowedLogins ?? [],
+      // No list given: any account may sign in, as with ALLOWED_GITHUB_LOGINS=*.
+      anyAccount: overrides.allowedLogins === undefined,
       approvedRepos: overrides.approvedRepos ?? ['example-org/approved-repo'],
       approveAnyRepo: overrides.approveAnyRepo ?? false,
       maxSnapshotBytes: overrides.maxSnapshotBytes ?? 1024 * 1024,
