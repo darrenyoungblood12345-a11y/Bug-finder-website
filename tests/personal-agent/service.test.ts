@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { InferenceUnavailableError, ValidationError } from '../../src/core/errors.ts';
+import type { AgentDirectory } from '../../src/core/ports.ts';
 import {
   PERSONAL_CONTRADICTED_TEXT,
   PERSONAL_CUT_OFF_TEXT,
@@ -243,6 +244,10 @@ describe('the conversation', () => {
 });
 
 describe('status and projects', () => {
+  const fail = (message: string): never => {
+    throw new Error(message);
+  };
+
   it('has no backend in fixture mode or without an agent host', async () => {
     const w = liveWorld();
     const none = { backend: 'none', configured: false, available: false };
@@ -275,6 +280,19 @@ describe('status and projects', () => {
       },
     };
     expect(await service(w, { agents }).status(w.alice.id)).toMatchObject({ backend: 'agent', available: false });
+  });
+
+  it.each<[string, Partial<AgentDirectory>]>([
+    ['a failed request', { personalReadiness: () => Promise.reject(new TypeError('fetch failed')) }],
+    ['an error before any promise', { personalReadiness: () => fail('broken') }],
+    ['something that is not an error', { personalReadiness: () => Promise.reject('down') }],
+    ['no answer', { personalReadiness: async () => undefined as never }],
+    ['a host that cannot be asked', { available: () => Promise.reject(new RangeError('bad port')) }],
+    ['a directory that cannot describe itself', { describe: () => fail('bad config') }],
+  ])('says the agent is unavailable after %s', async (_, broken) => {
+    const w = liveWorld();
+    const agents = { ...fakeAgents(fakeModel()), ...broken };
+    expect(await service(w, { agents }).status(w.alice.id)).toEqual({ mode: 'live', backend: 'agent', configured: true, available: false });
   });
 
   it("lists the user's projects of the current mode with their latest run and open findings", () => {

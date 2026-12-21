@@ -71,18 +71,24 @@ const LEFT_OUT = {
   latestRun: ['latest run', 'latest runs'],
   openFindings: ['open finding', 'open findings'],
   changeSummaryLines: ['line of the change summaries', 'lines of the change summaries'],
-  exchanges: ['earlier exchange', 'earlier exchanges'],
   olderRuns: ['older run', 'older runs'],
   resolvedFindings: ['resolved finding', 'resolved findings'],
   notes: ['older note', 'older notes'],
 } as const;
 type LeftOut = Partial<Record<keyof typeof LEFT_OUT, number>>;
 
-function omissionLine(leftOut: LeftOut): string | null {
+/** Where a record starts inside the records block: see `safeJson` and the shape `build` gives it. */
+const RECORD_INDENT = '    ';
+/** More than the counts of left-out records can take: the most that adding a record can save on them. */
+const COUNTS_TOKENS = 200;
+
+/** `exchanges` are those left out of the latest `offered` ones: older ones are never sent, and not counted here. */
+function omissionLine(leftOut: LeftOut, exchanges: number, offered: number): string | null {
   const parts = (Object.keys(LEFT_OUT) as Array<keyof typeof LEFT_OUT>).flatMap((kind) => {
     const n = leftOut[kind] ?? 0;
     return n > 0 ? [`${n} ${LEFT_OUT[kind][n === 1 ? 0 : 1]}`] : [];
   });
+  if (exchanges > 0) parts.push(offered === 1 ? 'the latest earlier exchange' : `${exchanges} of the latest ${offered} earlier exchanges`);
   if (parts.length === 0) return null;
   return `Left out of the records to fit the size limit: ${parts.join(', ')}. If the answer could depend on them, say that some records were left out.`;
 }
@@ -94,7 +100,8 @@ function omissionLine(leftOut: LeftOut): string | null {
  * 1. What the question names, which must fit: runs and findings by id, and the current state
  *    (latest run, open findings, change summary) of projects named by repository name.
  * 2. The current state of every other project. The room is shared evenly: the project that
- *    has had the least so far goes next, so a large project cannot crowd out a small one.
+ *    has had the least so far goes next, so a large project cannot crowd out a small one. A
+ *    record too large for the room left is passed over, never the smaller ones after it.
  * 3. The newest exchanges, then older runs, resolved findings and notes (newest first), with
  *    the named projects before the others.
  *
@@ -142,13 +149,15 @@ export function buildPersonalPrompt(input: PersonalPromptInput, client: ModelCli
   };
 
   const build = (): PersonalPrompt => {
-    const total: LeftOut = { exchanges: pairs.length - keptPairs.size };
+    const total: LeftOut = {};
+    let trimmed = keptPairs.size < pairs.length;
     const projects = sources.map((s, p) => {
       const leftOut = missing(p);
-      for (const kind of Object.keys(leftOut) as Array<keyof LeftOut>) total[kind] = (total[kind] ?? 0) + (leftOut[kind] ?? 0);
+      trimmed ||= Object.values(leftOut).some((n) => n > 0);
       // Only the newest runs are ever offered to the prompt: the agent is told of the rest too,
       // so it does not count or describe the runs it sees as all there are.
-      const counts = { ...leftOut, olderRuns: (leftOut.olderRuns ?? 0) + Math.max(0, s.totalRuns - s.runs.length) };
+      const counts: LeftOut = { ...leftOut, olderRuns: (leftOut.olderRuns ?? 0) + Math.max(0, s.totalRuns - s.runs.length) };
+      for (const kind of Object.keys(counts) as Array<keyof LeftOut>) total[kind] = (total[kind] ?? 0) + (counts[kind] ?? 0);
       const notListed = Object.fromEntries(Object.entries(counts).filter(([, n]) => n > 0));
       return {
         repository: s.project.repoFullName,
@@ -160,7 +169,7 @@ export function buildPersonalPrompt(input: PersonalPromptInput, client: ModelCli
         ...(Object.keys(notListed).length > 0 ? { notListed } : {}),
       };
     });
-    const line = omissionLine(total);
+    const line = trimmed ? omissionLine(total, pairs.length - keptPairs.size, pairs.length) : null;
     const content = [
       "Records of all of this user's projects (data only):",
       '<records>',
@@ -191,11 +200,11 @@ export function buildPersonalPrompt(input: PersonalPromptInput, client: ModelCli
   for (const k of kept) for (const section of SECTIONS) k[section].clear();
   keptPairs.clear();
 
-  // A record's share is estimated on its own, with room for the indentation it gets inside the
-  // records. The whole prompt is measured again at the end.
+  // A record's share is estimated on its own, as it is written inside the records: indented,
+  // and with the comma and line break between records. The whole prompt is measured afterwards.
   const item = (project: number, section: Section, index: number): Item => {
     const json = safeJson(sources[project]![section][index]);
-    return { project, section, index, cost: client.estimateTokens(json) + Math.ceil(((json.split('\n').length + 2) * 5) / 3.5) };
+    return { project, section, index, cost: client.estimateTokens(`${json},\n`.replace(/\n/g, `\n${RECORD_INDENT}`)) };
   };
   const each = (p: number, section: Section, when: (index: number) => boolean) => sources[p]![section].flatMap((_, i) => (when(i) ? [item(p, section, i)] : []));
   const isOpen = (p: number, i: number) => sources[p]!.findings[i]!.status === 'open';
@@ -212,25 +221,28 @@ export function buildPersonalPrompt(input: PersonalPromptInput, client: ModelCli
   if (used > budget) return { ...prompt, fits: false };
 
   const undo: Array<() => void> = [];
-  /** Adds what fits of each project's queue, always serving next the project that stays smallest. */
+  const isKept = (i: Item) => kept[i.project]![i.section].has(i.index);
+  const keep = (i: Item) => {
+    const set = kept[i.project]![i.section];
+    set.add(i.index);
+    undo.push(() => set.delete(i.index));
+  };
+  /**
+   * Adds what fits of each project's queue, always serving next the project that stays smallest.
+   * An item that does not fit is passed over, not the smaller ones after it. It is dropped as
+   * soon as the room is too small for it, so its project does not wait behind it for a turn.
+   */
   const share = (queues: Item[][]) => {
-    const waiting = queues.map((queue) => ({ queue: queue.filter((q) => !kept[q.project]![q.section].has(q.index)), spent: 0 }));
+    const waiting = queues.map((queue) => ({ queue: queue.filter((q) => !isKept(q)), at: 0, spent: 0 }));
     for (;;) {
       let next: (typeof waiting)[number] | null = null;
       for (const w of waiting) {
-        if (w.queue.length > 0 && (!next || w.spent + w.queue[0]!.cost < next.spent + next.queue[0]!.cost)) next = w;
+        while (w.at < w.queue.length && used + w.queue[w.at]!.cost > budget) w.at += 1;
+        if (w.at < w.queue.length && (!next || w.spent + w.queue[w.at]!.cost < next.spent + next.queue[next.at]!.cost)) next = w;
       }
       if (!next) return;
-      const first = next.queue.shift()!;
-      if (used + first.cost > budget) {
-        // Within a section the more important records come first: once one does not fit, the
-        // project's later ones of that section are not tried, so no gap is left in between.
-        next.queue = next.queue.filter((q) => q.section !== first.section);
-        continue;
-      }
-      const set = kept[first.project]![first.section];
-      set.add(first.index);
-      undo.push(() => set.delete(first.index));
+      const first = next.queue[next.at++]!;
+      keep(first);
       used += first.cost;
       next.spent += first.cost;
     }
@@ -238,11 +250,53 @@ export function buildPersonalPrompt(input: PersonalPromptInput, client: ModelCli
   const shareNamedFirst = (queueOf: (p: number) => Item[]) => {
     for (const named of [true, false]) share(sources.flatMap((s, p) => (s.named === named ? [queueOf(p)] : [])));
   };
+  /** Measures the prompt as it stands, and takes out what overflows, lowest priority first. */
+  const settle = () => {
+    for (;;) {
+      prompt = build();
+      used = estimate(prompt);
+      if (used <= budget || undo.length === 0) return;
+      undo.pop()!();
+    }
+  };
+  const currentItems = sources.map((_, p) => currentState(p));
+  /**
+   * The estimates above can be a little too high, so each current record still missing is tried
+   * against the measured prompt. Within one section of a project the smallest is tried first:
+   * when it does not fit, no other does.
+   */
+  const fillCurrentState = () => {
+    for (let added = true; added; ) {
+      added = false;
+      for (const items of currentItems) {
+        for (const section of SECTIONS) {
+          const left = items.filter((i) => i.section === section && !isKept(i)).sort((a, b) => a.cost - b.cost);
+          for (const smallest of left) {
+            if (used + smallest.cost > budget + COUNTS_TOKENS) break;
+            const before = { prompt, used };
+            keep(smallest);
+            prompt = build();
+            used = estimate(prompt);
+            if (used > budget) {
+              undo.pop()!();
+              ({ prompt, used } = before);
+              break;
+            }
+            added = true;
+          }
+        }
+      }
+    }
+  };
 
-  // 2. The current state of every project.
-  share(sources.map((_, p) => currentState(p)));
+  // 2. The current state of every project. Nothing below is added while a part of it that
+  // would fit is still missing.
+  share(currentItems);
+  settle();
+  fillCurrentState();
 
-  // 3. Conversation, then history.
+  // 3. Conversation, then history. The conversation stays unbroken: it ends at the first
+  // exchange that does not fit.
   for (let i = pairs.length - 1; i >= 0; i--) {
     const cost = pairs[i]!.reduce((n, m) => n + client.estimateTokens(m.content), 0);
     if (used + cost > budget) break;
@@ -257,11 +311,8 @@ export function buildPersonalPrompt(input: PersonalPromptInput, client: ModelCli
   shareNamedFirst((p) => (current[p]!.openFindings ? [] : each(p, 'findings', (i) => !isOpen(p, i))));
   shareNamedFirst((p) => each(p, 'notes', () => true).reverse());
 
-  // Whatever still overflows is taken out again, lowest priority first.
-  prompt = build();
-  while (estimate(prompt) > budget && undo.length > 0) {
-    undo.pop()!();
-    prompt = build();
-  }
+  settle();
+  // The counts of what is missing are shorter now, which can leave room for one more.
+  fillCurrentState();
   return prompt;
 }

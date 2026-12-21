@@ -6,7 +6,8 @@ import type { Clock } from '../core/clock.ts';
 import { InferenceUnavailableError } from '../core/errors.ts';
 import { newId } from '../core/ids.ts';
 import type { AgentDirectory, ModelChatResponse, ModelClient, PersonalAgentService, PersonalAgentStatus, ReviewService, Store } from '../core/ports.ts';
-import type { AssistantSource, Citation, Mode, PersonalAgentMessage, Project, RunReport, User } from '../core/types.ts';
+import type { AssistantSource, Citation, Mode, PersonalAgentMessage, Project, Run, RunReport, User } from '../core/types.ts';
+import { repositoryNames } from './names.ts';
 import { buildPersonalPrompt } from './prompt.ts';
 import type { PersonalPrompt, ProjectRecords } from './prompt.ts';
 import { namedProjects, personalRecordsAnswer } from './records.ts';
@@ -14,6 +15,8 @@ import { namedProjects, personalRecordsAnswer } from './records.ts';
 const HISTORY_LIMIT = 100;
 /** How many stored messages are searched for the exchanges sent with a question. */
 const HISTORY_SCAN = 50;
+/** How many runs are read at a time to count them: the most the store lists at once. */
+const COUNT_PAGE = 200;
 
 export const PERSONAL_FIXTURE_PREFIX = 'Fixture mode has no agent, so this answer comes straight from the records.';
 export const PERSONAL_NOT_SET_UP_TEXT = 'Personal agents are not set up on this site, so this answer comes straight from the records.';
@@ -65,15 +68,31 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
     return stored.filter((m) => !hidden.has(m.turnId ?? m.id));
   }
 
+  /** Every run of a project. The store lists at most one page at a time, so they are counted page by page. */
+  function countRuns(userId: string, projectId: string): number {
+    let count = 0;
+    for (let before: string | undefined; ; ) {
+      const page = store.listRunsPage(userId, projectId, { limit: COUNT_PAGE, before });
+      count += page.runs.length;
+      if (page.nextBefore === null) return count;
+      before = page.nextBefore;
+    }
+  }
+
   function projectRecords(userId: string, project: Project, question: string): ProjectRecords {
-    const all = store.listRuns(userId, project.id).map((r) => r.id);
-    // The newest runs, plus any older run of this project that the question names.
-    const named = new Set(question.match(NAMED_RUN) ?? []);
-    const runIds = all.filter((id, i) => i < DEFAULT_PROMPT_RUNS || named.has(id));
+    const newest = store.listRuns(userId, project.id, { limit: DEFAULT_PROMPT_RUNS });
+    const listed = new Set(newest.map((r) => r.id));
+    // The newest runs, plus any older run of this project that the question names. Those are
+    // read by id, however many runs came after them.
+    const named = [...new Set(question.match(NAMED_RUN) ?? [])]
+      .filter((id) => !listed.has(id))
+      .map((id) => store.getRun(userId, id))
+      .filter((r): r is Run => r !== null && r.projectId === project.id)
+      .sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
     return {
       project,
-      reports: runIds.map((id) => store.getRunReport(userId, id)).filter((r): r is RunReport => r !== null),
-      totalRuns: all.length,
+      reports: [...newest, ...named].map((r) => store.getRunReport(userId, r.id)).filter((r): r is RunReport => r !== null),
+      totalRuns: countRuns(userId, project.id),
       changes: buildChangeSummary(store, reviews, userId, project.id).lines,
       notes: store.listProjectNotes(userId, project.id),
     };
@@ -142,22 +161,23 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
     if (!reply) return [fromRecords(PERSONAL_EMPTY_REPLY_TEXT)];
     if (response.truncated) return [fromRecords(PERSONAL_CUT_OFF_TEXT)];
     const checked = checkModelCitations(store, user.id, new Set(projects.map((p) => p.id)), reply, "your projects' records");
-    const claims = checkOutcomeClaims(checked.content, prompt.supplied);
+    const claims = checkOutcomeClaims(checked.content, { ...prompt.supplied, repositories: repositoryNames(projects) });
     if (claims.contradicted > 0) return [fromRecords(PERSONAL_CONTRADICTED_TEXT)];
     const marked = markUnverified(checked, claims.unverified);
     return [answer(marked.content, marked.citations, 'agent')];
   }
 
   async function status(userId: string): Promise<PersonalAgentStatus> {
-    const agents = host();
-    if (!agents) return { mode, backend: 'none', configured: false, available: false };
     const backend = { mode, backend: 'agent' as const, configured: true };
     try {
+      const agents = host();
+      if (!agents) return { mode, backend: 'none', configured: false, available: false };
       if (!agents.personalReadiness) return { ...backend, available: await agents.available() };
       const { agent, gateway } = await agents.personalReadiness(userId);
       return { ...backend, available: gateway && agent !== 'unavailable', agent, gateway };
-    } catch (error) {
-      if (!(error instanceof InferenceUnavailableError)) throw error;
+    } catch {
+      // Whatever went wrong while asking, the agent cannot be said to be available. The page
+      // that shows the status must still open.
       return { ...backend, available: false };
     }
   }

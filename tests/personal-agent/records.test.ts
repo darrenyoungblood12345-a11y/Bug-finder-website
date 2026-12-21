@@ -47,7 +47,7 @@ describe('the records answer', () => {
     const shop = addRun(w.store, w.project, { results: [failResult()] });
     const blog = addRun(w.store, w.otherProject, { results: [failResult()] });
     const [reply] = await service(w).ask(w.alice, 'What changed in Blog?');
-    expect(reply!.content).toContain('Project demo/blog:');
+    expect(reply!.content).toContain('This covers only the project your question names: demo/blog.\n\nProject demo/blog:');
     expect(reply!.content).not.toContain('demo/shop');
     expect(reply!.content).not.toContain(shop.id);
     expect(reply!.citations).toEqual([{ type: 'run', id: blog.id }]);

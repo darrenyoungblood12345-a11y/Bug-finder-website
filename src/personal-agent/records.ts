@@ -1,26 +1,9 @@
 import { mergeCitations, recordsLines } from '../assistant/index.ts';
 import type { ReviewService, Store } from '../core/ports.ts';
 import type { Citation, Project } from '../core/types.ts';
+import { fullNamePattern, shortName, shortNamePattern } from './names.ts';
 
 export const NO_PROJECTS_TEXT = 'You have not added a project yet, so there are no records to answer from.';
-
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
-}
-
-/** Not followed by more of a name: "shop" is not named by "shopping", "shop-api" or "shop.js", but is by "shop." */
-const NAME_END = String.raw`(?![\p{L}\p{N}_]|[.-]+[\p{L}\p{N}_])`;
-
-/** A repository's full name, also at the end of a web address. */
-function fullNamePattern(project: Project): RegExp {
-  return new RegExp(String.raw`(?<![\p{L}\p{N}_.-])${escapeRegExp(project.repoFullName)}(?:\.git)?${NAME_END}`, 'giu');
-}
-
-/** The part after the slash, standing alone: "other/shop" and "shop/src" do not name "demo/shop". */
-function shortNamePattern(project: Project): RegExp {
-  const name = project.repoFullName.slice(project.repoFullName.indexOf('/') + 1);
-  return new RegExp(String.raw`(?<![\p{L}\p{N}_./-])${escapeRegExp(name)}${NAME_END}(?!\/[\p{L}\p{N}_])`, 'giu');
-}
 
 /**
  * The projects a question names by repository (full name, or the part after the slash, in any
@@ -28,10 +11,10 @@ function shortNamePattern(project: Project): RegExp {
  * nothing about what is being asked: "fixture-lab/shop" is not a question about a fix.
  */
 export function namedProjects(projects: Project[], question: string): { named: Project[]; rest: string } {
-  const named = projects.filter((p) => fullNamePattern(p).test(question) || shortNamePattern(p).test(question));
+  const named = projects.filter((p) => fullNamePattern([p.repoFullName]).test(question) || shortNamePattern([shortName(p)]).test(question));
   let rest = question;
-  for (const p of named) rest = rest.replace(fullNamePattern(p), ' ');
-  for (const p of named) rest = rest.replace(shortNamePattern(p), ' ');
+  for (const p of named) rest = rest.replace(fullNamePattern([p.repoFullName]), ' ');
+  for (const p of named) rest = rest.replace(shortNamePattern([shortName(p)]), ' ');
   return { named, rest };
 }
 
@@ -49,8 +32,11 @@ export function personalRecordsAnswer(
   if (projects.length === 0) return { text: NO_PROJECTS_TEXT, citations: [] };
   const { named, rest } = namedProjects(projects, question);
   const parts = (named.length > 0 ? named : projects).map((project) => ({ project, lines: recordsLines(store, reviews, userId, project.id, rest) }));
+  // Said when it leaves projects out: a repository's name can also be an ordinary word in the question.
+  const only = named.length > 0 && named.length < projects.length;
+  const scope = only ? [`This covers only ${named.length === 1 ? 'the project' : 'the projects'} your question names: ${named.map((p) => p.repoFullName).join(', ')}.`] : [];
   return {
-    text: parts.map(({ project, lines }) => [`Project ${project.repoFullName}:`, ...lines.map((l) => l.text)].join('\n')).join('\n\n'),
+    text: [...scope, ...parts.map(({ project, lines }) => [`Project ${project.repoFullName}:`, ...lines.map((l) => l.text)].join('\n'))].join('\n\n'),
     citations: mergeCitations(parts.flatMap((p) => p.lines)),
   };
 }
