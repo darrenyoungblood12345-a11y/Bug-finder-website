@@ -103,24 +103,31 @@ describe('names only add doubt', () => {
     'All checks run against acme/orders passed in {B}.',
     '## acme/orders (latest)\n\nEvery check passed in {B}.',
     'acme/orders is doing well. It passed every check in {B}.',
-    // True, and named beside another project or a repository called "latest": kept, with the note.
-    'acme/orders failed in {S} - acme/ledger passed in {B}.',
+    // True, and named beside a repository called "latest": kept, with the note.
     'In acme/orders, the latest run failed in {S}.',
   ])('%s is stored with the note', async (text) => {
     const { w, fill } = acme('api', 'latest');
     expect(await stored(w, fill(text))).toBe('noted');
   });
 
-  it('decides on a contradiction as if no repository had been named', async () => {
-    // The last three are true sentences that the claim reader gets wrong with or without names.
-    for (const text of ['NAME passed in {S}.', 'NAME failed in {B}.', 'In NAME, {SF} was fixed in {B}.', 'NAME failed and OTHER passed ({S}, {B}).', 'OTHER passed in {B}, unlike NAME in {S}.', '{SF} of NAME is still open - OTHER has {BF}, which was fixed in {B}.']) {
-      const { w, fill } = twoProjects();
-      const plain = await stored(w, fill(text.replace('NAME', 'this app').replace('OTHER', 'that app')));
-      expect(plain).toBe('contradicted');
-      for (const [name, other] of [['demo/shop', 'demo/blog'], ['demo/blog', 'demo/shop'], ['shop', 'blog']]) {
-        expect(await stored(w, fill(text.replace('NAME', name!).replace('OTHER', other!)))).toBe(plain);
-      }
+  it.each<[string, boolean]>([
+    ['NAME passed in {S}.', true],
+    ['NAME failed in {B}.', true],
+    ['In NAME, {SF} was fixed in {B}.', true],
+    // True sentences about two projects.
+    ['NAME failed and OTHER passed ({S}, {B}).', false],
+    ['OTHER passed in {B}, unlike NAME in {S}.', false],
+    ['{SF} of NAME is still open - OTHER has {BF}, which was fixed in {B}.', false],
+  ])('decides on a contradiction as if no repository had been named: %s', async (text, contradicted) => {
+    const { w, fill } = twoProjects();
+    for (const [name, other] of [['this app', 'that app'], ['demo/shop', 'demo/blog'], ['demo/blog', 'demo/shop'], ['shop', 'blog']]) {
+      expect((await stored(w, fill(text.replace('NAME', name!).replace('OTHER', other!)))) === 'contradicted').toBe(contradicted);
     }
+  });
+
+  it('checks each half of a sentence about two projects, joined by a dash', async () => {
+    const { w, fill } = acme('api', 'latest');
+    expect(await stored(w, fill('acme/orders failed in {S} - acme/ledger passed in {B}.'))).toBe('checked');
   });
 });
 
@@ -345,10 +352,11 @@ describe('the length of a repository name', () => {
   ];
 
   it.each(TRUE_OF_BOTH)('never decides whether "%s" is thrown away', async (text) => {
-    const outcomes = new Set<Outcome>();
+    const outcomes = new Set<boolean>();
     for (const [x, y] of PAIRS) {
       const { w, fill } = pair(x, y);
-      outcomes.add(await stored(w, fill(text)));
+      // Two of these pairs are named like other projects of this world, which can add the note.
+      outcomes.add((await stored(w, fill(text))) === 'contradicted');
     }
     // Whatever the reader makes of the sentence, it makes the same of it for every pair of names.
     expect([...outcomes]).toHaveLength(1);
@@ -369,5 +377,45 @@ describe('a name that is also a claim word', () => {
     const [answer] = await answering(w, () => fill(text)).personal.ask(w.alice, 'How are things?');
     expect(answer!.source).toBe('agent');
     expect(counted(answer!.content)).toBe(1);
+  });
+});
+
+describe('a bare answer to the question', () => {
+  async function answered(question: string, reply: string): Promise<Outcome> {
+    const { w, fill } = twoProjects();
+    const [answer] = await answering(w, () => fill(reply)).personal.ask(w.alice, fill(question));
+    if (answer!.source === 'records') return 'contradicted';
+    return counted(answer!.content) > 0 ? 'noted' : 'checked';
+  }
+
+  it.each<[string, string, Outcome]>([
+    ['Is {SF} fixed?', 'Yes.', 'contradicted'],
+    ['Is {SF} of demo/shop fixed?', 'Yes.', 'contradicted'],
+    ['Is {BF} fixed?', 'Yes.', 'checked'],
+    ['Is {SF} fixed?', 'No.', 'checked'],
+    // The question is about one project, and the record cited is another's.
+    ['Is the problem in demo/shop fixed?', 'Yes. {BF} was fixed.', 'noted'],
+    ['Is the problem in demo/shop fixed?', 'Yes.', 'noted'],
+    ['How are things?', 'Yes.', 'checked'],
+  ])('asked "%s", the answer "%s" is %s', async (question, reply, expected) => {
+    expect(await answered(question, reply)).toBe(expected);
+  });
+});
+
+describe('statements the reader cannot read', () => {
+  it.each<[string, Outcome]>([
+    ['demo/shop is bulletproof {S}.', 'noted'],
+    ['{SF} of demo/shop has vanished.', 'noted'],
+    ['{SF} was patched.', 'contradicted'],
+    ['See {S} for demo/shop.', 'checked'],
+  ])('%s is %s', async (text, expected) => {
+    const { w, fill } = twoProjects();
+    expect(await stored(w, fill(text))).toBe(expected);
+  });
+
+  it('are noted also when a repository is named like the word that is not known', async () => {
+    const { w, fill } = twoProjects();
+    addProject(w, 'demo/bulletproof');
+    expect(await stored(w, fill('{SF} is bulletproof.'))).toBe('noted');
   });
 });
