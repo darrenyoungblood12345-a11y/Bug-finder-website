@@ -134,6 +134,7 @@ describe('docker executor: an app that writes its log in batches', () => {
       return reads === 1 ? ok('listening\n') : ok(`listening\nbatch ${JSON.stringify(plan.submissions[0]!.fields)}\n`);
     });
     expect(result.outcome).toBe('fail');
-    expect(calls.filter((args) => args[0] === 'logs').length).toBe(3);
+    // Three reads until it is quiet, and one after the app finished.
+    expect(calls.filter((args) => args[0] === 'logs').length).toBe(4);
   });
 });

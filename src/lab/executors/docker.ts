@@ -17,7 +17,7 @@ import { detectStack } from '../checks/stack.ts';
 import { extractSnapshot, readSourceFiles } from '../snapshots.ts';
 import type { SourceReadLimits } from '../snapshots.ts';
 import type { TrafficWriter } from '../traffic.ts';
-import { ALL_LAB_CHECKS, abortError, readWhenQuiet, runChecksInOrder, untilAborted } from './common.ts';
+import { ALL_LAB_CHECKS, DRAINED_EXIT_CODE, DRAIN_NODE_ARGS, DRAIN_SIGNAL, DRAIN_WAIT_MS, abortError, readWhenQuiet, runChecksInOrder, untilAborted } from './common.ts';
 import type { CheckHandler } from './common.ts';
 
 export interface DockerRunResult {
@@ -331,17 +331,26 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
    * A `recheck` entry was confirmed once, but its container creation was cut short, so it
    * is swept again no earlier than `notBefore`.
    */
-  const pending = new Map<string, { scope: CleanupScope; workerWide: boolean; answered: boolean; recheck?: { notBefore: number } }>();
+  const pending = new Map<string, { scope: CleanupScope; workerWide: boolean; answered: boolean; recheck?: { notBefore: number }; scratchOnly?: boolean }>();
+  /** Directories of finished jobs that could not be removed. Retried, and not ready until gone, like `pending`. */
+  const scratchLeft = new Set<string>();
   let activeJobs = 0;
+  /**
+   * The worker-wide recovery under way, if any. It removes everything that carries this
+   * worker's name, so it never overlaps a job: it does not start while one runs, and a job
+   * that arrives meanwhile waits for it before creating anything.
+   */
+  let recovery: Promise<{ docker: CleanupOutcome; scratchRemoved: number }> | null = null;
   let retryTimer: NodeJS.Timeout | null = null;
   let retryDueAt = 0;
   let retrying: Promise<void> | null = null;
   let closed = false;
 
   function scheduleRetry(): void {
-    if (closed || pending.size === 0) return;
+    if (closed || (pending.size === 0 && scratchLeft.size === 0)) return;
     const now = Date.now();
-    const delay = Math.min(...[...pending.values()].map((entry) => (entry.recheck ? Math.max(0, entry.recheck.notBefore - now) : retryMs)));
+    const delays = [...pending.values()].map((entry) => (entry.recheck ? Math.max(0, entry.recheck.notBefore - now) : retryMs));
+    const delay = Math.min(...delays, ...(scratchLeft.size > 0 ? [retryMs] : []));
     if (retryTimer && retryDueAt <= now + delay) return;
     if (retryTimer) clearTimeout(retryTimer);
     retryDueAt = now + delay;
@@ -360,8 +369,15 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
       await Promise.resolve();
       try {
         for (const [key, entry] of [...pending]) {
-          // A worker-wide sweep would remove a running job's containers.
-          if (entry.workerWide && activeJobs > 0) continue;
+          if (entry.workerWide) {
+            // It would remove a running job's containers and files.
+            if (activeJobs > 0) continue;
+            const { docker: outcome, scratchRemoved } = await recoverWorker();
+            if (!pending.has(key)) {
+              logger?.info(`cleanup confirmed on retry: removed ${outcome.removed.containers} container(s), ${outcome.removed.networks} network(s) and ${scratchRemoved} scratch director${scratchRemoved === 1 ? 'y' : 'ies'}`);
+            }
+            continue;
+          }
           // Too early: the container may not exist yet.
           if (entry.recheck && Date.now() < entry.recheck.notBefore) continue;
           const outcome = await removeInScope(run, entry.scope);
@@ -373,7 +389,9 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
           }
           pending.delete(key);
           logger?.info(`cleanup confirmed on retry: removed ${outcome.removed.containers} container(s) and ${outcome.removed.networks} network(s)`);
-          if (entry.workerWide) await removeStaleScratch();
+        }
+        for (const dir of [...scratchLeft]) {
+          if (await removeScratch(dir)) scratchLeft.delete(dir);
         }
       } finally {
         retrying = null;
@@ -395,26 +413,71 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     scheduleRetry();
   }
 
-  /** Removes this worker's scratch directories (and pre-owner-prefix ones). Only when no job runs. */
-  async function removeStaleScratch(): Promise<number> {
-    if (activeJobs > 0) return 0;
+  /** Never throws. Returns whether the directory is gone. */
+  async function removeScratch(dir: string): Promise<boolean> {
+    try {
+      await rm(dir, { recursive: true, force: true });
+      return true;
+    } catch {
+      logger?.warn('could not remove a scratch directory; the worker takes no new job until a retry removes it');
+      return false;
+    }
+  }
+
+  /**
+   * Removes this worker's scratch directories (and pre-owner-prefix ones). Only as part of
+   * recoverWorker, which keeps jobs out. `done` is false when any may be left. Never throws.
+   */
+  async function removeStaleScratch(): Promise<{ removed: number; done: boolean }> {
     let names: string[];
     try {
       names = await readdir(workDir);
-    } catch {
-      return 0;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { removed: 0, done: true };
+      logger?.warn('could not list the scratch directories; the worker takes no new job until a retry can');
+      return { removed: 0, done: false };
     }
     let removed = 0;
+    let done = true;
     for (const name of names) {
       if (!name.startsWith(scratchPrefix) && !LEGACY_SCRATCH.test(name)) continue;
-      try {
-        await rm(path.join(workDir, name), { recursive: true, force: true });
-        removed++;
-      } catch {
-        logger?.warn('could not remove a stale scratch directory');
-      }
+      if (await removeScratch(path.join(workDir, name))) removed++;
+      else done = false;
     }
-    return removed;
+    return { removed, done };
+  }
+
+  /**
+   * Removes everything an earlier run of this worker left: containers and networks, then,
+   * once none is confirmed left (one could still have a directory mounted), scratch
+   * directories. Pending, so not ready, from the start until both are done. Call only while
+   * no job runs. Never throws.
+   */
+  function recoverWorker(): Promise<{ docker: CleanupOutcome; scratchRemoved: number }> {
+    if (recovery) return recovery;
+    const scope = workerScope(owner);
+    if (!pending.has(scope.label)) pending.set(scope.label, { scope, workerWide: true, answered: true });
+    const sweep = async () => {
+      try {
+        const outcome = await removeInScope(run, scope);
+        if (!outcome.confirmed) {
+          track(scope, true, outcome);
+          return { docker: outcome, scratchRemoved: 0 };
+        }
+        const scratch = await removeStaleScratch();
+        if (scratch.done) {
+          pending.delete(scope.label);
+        } else {
+          pending.set(scope.label, { scope, workerWide: true, answered: true, scratchOnly: true });
+          scheduleRetry();
+        }
+        return { docker: outcome, scratchRemoved: scratch.removed };
+      } finally {
+        recovery = null;
+      }
+    };
+    recovery = sweep();
+    return recovery;
   }
 
   /**
@@ -559,6 +622,21 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     }
   }
 
+  /**
+   * Asks the app to finish and waits for it. True only when it ended with nothing left to run
+   * (see DRAIN_SIGNAL). Otherwise it is stopped, so the read that follows sees all it printed.
+   * Docker reports a container as ended only after its output has reached the log.
+   */
+  async function drainApp(app: string, signal: AbortSignal): Promise<boolean> {
+    const asked = await cli(['kill', '--signal', DRAIN_SIGNAL, app], signal);
+    if (asked.code === 0) {
+      const ended = await cli(['wait', app], signal, DRAIN_WAIT_MS);
+      if (ended.code === 0) return ended.stdout.trim() === String(DRAINED_EXIT_CODE);
+    }
+    await cli(['kill', app], signal);
+    return false;
+  }
+
   async function inputLoggingCheck(check: CheckRef, appDir: string, probeMount: string, signal: AbortSignal): Promise<CheckResultV1> {
     const started = performance.now();
     const planned = await planInputLogging(appDir, trafficWriters, signal, started, options.trafficDeadlineMs);
@@ -605,7 +683,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
           '-e', `LAB_SYNTHETIC_PASSWORD=${password}`,
           '-e', 'NODE_ENV=production',
           docker.runtimeImage,
-          'node', 'server.js',
+          'node', ...DRAIN_NODE_ARGS, 'server.js',
         ],
       );
       if (appRun.code !== 0) return fail('The app container could not be created, so the check did not run.', 'The container runtime refused to start the app container.');
@@ -639,21 +717,31 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
       const readLogs = () => cli(['logs', app], signal);
       let exitCode: number | null = null;
       let logs: DockerRunResult;
+      let drained = false;
       if (!result.reachable) {
         const state = await cli(['inspect', '--format', '{{.State.Status}} {{.State.ExitCode}}', app], signal);
         const match = /^(\w+) (-?\d+)\s*$/.exec(state.stdout.trim());
         if (match && match[1] === 'exited') exitCode = Number(match[2]);
         logs = await readLogs();
       } else {
-        // Output written while handling the last requests can arrive after their responses, from
-        // an app that writes its log in batches too: read once it has stopped growing.
+        // Output written while handling the last requests can arrive after their responses: the
+        // app gets until its output stops growing, then is asked to finish, and is read again.
         logs = await readWhenQuiet(readLogs, (read) => Buffer.byteLength(read.stdout) + Buffer.byteLength(read.stderr), signal, {
           stop: (read) => read.code !== 0 || isCutOff(read),
         });
+        if (logs.code === 0 && !isCutOff(logs)) {
+          const ended = await drainApp(app, signal);
+          const last = await readLogs();
+          // A failed last read leaves the earlier one, which is then not known to be complete.
+          if (last.code === 0 || isCutOff(last)) {
+            logs = last;
+            drained = ended;
+          }
+        }
       }
       const cutOff = isCutOff(logs);
       if (logs.code !== 0 && !cutOff) return fail('The app logs could not be read, so the check has no verdict.', 'Reading the app container output failed.');
-      const outputComplete = logs.code === 0 && !cutOff;
+      const outputComplete = drained && logs.code === 0 && !cutOff;
       const output = `${logs.stdout}\n${logs.stderr}`;
       // Only when the password is in the output: what the app printed before the probe sent it.
       // The probe and the Docker daemon read the same host clock.
@@ -708,8 +796,11 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     supportedChecks: (): CheckRef[] => ALL_LAB_CHECKS.map((check) => ({ ...check })),
 
     readiness() {
-      if (pending.size === 0) return { ok: true, detail: null };
+      if (pending.size === 0 && scratchLeft.size === 0) return { ok: true, detail: null };
       const entries = [...pending.values()];
+      if (entries.every((entry) => entry.scratchOnly)) {
+        return { ok: false, detail: 'Files of an earlier job could not be removed from the lab\'s scratch directory. Cleanup is being retried.' };
+      }
       const silent = entries.some((entry) => !entry.answered);
       const rechecking = entries.every((entry) => entry.recheck);
       return {
@@ -723,12 +814,12 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     },
 
     async recoverLeftovers() {
-      const scope = workerScope(owner);
-      const outcome = await removeInScope(run, scope);
-      track(scope, true, outcome);
-      // A stale directory may still be mounted into a surviving container: only once none is left.
-      const scratchRemoved = outcome.confirmed ? await removeStaleScratch() : 0;
-      return { docker: outcome, scratchRemoved };
+      if (activeJobs === 0) return recoverWorker();
+      // Too late to sweep around a running job: retried once it has finished.
+      const none = { containers: 0, networks: 0 };
+      const outcome: CleanupOutcome = { found: none, removed: none, confirmed: false, answered: true };
+      track(workerScope(owner), true, outcome);
+      return { docker: outcome, scratchRemoved: 0 };
     },
 
     retryCleanup,
@@ -806,7 +897,11 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
         ]);
         return await runChecksInOrder(job, ctx, handlers);
       } finally {
-        await rm(jobDir, { recursive: true, force: true });
+        // Must not cost the job its results; what is left is retried and holds back the next job.
+        if (!(await removeScratch(jobDir))) {
+          scratchLeft.add(jobDir);
+          scheduleRetry();
+        }
       }
     },
   };
@@ -814,8 +909,10 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
   // Counts running jobs, so background cleanup never sweeps or deletes what a job is using.
   const executeJob = executor.execute;
   executor.execute = async (job, ctx) => {
+    // Counted before the wait, so no further recovery starts in between.
     activeJobs++;
     try {
+      if (recovery) await untilAborted(recovery, ctx.signal);
       return await executeJob(job, ctx);
     } finally {
       activeJobs--;

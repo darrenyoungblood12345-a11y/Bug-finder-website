@@ -522,13 +522,7 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
       if (!parsed.success) throw new LabContractError('invalid_request', describeFirstIssue(parsed.error.issues));
       const request = parsed.data;
 
-      if (!executor.modes.includes(request.mode)) {
-        throw new LabContractError('mode_not_supported', `This lab does not run mode "${request.mode}".`);
-      }
-      const allowed = new Set(executor.supportedChecks().map(checkRefKey));
-      const refused = request.checks.find((c) => !allowed.has(checkRefKey(c)));
-      if (refused) throw new LabContractError('check_not_allowed', `Check ${checkRefKey(refused)} is not on this lab's allowlist.`);
-
+      // First, so a repeat still finds its job after an upgrade changed what this worker offers.
       const existing = jobs.getByIdempotencyKey(request.idempotency_key);
       if (existing) {
         if (!sameRequestIgnoringTime(existing.request, request)) {
@@ -537,6 +531,13 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
         // The store holds the last durable state, which is what status shows too.
         return { contract_version: CONTRACT_VERSION, job_id: existing.job_id, state: existing.state, duplicate: true };
       }
+
+      if (!executor.modes.includes(request.mode)) {
+        throw new LabContractError('mode_not_supported', `This lab does not run mode "${request.mode}".`);
+      }
+      const allowed = new Set(executor.supportedChecks().map(checkRefKey));
+      const refused = request.checks.find((c) => !allowed.has(checkRefKey(c)));
+      if (refused) throw new LabContractError('check_not_allowed', `Check ${checkRefKey(refused)} is not on this lab's allowlist.`);
 
       const record: StoredJob = {
         job_id: newId('job'),

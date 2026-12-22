@@ -532,9 +532,17 @@ Every value in `.env.example` is a placeholder.
   signed-in post gets. A route that always redirects to the sign-in path (a sign-up form, for
   example) counts as not accepted. Without a declared sign-in nothing is confirmed: a post
   that is answered with a success or a redirect counts as processed.
-- The input-logging check reads the output once it has stayed the same for half a second, at
-  most three seconds after the last response. Logs an app writes later than that (a batch
-  flushed every minute, for example) are not seen, and the app passes.
+- The input-logging check passes an app only when the app finished on its own: after the last
+  response the lab makes it stop listening and gives it ten seconds to complete whatever it
+  still has scheduled. An app that has not finished by then (one with a repeating timer or a
+  batch flushed every minute, for example), crashes or calls `process.exit()` might have had
+  more to print, so it gets no verdict unless an entry was already found. The same goes for an
+  app that ends with something left behind: a worker thread or child process still alive, an
+  open socket, file watcher or message port, a handler for a stop signal such as `SIGTERM`, a
+  native library loaded while it ran, or work scheduled from `beforeExit`. What still cannot
+  be seen, so the app passes: entries held in memory with nothing scheduled to print them (a
+  batch printed only when it is full, for example), or printed only when memory is garbage
+  collected, and a shared-memory wait (`Atomics.waitAsync`) made in a separate `vm` context.
 - Hermes agents: agent homes are never cleaned up, and a change to the template does not reach
   existing agents. Project agents have only been run with a stand-in model, and personal agents
   have answered only a first few questions on a real Hermes. The lines that questions wait in
