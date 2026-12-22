@@ -114,6 +114,36 @@ export interface Run {
   createdAt: string;
   startedAt: string | null;
   finishedAt: string | null;
+  /**
+   * What the review asked of each model, one entry per model. Null or absent when the lab
+   * reported nothing (an older worker, a run from before this was recorded, or no model used).
+   */
+  modelUsage?: ModelUsage[] | null;
+}
+
+/**
+ * Token counts of one model over one review, as the model server reported them. The sums cover
+ * finished calls only; a call that is still running shows in `inFlight` with an estimate.
+ */
+export interface ModelUsage {
+  /** The name the model server answered with, or the configured name. */
+  model: string;
+  /** Size of the model's context window as configured. Null when not known. */
+  contextTokens: number | null;
+  /** Model calls that have finished, with or without usage numbers. */
+  calls: number;
+  /** Finished calls whose reply carried no usage numbers: their tokens are not in the sums. */
+  callsWithoutUsage: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  /** Only when the server reports them; null otherwise (never guessed). */
+  cachedInputTokens: number | null;
+  reasoningTokens: number | null;
+  /** The largest single prompt among finished calls: what "context window used" is measured against. */
+  largestPromptTokens: number;
+  /** A call that is running now. Its prompt size is an estimate until the reply arrives. */
+  inFlight: { promptTokensEstimate: number; startedAt: string } | null;
 }
 
 export interface CheckResultRecord {

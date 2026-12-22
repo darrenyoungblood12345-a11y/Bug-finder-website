@@ -546,7 +546,12 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     const current = syncing.get(run.id);
     if (current) return current;
     const started = Promise.resolve()
-      .then(() => syncLoaded(store.getRunUnscoped(run.id) ?? run))
+      .then(() => {
+        // A caller may hold a run from an older list. If its row was removed since (the lab
+        // refused the submission), there is nothing to sync, and it must not be submitted again.
+        const stored = store.getRunUnscoped(run.id);
+        return stored ? syncLoaded(stored) : run;
+      })
       .finally(() => {
         if (syncing.get(run.id) === started) syncing.delete(run.id);
       });
