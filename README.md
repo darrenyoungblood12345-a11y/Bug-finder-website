@@ -95,14 +95,15 @@ npm run typecheck
 9. Sign out and sign in as Blake. Alex's project, runs and findings answer 404, exactly like
    ids that do not exist, and Blake's "Personal agent" page shows none of Alex's conversation.
 
-User input stays out of logs (needs local models): start the site with a model server and the
-models that should write the traffic, for example
+Generated input not in captured output (needs local models): start the site with a model server
+and the models that should write the traffic, for example
 
 ```sh
 MODEL_BASE_URL=http://127.0.0.1:8080/v1 TRAFFIC_MODELS=first-local-model,second-local-model npm start
 ```
 
-then add `fixture-lab/team-notes` and review its commits with "User input stays out of logs".
+then add `fixture-lab/team-notes` and review its commits with "Generated input not in captured
+output".
 Without `TRAFFIC_MODELS` this check ends as **Skipped (did not run)**.
 
 Before the first real-model review, an operator can check the configured server and traffic
@@ -130,7 +131,8 @@ guarantee of realistic traffic, model quality, full-review speed, or an app's se
   shows what every model wrote, as which kind of user, and the log lines with the markers and
   the password masked.
 - `f6a8b0c` ("Stop logging request bodies"): **Passed**. All three findings become
-  **Verified fixed**.
+  **Verified fixed**. The report says what that rests on: the generated entries were not found in
+  the captured output of this commit, which is not proof about all user input.
 - `0a7c9e1` ("Move note storage into its own module"): the app does not start, so the check
   ends as **Error (no verdict)** and no finding changes.
 - `fixture-lab/demo-shop` has no `bugfinder.json`, so on that repository the check ends as
@@ -220,8 +222,8 @@ there.
 
 | Id | Kind | What it does |
 |---|---|---|
-| `session-cookie-httponly@1` | assertion (runs the app) | Starts the app from the snapshot, signs in with a synthetic account (`POST /login`), and checks that every cookie set by the sign-in response carries `HttpOnly`. It gives a verdict only when the sign-in is confirmed: the page the sign-in redirects to (else `/`) must accept the request with those cookies and turn it away (redirect, 401 or 403) without them. Otherwise the result is an error, never a pass. Cookie values are never stored. |
-| `input-not-logged@2` | assertion (runs the app, needs local models) | Local models play four kinds of users (new user, power user, messy paste, other language) and write text for every form field declared in `bugfinder.json`. The lab signs in with a synthetic account, posts that text with a unique marker in each entry, and fails the check if a marker or the sign-in password appears in the app's stdout or stderr. |
+| `session-cookie-httponly@1` | assertion (runs the app) | Starts the app from the snapshot, signs in with a synthetic account (`POST /login`), and checks that every cookie set by the sign-in response carries `HttpOnly`. It gives a verdict only when the sign-in is confirmed: the page the sign-in redirects to (else `/`) must accept the request with those cookies and turn it away (redirect, 401 or 403) without them, and also with the cookies of a second sign-in made with a wrong password. Otherwise the result is an error, never a pass. Cookie values are never stored. |
+| `input-not-logged@2` | assertion (runs the app, needs local models) | Local models play four kinds of users (new user, power user, messy paste, other language) and write text for every form field declared in `bugfinder.json`. The lab signs in with a synthetic account, posts that text with a unique marker in each entry, and fails the check if a marker or the sign-in password appears in the app's stdout or stderr. The text of an entry found without its marker gives no verdict. A pass is evidence about these entries only, not proof about all user input. |
 | `cookie-flags-source@1` | source review (rule based) | Reads JavaScript and TypeScript files and flags places where a cookie appears to be set without `HttpOnly`. |
 | `model-source-review@1` | source review (local model) | Asks the local model for concerns, and keeps only those whose file and line match the real source. |
 

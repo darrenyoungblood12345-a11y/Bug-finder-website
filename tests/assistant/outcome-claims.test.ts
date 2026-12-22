@@ -42,7 +42,7 @@ describe('claims about outcomes', () => {
     const w = world();
     const run = addRun(w.store, w.project, { sha: SHA_1, results: [skippedResult(), inputPass()] });
     expect((await answer(w, `Session cookie is HttpOnly passed in [${run.id}].`))[0]!.source).toBe('records');
-    expect((await answer(w, `User input stays out of logs passed in [${run.id}].`)).at(-1)!.source).toBe('model');
+    expect((await answer(w, `Generated input not in captured output passed in [${run.id}].`)).at(-1)!.source).toBe('model');
   });
 
   it('does not show a "fixed" claim citing a finding that is still open', async () => {

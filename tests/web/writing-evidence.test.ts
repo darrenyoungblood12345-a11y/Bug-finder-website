@@ -27,6 +27,12 @@ describe('input-logging evidence on the run page', () => {
     expect(out).not.toContain('badge--pass');
   });
 
+  it('says when the text was looked for as well', () => {
+    const note = (text_searched: boolean) => evidenceBlock(record('note', { model: 'm', user_type: 'New user', field: 'title', text: 'hello', in_logs: false, text_searched })).toString();
+    expect(note(true)).toContain('Marker and text not found in the captured output');
+    expect(note(false)).toContain('Marker not found in the captured output');
+  });
+
   it('says when a writing was not evaluated', () => {
     const out = evidenceBlock(record('note', { model: 'm', user_type: 'New user', field: 'title', text: 'hello', in_logs: null })).toString();
     expect(out).toContain('Not evaluated');
@@ -54,11 +60,13 @@ describe('an input-logging result on the run page', () => {
     } as unknown as RunReport;
     return renderRun({ mode: 'fixture', user: null, csrfToken: null }, { report, syncFailed: false, events: [], previousRunId: null });
   }
-  const NOTE = 'A marker that was not found is not proof that user content was not logged.';
+  const NOTE = 'Not finding them is evidence about those entries, not proof about all user input.';
 
-  it('says what a missing marker does not prove, for results stored by an older version too', () => {
+  it('says what entries that were not found do not prove, for results stored by an older version too', () => {
     expect(page(CHECK_INPUT_NOT_LOGGED.id, CHECK_INPUT_NOT_LOGGED.version)).toContain(NOTE);
     expect(page(CHECK_INPUT_NOT_LOGGED.id, '1')).toContain(NOTE);
+    // Nor does the old version fall back to its id, which claims more than the check shows.
+    expect(page(CHECK_INPUT_NOT_LOGGED.id, '1')).toContain('<h3>Generated input not in captured output</h3>');
   });
 
   it('says it for no other check', () => {

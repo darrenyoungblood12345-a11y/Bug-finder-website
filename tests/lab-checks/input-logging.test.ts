@@ -20,7 +20,7 @@ async function planFor(manifest: InputManifest = MANIFEST) {
 
 function allAccepted(count: number, signIn: InputProbeResult['signIn'] = { status: 302, cookieCount: 1 }): InputProbeResult {
   // With a sign-in, the probe also confirmed the session it set (see input-sign-in-confirmed.test.ts).
-  const session = signIn ? { session: { target: 'redirect' as const, withCookies: 200, withoutCookies: 302 } } : {};
+  const session = signIn ? { session: { target: 'redirect' as const, withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 } } : {};
   return { reachable: true, signIn, ...session, submissions: Array.from({ length: count }, () => ({ status: 303 })), error: null };
 }
 
@@ -51,15 +51,15 @@ describe('input-logging result', () => {
       ['sign-in-password', 'satisfied'],
     ]);
     expect(result.summary).toBe(
-      'No test marker from the 8 entries written by 2 local models for 2 declared fields, nor the sign-in password, was found in the captured app output. ' +
-        'This is not proof that user content is never logged: content logged without its marker, or outside this output, is not detected.',
+      'The lab submitted 8 test entries written by 2 local models for 2 declared fields. Neither their markers nor their text, nor the sign-in password, were found in the captured app output. ' +
+        'This is evidence about these test entries, not proof about all user input: content the app logs shortened, changed or outside this output is not detected.',
     );
     expect(result.observations.map((o) => o.title)).toEqual([
-      'Input "New note \u203a title": test marker not found in the app output',
-      'Input "New note \u203a body": test marker not found in the app output',
+      'Input "New note \u203a title": test entries not found in the app output',
+      'Input "New note \u203a body": test entries not found in the app output',
       'Sign-in password not found in the app output',
     ]);
-    expect(result.observations[0]!.observed).toContain('This is not proof that user content is never logged');
+    expect(result.observations[0]!.observed).toMatch(/^4 generated test entries were submitted in this field\. Neither their markers nor their text were found in the \d+ characters of captured output\. This is evidence about these test entries, not proof about all user input/);
     expect(result.duration_ms).toBe(1234);
     const notes = result.observations[0]!.evidence;
     expect(notes).toHaveLength(4);

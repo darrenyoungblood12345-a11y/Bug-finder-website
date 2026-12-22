@@ -111,13 +111,26 @@ function mixedInput(result: Pick<CheckResultWithObservations, 'checkId' | 'outco
   return result.checkId === CHECK_INPUT_NOT_LOGGED.id && result.outcome === 'fail';
 }
 
+/**
+ * What a satisfied item of the input-logging check rests on, for every sentence that calls it a
+ * fix: the check looks for what the lab itself submitted, so it never speaks for all user input.
+ */
+export function inputEvidence(key: string, checkVersion: string, commit: string): string {
+  const password = key === 'sign-in-password';
+  const what = password ? 'the synthetic sign-in password' : 'the test entry for this field';
+  const limit = `This is evidence about ${password ? 'the test sign-in' : 'the test entries'}, not proof about all user input.`;
+  // Version 1 did not make sure that it had read all of the output.
+  if (checkVersion === '1') return `version 1 of this check did not find ${what} in the output it read on commit ${commit}, and it could miss output that was cut off. ${limit}`;
+  return `${what} was not found in the complete captured output on commit ${commit}. ${limit}`;
+}
+
 /** The event text for a finding resolved by `by`; true because `by` descends from every problem commit. */
 function resolvedDetail(kind: FindingKind, title: string, by: Sample, projection: Projection): string {
   const short = shortSha(by.run.commitSha);
   const seenOn = problemCommits(projection).map(shortSha).join(', ');
   return kind === 'failed_assertion'
-    ? mixedInput(by.result)
-      ? `The check "${title}" reported this item satisfied on commit ${short}, a descendant of every commit where this item failed (${seenOn}), so this is verified fixed.`
+    ? by.result.checkId === CHECK_INPUT_NOT_LOGGED.id
+      ? `The check "${title}" reported this item satisfied on commit ${short}, a descendant of every commit where this item failed (${seenOn}), so this is verified fixed. The evidence: ${inputEvidence(by.observation?.key ?? '', by.result.checkVersion, short)}`
       : `The check "${title}" passed on commit ${short}, a descendant of every commit where it failed (${seenOn}), so this is verified fixed.`
     : `The check "${title}" did not flag this on commit ${short}, a descendant of every commit where it was flagged (${seenOn}), and ${by.observation?.status === 'satisfied' ? 'reported it satisfied' : 'its result shows the file was reviewed'}; it is no longer flagged, which does not prove the problem is gone.`;
 }

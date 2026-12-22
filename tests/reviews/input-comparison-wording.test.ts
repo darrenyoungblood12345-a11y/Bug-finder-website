@@ -73,11 +73,14 @@ describe('input comparison wording for mixed outcomes', () => {
     expect(item.explanation).not.toContain('check passed');
   });
 
-  it('preserves existing wording for a passing input check', async () => {
+  it('names the evidence, and its limit, for a passing input check too', async () => {
     const ctx = setup();
     const base = await run(ctx, C1, input('fail', BODY));
     const head = await run(ctx, C2, input('pass', BODY));
-    expect(compare(ctx, base, head).explanation).toBe(`Failed on commit ${C1.slice(0, 7)} and passed on commit ${C2.slice(0, 7)}, a newer descendant commit.`);
+    expect(compare(ctx, base, head).explanation).toBe(
+      `This item was violated on commit ${C1.slice(0, 7)}, and the head run reported that this item was satisfied on commit ${C2.slice(0, 7)}, a newer descendant commit. ` +
+        `The evidence: the test entry for this field was not found in the complete captured output on commit ${C2.slice(0, 7)}. This is evidence about the test entries, not proof about all user input.`,
+    );
   });
 
   it('preserves existing wording for a mixed result of another check', async () => {

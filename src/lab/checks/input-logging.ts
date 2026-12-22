@@ -57,7 +57,7 @@ export interface InputLoggingInput {
   probe: InputProbeResult;
   /** Everything the app printed (stdout and stderr), as far as the lab kept it. */
   output: string;
-  /** False when the app printed more than the lab keeps. */
+  /** False when the lab could not confirm that it read everything the app printed. */
   outputComplete: boolean;
   /**
    * What the app had printed before the sign-in request was sent, when the executor knows it.
@@ -76,10 +76,11 @@ const KIND = 'assertion' as const;
 const MAX_LOG_LINES = 5;
 const MAX_LOG_LINE = 300;
 
-const INPUT_EXPECTED = 'The test markers submitted in this field are not in the captured app output (stdout and stderr).';
+const INPUT_EXPECTED = 'Neither the markers nor the text of the test entries submitted in this field are in the captured app output (stdout and stderr).';
 const PASSWORD_EXPECTED = 'The synthetic password sent at sign-in is not in the captured app output (stdout and stderr).';
-/** Said wherever a marker was not found, so that its absence is not read as more than it is. */
-const ABSENCE_NOTE = 'This is not proof that user content is never logged: content logged without its marker, or outside this output, is not detected.';
+/** Said wherever entries were not found, so that their absence is not read as more than it is. */
+const ABSENCE_NOTE =
+  'This is evidence about these test entries, not proof about all user input: content the app logs shortened, changed or outside this output is not detected.';
 const INPUT_REMEDIATION =
   'Do not print request bodies or form values. Log the event and something that is not the content, such as an id or a length, ' +
   'for example console.log("note saved", { id, length: body.length }). Check any request-logging middleware as well.';
@@ -93,8 +94,15 @@ function accepted(status: number | undefined): boolean {
   return status !== undefined && status >= 200 && status <= 399;
 }
 
-/** Text of an entry at least this long (in characters) is also looked for by its start. */
+/** Text of an entry at least this long (in characters) is looked for by its start. Shorter text is looked for whole. */
 export const MIN_TEXT_PIECE = 24;
+/**
+ * The least text that is looked for whole, in bytes of UTF-8. An app prints many short words of
+ * its own ("New note", "listening", "sign-in ok"), so text of one or two words would match them
+ * by accident; three short words, or one long name, seldom do. Bytes rather than characters,
+ * because four Korean or Chinese characters say as much as a dozen Latin ones.
+ */
+export const MIN_WHOLE_TEXT = 12;
 const ANY_MARKER = /bfm-[0-9a-f]+/gi;
 
 /**
@@ -129,23 +137,34 @@ function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+/** At least half of it letters or digits: an app's own output can hold the same run of rules or spaces. */
+function distinctive(text: string): boolean {
+  return (text.match(/[\p{L}\p{N}]/gu)?.length ?? 0) >= Array.from(text).length / 2;
+}
+
+/** What to look for of an entry's text: its start when it is long, all of it when it is short, null when that is too little. */
+function textToFind(text: string): string | null {
+  const chars = Array.from(text);
+  const piece = chars.slice(0, MIN_TEXT_PIECE).join('');
+  if (chars.length >= MIN_TEXT_PIECE && distinctive(piece)) return piece;
+  return Buffer.byteLength(text) >= MIN_WHOLE_TEXT && distinctive(text) ? text : null;
+}
+
+/** A text as an app may write it out: as typed, form-encoded, percent-encoded and JSON-escaped, in lowercase. */
+function writtenForms(text: string): string[] {
+  return [text, new URLSearchParams({ v: text }).toString().slice(2), encodeURIComponent(text), JSON.stringify(text).slice(1, -1)].map((form) => form.toLowerCase());
+}
+
 /**
  * Lowercase strings to look for in the lowercased output. The entry's markers confirm that it
  * reached the logs (the short one at the start survives an app that logs only the start of a
- * value). When the text is long enough to be distinctive, its first MIN_TEXT_PIECE characters as
- * typed, form-encoded, percent-encoded and JSON-escaped follow: found alone, they only show that
- * the entry may have been logged. Lowercase, so an app that changes the case of what it logs is
- * still caught.
+ * value). Then its text, or the start of it (see textToFind), in every form an app may write it:
+ * found alone, that only shows that the entry may have been logged. Lowercase, so an app that
+ * changes the case of what it logs is still caught.
  */
 export function leakNeedles(writing: Pick<Writing, 'marker' | 'headMarker' | 'text'>): string[] {
-  const needles = [writing.marker, writing.headMarker];
-  const chars = Array.from(writing.text);
-  const piece = chars.slice(0, MIN_TEXT_PIECE).join('');
-  // A piece of rules or spaces is not distinctive: an app's own output can hold the same run.
-  if (chars.length >= MIN_TEXT_PIECE && (piece.match(/[\p{L}\p{N}]/gu)?.length ?? 0) >= MIN_TEXT_PIECE / 2) {
-    needles.push(piece, new URLSearchParams({ v: piece }).toString().slice(2), encodeURIComponent(piece), JSON.stringify(piece).slice(1, -1));
-  }
-  return [...new Set(needles.map((needle) => needle.toLowerCase()))];
+  const text = textToFind(writing.text);
+  return [...new Set([...markersOf(writing), ...(text === null ? [] : writtenForms(text))])];
 }
 
 /** The entry's two markers, as looked for in the lowercased output. */
@@ -353,8 +372,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     return index === -1 ? undefined : probe.submissions[index];
   };
   const lowerOutput = input.output.toLowerCase();
-  // Every way an app may write out an entry's text.
-  const textForms = writings.map((w) => [w.text, new URLSearchParams({ v: w.text }).toString().slice(2), encodeURIComponent(w.text), JSON.stringify(w.text).slice(1, -1)].map((s) => s.toLowerCase()));
+  const textForms = writings.map((w) => writtenForms(w.text));
   /** Entries whose own marker is in the output. Markers are random, so only a submission puts them there. */
   const found = new Set(writings.filter((w) => markersOf(w).some((marker) => lowerOutput.includes(marker))).map((w) => w.marker));
   /**
@@ -424,8 +442,8 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
         check,
         KIND,
         'error',
-        'The app printed more than the lab keeps, so the check has no verdict.',
-        'The app printed more output than the lab reads, so an entry could have been cut off. No test marker was found in the part that was kept.',
+        'The lab could not confirm that it read everything the app printed, so the check has no verdict.',
+        'A test entry could be in output the lab did not read. No test marker was found in the part it did read.',
         durationMs,
       );
     }
@@ -454,6 +472,34 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     };
   };
 
+  /** Entries whose text was looked for, not only their markers. */
+  const textSearched = new Set(writings.filter((w) => textToFind(w.text) !== null).map((w) => w.marker));
+  const isSearched = (w: Writing) => textSearched.has(w.marker);
+  // An app that logs a field without the marker does so for every entry in it, so one entry whose
+  // text can be looked for speaks for the field. With none, only markers were looked for.
+  const tooShort = manifest.inputs.flatMap((declared) =>
+    declared.fields
+      .filter((field) => {
+        const own = writings.filter((w) => w.path === declared.path && w.field === field);
+        return own.length > 0 && !own.some((w) => isSearched(w) || found.has(w.marker));
+      })
+      .map((field) => `${declared.label} \u203a ${field}`),
+  );
+  if (tooShort.length > 0 && found.size === 0 && !passwordFound) {
+    return noVerdictResult(
+      check,
+      KIND,
+      'error',
+      'The text written for a field was too short to look for, so the check has no verdict.',
+      clipText(
+        `Every test entry for ${plural(tooShort.length, 'field')} (${tooShort.slice(0, 3).join(', ')}) was a word or two, which the app may print by itself, so only the markers could be looked for. ` +
+          'None was found, but an app can log the text without its marker. Another run writes new text.',
+        1000,
+      ),
+      durationMs,
+    );
+  }
+
   const observations: ObservationV1[] = [];
   let unconfirmed = 0;
   for (const declared of manifest.inputs) {
@@ -469,7 +515,8 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
         unconfirmed++;
         continue;
       }
-      if (!violated && !input.outputComplete) continue;
+      if (!violated && (!input.outputComplete || !own.some(isSearched))) continue;
+      const short = own.filter((w) => !isSearched(w)).length;
       const name = clipText(`${declared.label} \u203a ${field}`, 120);
       const evidence: EvidenceV1[] = own.slice(0, 4).map((w) => ({
         type: 'note',
@@ -482,20 +529,23 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
           text: w.text,
           // Null: not evaluated.
           in_logs: found.has(w.marker) ? true : input.outputComplete && !signInProblem && !textOnly.has(w.marker) && processed(answerTo(w)) ? false : null,
+          // False: the text was too short to look for, so only the markers were.
+          text_searched: isSearched(w),
         },
         redactions: [],
       }));
       if (violated) evidence.push(logEvidence(leaked.flatMap(markersOf), 'a test marker', ['test markers', ...(password ? ['synthetic password'] : [])]));
       observations.push({
         key: clipText(`input:${declared.path}:${field}`, 120),
-        title: `Input "${name}": test marker ${violated ? 'found' : 'not found'} in the app output`,
+        title: `Input "${name}": ${violated ? 'test marker found' : 'test entries not found'} in the app output`,
         status: violated ? 'violated' : 'satisfied',
         severity: 'medium',
         expected: INPUT_EXPECTED,
         observed: clipText(
           violated
             ? `The markers of ${leaked.length} of ${own.length} test entries submitted in this field were found in the captured app output.`
-            : `No marker of the ${own.length} test entries submitted in this field was found in the ${input.output.length} characters of captured output. ${ABSENCE_NOTE}`,
+            : `${own.length} generated test entries were submitted in this field. Neither their markers nor their text were found in the ${input.output.length} characters of captured output.` +
+              `${short > 0 ? ` The text of ${short} of them was too short to look for, so only the markers of ${short === 1 ? 'that one' : 'those'} were.` : ''} ${ABSENCE_NOTE}`,
           1000,
         ),
         location: { type: 'scenario', scenario: SCENARIO_DECLARED_INPUT, step: clipText(`POST ${declared.path} field ${field}`, 100) },
@@ -545,11 +595,12 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     if (signInProblem) summary += ` No other result is given for the declared inputs: ${signInProblem.reason}`;
     if (unconfirmed > 0) summary += ` ${plural(unconfirmed, 'field')} could not be confirmed because the app did not accept the submission.`;
     if (textOnly.size > 0) summary += ` Words of ${plural(textOnly.size, 'other test entry', 'other test entries')} were there without a marker, so nothing ties them to a submission and they were not evaluated.`;
+    if (tooShort.length > 0) summary += ` The text written for ${plural(tooShort.length, 'other field')} was too short to look for, so nothing is said about ${tooShort.length === 1 ? 'it' : 'them'}.`;
     if (!input.outputComplete) summary += ' The output was incomplete, so entries not found in it were not evaluated and other leaks may have been missed.';
   } else {
     summary =
-      `No test marker from the ${writings.length} entries written by ${plural(models.length, 'local model')} for ${plural(fieldCount, 'declared field')}` +
-      `${checkPassword ? ', nor the sign-in password,' : ''} was found in the captured app output. ${ABSENCE_NOTE}`;
+      `The lab submitted ${writings.length} test entries written by ${plural(models.length, 'local model')} for ${plural(fieldCount, 'declared field')}. ` +
+      `Neither their markers nor their text${checkPassword ? ', nor the sign-in password,' : ''} were found in the captured app output. ${ABSENCE_NOTE}`;
   }
 
   return {

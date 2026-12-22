@@ -108,11 +108,12 @@ describe('input finding event wording for mixed outcomes', () => {
     expect(event.detail).toContain('\" passed on commit');
   });
 
-  it('retains whole-check wording for a passing input result and other checks', async () => {
+  it('names the evidence for a passing input result, and retains whole-check wording for other checks', async () => {
     const ctx = setup();
     await run(ctx, C1, input('fail', BODY));
     await run(ctx, C2, input('pass', BODY));
-    expect(events(ctx).at(-1)!.detail).toContain('" passed on commit');
+    expectItemWording(events(ctx).at(-1)!.detail);
+    expect(events(ctx).at(-1)!.detail).toMatch(/so this is verified fixed\. The evidence: the test entry for this field was not found in the complete captured output on commit \w{7}\. This is evidence about the test entries, not proof about all user input\.$/);
     await run(ctx, C1, cookieResult('fail'));
     await run(ctx, C2, cookieResult('pass'));
     expect(events(ctx, COOKIE.id, COOKIE_KEY).at(-1)!.detail).toContain('" passed on commit');

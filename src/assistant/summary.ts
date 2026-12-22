@@ -1,6 +1,7 @@
-import { catalogTitle } from '../checks/catalog.ts';
+import { catalogTitle, CHECK_INPUT_NOT_LOGGED } from '../checks/catalog.ts';
 import type { ChangeSummary, CheckComparison, ReviewService, Store } from '../core/ports.ts';
 import type { Citation, Finding, Run } from '../core/types.ts';
+import { inputEvidence } from '../reviews/reconcile.ts';
 import { checkTitle, cite, describeOutcome, describeRunState, isNonVerdict, isSourceReviewCheck, relationPhrase, shortSha } from './wording.ts';
 
 export type SummaryLine = ChangeSummary['lines'][number];
@@ -45,7 +46,9 @@ function observationLine(cc: CheckComparison, o: CheckComparison['observations']
     case 'fixed':
       text = source
         ? `${label} is no longer flagged: the source check completed in ${h} on a newer commit without flagging it. A source flag is a suspicion, so this is not an observed fix.`
-        : `${label} is verified fixed: it was violated in ${b} and the same check passed in ${h} on a newer commit.`;
+        : cc.check.id === CHECK_INPUT_NOT_LOGGED.id
+          ? `${label} is verified fixed: it was violated in ${b}, and in ${h}, on a newer commit, ${inputEvidence(o.key, cc.check.version, shortSha(head.commitSha))}`
+          : `${label} is verified fixed: it was violated in ${b} and the same check passed in ${h} on a newer commit.`;
       break;
     case 'passed_not_newer':
       text = source

@@ -93,9 +93,14 @@ describe('input-logging: an app that shortens or changes what it logs', () => {
     expect(result.outcome).toBe('pass');
   });
 
-  it('looks for a piece of the text only when the text is long enough to be distinctive', () => {
-    const short = leakNeedles({ marker: 'bfm-0123456789abcdef', headMarker: 'bfm-01234567', text: 'ok'.padEnd(MIN_TEXT_PIECE - 1, '!') });
-    expect(short).toEqual(['bfm-0123456789abcdef', 'bfm-01234567']);
+  it('looks for the start of a long text, all of a short one, and nothing of a word or two', () => {
+    const short = leakNeedles({ marker: 'bfm-0123456789abcdef', headMarker: 'bfm-01234567', text: 'My "PIN" is 4711' });
+    expect(short).toEqual(['bfm-0123456789abcdef', 'bfm-01234567', 'my "pin" is 4711', 'my+%22pin%22+is+4711', 'my%20%22pin%22%20is%204711', 'my \\"pin\\" is 4711']);
+    for (const text of ['ok'.padEnd(MIN_TEXT_PIECE - 1, '!'), 'New note', 'listening', '-'.repeat(40)]) {
+      expect(leakNeedles({ marker: 'bfm-0123456789abcdef', headMarker: 'bfm-01234567', text })).toEqual(['bfm-0123456789abcdef', 'bfm-01234567']);
+    }
+    // A few Korean characters say as much as several words.
+    expect(leakNeedles({ marker: 'bfm-0123456789abcdef', headMarker: 'bfm-01234567', text: '\ud68c\uc758 \uba54\ubaa8' })).toContain('\ud68c\uc758 \uba54\ubaa8');
     const long = leakNeedles({ marker: 'bfm-0123456789abcdef', headMarker: 'bfm-01234567', text: 'Café "Ñandú" at 12, bring the €5 coins' });
     expect(long).toContain('café "ñandú" at 12, brin');
     expect(long).toContain('caf%c3%a9+%22%c3%91and%c3%ba%22+at+12%2c+brin');
