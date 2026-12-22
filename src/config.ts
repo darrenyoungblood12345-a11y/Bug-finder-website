@@ -3,6 +3,7 @@
  * (addresses, account names, keys) belongs in this repository: see .env.example.
  */
 import { randomBytes } from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import type { Mode } from './lab/contract.ts';
 
@@ -20,6 +21,7 @@ export interface AppConfig {
    * SNAPSHOT_SHARED_GROUP: when true, snapshots are group-readable (directory 2750, archives 0640)
    * so a worker running under another account in the directory's group can read them. Off (or
    * absent): directory 0700, archives 0600, for a worker under the website's own account.
+   * Needs a snapshot directory that does not overlap the data directory.
    */
   snapshotSharedGroup?: boolean;
   /** Signs the short-lived sign-in state cookie. */
@@ -228,6 +230,67 @@ function githubUrl(env: Env, key: string): string | null {
   return value;
 }
 
+/** Where a path really leads: links are followed, also a link to something that does not exist yet. */
+function realTarget(target: string, linksLeft = 40): string {
+  const absolute = path.resolve(target);
+  try {
+    return fs.realpathSync(absolute);
+  } catch {
+    // Not there (yet), or not readable: resolve the part above it instead.
+  }
+  const parent = path.dirname(absolute);
+  if (parent === absolute) return absolute;
+  const here = path.join(realTarget(parent, linksLeft), path.basename(absolute));
+  if (linksLeft === 0) return here;
+  let link: string;
+  try {
+    link = fs.readlinkSync(here);
+  } catch {
+    return here;
+  }
+  return realTarget(path.resolve(path.dirname(here), link), linksLeft - 1);
+}
+
+/** Device and inode, so that one directory reached by two names (a bind mount, other letter case) is recognised. */
+function fileIdentity(target: string): string | null {
+  try {
+    const stat = fs.statSync(target, { bigint: true });
+    return `${stat.dev}:${stat.ino}`;
+  } catch {
+    return null;
+  }
+}
+
+/** True when `outer` is `inner` or a directory above it. Both are real paths. */
+function isOrContains(outer: string, inner: string): boolean {
+  const identity = fileIdentity(outer);
+  for (let current = inner; ; current = path.dirname(current)) {
+    if (current === outer || (identity !== null && fileIdentity(current) === identity)) return true;
+    if (current === path.dirname(current)) return false;
+  }
+}
+
+/**
+ * Refuses to give a group access to `dir` when that would open the website's own data. The
+ * database (sessions, encrypted GitHub tokens, every user's reports) is protected only by the mode
+ * of the data directory, so a directory opened to the group must not be the data directory or hold
+ * it or the database file, and must not lie inside it, where the group could only get by opening
+ * the data directory too.
+ */
+export function assertShareableWithGroup(dir: string, config: Pick<AppConfig, 'dataDir' | 'databasePath'>): void {
+  const target = realTarget(dir);
+  const dataDir = realTarget(config.dataDir);
+  const exposed =
+    isOrContains(target, dataDir) ||
+    isOrContains(dataDir, target) ||
+    (config.databasePath !== ':memory:' && isOrContains(target, realTarget(config.databasePath)));
+  if (!exposed) return;
+  throw new ConfigError(
+    'SNAPSHOT_SHARED_GROUP=true would open the website\'s database to the group, because SNAPSHOT_DIR and DATA_DIR overlap: ' +
+      'set SNAPSHOT_DIR to a directory of its own that is outside DATA_DIR and does not contain it',
+  );
+}
+
 /** The secret between the website and the lab worker. One rule for both, so neither accepts a value the other refuses. */
 function labSharedSecret(env: Env, why: string): string {
   const secret = required(env, 'LAB_SHARED_SECRET', why);
@@ -328,15 +391,21 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
 
   const model = loadModelConfig(env);
 
+  const databasePath = path.join(dataDir, mode === 'fixture' ? 'fixture.db' : 'app.db');
+  const snapshotDir = path.resolve(str(env, 'SNAPSHOT_DIR') ?? path.join(dataDir, 'snapshots'));
+  const snapshotSharedGroup = flag(env, 'SNAPSHOT_SHARED_GROUP');
+  // Fixture mode writes no snapshots, so there the setting changes nothing.
+  if (live && snapshotSharedGroup) assertShareableWithGroup(snapshotDir, { dataDir, databasePath });
+
   return {
     mode,
     host,
     port,
     publicBaseUrl,
     dataDir,
-    databasePath: path.join(dataDir, mode === 'fixture' ? 'fixture.db' : 'app.db'),
-    snapshotDir: path.resolve(str(env, 'SNAPSHOT_DIR') ?? path.join(dataDir, 'snapshots')),
-    snapshotSharedGroup: flag(env, 'SNAPSHOT_SHARED_GROUP'),
+    databasePath,
+    snapshotDir,
+    snapshotSharedGroup,
     sessionSecret,
     sessionTtlSeconds: int(env, 'SESSION_TTL_SECONDS', 60 * 60 * 12, 300, 60 * 60 * 24 * 30),
     tokenEncryptionKey,

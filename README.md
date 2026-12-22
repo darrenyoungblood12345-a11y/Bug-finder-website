@@ -351,12 +351,19 @@ Every request carries `Authorization: Bearer <shared secret>`.
 
    The setgid bit gives every archive the directory's group, and the website then writes
    archives as `0640`: readable by the worker, never writable by it, and closed to other
-   accounts. Choose a `SNAPSHOT_DIR` outside `DATA_DIR`: the website creates `DATA_DIR` as
-   `0700`, so the worker's account cannot reach a directory inside it. If the website's own
-   account made `SNAPSHOT_DIR` before the setting was turned on, the website opens it to the
-   directory's group with the next snapshot; that group must be the shared one, so run the
-   `install` line for an existing directory too. Restart both services after changing group membership. On a shared mount the
-   two accounts must see the same group id.
+   accounts. `SNAPSHOT_DIR` must be a directory of its own: with the setting on, the website
+   refuses to start in live mode if `SNAPSHOT_DIR` is `DATA_DIR`, lies inside it (the default)
+   or contains it, also through a link. Only the `0700` mode of `DATA_DIR` keeps the group away
+   from the database. The worker's account must also be able to pass through every directory
+   above `SNAPSHOT_DIR`.
+
+   If the website's own account made `SNAPSHOT_DIR` before the setting was turned on, the
+   website opens it to the directory's group with the next snapshot; that group must be the
+   shared one, so run the `install` line for an existing directory too. Archives written before
+   the setting was turned on keep their private mode, so a worker under another account still
+   cannot read them: a review already queued on one fails, and starting a new review of that
+   commit writes the archive again, readable by the group. Restart both services after changing
+   group membership. On a shared mount the two accounts must see the same group id.
 
 6. Optional: Hermes agents (project agents and personal agents). Follow
    [deploy/hermes/README.md](deploy/hermes/README.md) on the agent host, then set the
@@ -394,7 +401,10 @@ Notes from a first install on a small Linux machine:
 - A live database belongs to one GitHub instance. The first live start records
   `GITHUB_API_BASE_URL` in it, and the website refuses to start if the setting later names
   another instance, because GitHub account ids are only unique within one instance. Moving to
-  another instance needs a new `DATA_DIR`.
+  another instance needs a new `DATA_DIR`. A database from a version before this check has no
+  instance on record and takes the address of its first live start on the new version. If you
+  are upgrading and changing the GitHub address, start the new version once with the old
+  address first; otherwise the old accounts are taken to belong to the new instance.
 
 ### Environment variables
 
@@ -406,7 +416,7 @@ Every value in `.env.example` is a placeholder.
 | `HOST`, `PORT` | website | Listen address. Defaults `127.0.0.1`, `3000` |
 | `PUBLIC_BASE_URL` | website | Public origin of the site |
 | `DATA_DIR` | both | Database, job records, snapshots. Default `./data` |
-| `SNAPSHOT_DIR` | both | Where snapshots are written and read. Default inside `DATA_DIR` |
+| `SNAPSHOT_DIR` | both | Where snapshots are written and read. Default inside `DATA_DIR`; must be outside it with `SNAPSHOT_SHARED_GROUP=true` |
 | `SNAPSHOT_SHARED_GROUP` | website | `true` makes snapshots readable by the directory's group (directory `2750`, archives `0640`) for a worker under another account; see Live mode step 5. Default `false`: private to the website's account |
 | `SESSION_SECRET` | website | At least 32 characters. Required in live mode |
 | `SESSION_TTL_SECONDS` | website | Session lifetime |
