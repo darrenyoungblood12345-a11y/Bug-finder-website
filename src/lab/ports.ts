@@ -13,8 +13,10 @@ import type {
   LabErrorCode,
   LabHealthV1,
   Mode,
+  ModelUsageV1,
   RunnerKind,
 } from './contract.ts';
+import type { ModelMeter } from './model-meter.ts';
 
 /** Thrown by an executor when the whole job cannot run. The engine turns it into state "failed". */
 export class JobFailure extends Error {
@@ -40,6 +42,8 @@ export interface ExecutionContext {
   /** Aborted when the engine stops or the job times out. Executors must clean up and reject. */
   signal: AbortSignal;
   onProgress(progress: JobProgress): void;
+  /** The whole list each time, empty when no model was asked yet. Never called: nothing is known. */
+  onModelUsage?(usage: ModelUsageV1[]): void;
 }
 
 export interface JobExecutor {
@@ -91,6 +95,8 @@ export interface SourceReviewInput {
   /** Files left out before the review (binary, too large, lock files), so the result can say so. */
   omitted: Array<{ path: string; reason: string }>;
   signal: AbortSignal;
+  /** Counts the model calls of the job this review belongs to. */
+  meter?: ModelMeter;
 }
 
 /**

@@ -363,8 +363,6 @@ function plural(n: number, one: string, many: string): string {
 }
 
 export function createModelSourceReviewer(deps: { model: ModelClient }): SourceReviewer {
-  const { model } = deps;
-
   return async function review(input: SourceReviewInput): Promise<CheckResultV1> {
     const startedAt = performance.now();
     const check: CheckRef = { id: input.check.id, version: input.check.version };
@@ -372,6 +370,7 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
     const cancelled = () => fail('The model source review did not finish.', REASON_CANCELLED);
 
     try {
+      const model = input.meter?.wrap(deps.model, deps.model.describe().contextTokens) ?? deps.model;
       const readable = input.files.filter((f) => typeof f.content === 'string');
       if (readable.length === 0) return fail('The model source review did not run.', REASON_NO_FILES);
 

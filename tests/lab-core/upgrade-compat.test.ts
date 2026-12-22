@@ -4,11 +4,11 @@ import { z } from 'zod';
 import { fixedClock } from '../../src/core/clock.ts';
 import { createHttpLabAdapter } from '../../src/lab/adapters.ts';
 import { checkResultSchema, jobStatusSchema } from '../../src/lab/contract.ts';
-import type { CheckRef, CheckResultV1, JobRequestV1, SourceCoverageV1 } from '../../src/lab/contract.ts';
+import type { CheckRef, CheckResultV1, JobRequestV1, ModelUsageV1, SourceCoverageV1 } from '../../src/lab/contract.ts';
 import { createLabEngine } from '../../src/lab/engine.ts';
 import { createMemoryJobStore } from '../../src/lab/job-store.ts';
 import { createWorkerServer } from '../../src/lab/worker-server.ts';
-import { CHECK_A, CHECK_B, SECRET, fakeExecutor, makeRequest, passResult, quietLogger } from './helpers.ts';
+import { CHECK_A, CHECK_B, SECRET, deferred, fakeExecutor, makeRequest, passResult, quietLogger, waitFor } from './helpers.ts';
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -35,12 +35,50 @@ const oldResultSchema = z.strictObject({
   observations: shape.observations,
   duration_ms: shape.duration_ms,
 });
-const oldStatusSchema = z.strictObject({ ...jobStatusSchema.shape, results: z.array(oldResultSchema).nullable() });
+const status = jobStatusSchema.shape;
+const oldStatusSchema = z.strictObject({
+  contract_version: status.contract_version,
+  job_id: status.job_id,
+  idempotency_key: status.idempotency_key,
+  mode: status.mode,
+  state: status.state,
+  attempt: status.attempt,
+  max_attempts: status.max_attempts,
+  source: status.source,
+  checks_requested: status.checks_requested,
+  progress: status.progress,
+  results: z.array(oldResultSchema).nullable(),
+  failure: status.failure,
+  accepted_at: status.accepted_at,
+  started_at: status.started_at,
+  finished_at: status.finished_at,
+  lab: status.lab,
+});
 
-/** A current worker with one finished job: an assertion and a source review with coverage. */
-async function finishedJob() {
+const USAGE: ModelUsageV1 = {
+  model: 'local-model',
+  context_tokens: 8192,
+  calls: 1,
+  calls_without_usage: 0,
+  input_tokens: 100,
+  output_tokens: 20,
+  total_tokens: 120,
+  cached_input_tokens: null,
+  reasoning_tokens: null,
+  largest_prompt_tokens: 100,
+  in_flight: null,
+};
+const WAITING: ModelUsageV1 = { ...USAGE, in_flight: { prompt_tokens_estimate: 90, started_at: '2026-12-19T12:00:01.000Z' } };
+
+/** A current worker with one finished job (still running while `hold` is open): an assertion and a source review with coverage. */
+async function finishedJob(hold?: Promise<void>) {
   const engine = createLabEngine({
-    executor: fakeExecutor(async () => [passResult(CHECK_A), sourceResult(CHECK_B)]),
+    executor: fakeExecutor(async (_job, ctx) => {
+      ctx.onModelUsage?.([WAITING]);
+      await hold;
+      ctx.onModelUsage?.([USAGE]);
+      return [passResult(CHECK_A), sourceResult(CHECK_B)];
+    }),
     jobs: createMemoryJobStore(),
     workerId: 'lab-test',
     maxAttempts: 2,
@@ -57,7 +95,8 @@ async function finishedJob() {
   });
   const request: JobRequestV1 = makeRequest();
   const { job_id: jobId } = engine.submit(request);
-  await engine.idle();
+  if (hold) await waitFor(() => engine.status(jobId)?.model_usage !== undefined);
+  else await engine.idle();
   const get = async (headers: Record<string, string> = {}) => {
     const res = await app.inject({ method: 'GET', url: `/v1/jobs/${jobId}`, headers: { authorization: `Bearer ${SECRET}`, accept: 'application/json', ...headers } });
     expect(res.statusCode).toBe(200);
@@ -104,5 +143,47 @@ describe('website and worker on different releases: source review coverage', () 
     const always = engine.status(jobId);
     const lab = createHttpLabAdapter({ baseUrl: 'http://lab.example.com', sharedSecret: SECRET, timeoutMs: 500, fetch: async () => Response.json(always) });
     expect((await lab.status(jobId))?.results?.[1]?.coverage).toEqual(COVERAGE);
+  });
+});
+
+describe('website and worker on different releases: model usage of the job', () => {
+  const adapter = (answer: unknown) => createHttpLabAdapter({ baseUrl: 'http://lab.example.com', sharedSecret: SECRET, timeoutMs: 500, fetch: async () => Response.json(answer) });
+
+  it('older website, current worker: withheld while the job runs and when it is finished', async () => {
+    const hold = deferred();
+    const { get, engine } = await finishedJob(hold.promise);
+    // Also from a website that knows coverage only: the release just before this field.
+    const olderWebsites: Array<Record<string, string>> = [{}, { 'x-lab-result-fields': 'coverage' }];
+    for (const headers of olderWebsites) {
+      const body = await get(headers);
+      expect(body.state).toBe('running');
+      expect(oldStatusSchema.safeParse(body).error?.issues ?? []).toEqual([]);
+    }
+    expect((await get({ 'x-lab-result-fields': 'coverage,model_usage' })).model_usage).toEqual([WAITING]);
+    hold.resolve();
+    await engine.idle();
+    expect(oldStatusSchema.safeParse(await get()).error?.issues ?? []).toEqual([]);
+    const known = await get({ 'x-lab-result-fields': 'coverage' });
+    expect(known).not.toHaveProperty('model_usage');
+    expect(known.results[1].coverage).toEqual(COVERAGE);
+  });
+
+  it('current website, current worker: it arrives over HTTP, live and at the end', async () => {
+    const hold = deferred();
+    const { baseUrl, jobId, engine } = await finishedJob(hold.promise);
+    const lab = createHttpLabAdapter({ baseUrl, sharedSecret: SECRET, timeoutMs: 2000 });
+    expect((await lab.status(jobId))?.model_usage).toEqual([WAITING]);
+    hold.resolve();
+    await engine.idle();
+    const done = await lab.status(jobId);
+    expect(done?.model_usage).toEqual([USAGE]);
+    expect(done?.results?.[1]?.coverage).toEqual(COVERAGE);
+  });
+
+  it('current website, older worker: a status without it is read, and it stays unreported', async () => {
+    const { get, jobId } = await finishedJob();
+    const status = await adapter(oldStatusSchema.parse(await get())).status(jobId);
+    expect(status?.state).toBe('complete');
+    expect(status).not.toHaveProperty('model_usage');
   });
 });
