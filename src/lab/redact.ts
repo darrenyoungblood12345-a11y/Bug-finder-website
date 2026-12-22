@@ -98,6 +98,24 @@ const FLAG_VALUE = new RegExp(`(?=--)(${SECRET_NAME})([ \\t]{1,20})(${QUOTED}|(?
  * on the line, or on the next line that has text when it ends there.
  */
 const SOURCE_ASSIGNMENT = new RegExp(`((?<![${NAME_CH}])(["'\`]?)${SECRET_NAME}\\2\\s{0,20}(?:[=!]==?|=>|=(?!=)|:))(\\s{0,200}[^;\\n]*)`, 'gi');
+/**
+ * A call that takes a secret-like name and then its value, in code or in a logged statement:
+ * `headers.set('x-api-key', 'abc')`, `define('DB_PASSWORD', 'abc')`, `os.environ.get("TOKEN", "abc")`.
+ * Only calls named like a setter or a getter with a default: `t('session.title', 'Welcome')` is no secret.
+ */
+const NAME_THEN_VALUE = new RegExp(
+  `((?<![A-Za-z0-9_$])(?:(?:set|add|put|with|get)[A-Za-z]{0,30}|append|define|header|env)\\s{0,20}\\(\\s{0,20}(["'\`])${SECRET_NAME}\\2\\s{0,20},\\s{0,20})(${QUOTED})`,
+  'gi',
+);
+const EQUALS_METHOD = '(?:equals|equalsIgnoreCase|contentEquals|compareTo|localeCompare|eq)';
+/** `password.equals("abc")`: a comparison written as a method. */
+const COMPARED_BY_METHOD = new RegExp(`(${SECRET_NAME}(?<=\\.${EQUALS_METHOD})\\s{0,20}\\(\\s{0,20})(${QUOTED})`, 'gi');
+/** What follows a literal compared with a secret-like name: `'abc' === password`, `"abc".equals(password)`. */
+const COMPARED_AFTER = new RegExp(`\\s{0,20}(?:[=!]==?\\s{0,20}|\\.${EQUALS_METHOD}\\s{0,20}\\(\\s{0,20})${SECRET_NAME}`, 'iy');
+/** `<password>abc</password>` in XML. The value is bounded, and ends at the next tag. */
+const ELEMENT_VALUE = new RegExp(`(<${SECRET_NAME}(?:\\s[^<>]{0,200})?>)([^<>]{1,1000})(?=</)`, 'gi');
+/** `ENV DB_PASSWORD abc` in a Dockerfile, `setenv NAME abc` in a shell or server configuration: a value after a space. */
+const ENV_LINE = new RegExp(`^([ \\t]{0,20}(?:ENV|setenv)[ \\t]{1,20}${SECRET_NAME}[ \\t]{1,20})(?![= \\t])([^\\r\\n]+)`, 'gim');
 /** `Cookie:` and `Set-Cookie:` headers, in logs or as an object key in code. */
 const COOKIE_HEADER = /\b((?:set-)?cookie)(['"]?\s{0,20}:\s{0,20})([^\r\n]*)/gi;
 const COOKIE_NAME_CH = 'A-Za-z0-9_.!#$%&*+^|~-';
@@ -340,6 +358,32 @@ export function redactText(input: string, mode: RedactionMode = 'output'): Redac
     }
     text = out + text.slice(from);
   }
+  // The shapes below put the value in a literal or an element of its own. A name, a type or a
+  // placeholder there is not a secret.
+  const holdsNoValue = (inner: string): boolean => isMarker(inner) || KEPT_WORDS.has(inner.trim().toLowerCase()) || TYPE_NAMES.has(inner) || onlyPlaceholders(inner);
+  const valueLiteral = (whole: string, head: string, literal: string): string => {
+    const q = literal[0] as string;
+    const inner = literal.slice(1, literal.length > 1 && literal.endsWith(q) ? -1 : undefined);
+    // What the token and scheme patterns already took out (`Bearer [redacted]`) is not taken out again.
+    if (holdsNoValue(inner) || inner.includes(MARK)) return whole;
+    note('named_value', inner);
+    return `${head}${q}${MARK}${literal.length > 1 && literal.endsWith(q) ? q : ''}`;
+  };
+  text = text.replace(NAME_THEN_VALUE, (whole, head: string, _quote: string, literal: string) => valueLiteral(whole, head, literal));
+  text = text.replace(COMPARED_BY_METHOD, valueLiteral);
+  text = text.replace(ELEMENT_VALUE, (whole, open: string, value: string) => {
+    // In code an element is markup: words between its tags are for the reader, `{token}` is an expression.
+    if (holdsNoValue(value) || (mode === 'source' && (/\s/.test(value.trim()) || /^\s*\{/.test(value)))) return whole;
+    note('named_value', value);
+    return `${open}${MARK}`;
+  });
+  if (mode === 'output') {
+    text = text.replace(ENV_LINE, (whole, head: string, value: string) => {
+      if (holdsNoValue(value) || /^\$(?:\w+|\{\w+\})\s*$/.test(value)) return whole;
+      note('named_value', value);
+      return `${head}${MARK}`;
+    });
+  }
   text = text.replace(JOINED_VALUE, (whole, head: string, literal: string) => {
     const q = literal[0] as string;
     const inner = literal.slice(1, literal.length > 1 && literal.endsWith(q) ? -1 : undefined);
@@ -349,8 +393,15 @@ export function redactText(input: string, mode: RedactionMode = 'output'): Redac
     return `${head}${q}${MARK}${q}`;
   });
   const beforePairs = text;
-  text = mapLiterals(text, false, (q, inner, _closed, start) => {
+  text = mapLiterals(text, false, (q, inner, closed, start) => {
     if (inner === MARK) return null;
+    if (closed && mode !== 'prose' && !holdsNoValue(inner)) {
+      COMPARED_AFTER.lastIndex = start + inner.length + 2;
+      if (COMPARED_AFTER.test(beforePairs)) {
+        note('named_value', inner);
+        return `${q}${MARK}${q}`;
+      }
+    }
     // A literal holding nothing but a hex or token-like value, as in `const key = "9f86d081..."`.
     if (isSecretShapedLiteral(inner)) {
       note('token_like', inner);
@@ -465,10 +516,30 @@ export function clip(text: string, max: number): string {
 /**
  * Also removes, from text derived from the same source (a model's explanation of a line), every
  * value the redactor removed from that source. Values shorter than 4 characters are too likely
- * to match ordinary words, and are left to the redactor's own rules.
+ * to match ordinary words, and are left to the redactor's own rules; so are values that are only
+ * the name of a field (see isKeyName).
  */
 export function scrubValues(input: string, values: readonly string[]): { text: string; count: number } {
   return valueScrubber(values)(input);
+}
+
+/** Words that names of secrets, and of the fields around them, are made of. */
+const KEY_WORDS = new Set(
+  ('password passwords passwd passphrase pwd pass pw secret secrets token tokens key keys api apikey credential credentials auth authtoken authorization authentication ' +
+    'authenticate bearer basic digest session sessions sessionid cookie cookies csrf xsrf jwt oauth signature salt dsn connection string user username usernames email login ' +
+    'signin sign in id name value header field type access accesstoken refresh refreshtoken private public client server admin db database app x new old current confirm confirmation ' +
+    'repeat reset forgot change invalid missing required').split(' '),
+);
+
+/**
+ * Whether a value is itself only a name of such a field: `{ password: 'password' }` names a form
+ * field, `'x-api-key'` a header. It is removed where it stands, but taking the word out of every
+ * other line would hide code that holds no secret.
+ */
+function isKeyName(value: string): boolean {
+  if (value.length > 60) return false;
+  const words = value.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  return words.length > 0 && words.every((word) => KEY_WORDS.has(word));
 }
 
 export type Scrubber = (input: string) => { text: string; count: number };
@@ -484,7 +555,7 @@ export function valueScrubber(values: readonly string[]): Scrubber {
   const unique = new Set<string>();
   for (const value of values) {
     const v = value.trim();
-    if (v.length >= 4) unique.add(v);
+    if (v.length >= 4 && !isKeyName(v)) unique.add(v);
   }
   if (unique.size === 0) return (input) => ({ text: input, count: 0 });
 

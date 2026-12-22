@@ -81,6 +81,27 @@ const HOSTILE: Record<string, string> = {
   'assignments with their value on the next line': rep('token =\n'),
   'comparisons': rep('token === '),
   'assignment of a number': rep('1', 'token = '),
+  // A name and its value in a call, a comparison, an element or an ENV line.
+  'setter calls': rep("set('token',"),
+  'setter calls, open values': rep("set('token', \"\\\""),
+  'setter names run together': rep('set'),
+  'setter then spaces': rep(' ', 'set('),
+  'setter name then spaces': rep(' ', "set('token'"),
+  'equals calls': rep('token.equals('),
+  'equals calls, open values': rep('token.equals("\\"'),
+  'equals names': rep('token.equals'),
+  'reversed comparisons': rep("'a' === token "),
+  'reversed comparisons, spaces': rep("'' ".padEnd(40)),
+  'reversed comparison, long name': rep('a', "'x' === "),
+  'reversed equals': rep('"a".equals('),
+  'elements': rep('<token>a</token>'),
+  'elements never closed': rep('<token>'),
+  'element, long value': rep('a', '<token>'),
+  'element, long attributes': rep(' a', '<token'),
+  'env words': rep('ENV token '),
+  'env lines': rep('ENV token a\n'),
+  'env lines without a value': rep('ENV token \n'),
+  'env then spaces': rep(' ', 'ENV'),
 };
 
 const BOUND_MS = 2000;

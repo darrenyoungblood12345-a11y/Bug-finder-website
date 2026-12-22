@@ -59,9 +59,29 @@ describe('model source review keeps no secret of the file it cites', () => {
     ['auth.py', `if token != "${VALUE}":`],
     ['client.js', `cookies.set('sid', '${VALUE}');`],
     ['page.js', `document.cookie = 'sid=${VALUE}';`],
+    ['client.js', `headers.set('x-api-key', '${VALUE}');`],
+    ['client.js', `req.setHeader("Authorization", "${VALUE}");`],
+    ['config.php', `define('DB_PASSWORD', '${VALUE}');`],
+    ['settings.py', `KEY = os.environ.get("SECRET_KEY", "${VALUE}")`],
+    ['auth.js', `if ('${VALUE}' === password) return next();`],
+    ['auth.js', `if ("${VALUE}" != req.body.token) return;`],
+    ['Auth.java', `if (password.equals("${VALUE}")) {`],
+    ['Auth.java', `if ("${VALUE}".equals(user.password)) {`],
+    ['settings.xml', `<password>${VALUE}</password>`],
+    ['settings.xml', `<password type="plain">${VALUE}</password>`],
+    ['page.html', `<token>${VALUE}</token>`],
+    ['Dockerfile', `ENV DB_PASSWORD ${VALUE}`],
+    ['Dockerfile', `  env API_TOKEN ${VALUE}`],
   ])('%s: %s', async (path, line) => {
     const result = await review(path, `${line}\n`, line.trim(), { title: `Uses ${VALUE}`, explanation: `The value ${VALUE} is in the file.`, remediation: `Rotate ${VALUE}.` });
     expect(JSON.stringify(result)).not.toContain('hunter2');
+  });
+
+  it('removes a value of several words whole', () => {
+    expect(redactText('<password>one two</password>', 'output').text).toBe('<password>[redacted]</password>');
+    expect(redactText('FROM node:22\nENV DB_PASSWORD one two\nENV NODE_ENV production\nENV DB_PASSWORD $FROM_BUILD', 'output').text).toBe(
+      'FROM node:22\nENV DB_PASSWORD [redacted]\nENV NODE_ENV production\nENV DB_PASSWORD $FROM_BUILD',
+    );
   });
 
   it('a value on the line after its name', async () => {
@@ -73,6 +93,21 @@ describe('model source review keeps no secret of the file it cites', () => {
     const body = 'abcdefghijklmnopqrstuvwxyzabcdef';
     const result = await review('key.js', `const k = \`-----BEGIN PRIVATE KEY-----\n${body}\n-----END PRIVATE KEY-----\`;\n`, body, { explanation: `The key holds ${body}.` });
     expect(JSON.stringify(result)).not.toContain(body);
+  });
+
+  it.each(['password', 'x-api-key', 'accessToken', 'new password'])('a value that is only a field name (%s) does not blank that word on other lines', async (name) => {
+    const cited = `if (!check(req.body["${name}"])) return fail(\`${name} is wrong\`);`;
+    const result = await review('auth.js', `${cited}\nconst names = { password: '${name}' };\n`, cited, { explanation: `The ${name} is read from the body.` });
+    expect(result.observations[0]!.evidence[0]!.data.text).toBe(cited);
+    expect(JSON.stringify(result)).toContain(`The ${name} is read from the body.`);
+    // Where it stands as a value it is still removed.
+    expect(redactText(`const names = { password: '${name}' };`, 'source').text).not.toContain(`'${name}'`);
+  });
+
+  it('still spreads a value that has more in it than field names', async () => {
+    const cited = 'login("password-zq81x");';
+    const result = await review('auth.js', `${cited}\nconst password = 'password-zq81x';\n`, cited);
+    expect(JSON.stringify(result)).not.toContain('zq81x');
   });
 
   it('a category used as the title', async () => {
@@ -87,7 +122,7 @@ describe('text the app chose', () => {
   it('session-cookie: names and attributes are redacted', () => {
     const cookie = { name: TOKEN, valueLength: 3, attributes: [`Path=/${TOKEN}`], unknownAttributes: 0, httpOnly: false, secure: false, sameSite: TOKEN };
     const result = sessionCookieResult({
-      probe: { reachable: true, signIn: { status: 302, cookieCount: 1, withoutHttpOnly: 1, cookies: [cookie] }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, error: null },
+      probe: { reachable: true, signIn: { status: 302, cookieCount: 1, withoutHttpOnly: 1, cookies: [cookie] }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, error: null },
       startupTimeoutMs: 1000,
       durationMs: 1,
     });
@@ -114,7 +149,7 @@ describe('text the app chose', () => {
 });
 
 describe('ordinary code is still readable', () => {
-  it.each(["if (typeof token === 'string') return;", "fetch('/items?page=1', { mode: 'cors' });", "const type = 'charset=utf-8';", "if (session !== null) next();", 'const token = readToken();'])('%s', (line) => {
+  it.each(["if (typeof token === 'string') return;", "fetch('/items?page=1', { mode: 'cors' });", "const type = 'charset=utf-8';", "if (session !== null) next();", 'const token = readToken();', "t('session.title', 'Welcome back');", "if ('string' === typeof token) return;", '<AuthButton>Sign in</AuthButton>', '<Token>{token}</Token>', "headers.set('content-type', 'text/html');", 'if (password.equals(other)) {'])('%s', (line) => {
     expect(redactText(line, 'source')).toMatchObject({ text: line, redactions: [] });
   });
 });
