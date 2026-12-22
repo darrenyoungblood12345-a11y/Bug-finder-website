@@ -595,8 +595,9 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       const failure = status.failure ?? { code: 'internal', message: 'The lab reported a failure without details.' };
       finished = failRun(run, { code: failure.code, message: failure.message }, status.finished_at ?? now(), status);
     } else {
-      await relations.resolveForRun(run); // relations the reconciliation needs, fetched outside its transaction
-      finished = completeRun(run, status);
+      // The relations the reconciliation needs are fetched outside its transaction.
+      const complete = status;
+      finished = await relations.reconcileWithRelations(run, () => completeRun(run, complete));
     }
 
     if (!finished) return store.getRunUnscoped(run.id) ?? run;

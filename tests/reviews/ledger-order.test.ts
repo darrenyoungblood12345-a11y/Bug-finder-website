@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { FindingStatus, Run } from '../../src/core/types.ts';
+import type { CommitRelation, FindingStatus, Run } from '../../src/core/types.ts';
 import type { CheckResultV1 } from '../../src/lab/contract.ts';
 import { compareReports } from '../../src/reviews/compare.ts';
 import { C1, C2, C3, COOKIE, COOKIE_KEY, cookieResult, eventsOf, scriptedLab, service, token, world } from './helpers.ts';
@@ -117,6 +117,74 @@ describe('commit relations are shared per project and looked up again before rec
     expect(f.status).toBe('verified_fixed');
     expect(f.resolvedRunId).toBe(done.id);
     expect(ctx.w.store.getCommitRelation(ctx.w.shop.id, C1, C2)).toBe('ahead');
+  });
+
+  /** Queues a failing review of C1 and a passing one of C2 that know nothing of each other. */
+  async function overlapping(ctx: Ctx) {
+    ctx.w.github.failCompare = true;
+    const older = await startQueued(ctx, C1);
+    const newer = await startQueued(ctx, C2);
+    ctx.w.github.failCompare = false;
+    expect(ctx.w.store.getCommitRelation(ctx.w.shop.id, C1, C2)).toBe('unknown');
+    return { older, newer };
+  }
+
+  it.each(['the pass', 'the failure'])('two overlapping reviews whose results arrive while %s is looking up commits still verify the fix', async (slow) => {
+    const ctx = setup();
+    // An earlier finished run on C3 gives each result one question for GitHub.
+    await run(ctx, C3, [cookieResult('fail')]);
+    const { older, newer } = await overlapping(ctx);
+    const [held, other] = slow === 'the pass' ? [newer, older] : [older, newer];
+    const results = (r: typeof held) => [cookieResult(r === newer ? 'pass' : 'fail')];
+    // C2 merges two branches, C1 and C3: only asking about C1 and C2 themselves relates them.
+    const relate = (base: string, head: string, there: CommitRelation, back: CommitRelation) =>
+      ctx.w.github.relationOverrides.set(`${base}>${head}`, there).set(`${head}>${base}`, back);
+    relate(C3, C2, 'ahead', 'behind');
+    relate(C1, C3, 'diverged', 'diverged');
+
+    const original = ctx.w.github.compareCommits.bind(ctx.w.github);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let reached!: () => void;
+    const asking = new Promise<void>((resolve) => (reached = resolve));
+    let calls = 0;
+    ctx.w.github.compareCommits = async (...args) => {
+      calls += 1;
+      if (calls === 1) {
+        reached();
+        await gate;
+      }
+      return original(...args);
+    };
+    const first = held.finish(results(held));
+    await asking;
+    expect((await other.finish(results(other))).state).toBe('complete');
+    release();
+    expect((await first).state).toBe('complete');
+
+    expect(ctx.w.store.getCommitRelation(ctx.w.shop.id, C1, C2)).toBe('ahead');
+    const f = ctx.w.store.findFinding(ctx.w.shop.id, COOKIE.id, COOKIE_KEY)!;
+    expect(f).toMatchObject({ status: 'verified_fixed', resolvedRunId: newer.run.id });
+  });
+
+  it('two overlapping reviews whose results arrive in the same poll still verify the fix', async () => {
+    const ctx = setup();
+    const { older, newer } = await overlapping(ctx);
+    const done = await Promise.all([newer.finish([cookieResult('pass')]), older.finish([cookieResult('fail')])]);
+    expect(done.map((r) => r.state)).toEqual(['complete', 'complete']);
+    const f = ctx.w.store.findFinding(ctx.w.shop.id, COOKIE.id, COOKIE_KEY)!;
+    expect(f).toMatchObject({ status: 'verified_fixed', resolvedRunId: newer.run.id });
+  });
+
+  it('a comparison that keeps failing is asked once per reconciliation, and the run still completes', async () => {
+    const ctx = setup();
+    const { older, newer } = await overlapping(ctx);
+    await older.finish([cookieResult('fail')]);
+    ctx.w.github.failCompare = true;
+    const before = ctx.w.github.calls.compareCommits;
+    expect((await newer.finish([cookieResult('pass')])).state).toBe('complete');
+    expect(ctx.w.github.calls.compareCommits - before).toBe(1);
+    expect(ctx.w.store.findFinding(ctx.w.shop.id, COOKIE.id, COOKIE_KEY)!.status).toBe('open');
   });
 
   it('a relation GitHub could not give stays unknown and is asked again later', async () => {
