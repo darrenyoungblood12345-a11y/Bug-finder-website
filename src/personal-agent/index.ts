@@ -234,7 +234,7 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
     if (!reply) return [fromRecords(PERSONAL_EMPTY_REPLY_TEXT)];
     if (response.truncated) return [fromRecords(PERSONAL_CUT_OFF_TEXT)];
     const checked = checkModelCitations(store, user.id, new Set(projects.map((p) => p.id)), reply, "your projects' records");
-    const claims = checkPersonalClaims(checked.content, prompt.supplied, projects);
+    const claims = checkPersonalClaims(checked.content, prompt.supplied, projects, text);
     if (claims.contradicted > 0) return [fromRecords(PERSONAL_CONTRADICTED_TEXT)];
     const marked = markUnverified(checked, claims.unverified);
     return [answer(marked.content, marked.citations, 'agent')];
