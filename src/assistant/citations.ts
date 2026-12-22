@@ -84,7 +84,7 @@ export function checkModelCitations(
 // ---------------------------------------------------------------------------------------
 
 /** What a reply sentence can claim about a verdict or a resolution. */
-type Claim = 'pass' | 'fail' | 'skipped' | 'fixed' | 'resolved' | 'open';
+type Claim = 'pass' | 'fail' | 'skipped' | 'nothing_flagged' | 'fixed' | 'resolved' | 'open';
 
 /** One claim in a clause: what it says, whether it says the opposite ("did not pass"), and where. */
 interface ClaimAt {
@@ -98,12 +98,16 @@ interface ClaimAt {
 /**
  * Words that state an outcome. Deliberately few and plain: this is a narrow rule for the
  * statements that matter most, not an attempt to understand prose. "No longer flagged" is a
- * resolution, not a negation. "Open" is a claim only after a verb ("is open", "still open"):
- * "1 open finding" states nothing.
+ * resolution, not a negation. "Open" is a claim only after a verb ("is open", "still open"),
+ * as a label ("[fnd_...]: open") or right before a cited finding ("open finding [fnd_...]"):
+ * "1 open finding" states nothing. "Closed" needs a verb too, and "succeeded" a check that did.
  */
-const CLAIM_TOKEN = /\b(?:no longer (?:flagged|reported)|un(?:fixed|resolved)|pass(?:es|ed|ing)?|fail(?:s|ed|ing)?|skipped|fixed|resolved|reopened|open)\b/gi;
+const CLAIM_WORDS = String.raw`\b(?:no longer (?:flagged|reported)|nothing (?:(?:was|is|has been) )?flagged|flagged (?:nothing|no (?:findings|issues|problems|suspicions))(?! (?:new|else|more|other)\b)|no failures|un(?:fixed|resolved)|pass(?:es|ed|ing)?|fail(?:s|ed|ing)?|succeed(?:s|ed)?|skipped|fixed|remediated|resolved|reopened|open|closed)\b`;
+const CLAIM_TOKEN = new RegExp(CLAIM_WORDS, 'gi');
 /** Whether a piece of text may state an outcome at all: used to decide where a sentence splits. */
-const MAY_CLAIM = /\b(?:no longer (?:flagged|reported)|un(?:fixed|resolved)|pass(?:es|ed|ing)?|fail(?:s|ed|ing)?|skipped|fixed|resolved|reopened|open)\b/i;
+const MAY_CLAIM = new RegExp(CLAIM_WORDS, 'i');
+/** A status as the records spell it, or an underscore that is only emphasis ("_passed_"). */
+const RECORD_SPELLING = /\b(?:verified_fixed|no_longer_flagged|nothing_flagged)\b|(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])/gi;
 /** Simple negations read as the opposite claim: "did not pass", "hasn't been fixed", "no longer fails", "stopped passing". */
 const NEGATED_BEFORE = /(?:\b(?:not|never|no longer|stopped)|n't)\s+(?:(?:yet|been|be|being|ever|verified|really|actually|have|has|had|still|was|were|is|are)\s+)*$/i;
 /** "Nothing failed", "none of the checks passed", "neither check failed": the opposite claim, of every check. */
@@ -111,6 +115,16 @@ const NONE_BEFORE =
   /\b(?:nothing|(?:none|neither)(?:\s+of\s+(?:the|its|these|those|them|both|all|their))?(?:\s+[a-z-]+)?|no\s+(?:[a-z-]+\s+)?(?:checks?|assertions?|tests?))\s+(?:(?:has|have|had|was|were|did|does|do|ever|yet|been|is|are)\s+)*$/i;
 /** What makes "open" a claim: "is open", "still open", "is not open", "isn't open". */
 const OPEN_BEFORE = /(?:\b(?:is|are|was|were|remains?|remained|stays?|stayed|still)|n't)\s+(?:(?:still|not|no longer|never|yet|currently|now)\s+)*$/i;
+/** "[fnd_...]: open", "| open |", "(open)": a status given as a label. Ids are masked with x's here. */
+const OPEN_LABEL_BEFORE = /x\W*(?:[:|(=\u2013\u2014]|\s-)\W*$/i;
+const OPEN_LABEL_AFTER = /^\W*$|^\s*[|)]/;
+/** "Open finding [fnd_...]", "open findings: [fnd_...]". */
+const OPEN_FINDING_AFTER = /^\s+(?:findings?|issues?|problems?)\b[\s:([`*]*(?=fnd_)/i;
+/** What makes "closed" a claim: a finding (not a connection) that "is closed", "has been closed", "was not closed". */
+const CLOSABLE = /fnd_|\b(?:findings?|issues?|problems?|bugs?|suspicions?)\b/i;
+const CLOSED_BEFORE = /(?:\b(?:is|are|was|were|has|have|had|remains?|stays?)|n't)\s+(?:(?:still|not|no longer|never|yet|currently|now|already|been)\s+)*$/i;
+/** What makes "succeeded" a verdict: a check did ("the check has succeeded"), not a request or a sign-in. */
+const SUCCEEDED_BEFORE = /\bchecks?\s+(?:(?:all|both|has|have|had|did|does|do|not|never|didn't|doesn't|don't|also|now)\s+)*$/i;
 const NEGATIVE = /\b(?:not|never|no longer)\b|n't/i;
 /** "Was not fixed until [run]" says it was fixed then: a negation this reading would get backwards. */
 const UNTIL = /\b(?:until|till|before)\b/i;
@@ -118,6 +132,10 @@ const UNTIL = /\b(?:until|till|before)\b/i;
 const NEGATION = /\b(?:not|no|never|neither|nor|without|cannot|nothing|none)\b|n't\b|\bunless\b|\bif\b/i;
 /** An answer word opening a clause ("No, it is still open."): it answers a question, it negates nothing. */
 const ANSWER_WORD = /^\s*(?:yes|no|nope|partly|partially)\s*[,.:;!-]/i;
+/** A whole "yes" or "no" to the question before it. */
+const YES_NO = /^\W*(yes|no|nope)\s*(?:[,.:;!-]|$)/i;
+/** Questions a "yes" to which states no outcome: "Can it be fixed?", "How was it fixed?". */
+const NOT_ABOUT_STATE = /\b(?:can|could|should|would|will|may|might|must|how|why|what|which|when|who|if)\b/i;
 /** A clause that repeats the claim before it about something else: "the input check did too", "and so did X". */
 const ELIDED_END = /\b(?:too|as well|likewise)\W*$/i;
 const ELIDED_START = /^\W*(?:(?:and|but)\s+)?(?:so|as|nor|neither)\s+(?:did|does|do|was|were|is|are|has|have|had)\b/i;
@@ -142,6 +160,8 @@ const SINCE_BEFORE = /\bsince\s+(?:(?:the|run|commit|review)\s+)*[[(`*]*$/i;
 const COMMON_WORDS = new Set(['is', 'in', 'of', 'out', 'not', 'the', 'a', 'stays', 'user', 'check', 'checks', 'review']);
 /** Words of a finding's title that do not tell problems apart. */
 const PROBLEM_COMMON = new Set([...COMMON_WORDS, 'app', 'js', 'ts', 'set', 'lack', 'lacks', 'without', 'with', 'and', 'to', 'for', 'on', 'by', 'from', 'finding', 'problem', 'issue']);
+/** How much of the sentence after a bare "yes" or "no" is read for the records it cites. */
+const MAX_NEXT_SENTENCE = 1000;
 /** The part of a reply read for claims. A longer reply's rest counts as one unchecked statement. */
 const MAX_CHECKED_CHARS = MAX_REPLY_CHARS * 2;
 
@@ -220,6 +240,11 @@ export function collapseSpace(text: string): string {
     .replace(/ ?\n[ \n]*/g, (gap) => (gap.indexOf('\n') !== gap.lastIndexOf('\n') ? '\n\n' : '\n'));
 }
 
+/** Record spellings read as the words they stand for. Never changes the length, so places stay the same. */
+function plainWords(text: string): string {
+  return text.replace(RECORD_SPELLING, (found) => found.replace(/_/g, ' '));
+}
+
 function citedIn(text: string): Cited[] {
   const out: Cited[] = [];
   const pattern = new RegExp(ID_SOURCE, 'g');
@@ -237,11 +262,11 @@ function clausesOf(sentence: string): Array<{ text: string; at: number }> {
   let current = parts[0] ?? '';
   let at = 0;
   let end = current.length;
-  let currentClaims = MAY_CLAIM.test(current);
+  let currentClaims = MAY_CLAIM.test(plainWords(current));
   for (let i = 1; i + 1 < parts.length; i += 2) {
     const delimiter = parts[i]!;
     const piece = parts[i + 1]!;
-    const pieceClaims = MAY_CLAIM.test(piece);
+    const pieceClaims = MAY_CLAIM.test(plainWords(piece));
     const split = piece.trim() !== '' && currentClaims && (!SOFT_SPLIT.test(delimiter) || pieceClaims || ELIDED_START.test(piece) || ELIDED_END.test(piece));
     if (split) {
       clauses.push({ text: current, at });
@@ -274,12 +299,16 @@ function clausesOf(sentence: string): Array<{ text: string; at: number }> {
  *   but never contradict it: the sentence may be about something else, so a mismatch only makes
  *   the claim unverified. A run cited after "compared with", "than" or "unlike" is not what the
  *   claim is about; a claim "since" a run is about the newest run sent.
- * - Questions are not claims, but their ids are carried to the answer that follows.
+ * - Questions are not claims, but their ids are carried to the answer that follows. A bare
+ *   "yes" or "no" states what was asked, by the reply itself or by the user (`question`).
+ * - A cited record that was not sent with the question settles nothing: the claim is then
+ *   unverified even when the other records it cites support it.
  * - A sentence is split into clauses (CLAUSE_SPLIT); each is read alone. A clause that only
  *   repeats the claim before it ("the logging finding was too") carries that claim onto its
  *   own records. Within a clause with several claims, each id belongs to the nearest one.
  * - A finding supports what its status supports (STATUS_SUPPORTS). For "fixed" or "resolved"
- *   with a run cited too, the finding must have been resolved in that run.
+ *   with a run cited too, the finding must have been resolved in that run. A finding of
+ *   another check than the one the clause names supports nothing.
  * - A run cited alone supports "fixed" or "resolved" when a finding resolved in it, with a status
  *   that supports the claim, matches the problem the clause names (or, when it names none, the
  *   finding cited just before). A run that resolved no such finding contradicts it.
@@ -292,8 +321,8 @@ function clausesOf(sentence: string): Array<{ text: string; at: number }> {
  * Linear in the length of the text; past MAX_CHECKED_CHARS the rest counts as one unverified
  * statement if it may state an outcome.
  */
-export function checkOutcomeClaims(text: string, supplied: SuppliedRecords): ClaimCheck {
-  const claims = readStatements(text, supplied).flatMap((s) => s.claims);
+export function checkOutcomeClaims(text: string, supplied: SuppliedRecords, question = ''): ClaimCheck {
+  const claims = readStatements(text, supplied, question).flatMap((s) => s.claims);
   const count = (result: StatedClaim['result']) => claims.filter((c) => c.result === result).length;
   return { contradicted: count('contradicted'), unverified: count('unverified') };
 }
@@ -302,7 +331,7 @@ export function checkOutcomeClaims(text: string, supplied: SuppliedRecords): Cla
  * The reading behind `checkOutcomeClaims`, clause by clause: what each one claims, what was
  * decided and on which records. Clauses that claim nothing are listed too; questions are not.
  */
-export function readStatements(text: string, supplied: SuppliedRecords): Statement[] {
+export function readStatements(text: string, supplied: SuppliedRecords, question = ''): Statement[] {
   const runs = new Map(supplied.reports.map((r) => [r.run.id, r]));
   const findings = new Map(supplied.findings.map((f) => [f.id, f]));
   const statements: Statement[] = [];
@@ -340,6 +369,11 @@ export function readStatements(text: string, supplied: SuppliedRecords): Stateme
       group = report.checks.filter((check) => subject.has(check.checkId));
       if (group.length === 0) return 'unknown';
     }
+    if (c.claim === 'nothing_flagged') {
+      // Only source reviews flag.
+      group = group.filter((check) => check.kind === 'source_review');
+      if (group.length === 0) return 'unknown';
+    }
     if (report.run.state === 'failed') {
       if (c.claim === 'fail') return c.negated ? 'contradicts' : 'supports';
       if (c.claim === 'pass') return c.negated ? 'supports' : 'contradicts';
@@ -350,6 +384,8 @@ export function readStatements(text: string, supplied: SuppliedRecords): Stateme
     const said = outcomes.has(c.claim);
     if (!c.negated) {
       if (outcomes.size === 1) return said ? 'supports' : 'contradicts';
+      // Whichever of the named checks is meant ("the cookie check" can be two), none had this outcome.
+      if (!said && subject && subject.size > 0) return 'contradicts';
       // Checks with different outcomes: one outcome cannot be said of them all.
       return c.every ? 'contradicts' : 'unknown';
     }
@@ -359,7 +395,7 @@ export function readStatements(text: string, supplied: SuppliedRecords): Stateme
   };
 
   const findingOutcome = (f: SuppliedFinding, c: ClaimAt): Verdict => {
-    if (c.claim === 'skipped') return 'unknown';
+    if (c.claim === 'skipped' || c.claim === 'nothing_flagged') return 'unknown';
     const supports = STATUS_SUPPORTS[f.status]?.includes(c.claim) ?? false;
     if (!c.negated) return supports ? 'supports' : 'contradicts';
     // "Did not pass": an open finding's check still fails; a no-longer-flagged suspicion says nothing either way.
@@ -375,6 +411,10 @@ export function readStatements(text: string, supplied: SuppliedRecords): Stateme
     if (!c.negated) return holds && inRun ? 'supports' : 'contradicts';
     return holds && inRun ? 'contradicts' : 'supports';
   };
+
+  /** A finding of another check cannot support a claim about the check named, unless its title shares the words. */
+  const ofNamedCheck = (f: SuppliedFinding, subject: Set<string> | null, said: Set<string>): boolean =>
+    !subject || subject.size === 0 || !f.check || subject.has(f.check) || [...problemWords.get(f)!].some((w) => said.has(w));
 
   const runResolution = (report: RunReport, c: ClaimAt, said: Set<string>, before: SuppliedFinding[]): Verdict => {
     // Findings of another project say nothing about what this run resolved.
@@ -402,7 +442,7 @@ export function readStatements(text: string, supplied: SuppliedRecords): Stateme
     const answer = ANSWER_WORD.exec(lower);
     if (answer) mask(0, answer[0].length);
     const elidedStart = ELIDED_START.exec(lower);
-    const cleaned = masked.join('');
+    const cleaned = plainWords(masked.join(''));
 
     const claims: ClaimAt[] = [];
     const every = EVERY.test(lower);
@@ -417,13 +457,20 @@ export function readStatements(text: string, supplied: SuppliedRecords): Stateme
         mask(from, end);
       };
       if (token.startsWith('no longer')) add('resolved', false, m.index);
+      else if (/^nothing|^flagged/.test(token)) add('nothing_flagged', false, m.index, every || token.startsWith('nothing'));
+      else if (token === 'no failures') add('fail', true, m.index, true);
       else if (token.startsWith('un')) add(token === 'unfixed' ? 'fixed' : 'resolved', true, m.index);
       else if (token === 'reopened') add('open', false, m.index);
       else if (token === 'open') {
         const verb = OPEN_BEFORE.exec(before);
         if (verb) add('open', NEGATIVE.test(verb[0]), windowStart + verb.index);
+        else if ((OPEN_LABEL_BEFORE.test(before) && OPEN_LABEL_AFTER.test(cleaned.slice(end))) || OPEN_FINDING_AFTER.test(clause.slice(end))) add('open', false, m.index);
+      } else if (token === 'closed') {
+        const verb = CLOSABLE.test(clause) ? CLOSED_BEFORE.exec(before) : null;
+        if (verb) add('resolved', NEGATIVE.test(verb[0]), windowStart + verb.index);
       } else {
-        const claim: Claim = token.startsWith('pass') ? 'pass' : token.startsWith('fail') ? 'fail' : (token as Claim);
+        if (token.startsWith('succeed') && !SUCCEEDED_BEFORE.test(before)) continue;
+        const claim: Claim = /^(?:pass|succeed)/.test(token) ? 'pass' : token.startsWith('fail') ? 'fail' : token === 'remediated' ? 'fixed' : (token as Claim);
         const none = NONE_BEFORE.exec(before);
         const not = none ? null : NEGATED_BEFORE.exec(before);
         if (none) add(claim, true, windowStart + none.index, true);
@@ -442,6 +489,9 @@ export function readStatements(text: string, supplied: SuppliedRecords): Stateme
     const aboutRuns: RunReport[] = [];
     const inRuns: string[] = [];
     const aboutFindings: SuppliedFinding[] = [];
+    // Cited, but not sent with the question.
+    const unsentRuns: string[] = [];
+    let unsentFinding = false;
     for (const x of cited) {
       if (x.role === 'compared') continue;
       const report = runs.get(x.id);
@@ -452,24 +502,43 @@ export function readStatements(text: string, supplied: SuppliedRecords): Stateme
         continue;
       }
       const finding = findings.get(x.id);
-      if (finding && !aboutFindings.includes(finding)) aboutFindings.push(finding);
+      if (finding) {
+        if (!aboutFindings.includes(finding)) aboutFindings.push(finding);
+      } else if (x.id.startsWith('run_')) unsentRuns.push(x.id);
+      else unsentFinding = true;
     }
     let verdicts: Verdict[] = [];
     let restsOn: string[] = [];
     const byFindings = (verdict: (f: SuppliedFinding) => Verdict) => {
-      verdicts = aboutFindings.map(verdict);
+      verdicts = aboutFindings.map((f) => {
+        const v = verdict(f);
+        return v === 'supports' && !ofNamedCheck(f, subject, said) ? 'unknown' : v;
+      });
+      if (unsentFinding) verdicts.push('unknown');
       restsOn = aboutFindings.map((f) => f.id);
     };
     if (c.claim === 'fixed' || c.claim === 'resolved' || c.claim === 'open') {
-      if (aboutFindings.length > 0) byFindings((f) => findingResolution(f, c, inRuns));
-      else if (c.claim !== 'open' && !c.negated) {
+      if (aboutFindings.length > 0) {
+        byFindings((f) => {
+          const verdict = findingResolution(f, c, inRuns);
+          if (unsentRuns.length === 0 || c.claim === 'open') return verdict;
+          // The finding's own record names the run that resolved it, also when that run was not sent.
+          if (findingResolution(f, c, [...inRuns, ...unsentRuns]) === 'supports') return 'supports';
+          return verdict === 'contradicts' ? verdict : 'unknown';
+        });
+      } else if (c.claim !== 'open' && !c.negated) {
         verdicts = inRuns.map((id) => runResolution(runs.get(id)!, c, said, before));
+        if (unsentRuns.length > 0 || unsentFinding) verdicts.push('unknown');
         restsOn = inRuns;
       }
     } else if (aboutRuns.length > 0) {
       verdicts = aboutRuns.map((r) => runOutcome(r, c, subject));
+      if (unsentRuns.length > 0) verdicts.push('unknown');
       restsOn = aboutRuns.map((r) => r.run.id);
-    } else byFindings((f) => findingOutcome(f, c));
+    } else {
+      byFindings((f) => findingOutcome(f, c));
+      if (unsentRuns.length > 0) verdicts.push('unknown');
+    }
 
     if (verdicts.includes('contradicts') && !carried) return { ...c, result: 'contradicted', restsOn };
     return { ...c, result: verdicts.length === 0 || verdicts.some((v) => v !== 'supports') ? 'unverified' : 'checked', restsOn };
@@ -479,7 +548,7 @@ export function readStatements(text: string, supplied: SuppliedRecords): Stateme
   if (body.length > MAX_CHECKED_CHARS) {
     const lastBreak = Math.max(body.lastIndexOf('\n', MAX_CHECKED_CHARS), body.lastIndexOf('. ', MAX_CHECKED_CHARS) + 1);
     const cut = lastBreak > MAX_CHECKED_CHARS / 2 ? lastBreak : MAX_CHECKED_CHARS;
-    const rest = MAY_CLAIM.exec(body.slice(cut));
+    const rest = MAY_CLAIM.exec(plainWords(body.slice(cut)));
     if (rest) {
       // Read as no claim in particular: only that something here was not checked.
       const claims: StatedClaim[] = [{ claim: 'pass', negated: false, every: false, at: rest.index, result: 'unverified', restsOn: [] }];
@@ -489,6 +558,9 @@ export function readStatements(text: string, supplied: SuppliedRecords): Stateme
   }
 
   const findingsOf = (cited: Cited[]) => cited.map((x) => findings.get(x.id)).filter((f): f is SuppliedFinding => f !== undefined);
+  // The question a bare "yes" or "no" would answer: at first the user's own, then the reply's.
+  const askedBy = (sentence: string) => (sentence.trim().endsWith('?') && !NOT_ABOUT_STATE.test(sentence) ? read(sentence) : null);
+  let asked = askedBy(collapseSpace(question).trim().split(SENTENCE_BREAK).at(-1) ?? '');
   let carryIntoList: Cited[] = [];
   let nextParagraph = 0;
   for (const paragraph of body.split('\n\n')) {
@@ -507,7 +579,12 @@ export function readStatements(text: string, supplied: SuppliedRecords): Stateme
       const own = citedIn(sentence).filter((x) => x.role !== 'compared');
       const previous = context;
       if (own.length > 0) context = own;
-      if (sentence.trim().endsWith('?')) continue; // a question is not a claim
+      if (sentence.trim().endsWith('?')) {
+        asked = askedBy(sentence);
+        continue; // a question is not a claim
+      }
+      let answering = asked;
+      asked = null;
       let subjectBefore: Set<string> | null = null;
       let findingsBefore = findingsOf(previous);
       for (const { text: clause, at } of clausesOf(sentence)) {
@@ -516,6 +593,27 @@ export function readStatements(text: string, supplied: SuppliedRecords): Stateme
         let subject: Set<string> | null = facts.named.size > 0 ? facts.named : null;
         if (!subject && ownFindings.some((f) => f.check)) subject = new Set(ownFindings.flatMap((f) => (f.check ? [f.check] : [])));
         if (!subject && !facts.every) subject = subjectBefore;
+        const yesNo = answering && facts.claims.length === 0 ? YES_NO.exec(clause) : null;
+        if (yesNo && answering && answering.claims.length > 0) {
+          const about = answering;
+          const no = yesNo[1]!.toLowerCase() !== 'yes';
+          // It rests on the records cited beside it, else on those of the question, else on those
+          // of the sentence after it ("Yes. [fnd_...] was fixed."), which can support it only.
+          let restOn = own.length > 0 ? own : about.cited;
+          const fromNext = restOn.length === 0;
+          if (fromNext) restOn = citedIn(body.slice(nextSentence, nextSentence + MAX_NEXT_SENTENCE).trimStart().split(SENTENCE_BREAK)[0]!);
+          const plain = about.claims.length === 1 && !about.claims[0]!.negated && !about.unread && !facts.unread;
+          const stated = about.claims.map((c): StatedClaim => {
+            const said = { ...c, negated: c.negated !== no, at: 0 };
+            return plain ? judge(said, restOn, fromNext, about.named.size > 0 ? about.named : subject, about.said, findingsBefore) : { ...said, result: 'unverified', restsOn: [] };
+          });
+          const from = sentenceAt + at;
+          statements.push({ from, to: from + clause.length, claims: stated, checks: [...about.named], cited: restOn.filter((x) => x.role !== 'compared').map((x) => x.id) });
+          lastClaims = stated;
+          answering = null;
+          continue;
+        }
+        answering = null; // only the first words of the next sentence can answer it
         const claims = facts.claims.length > 0 ? facts.claims : facts.elided ? lastClaims.map((c) => ({ ...c, every: facts.every, at: 0 })) : [];
         if (claims.length > 0) lastClaims = claims;
         let cited = facts.cited;

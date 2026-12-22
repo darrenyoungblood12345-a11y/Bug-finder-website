@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { AGENT_BUSY_TEXT, AGENT_OUTAGE_TEXT, FIXTURE_PREFIX, createAssistantService } from '../../src/assistant/index.ts';
+import { AGENT_BUSY_TEXT, AGENT_CONTRADICTED_TEXT, AGENT_OUTAGE_TEXT, FIXTURE_PREFIX, createAssistantService } from '../../src/assistant/index.ts';
 import { AGENT_MEMORY_RULES, ASSISTANT_SYSTEM_PROMPT } from '../../src/assistant/prompt.ts';
 import { AgentBusyError, InferenceUnavailableError, NotFoundError } from '../../src/core/errors.ts';
 import type { AgentDirectory } from '../../src/core/ports.ts';
@@ -45,6 +45,25 @@ describe('assistant with personal agents', () => {
     expect(reply!.content).toBe(`answer of the agent for ${w.alice.id}/${w.project.id}`);
     expect(agents.asked).toEqual([[w.alice.id, w.project.id]]);
     expect(model.requests).toHaveLength(0);
+  });
+
+  it("holds the agent's claims to the records too", async () => {
+    const w = world();
+    const run = addRun(w.store, w.project, { sha: SHA_1, results: [failResult()] });
+    const finding = openFinding(w.store, w.project, run);
+    const agents = fakeAgents();
+    const assistant = createAssistantService({ store: w.store, model: fakeModel(), agents, reviews: fakeReviews(w.store), mode: 'live' });
+    const client = (await agents.clientFor(w.alice.id, w.project.id)) as FakeModel;
+    for (const reply of [`The session cookie check passed [${run.id}].`, `[${finding.id}] was fixed.`, `Status of [${finding.id}]: verified_fixed`]) {
+      client.reply = () => reply;
+      const [shown] = await assistant.ask(w.alice, w.project.id, 'How did it go?');
+      expect(shown!.source).toBe('records');
+      expect(shown!.content.startsWith(AGENT_CONTRADICTED_TEXT)).toBe(true);
+    }
+    client.reply = () => 'Everything passed.';
+    const [uncited] = await assistant.ask(w.alice, w.project.id, 'How did it go?');
+    expect(uncited!.source).toBe('agent');
+    expect(uncited!.content).toContain('Not checked against the records: 1 statement(s)');
   });
 
   it('keeps users apart, and keeps the projects of one user apart', async () => {

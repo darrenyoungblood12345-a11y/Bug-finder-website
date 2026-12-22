@@ -267,7 +267,7 @@ export function createAssistantService(deps: {
     // cannot be shown as resting on them: the records answer is given instead. One that cites
     // no such record is kept, with a plain line saying it was not checked.
     const checked = checkModelCitations(store, user.id, projectId, reply);
-    const claims = checkOutcomeClaims(checked.content, prompt.supplied);
+    const claims = checkOutcomeClaims(checked.content, prompt.supplied, text);
     if (claims.contradicted > 0) return [recordsInstead(agents ? AGENT_CONTRADICTED_TEXT : CONTRADICTED_TEXT)];
     const marked = markUnverified(checked, claims.unverified);
     return [addAssistant(user, projectId, turnId, marked.content, marked.citations, agents ? 'agent' : 'model')];
