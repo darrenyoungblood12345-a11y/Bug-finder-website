@@ -188,7 +188,8 @@ function reconcileVerdict(store: Store, run: Run, result: CheckResultWithObserva
     const own = result.observations.find((o) => o.key === finding.key) ?? null;
     const satisfied = own?.status === 'satisfied' ? own : null;
     if (finding.kind === 'failed_assertion' && !speaksForItem(result, own, null)) {
-      if (result.checkId === CHECK_INPUT_NOT_LOGGED.id) {
+      // A pass can be read as a fix, so the history says why it is not one for this item.
+      if (result.checkId === CHECK_INPUT_NOT_LOGGED.id || result.outcome === 'pass') {
         store.addFindingEvent({
           findingId: finding.id, projectId: run.projectId, runId: run.id, observationId: null,
           type: 'not_evaluated',

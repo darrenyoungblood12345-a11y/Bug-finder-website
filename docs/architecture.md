@@ -49,8 +49,8 @@ personal agent, answers questions about all of the user's projects together.
 2. **No fake success.** Only an assertion can pass or fail. Source checks flag or do not
    flag. `skipped`, `unsupported`, `error` and a failed job are shown as such and never
    counted as a pass. A missing check is not a fix.
-3. **A finding is `verified_fixed` only** when one run of the same check passed (or reported
-   the item satisfied) on a commit that descends, as confirmed by GitHub, from every commit
+3. **A finding is `verified_fixed` only** when one run of the same check reported the item
+   satisfied (a pass that did not report it says nothing about it) on a commit that descends, as confirmed by GitHub, from every commit
    where the problem was observed. A run on one of those commits, or on a commit whose
    relation to any of them is unknown, resolves nothing. The status is projected from all
    stored results, so it does not depend on the order runs finish in; when several runs

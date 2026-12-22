@@ -113,7 +113,12 @@ function judge(
     return { change: 'still_present', explanation: `Reported on commit ${baseShort} and still reported on commit ${headShort}.` };
   }
   if (isProblem(hObs)) {
-    if (baseResult.checkId === CHECK_INPUT_NOT_LOGGED.id && !passedFor(baseResult, bObs)) {
+    // Absent from the base run only means "new" when the base run looked at it.
+    const path = hObs ? observationPath(hObs) : null;
+    if (!speaksForItem(baseResult, bObs, path)) {
+      if (baseResult.kind !== 'assertion') {
+        return { change: 'not_evaluated', explanation: `Flagged on commit ${headShort}, but the base run's result on commit ${baseShort} does not show that ${path ?? 'the flagged code'} was reviewed in full, so it cannot be called new.` };
+      }
       return { change: 'not_evaluated', explanation: `The head run reported this item, but the base run on commit ${baseShort} did not evaluate it, so it cannot be called new.` };
     }
     return { change: 'new', explanation: `Reported on commit ${headShort} but not in the base run on commit ${baseShort}.` };
@@ -158,7 +163,7 @@ function judge(
       explanation: `Flagged on commit ${baseShort} and not flagged on commit ${headShort}, a newer commit; not flagged is not proof of a fix.`,
     };
   }
-  // An assertion that failed on other items without reporting this key never evaluated it.
+  // An assertion that passed or failed on other items without reporting this key never evaluated it.
   const unreported = [base, head].filter((side, i) => {
     const result = side.result as CheckResultWithObservations;
     return result.kind === 'assertion' && !passedFor(result, i === 0 ? bObs : hObs);
@@ -166,7 +171,7 @@ function judge(
   if (unreported.length > 0) {
     const reasons = unreported.map((s) => s.result?.checkId === CHECK_INPUT_NOT_LOGGED.id
       ? `in the ${s.label} run (commit ${shortSha(s.run.commitSha)}) the check did not report a satisfied observation for this item`
-      : `in the ${s.label} run (commit ${shortSha(s.run.commitSha)}) the check failed on other items without reporting on this one`);
+      : `in the ${s.label} run (commit ${shortSha(s.run.commitSha)}) the check ${s.result?.outcome === 'pass' ? 'passed' : 'failed'} on other items without reporting on this one`);
     return {
       change: 'not_evaluated',
       explanation: `Not evaluated because ${reasons.join(', and ')}; this is not a pass and not a fix.`,
