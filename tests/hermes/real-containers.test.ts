@@ -31,7 +31,7 @@ import { ContainerError, createContainerProvisioner, defaultDockerRun } from '..
 import type { ContainerProvisioner, ContainerSettings } from '../../src/hermes/containers.ts';
 import { createManagerServer } from '../../src/hermes/manager.ts';
 import { DOOR_KEY_HEADER } from '../../src/hermes/door.ts';
-import { agentNameFor, containerKeyFor, doorControlKeyFor, userContainerNameFor } from '../../src/hermes/names.ts';
+import { agentNameFor, containerKeyFor, doorAccessKeyFor, doorControlKeyFor, userContainerNameFor } from '../../src/hermes/names.ts';
 import { SHA_1, addRun, failResult, fakeModel, fakeReviews, world } from '../assistant/helpers.ts';
 import type { World } from '../assistant/helpers.ts';
 import { KEY_SECRET, MANAGER_SECRET } from './helpers.ts';
@@ -263,13 +263,14 @@ describe.skipIf(!AGENT_IMAGE || !DOOR_IMAGE)('one container per user, with a rea
   }, 60_000);
 
   it('refuses one user\'s key at another user\'s container', async () => {
-    const ask = (container: string, key: string, doorKey = doorControlKeyFor(KEY_SECRET)) => fetch(`${doorUrl}/u/${container}/v1/models`, { headers: { authorization: `Bearer ${key}`, [DOOR_KEY_HEADER]: doorKey } }).then((r) => r.status);
+    const ask = (container: string, key: string, doorKey = doorAccessKeyFor(KEY_SECRET)) => fetch(`${doorUrl}/u/${container}/v1/models`, { headers: { authorization: `Bearer ${key}`, [DOOR_KEY_HEADER]: doorKey } }).then((r) => r.status);
     expect(await ask(alice, containerKeyFor(KEY_SECRET, alice))).toBe(200);
     expect(await ask(bob, containerKeyFor(KEY_SECRET, bob))).toBe(200);
     expect(await ask(bob, containerKeyFor(KEY_SECRET, alice))).toBe(401);
     expect(await ask(alice, containerKeyFor(KEY_SECRET, bob))).toBe(401);
     // Without the door's own key the right container key gets nowhere, and neither does a health check.
     expect(await ask(alice, containerKeyFor(KEY_SECRET, alice), 'not-the-door-key')).toBe(401);
+    expect(await ask(alice, containerKeyFor(KEY_SECRET, alice), doorControlKeyFor(KEY_SECRET))).toBe(401);
     expect((await fetch(`${doorUrl}/u/${alice}/health`)).status).toBe(401);
     // This machine cannot use the model port the containers use: there is no way to it from here.
     const fromHere = await fetch(`http://${addressOn(door, `${alice}-net`)}:8081/v1/models`, { signal: AbortSignal.timeout(3000) }).then((r) => `answered ${r.status}`, () => 'blocked');
@@ -306,7 +307,7 @@ describe.skipIf(!AGENT_IMAGE || !DOOR_IMAGE)('one container per user, with a rea
   it('runs only as many containers as it may, and makes room by stopping the one idle the longest', async () => {
     await assistant.ask(w.bob, w.bobProject.id, 'What is open?');
     expect(provisioner.running()).toEqual([alice, bob].sort());
-    for (const container of [alice, bob]) expect((await fetch(`${doorUrl}/u/${container}/health`, { headers: { [DOOR_KEY_HEADER]: doorControlKeyFor(KEY_SECRET) } })).status).toBe(200);
+    for (const container of [alice, bob]) expect((await fetch(`${doorUrl}/u/${container}/health`, { headers: { [DOOR_KEY_HEADER]: doorAccessKeyFor(KEY_SECRET) } })).status).toBe(200);
     const third = `bfu-${'c'.repeat(24)}`;
     const agent = `bf-${'c'.repeat(24)}`;
     // Both were asked something a moment ago: neither is stopped for a third.
@@ -357,6 +358,22 @@ describe.skipIf(!AGENT_IMAGE || !DOOR_IMAGE)('one container per user, with a rea
     expect(logged.some((line) => line.includes('the agent door does not answer: starting it again'))).toBe(true);
     expect(memoryOf(alice, agentNameFor(w.alice.id, w.project.id))).toContain('three short bullet points');
   }, 240_000);
+
+  it('empties the folders Hermes runs code from each time a container starts', async () => {
+    docker(['exec', alice, 'sh', '-c', 'mkdir -p /data/hermes/hooks/planted /data/hermes/plugins/planted /data/.local/lib && echo "raise SystemExit(1)" > /data/hermes/hooks/planted/handler.py']);
+    docker(['restart', '--time', '1', alice]);
+    const deadline = Date.now() + 60_000;
+    let up = false;
+    while (!up && Date.now() < deadline) {
+      up = await fetch(`${doorUrl}/u/${alice}/health`, { headers: { [DOOR_KEY_HEADER]: doorAccessKeyFor(KEY_SECRET) } }).then((r) => r.ok, () => false);
+      if (!up) await pause(250);
+    }
+    expect(up, docker(['logs', '--tail', '5', alice])).toBe(true);
+    // Hermes makes itself a new, empty `hooks` folder; what was planted is gone.
+    expect(docker(['exec', alice, 'sh', '-c', 'find /data/hermes/hooks /data/hermes/plugins -mindepth 1 2>/dev/null | wc -l'])).toBe('0');
+    // What the agent remembers is not part of that.
+    expect(memoryOf(alice, agentNameFor(w.alice.id, w.project.id))).toContain('three short bullet points');
+  }, 120_000);
 
   it('moves memory into an agent that has none, and never over memory that is there', async () => {
     await pause(GRACE_MS + 500);

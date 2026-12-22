@@ -10,7 +10,7 @@ import { createAgentLine } from './line.ts';
 import type { Place } from './line.ts';
 import { DOOR_KEY_HEADER, DOOR_ROUTES } from './door.ts';
 import { MANAGER_ROUTES } from './manager.ts';
-import { agentKeyFor, agentKindOf, agentNameFor, containerKeyFor, doorControlKeyFor, isUserContainerName, personalAgentNameFor, userContainerNameFor } from './names.ts';
+import { agentKeyFor, agentKindOf, agentNameFor, containerKeyFor, doorAccessKeyFor, isUserContainerName, personalAgentNameFor, userContainerNameFor } from './names.ts';
 
 const ensureReplySchema = z.object({ name: z.string(), created: z.boolean() });
 const healthSchema = z.object({ ok: z.boolean() });
@@ -109,7 +109,7 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
   const siteStopping = () => new InferenceUnavailableError('The site is stopping');
 
   /** What the agent door asks of the website before it passes anything to a user's container. */
-  const doorKey = containers && hermes.agentKeySecret ? doorControlKeyFor(hermes.agentKeySecret) : null;
+  const doorKey = containers && hermes.agentKeySecret ? doorAccessKeyFor(hermes.agentKeySecret) : null;
   const doorHeaders = (where: Address): Record<string, string> => (where.container !== null && doorKey !== null ? { [DOOR_KEY_HEADER]: doorKey } : {});
 
   function keyFor(where: Address): string {

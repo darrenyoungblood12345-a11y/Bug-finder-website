@@ -5,7 +5,7 @@ import { CANARY_AGENT, createHermesAgents } from '../../src/hermes/agents.ts';
 import type { HermesAgentsOptions } from '../../src/hermes/agents.ts';
 import { RUN_ANSWER_BYTES, SHORT_ANSWER_BYTES, readJson } from '../../src/hermes/client.ts';
 import { DOOR_KEY_HEADER } from '../../src/hermes/door.ts';
-import { agentKeyFor, agentNameFor, containerKeyFor, doorControlKeyFor, personalAgentNameFor, userContainerNameFor } from '../../src/hermes/names.ts';
+import { agentKeyFor, agentNameFor, containerKeyFor, doorAccessKeyFor, personalAgentNameFor, userContainerNameFor } from '../../src/hermes/names.ts';
 import { CHAT, GATEWAY, KEY_SECRET, MANAGER, MANAGER_SECRET, MODEL_LIMITS, SHARED_KEY, fakeHost, fakeTime, hermesConfig, json } from './helpers.ts';
 import type { Call, FakeHost, RunEnd } from './helpers.ts';
 
@@ -82,7 +82,7 @@ function containerHost(): ContainerHost {
         if (!match) return json({ error: { code: 'not_found' } }, 404);
         const [, container, rest] = match as unknown as [string, string, string];
         // The door passes nothing on without its own key, whatever else the request carries.
-        if (headers.get(DOOR_KEY_HEADER) !== doorControlKeyFor(KEY_SECRET)) return json({ error: { code: 'unauthorized' } }, 401);
+        if (headers.get(DOOR_KEY_HEADER) !== doorAccessKeyFor(KEY_SECRET)) return json({ error: { code: 'unauthorized' } }, 401);
         if (!host.running.has(container)) return json({ error: { code: 'container_unreachable' } }, 503);
         return host.gateway(container).fetch(`${GATEWAY}${rest}${new URL(url).search}`, init);
       }

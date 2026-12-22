@@ -23,6 +23,8 @@ MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$")
 # What this container shows the agent door when it asks the model something.
 MODEL_TOKEN = re.compile(r"^bfu-[0-9a-f]{24}\.[0-9a-f]{64}$")
 MEMORY_FILES = ("MEMORY.md", "USER.md")
+# Folders of a Hermes home that Hermes loads code from. They are emptied at every start.
+CODE_FOLDERS = ("hooks", "plugins")
 # The agent door, by the name it has on this container's private network. It is the only
 # address a container can reach, and it adds the model server's key itself.
 DOOR_MODEL_URL = "http://door:8081/v1"

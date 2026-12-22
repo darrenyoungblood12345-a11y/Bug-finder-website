@@ -23,7 +23,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DOOR_KEY_HEADER, DOOR_ROUTES } from './door.ts';
-import { agentKindOf, containerKeyFor, containerModelTokenFor, doorControlKeyFor, isUserContainerName } from './names.ts';
+import { agentKindOf, containerKeyFor, containerModelTokenFor, doorAccessKeyFor, doorControlKeyFor, isUserContainerName } from './names.ts';
 import { emptyStats, parseScriptStats, statsAgentNames } from './stats-read.ts';
 import type { HostStatsRead } from './stats-read.ts';
 
@@ -182,6 +182,7 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
   const indexDir = path.join(settings.dataDir, 'index');
   const doorUrl = `http://127.0.0.1:${settings.doorPort}`;
   const controlKey = doorControlKeyFor(settings.keySecret);
+  const accessKey = doorAccessKeyFor(settings.keySecret);
   const evictGraceMs = options.evictGraceMs ?? EVICT_GRACE_MS;
   if (!/^[a-z][a-z0-9-]{0,30}$/.test(settings.instance)) throw new Error('the instance name must be lowercase letters, digits and dashes');
   /** The door, and the network it is started on. Its published port is how the website reaches it. */
@@ -225,6 +226,8 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
   }
 
   const networkOf = (container: string) => `${container}-net`;
+  /** The network's interface on this machine: `bfu` and 12 of the name's characters, as long as an interface name may be. */
+  const bridgeOf = (container: string) => `bfu${container.slice(4, 16)}`;
 
   /**
    * The folder all storage is under is never made here. When it is on a drive that is not
@@ -265,10 +268,14 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
 
   // ---- the door ----------------------------------------------------------------------------
 
-  async function doorGet(route: string, key?: string): Promise<Response> {
+  /** One request to the door. Each route gets the key it needs and no other: whatever answers on the door's port while the door is down learns as little as can be. */
+  async function doorGet(route: string, key: 'none' | 'access' | 'control'): Promise<Response> {
+    const headers: Record<string, string> = { accept: 'application/json' };
+    if (key === 'access') headers[DOOR_KEY_HEADER] = accessKey;
+    if (key === 'control') headers.authorization = `Bearer ${controlKey}`;
     return doFetch(`${doorUrl}${route}`, {
       method: 'GET',
-      headers: { accept: 'application/json', [DOOR_KEY_HEADER]: controlKey, ...(key ? { authorization: `Bearer ${key}` } : {}) },
+      headers,
       signal: AbortSignal.timeout(DOOR_TIMEOUT_MS),
       redirect: 'error',
     });
@@ -276,7 +283,7 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
 
   async function doorAnswers(): Promise<boolean> {
     try {
-      const response = await doorGet(DOOR_ROUTES.health);
+      const response = await doorGet(DOOR_ROUTES.health, 'none');
       await response.body?.cancel();
       return response.ok;
     } catch {
@@ -284,10 +291,19 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     }
   }
 
+  /** Asks a few times before the door counts as gone: replacing it stops every user's container. */
+  async function doorAnswersSoon(): Promise<boolean> {
+    for (let attempt = 1; ; attempt++) {
+      if (await doorAnswers()) return true;
+      if (attempt === 3) return false;
+      await sleep(500);
+    }
+  }
+
   /** When each container was last asked something through the door. Null when the door cannot say. */
   async function doorActivity(): Promise<Map<string, number> | null> {
     try {
-      const response = await doorGet(DOOR_ROUTES.activity, controlKey);
+      const response = await doorGet(DOOR_ROUTES.activity, 'control');
       if (!response.ok) {
         await response.body?.cancel();
         return null;
@@ -338,7 +354,8 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
       const state = await docker(['ps', '--filter', `label=${ROLE_LABEL}=agent`, '--filter', `label=${mine}`, '--format', '{{.Names}}']);
       const up = new Set(state.stdout.split('\n').map((line) => line.trim()));
       for (const name of agents) {
-        if (up.has(name)) running.set(name, { usedAt: now(), busy: 0 });
+        // One this manager already counts keeps its count: requests may be under way in it.
+        if (up.has(name)) running.set(name, running.get(name) ?? { usedAt: now(), busy: 0 });
         else await tearDown(name);
       }
       // A network whose container is gone altogether is of no use, and one more place to watch.
@@ -410,7 +427,7 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
 
   async function gatewayAnswers(container: string): Promise<boolean> {
     try {
-      const response = await doorGet(DOOR_ROUTES.user(container, '/health'));
+      const response = await doorGet(DOOR_ROUTES.user(container, '/health'), 'access');
       await response.body?.cancel();
       return response.ok;
     } catch {
@@ -425,20 +442,29 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
    */
   async function ensureNetwork(container: string): Promise<void> {
     const network = networkOf(container);
-    const format = `{{.Internal}} {{index .Labels "${INSTANCE_LABEL}"}} {{range .IPAM.Config}}{{.Gateway}}{{end}}`;
+    const format = `{{.Internal}} {{.EnableIPv6}} {{index .Labels "${INSTANCE_LABEL}"}} {{range .IPAM.Config}}[{{.Gateway}}]{{end}}`;
     let seen = await docker(['network', 'inspect', '--format', format, network]);
     if (seen.code !== 0) {
       await must(
-        ['network', 'create', '--internal', '--opt', 'com.docker.network.bridge.gateway_mode_ipv4=isolated', '--opt', 'com.docker.network.bridge.inhibit_ipv4=true', '--label', `${ROLE_LABEL}=agent-net`, '--label', mine, network],
+        [
+          'network', 'create', '--internal', '--ipv6=false',
+          '--opt', 'com.docker.network.bridge.gateway_mode_ipv4=isolated',
+          '--opt', 'com.docker.network.bridge.inhibit_ipv4=true',
+          // A name an operator's firewall can match all of these networks by (see the README).
+          '--opt', `com.docker.network.bridge.name=${bridgeOf(container)}`,
+          '--label', `${ROLE_LABEL}=agent-net`, '--label', mine, network,
+        ],
         'start_failed',
         `Creating the private network of ${container}`,
       );
       seen = await docker(['network', 'inspect', '--format', format, network]);
     }
-    const [internal, instance, gateway] = seen.stdout.trim().split(/\s+/);
+    const [internal, ipv6, instance, ...gateways] = seen.stdout.trim().split(/\s+/);
     // An older Docker takes the options and does nothing with them. So what was made is looked
-    // at, and a network that is not what it must be is not used.
-    if (seen.code !== 0 || internal !== 'true' || instance !== settings.instance || /^\d+\.\d+\.\d+\.\d+/.test(gateway ?? '')) {
+    // at, and a network that is not what it must be is not used. Docker prints "invalid IP"
+    // for a network that has no address of the machine on it.
+    const machineOnIt = gateways.join(' ').replace(/\[(invalid IP)?\]/g, '').trim() !== '';
+    if (seen.code !== 0 || internal !== 'true' || ipv6 !== 'false' || instance !== settings.instance || machineOnIt) {
       log?.warn(`the network ${network} is not private to its container (it must be internal, made by this manager, and without an address of this machine on it; that needs Docker 28 or later). Remove it with "docker network rm ${network}" once that is so.`);
       throw new ContainerError('start_failed', 'The private network of the container is not private.');
     }
@@ -533,7 +559,7 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
   async function ensureStarted(container: string): Promise<boolean> {
     // Without the door no container can be reached or counted. A door that has gone is
     // started again, which also clears what was behind it.
-    if (!(await doorAnswers())) {
+    if (!(await doorAnswersSoon())) {
       log?.warn('the agent door does not answer: starting it again');
       await startDoor();
     }
@@ -613,7 +639,7 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
       } finally {
         const state = running.get(container);
         if (state) {
-          state.busy -= 1;
+          state.busy = Math.max(0, state.busy - 1);
           state.usedAt = now();
         }
       }
@@ -695,7 +721,7 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     } finally {
       if (live) {
         const state = running.get(container);
-        if (state) state.busy -= 1;
+        if (state) state.busy = Math.max(0, state.busy - 1);
       }
     }
   }

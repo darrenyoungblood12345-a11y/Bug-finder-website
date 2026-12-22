@@ -11,8 +11,8 @@
  *  - model: what a container sends to `/v1/...` is passed to the one configured model server.
  *    The door puts the model server's key on the request itself, so no container holds it.
  *
- * Both ways need a key. The website and the agent manager show the door key; a container
- * shows a token of its own that the agent manager gave it when it was started.
+ * Both ways need a key. The website and the agent manager show the door's access key; a
+ * container shows a token of its own that the agent manager gave it when it was started.
  *
  * What is on the other side of either listener may be hostile: an answer from a container is
  * passed back but never trusted, and no number of connections or bytes from one container
@@ -35,14 +35,24 @@ const MODEL_ROUTE = /^\/v1(\/[^#]*)?$/;
 /** Headers that belong to one connection and are never passed on. */
 const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade']);
 
-/** The header the website and the agent manager show the door key in. It is not passed on. */
+/** The header the website and the agent manager show the door's access key in. It is not passed on. */
 export const DOOR_KEY_HEADER = 'x-bugfinder-door-key';
+
+/**
+ * The key that lets the website and the agent manager through to the users' containers. It is
+ * made from the door's control key, which only the agent manager shows (for who used which
+ * container) and which the containers' model tokens are made with: whoever learns this one
+ * learns neither of those. Repeated in src/hermes/names.ts.
+ */
+export function doorAccessKeyFor(controlKey: string): string {
+  return createHmac('sha256', controlKey).update('bug-finder-door-access:v1', 'utf8').digest('hex');
+}
 /** Most that one answer from a container may be. An agent's answer is text; this is far more than any. */
 const MAX_ANSWER_BYTES = 32 * 1024 * 1024;
 /** Most containers the door remembers the last use of. */
 const MAX_REMEMBERED = 4096;
 /** Most connections at the same time: from the website, from all containers, and from one container. */
-const MAX_INBOUND_CONNECTIONS = 256;
+const MAX_INBOUND_CONNECTIONS = 1024;
 const MAX_MODEL_CONNECTIONS = 256;
 const MAX_MODEL_CONNECTIONS_PER_SOURCE = 16;
 const MAX_HEADER_BYTES = 16 * 1024;
@@ -135,6 +145,11 @@ interface Destination {
   lookup?: net.LookupFunction;
   /** Most bytes of the answer that are passed back. */
   maxAnswerBytes?: number;
+  /**
+   * True on the way to a container: its own 503 is passed back as 502. To the website a 503
+   * from the door means "nothing was asked, ask again", and only the door may say that.
+   */
+  no503?: boolean;
 }
 
 /**
@@ -155,6 +170,10 @@ function pass(req: IncomingMessage, res: ServerResponse, to: Destination, header
     if (!Number.isInteger(status) || status < 200 || status > 599) {
       answer.destroy();
       return refuse(res, 502, 'bad_answer');
+    }
+    if (to.no503 && status === 503) {
+      answer.destroy();
+      return refuse(res, 502, 'answer_failed');
     }
     try {
       res.writeHead(status, passedHeaders(answer.headers, new Set()));
@@ -206,7 +225,7 @@ export function createDoor(options: DoorOptions): Door {
   if (options.controlKey.length < 32) throw new Error('the door control key must be at least 32 characters');
   const modelPath = modelBase.pathname.replace(/\/+$/, '');
   const controlToken = digest(`Bearer ${options.controlKey}`);
-  const doorKey = digest(options.controlKey);
+  const doorKey = digest(doorAccessKeyFor(options.controlKey));
   const lastAsked = new Map<string, number>();
   const sameAs = (given: unknown, expected: Buffer) => timingSafeEqual(digest(typeof given === 'string' ? given : ''), expected);
 
@@ -252,7 +271,7 @@ export function createDoor(options: DoorOptions): Door {
     const { host, port } = resolveAgent(container);
     // Where the request goes is built from the checked name and the fixed port only. The path
     // is given to the gateway as it came: it cannot change the destination.
-    pass(req, res, { secure: false, host, port, path, lookup, maxAnswerBytes: options.maxAnswerBytes ?? MAX_ANSWER_BYTES }, passedHeaders(req.headers, new Set(['host', DOOR_KEY_HEADER])), 'container_unreachable');
+    pass(req, res, { secure: false, host, port, path, lookup, maxAnswerBytes: options.maxAnswerBytes ?? MAX_ANSWER_BYTES, no503: true }, passedHeaders(req.headers, new Set(['host', DOOR_KEY_HEADER])), 'container_unreachable');
   });
 
   /** The user container a model request comes from, by the token it shows. Null when it shows none that the manager gave out. */

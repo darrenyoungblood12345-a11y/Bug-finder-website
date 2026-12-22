@@ -1,5 +1,5 @@
 import { createHash, createHmac } from 'node:crypto';
-import { modelTokenFor } from './door.ts';
+import { doorAccessKeyFor as accessKeyFromControlKey, modelTokenFor } from './door.ts';
 
 /**
  * Names of the Hermes agents the site uses. Hermes accepts `[a-z0-9][a-z0-9_-]{0,63}`; the
@@ -88,4 +88,12 @@ export function doorControlKeyFor(secret: string): string {
  */
 export function containerModelTokenFor(secret: string, container: string): string {
   return modelTokenFor(doorControlKeyFor(secret), container);
+}
+
+/**
+ * What the website and the agent manager show the agent door to be let through to a user's
+ * container. It is not the door's control key and does not lead to it.
+ */
+export function doorAccessKeyFor(secret: string): string {
+  return accessKeyFromControlKey(doorControlKeyFor(secret));
 }
