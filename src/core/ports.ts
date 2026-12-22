@@ -552,7 +552,8 @@ export interface ReviewService {
    * ValidationError), recheck access (AccessRevokedError), resolve the commit
    * (ValidationError if unknown), check the lab is online (LabUnavailableError, nothing
    * recorded), prepare the snapshot, record the run with its exact job request, submit the
-   * job and attach its id. A refusal by the lab removes the run and rethrows; an answer
+   * job and attach its id. A refusal by the lab removes the run (or fails it, when somebody
+   * already opened it) and rethrows; an answer
    * that was lost keeps the run, and syncing submits the same request again.
    * `created` is false when an earlier or concurrent request with the token made the run.
    * Throws NotFoundError when the project is not the user's.

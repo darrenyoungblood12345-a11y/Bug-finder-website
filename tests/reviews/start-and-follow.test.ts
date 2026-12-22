@@ -102,6 +102,35 @@ describe('snapshot-cleanup-misses-pending-reviews: a finishing review keeps a pe
     expect(second.labJobId).toMatch(/^job_/);
     expect(ctx.w.github.discarded).toEqual([]);
   });
+
+  it('writes a new archive only after a delete already under way has finished', async () => {
+    const ctx = setup();
+    ctx.lab.nextResults = [cookieResult('fail')];
+    const a = (await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() })).run;
+
+    const files = new Set([SNAPSHOT_C1]);
+    const gate = deferred();
+    const deleting = deferred();
+    ctx.w.github.discardSnapshot = async (id) => {
+      deleting.resolve();
+      await gate.promise;
+      files.delete(id);
+    };
+    const original = ctx.w.github.prepareSnapshot.bind(ctx.w.github);
+    ctx.w.github.prepareSnapshot = async (...args) => {
+      const prepared = await original(...args);
+      files.add(prepared.snapshotId);
+      return prepared;
+    };
+    const finishing = ctx.reviews.syncRun(ctx.w.alex.id, a.id);
+    await deleting.promise;
+    const b = ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() });
+    await settle();
+    gate.resolve();
+    await finishing;
+    expect((await b).run.state).toBe('queued');
+    expect(files).toEqual(new Set([SNAPSHOT_C1]));
+  });
 });
 
 describe('review-token-replays-different-commit-or-checks: a token stands for one selection', () => {
@@ -252,6 +281,24 @@ describe('accepted-review-can-lose-its-job-link: the run is recorded before the 
     const synced = w.store.getRunUnscoped(legacy.id)!;
     expect(synced.labJobId).toBe(accepted.job_id);
     expect(synced.state).toBe('complete');
+  });
+
+  it('after a restart, a repository renamed in between does not change the request that is sent again', async () => {
+    const w = world();
+    const engine = fixtureEngine();
+    const { lab, state } = flakyLab(engine);
+    state.hang = true;
+    void service(w, lab).startReview(w.alex, w.shop.id, { commitSha: C1, checks: ALL_CHECKS, requestToken: token() });
+    while (state.accepted.length === 0) await settle();
+    const [row] = w.store.listActiveRuns();
+    w.store.updateProjectRepo(w.shop.id, { repoFullName: 'example/renamed-shop', defaultBranch: 'main', installationId: null });
+
+    state.hang = false;
+    const restarted = service(w, lab);
+    await engine.idle();
+    await restarted.syncActiveRuns();
+    expect(state.requests[1]).toEqual(state.requests[0]);
+    expect(w.store.getRunUnscoped(row!.id)).toMatchObject({ state: 'complete', labJobId: state.accepted[0]!.job_id });
   });
 
   it('a refusal of the resubmitted request fails the run and releases the snapshot', async () => {

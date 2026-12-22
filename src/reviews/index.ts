@@ -223,8 +223,12 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     return relations.relationsFor(user.id, project.id, repo, sha, relationCommits(user, project));
   }
 
-  /** Concurrent requests with the same key in this process share one submission, if they ask for the same thing. */
-  const inFlight = new Map<string, { commitSha: string; checks: string; started: Promise<StartedReview> }>();
+  /**
+   * Concurrent requests with the same key in this process share one submission, if they ask
+   * for the same thing. `shown` is set once somebody opened the run while the lab had not
+   * answered yet: a refusal then ends the run instead of removing it.
+   */
+  const inFlight = new Map<string, { commitSha: string; checks: string; started: Promise<StartedReview>; shown: boolean }>();
 
   /** Replays a stored run for a repeated token, or refuses when the token was used for another selection. */
   function replay(run: Run, commitSha: string, checks: CheckRef[]): StartedReview {
@@ -242,19 +246,23 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     const checks = validateChecks(input?.checks);
 
     const idempotencyKey = idempotencyKeyFor(user.id, project.id, requestToken);
-    const existing = store.getRunByIdempotencyKey(idempotencyKey);
-    if (existing) {
-      if (existing.userId === user.id && existing.projectId === project.id) return replay(existing, commitSha, checks);
-      throw new ValidationError('The request token was already used');
-    }
     // The key is derived from the user and project, so a pending request with it is theirs.
+    // This comes before the stored run: until the lab answers, that row is only an intent, which
+    // a refusal removes, so a repeated request waits for the outcome and gets the same one.
     const pending = inFlight.get(idempotencyKey);
     if (pending) {
       if (pending.commitSha !== commitSha || pending.checks !== checksKey(checks)) throw new RequestTokenConflictError();
       return { run: (await pending.started).run, created: false };
     }
+    // Nothing here is submitting a stored run any more (for example after a restart), so it is
+    // never removed: syncing submits it again, and a refusal then is recorded on it.
+    const existing = store.getRunByIdempotencyKey(idempotencyKey);
+    if (existing) {
+      if (existing.userId === user.id && existing.projectId === project.id) return replay(existing, commitSha, checks);
+      throw new ValidationError('The request token was already used');
+    }
     const started = submitReview(user, project, commitSha, checks, idempotencyKey);
-    inFlight.set(idempotencyKey, { commitSha, checks: checksKey(checks), started });
+    inFlight.set(idempotencyKey, { commitSha, checks: checksKey(checks), started, shown: false });
     try {
       return await started;
     } finally {
@@ -345,10 +353,15 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     } catch (err) {
       // The key is new here, so any answer in which the lab turned the call away (a refusal of
       // the request, or a lab that cannot be used right now) means the job was not taken: the
-      // user is told at once and nothing is recorded. Only an unknown outcome keeps the run.
+      // user is told at once and nothing is recorded, unless somebody already opened the run:
+      // it then stays, failed, with the reason. Only an unknown outcome keeps the run active.
       const kind = submitErrorKind(err);
       if (kind === 'refused' || kind === 'lab_unusable') {
-        if (store.deleteUnsubmittedRun(run.id)) await discardSnapshot(snapshotId);
+        if (inFlight.get(idempotencyKey)?.shown) {
+          const code = (err as LabRejectedError).labCode;
+          const failed = failRun(run, { code: 'lab_refused', message: `The lab turned this review away (${code}), so it did not run.` }, now());
+          if (failed) await discardSnapshot(snapshotId);
+        } else if (store.deleteUnsubmittedRun(run.id)) await discardSnapshot(snapshotId);
         throw err;
       }
       // The job may have been accepted and the answer lost. Keep the run; syncing submits
@@ -582,8 +595,9 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       const failure = status.failure ?? { code: 'internal', message: 'The lab reported a failure without details.' };
       finished = failRun(run, { code: failure.code, message: failure.message }, status.finished_at ?? now(), status);
     } else {
-      await relations.resolveForRun(run); // relations the reconciliation needs, fetched outside its transaction
-      finished = completeRun(run, status);
+      // The relations the reconciliation needs are fetched outside its transaction.
+      const complete = status;
+      finished = await relations.reconcileWithRelations(run, () => completeRun(run, complete));
     }
 
     if (!finished) return store.getRunUnscoped(run.id) ?? run;
@@ -640,6 +654,8 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     async syncRun(userId: string, runId: string): Promise<Run | null> {
       const run = store.getRun(userId, runId);
       if (!run || run.mode !== mode) return null;
+      const pending = run.labJobId === null ? inFlight.get(run.idempotencyKey) : undefined;
+      if (pending) pending.shown = true;
       return syncSerialized(run);
     },
 
