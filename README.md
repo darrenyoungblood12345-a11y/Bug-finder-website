@@ -286,7 +286,8 @@ no form and no other route, so nothing on it can be changed from the site.
 - An agent's run that ended without a usable answer (empty, cut short or failed) is counted when
   the agent host reports what it used, even if that comes after the site gave up on the run.
   Hermes 0.19.0 reports it for runs that completed, not for ones that failed or were stopped:
-  those, most timeouts among them, are not in the numbers.
+  those, most timeouts among them, are not in the numbers. A reply of the local model without any
+  text counts too when the model server sent its token counts along.
 - A review adds the numbers the lab reported for its latest attempt. A review that asked for a
   check that uses a model but has no numbers (it ran before they were recorded, or on an older
   lab worker), whose stored numbers cannot be read, or that was interrupted and started again

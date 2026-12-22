@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { OUTAGE_TEXT, createAssistantService } from '../../src/assistant/index.ts';
 import { InferenceUnavailableError } from '../../src/core/errors.ts';
 import type { AgentDirectory, ModelChatResponse } from '../../src/core/ports.ts';
+import { createModelClient } from '../../src/model/client.ts';
 import { fakeModel, fakeReviews, outage, world } from './helpers.ts';
 import type { FakeModel, World } from './helpers.ts';
 
@@ -58,6 +59,25 @@ describe("token use of a project's assistant", () => {
     await assistant.ask(w.alice, shop.id, 'What changed?');
     expect(bare.requests).toHaveLength(0);
     expect(rows.map((r) => [r.source, r.projectId, r.model, r.counts])).toEqual([['assistant', shop.id, 'Hermes agent', { inputTokens: 2500, outputTokens: 300, totalTokens: 2800 }]]);
+  });
+
+  it('records what a reply of the model without any text cost, which is an outage all the same', async () => {
+    const w = world();
+    const { shop } = liveProjects(w);
+    // As a model server answers when the model only thought, or only asked for a tool.
+    const answering = (body: unknown) =>
+      createModelClient(
+        { baseUrl: 'http://model.example.com/v1', apiKey: null, name: 'local-test-model', contextTokens: 1_048_576, maxOutputTokens: 4096, timeoutMs: 5000 },
+        { fetch: (async () => new Response(JSON.stringify(body), { status: 200 })) as typeof fetch },
+      );
+    const ask = async (body: unknown) =>
+      (await createAssistantService({ store: w.store, model: answering(body), agents: null, reviews: fakeReviews(w.store), mode: 'live' }).ask(w.alice, shop.id, 'What changed?'))[0]!.content;
+    const choices = [{ message: { role: 'assistant', content: null }, finish_reason: 'length' }];
+
+    expect(await ask({ choices })).toBe(OUTAGE_TEXT);
+    expect(w.store.sumTokenUse(w.alice.id, 'live')).toEqual([]);
+    expect(await ask({ choices, usage: { prompt_tokens: 700, completion_tokens: 4096, total_tokens: 4796 } })).toBe(OUTAGE_TEXT);
+    expect(w.store.sumTokenUse(w.alice.id, 'live')).toEqual([{ source: 'assistant', calls: 1, callsWithoutCounts: 0, inputTokens: 700, outputTokens: 4096, totalTokens: 4796 }]);
   });
 
   it('records nothing for an outage, nor in fixture mode', async () => {

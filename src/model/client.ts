@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { ModelConfig } from '../config.ts';
-import { InferenceUnavailableError } from '../core/errors.ts';
+import { InferenceUnavailableError, UnusableReplyError } from '../core/errors.ts';
 import type { ModelChatRequest, ModelChatResponse, ModelClient } from '../core/ports.ts';
 import { replyReserveTokens } from './limits.ts';
 import { modelFetch } from './transport.ts';
@@ -102,19 +102,22 @@ export function createModelClient(config: ModelConfig, deps: { fetch?: typeof fe
       throw new InferenceUnavailableError(`The local model answered with status ${response.status}`);
     }
 
-    let parsed: z.infer<typeof chatResponseSchema>;
+    let raw: unknown;
     try {
-      const raw: unknown = await response.json();
-      const result = chatResponseSchema.safeParse(raw);
-      if (!result.success) throw new Error('shape');
-      parsed = result.data;
+      raw = await response.json();
     } catch {
       if (timeout.aborted || request.signal?.aborted) throw new InferenceUnavailableError(failureMessage(timeout, request.signal));
       throw new InferenceUnavailableError("The local model's reply could not be read");
     }
 
-    const first = parsed.choices[0];
-    if (!first) throw new InferenceUnavailableError("The local model's reply could not be read");
+    const parsed = chatResponseSchema.safeParse(raw).data;
+    const first = parsed?.choices[0];
+    if (!parsed || !first) {
+      // A reply without text (the model only thought, or only asked for a tool) was worked on all the same.
+      const usage = readUsage((raw as { usage?: unknown } | null)?.usage);
+      const message = "The local model's reply could not be read";
+      throw usage ? new UnusableReplyError(message, usage) : new InferenceUnavailableError(message);
+    }
     return {
       content: first.message.content,
       model: parsed.model ?? config.name ?? '',
