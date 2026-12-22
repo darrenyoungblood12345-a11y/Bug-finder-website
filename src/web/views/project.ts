@@ -3,6 +3,7 @@ import type { Finding, Project, Run } from '../../core/types.ts';
 import { catalogTitle } from '../../checks/catalog.ts';
 import { html } from '../html.ts';
 import type { SafeHtml } from '../html.ts';
+import { checkRefKey } from '../../lab/contract.ts';
 import { FINDING_KIND_LABELS, findingStatusBadge, formatTime, runStateBadge, shortSha } from '../labels.ts';
 import { csrfField, layout, notice } from '../layout.ts';
 import type { PageContext } from '../layout.ts';
@@ -20,7 +21,8 @@ export type CommitListState =
 
 export interface ProjectView {
   project: Project;
-  lab: { online: boolean; detail: string | null };
+  /** `checks` holds the `id@version` values the connected lab accepts; null while that is not known. */
+  lab: { online: boolean; detail: string | null; checks: string[] | null };
   /** One page of runs, newest first. */
   runs: Run[];
   /** The cursor this page was opened with, or null for the newest runs. */
@@ -37,7 +39,7 @@ export interface ProjectView {
   selection?: ReviewSelection | null;
 }
 
-/** `checks` holds `id@version` values; null means the default (every check). */
+/** `checks` holds `id@version` values; null means the default (every check the lab offers). */
 export interface ReviewSelection {
   commitSha: string | null;
   checks: string[] | null;
@@ -115,28 +117,35 @@ function recheckForm(ctx: PageContext, project: Project): SafeHtml {
   return html`<form method="post" action="/projects/${project.id}/access/refresh" class="inline-form">${csrfField(ctx)}<button type="submit" class="button">${label}</button></form>`;
 }
 
+function checkOption(view: ProjectView, check: CatalogEntry): SafeHtml {
+  const value = checkRefKey(check.ref);
+  // While the lab cannot be asked, nothing is known about its checks (and nothing can be started).
+  const offered = view.lab.checks === null || view.lab.checks.includes(value);
+  const chosen = offered && (view.selection?.checks?.includes(value) ?? true);
+  return html`<div class="check-option">
+          <label><input type="checkbox" name="checks" value="${value}"${chosen ? html` checked` : ''}${offered ? '' : html` disabled`}> <strong>${check.title}</strong>
+            <span class="muted">(${check.kind === 'assertion' ? 'assertion' : 'source review'}${check.needsModel ? ', needs the local model' : ''})</span></label>
+          ${offered ? '' : html`<p><strong>Not available:</strong> the connected lab does not offer version ${check.ref.version} of this check, so it cannot be selected. The operator may need to update the lab.</p>`}
+          <p>${check.description}</p>
+          <p class="muted">Not tested: ${check.notTested}</p>
+          <p class="muted">Supported: ${check.supportedStacks}</p>
+        </div>`;
+}
+
 function reviewForm(ctx: PageContext, view: ProjectView): SafeHtml {
   const { project } = view;
   if (project.accessState === 'revoked') {
     return html`${notice('error', REVOKED_TEXT)}
       ${recheckForm(ctx, project)}`;
   }
-  const canSubmit = view.lab.online && view.commits.state === 'ok' && view.commits.commits.length > 0;
+  const canSubmit = view.lab.online && view.commits.state === 'ok' && view.commits.commits.length > 0 && view.checks.some((c) => view.lab.checks === null || view.lab.checks.includes(checkRefKey(c.ref)));
   return html`<form method="post" action="/projects/${project.id}/reviews" class="review-form">
     ${csrfField(ctx)}
     <input type="hidden" name="requestToken" value="${view.requestToken}">
     ${commitSelect(view)}
     <fieldset class="checks">
       <legend>Checks</legend>
-      ${view.checks.map(
-        (c) => html`<div class="check-option">
-          <label><input type="checkbox" name="checks" value="${c.ref.id}@${c.ref.version}"${(view.selection?.checks ?? null) === null || view.selection?.checks?.includes(`${c.ref.id}@${c.ref.version}`) ? html` checked` : ''}> <strong>${c.title}</strong>
-            <span class="muted">(${c.kind === 'assertion' ? 'assertion' : 'source review'}${c.needsModel ? ', needs the local model' : ''})</span></label>
-          <p>${c.description}</p>
-          <p class="muted">Not tested: ${c.notTested}</p>
-          <p class="muted">Supported: ${c.supportedStacks}</p>
-        </div>`,
-      )}
+      ${view.checks.map((check) => checkOption(view, check))}
     </fieldset>
     <button type="submit" class="button button--primary"${canSubmit ? '' : html` disabled`}>Start review</button>
   </form>`;

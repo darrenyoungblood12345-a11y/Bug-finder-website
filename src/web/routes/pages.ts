@@ -13,6 +13,7 @@ import {
   ValidationError,
 } from '../../core/errors.ts';
 import { isId } from '../../core/ids.ts';
+import { checkRefKey } from '../../lab/contract.ts';
 import type { RepoRef } from '../../core/ports.ts';
 import type { CheckRef, Citation, Project, User } from '../../core/types.ts';
 import { GITHUB_UNAVAILABLE } from '../errors.ts';
@@ -120,9 +121,10 @@ export function runsCursor(query: unknown): string | undefined {
 async function projectView(services: Services, user: User, stored: Project, message: Message | null, runsBefore?: string, selection: ReviewSelection | null = null): Promise<ProjectView> {
   let lab: ProjectView['lab'];
   try {
-    lab = await services.reviews.labStatus();
+    const status = await services.reviews.labStatus();
+    lab = { online: status.online, detail: status.detail, checks: status.checks?.map(checkRefKey) ?? null };
   } catch {
-    lab = { online: false, detail: null };
+    lab = { online: false, detail: null, checks: null };
   }
   let project = stored;
   let commits: CommitListState = { state: 'not_loaded' };

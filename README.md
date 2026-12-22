@@ -231,8 +231,9 @@ Only an assertion can pass or fail. A source review can only flag or not flag.
 when output was truncated or a field was no longer tested. Old results and finding statuses
 are not automatically repaired, and old evidence can affect later projections. For disposable
 demo data, configure a fresh `DATA_DIR` and rerun reviews; do not rely on old version 1 reports
-as evidence of fixes. This does not delete old data. Update the website and worker together:
-an older worker refuses version 2 jobs. Results of version 1 jobs that finish after the website
+as evidence of fixes. This does not delete old data. An older worker
+refuses version 2 jobs, so the website offers this check only once the worker is updated too (see
+"Upgrade order" under the job contract). Results of version 1 jobs that finish after the website
 was updated are still stored, under version 1 and with its limits.
 
 Supported stack for the assertions: `node-server-js@1`, a `server.js` at the repository root
@@ -307,6 +308,12 @@ Every request carries `Authorization: Bearer <shared secret>`.
   much of the source a source review read) are only sent to a website that lists them in the
   `x-lab-result-fields` header of its status request. A website from before a field existed can
   still read the result, and a result without `coverage` counts as unknown coverage.
+- **Upgrade order**: update the website first, then the worker. The project page offers and
+  preselects only the check versions the connected worker lists in its health answer, says which
+  ones are not available, and refuses any other selection before it downloads anything. The other
+  way round, an older website may ask for a check version the updated worker no longer runs, and
+  the worker refuses that review. Let running reviews finish before updating the worker: it
+  cannot run a check version it no longer has.
 - **Duplicate submission**: the same `idempotency_key` returns the existing job. The same key
   with a different body is refused as `idempotency_conflict`.
 - **Worker interruption**: jobs are kept on disk. A job that was running when the worker

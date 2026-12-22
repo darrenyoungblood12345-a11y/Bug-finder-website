@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { CHECK_CATALOG } from '../../src/checks/catalog.ts';
 import { LabUnavailableError } from '../../src/core/errors.ts';
 import type { LabAdapter } from '../../src/core/ports.ts';
 import { createFixtureGitHubProvider } from '../../src/github/index.ts';
@@ -58,7 +59,7 @@ function interruptedLab(): LabAdapter {
   let n = 0;
   return {
     async health() {
-      return { online: true, health: { contract_version: '1', ok: true, worker_id: 'fake', runner: 'fixture', checks: [], queued: 0, running: 0, detail: null } };
+      return { online: true, health: { contract_version: '1', ok: true, worker_id: 'fake', runner: 'fixture', checks: CHECK_CATALOG.map((c) => c.ref), queued: 0, running: 0, detail: null } };
     },
     async submit(request) {
       n += 1;
