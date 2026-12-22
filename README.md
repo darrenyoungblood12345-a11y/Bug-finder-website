@@ -101,6 +101,26 @@ MODEL_BASE_URL=http://127.0.0.1:8080/v1 TRAFFIC_MODELS=first-local-model,second-
 then add `fixture-lab/team-notes` and review its commits with "User input stays out of logs".
 Without `TRAFFIC_MODELS` this check ends as **Skipped (did not run)**.
 
+Before the first real-model review, an operator can check the configured server and traffic
+models without starting the website or a lab job:
+
+```sh
+MODEL_BASE_URL=http://127.0.0.1:8080/v1 TRAFFIC_MODELS=first-local-model,second-local-model npm run check:traffic-models
+```
+
+Use your actual endpoint and model names in place of the examples. The command also reads
+`.env` when present, including `MODEL_API_KEY` if the server needs one; never put a real key
+in a command or the repository. It sends one short synthetic request to each configured model
+in order, reporting results as Model 1, Model 2, and so on, in `TRAFFIC_MODELS` order. It reports
+whether it received usable text and how long that took, and returns a nonzero exit code if
+configuration or a request fails. `MODEL_TIMEOUT_MS` applies to each model separately. It does
+not download models or start automatically. If an API key is configured, HTTP sends it without
+TLS: use HTTPS or a trusted encrypted connection such as an appropriately configured Tailscale
+network, and never expose the endpoint publicly without suitable access controls.
+It sends the requests to the configured endpoint: an OpenAI-compatible response does not prove
+that the endpoint is local or private. One response per model is a connectivity check, not a
+guarantee of realistic traffic, model quality, full-review speed, or an app's security.
+
 - `e5f7a9b` ("Add sign-in and a form for new notes"): **Failed**. Three findings open: the note
   title, the note body and the sign-in password all appear in the app's output. Each finding
   shows what every model wrote, as which kind of user, and the log lines with the markers and
