@@ -1,14 +1,22 @@
-# Personal agents with Hermes
+# Hermes agents
 
-In live mode the assistant can be a [Hermes Agent](https://github.com/NousResearch/hermes-agent)
-per user and project: every (user, project) pair gets its own Hermes profile, with its own
-home directory and memory. This directory holds what the operator needs to set that up.
-Without it the website talks to the model directly, and in fixture mode it answers from the
-records.
+In live mode the website can use [Hermes Agents](https://github.com/NousResearch/hermes-agent)
+of two kinds. Each agent is its own Hermes profile, with its own home directory and memory:
 
-Everything here was run against Hermes Agent 0.19.0 with a stand-in model server
-(`tests/hermes/real-hermes.test.ts`, run with `REAL_HERMES_BIN=/path/to/hermes`). It has not
-been run against a real model yet.
+- A **project agent** answers in the assistant of one project. Every (user, project) pair has
+  its own.
+- A **personal agent** answers in the "Personal agent" section, about all of one user's
+  projects. Every user has one. It is separate from that user's project agents: neither kind
+  sees the other's memory.
+
+This directory holds what the operator needs to set that up. Without it the project assistant
+talks to the model directly, the personal agent section answers from the records, and in
+fixture mode both answer from the records.
+
+Project agents were run against Hermes Agent 0.19.0 with a stand-in model server
+(`tests/hermes/real-hermes.test.ts`, run with `REAL_HERMES_BIN=/path/to/hermes`). They have not
+been run against a real model yet. Personal agents use the same code and routes, but have only
+been tested against stand-ins for Hermes so far.
 
 ## How it works
 
@@ -21,16 +29,23 @@ website ── PUT /v1/agents/<name> ──────► agent manager (src/he
    └── DELETE /p/<name>/api/sessions/<id>    (afterwards)
 ```
 
-- The agent's name is `bf-` plus 24 hex characters, derived on the website from the user id
-  and project id after the website has checked that the project belongs to the user. A user
-  never sees, sends or chooses a name.
+- A project agent's name is `bf-` plus 24 hex characters, derived on the website from the user
+  id and project id after the website has checked that the project belongs to the user. A
+  personal agent's name is `bfp-` plus 24 hex characters, derived from the id of the signed-in
+  user. A user never sees, sends or chooses a name.
 - The **agent manager** is the only thing that creates agent homes. It accepts one request,
   "make sure the agent with this name exists", and runs one fixed command. It then writes the
-  template's `config.yaml` and `SOUL.md` into the new home itself, removes any memory that
+  template's `config.yaml` and standing instructions into the new home itself, removes any memory that
   was copied from the template, cleans the home's `.env` and marks the home ready. It can not
   read, list or delete homes, and the website gets no shell, no file access and no `hermes`
   command on the agent host.
-- The website sends the project's current records with every question. The agent's memory is
+- Both kinds are copied from the same template and get the same settings. Only the standing
+  instructions differ: a `bf-` home gets the template's `SOUL.md`, and a `bfp-` home gets the
+  template's `SOUL.personal.md`, saved in the home as `SOUL.md`. The kind of the name decides
+  this and nothing else in a request can. If the template has no `SOUL.personal.md`, the
+  manager refuses to create a personal agent; it never uses the project instructions instead.
+- The website sends the current records with every question: those of the project to a project
+  agent, and those of all the user's projects to a personal agent. The agent's memory is
   for the user's preferences and working context only; the records stay the history of what
   happened, and citations in an answer are still checked against the user's records.
 - Every question is a fresh Hermes run with its own session, so the agent always starts from
@@ -62,9 +77,9 @@ home private to it.
    ```
    hermes profile create bugfinder-template --no-alias --no-skills
    ```
-   Then copy `template-config.yaml` to `profiles/bugfinder-template/config.yaml` and `SOUL.md`
-   to `profiles/bugfinder-template/SOUL.md`, and fill in the model address. Never chat with
-   the template or with the default home.
+   Then copy `template-config.yaml` to `profiles/bugfinder-template/config.yaml`, and `SOUL.md`
+   and `SOUL.personal.md` to `profiles/bugfinder-template/` under the same names, and fill in
+   the model address. Never chat with the template or with the default home.
 4. Start the gateway and keep it running: `hermes gateway run`. Check it with
    `curl http://127.0.0.1:8642/health`.
 5. Start the agent manager from a checkout of this repository, as the same account and with
@@ -78,8 +93,27 @@ home private to it.
    exist yet, the agent manager's health route; it never creates an agent itself. If the page
    says the agent host is reachable but the agent is not ready, check the agent manager.
 
-An agent's home is created the first time its user asks a question in that project, and it
-starts with an empty memory.
+An agent's home is created the first time its user asks a question in that project (for a
+personal agent: in the "Personal agent" section), and it starts with an empty memory.
+
+### Adding personal agents to an existing install
+
+1. On the agent host, update the checkout the agent manager runs from. It then contains
+   `deploy/hermes/SOUL.personal.md`.
+2. From the root of that checkout and as the Hermes account, copy the file into the template
+   profile, next to the `SOUL.md` that is there already:
+   ```
+   cp deploy/hermes/SOUL.personal.md "${HERMES_HOME:-$HOME/.hermes}/profiles/bugfinder-template/"
+   ```
+3. Restart the agent manager. Until then the older version keeps running, which does not know
+   personal agents and refuses their names. The gateway needs no change.
+4. Update and restart the website.
+
+Existing project agents, their names and their memory are not touched. Until steps 1 to 3 are
+done, project agents keep working and a user without a personal agent is told that theirs is
+not available. The manager logs a warning at start when the file is missing. With the manager
+secret, `GET /v1/health/personal` on the manager answers `{"ok":true}` once personal agents can
+be created; `GET /v1/health` is about project agents only.
 
 ## What to know before relying on it
 
@@ -105,10 +139,13 @@ starts with an empty memory.
   `curl -X DELETE -H "Authorization: Bearer <key>" http://127.0.0.1:8642/p/<name>/api/sessions/<id>`
   (the key the website uses for that agent). Nothing retries it later on its own.
   Protect and back up the Hermes home like the website's database. Nothing
-  removes an agent's home when its project goes away; remove it by hand with
+  removes an agent's home when its project or its user goes away; remove it by hand with
   `hermes profile delete <name>` while the gateway is stopped.
-- **Changing the template does not change existing agents.** Each agent's settings are
-  written when it is created.
+- **A personal agent's memory spans projects.** What a user tells it about one project can come
+  up when they ask about another. It is still that one user's memory only.
+- **Changing the template does not change existing agents.** Each agent's settings and standing
+  instructions are written when it is created. This holds for both kinds: a later edit of
+  `SOUL.personal.md` reaches new personal agents only.
 - **The tool check has blind spots.** The website asks Hermes which tools an agent has and
   refuses the agent if anything but memory is reported. Hermes 0.19.0 does not report
   everything there: MCP servers added with an `mcp_servers` section, and a few built-in
@@ -120,8 +157,9 @@ starts with an empty memory.
   two minutes, or runs left over when the website restarts. In those cases a run may still
   finish on the agent host, and could save a memory note, while the next question starts.
 - **Logs.** Hermes writes the first 80 characters of every prompt to `logs/agent.log` in the
-  agent's home and in the default home. With this website's prompts that is a fixed heading
-  and the start of the repository's name.
+  agent's home and in the default home. With the project assistant's prompts that is a fixed
+  heading and the start of the repository's name. For a personal agent, expect the start of
+  its prompt there too.
 - **Outages.** A model that refuses or is unreachable shows up as a failed run once
   Hermes has finished retrying. A model that never answers is given up on after
   `MODEL_TIMEOUT_MS` (10 minutes by default); the run is then stopped and the user gets the
@@ -158,5 +196,8 @@ starts with an empty memory.
   reachable by anyone but the website.
 - **Injected text.** Repository content reaches the agent inside the records, marked as data.
   A model that follows instructions hidden there could save a misleading note to its memory.
-  The damage is limited to that one user's agent for that one project, the records outrank
-  memory in every prompt, and the website checks every cited id, but the risk is not zero.
+  For a project agent the damage is limited to that one user's agent for that one project. A
+  personal agent reads the records of all its user's projects, so text hidden in one project
+  could affect its answers about the others, but not another user's agent. The records outrank
+  memory in the standing instructions of both kinds, and the website checks every cited id,
+  but the risk is not zero.

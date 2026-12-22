@@ -24,7 +24,7 @@ export interface AssistantView {
   notes: ProjectNote[];
 }
 
-const SOURCE_LABELS: Record<AssistantMessage['source'], string> = {
+export const SOURCE_LABELS: Record<AssistantMessage['source'], string> = {
   records: 'From the records',
   model: 'Local model',
   agent: 'Your agent',
@@ -34,8 +34,15 @@ const SOURCE_LABELS: Record<AssistantMessage['source'], string> = {
 
 const CITED_ID = /\[((?:run|fnd)_[0-9a-z]{8,40})\]/g;
 
-/** Escapes the text and turns `[run_…]` / `[fnd_…]` into links, but only for ids among the citations. */
-export function linkCitations(text: string, citations: Citation[]): SafeHtml {
+/** The repository a cited record belongs to, or null when that is not known. */
+export type CitationProject = (citation: Citation) => string | null;
+
+/**
+ * Escapes the text and turns `[run_…]` / `[fnd_…]` into links, but only for ids among the citations.
+ * With `projectOf`, a link also names its record's project. The name is inside the link, where
+ * the message's own words can never be, so a message cannot imitate it.
+ */
+export function linkCitations(text: string, citations: Citation[], projectOf?: CitationProject): SafeHtml {
   const allowed = new Map(citations.map((c) => [c.id, c.type]));
   const parts: SafeHtml[] = [];
   let last = 0;
@@ -45,7 +52,9 @@ export function linkCitations(text: string, citations: Citation[]): SafeHtml {
     if (!type) continue;
     const start = match.index ?? 0;
     parts.push(html`${text.slice(last, start)}`);
-    parts.push(html`[<a href="/${type === 'run' ? 'runs' : 'findings'}/${id}">${id}</a>]`);
+    const project = projectOf?.({ type, id });
+    const label = project ? html` <span class="citation__project">· ${project}</span>` : '';
+    parts.push(html`[<a href="/${type === 'run' ? 'runs' : 'findings'}/${id}">${id}${label}</a>]`);
     last = start + match[0].length;
   }
   parts.push(html`${text.slice(last)}`);
@@ -72,9 +81,11 @@ function statusLine(view: AssistantView): string {
 export function renderAssistant(ctx: PageContext, view: AssistantView): string {
   const { project } = view;
   return layout(ctx, {
+    section: 'projects',
     title: `Assistant: ${project.repoFullName}`,
     body: html`<h1>Assistant for ${project.repoFullName}</h1>
       ${notice('info', statusLine(view))}
+      <p class="muted">This assistant is about this project only. To ask about all of your projects together, open the <a href="/agent">Personal agent</a> page.</p>
       <section class="card">
         <h2>What changed since the last run</h2>
         ${view.changes.lines.length

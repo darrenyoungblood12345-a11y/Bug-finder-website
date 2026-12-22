@@ -14,13 +14,14 @@ import {
 } from '../../core/errors.ts';
 import { isId } from '../../core/ids.ts';
 import type { RepoRef } from '../../core/ports.ts';
-import type { CheckRef, Project, User } from '../../core/types.ts';
+import type { CheckRef, Citation, Project, User } from '../../core/types.ts';
 import { GITHUB_UNAVAILABLE } from '../errors.ts';
 import { formField, idParam, newRequestToken, pageContext, requireAuth, requirePost, sendHtml, textField } from '../context.ts';
 import { formatTime } from '../labels.ts';
 import { renderAssistant } from '../views/assistant.ts';
 import { renderCompare } from '../views/compare.ts';
 import { renderFinding } from '../views/finding.ts';
+import { NEWEST_MESSAGE_ID, renderPersonalAgent } from '../views/personal-agent.ts';
 import { renderProject } from '../views/project.ts';
 import type { CommitListState, ProjectView, ReviewSelection } from '../views/project.ts';
 import { renderProjects } from '../views/projects.ts';
@@ -173,6 +174,41 @@ async function sendProjectPage(
 ) {
   const project = ownedProject(services, user.id, projectId);
   return sendHtml(reply, renderProject(pageContext(services, request), await projectView(services, user, project, message, runsBefore, selection)), status);
+}
+
+/**
+ * The repository a cited run or finding belongs to, from the user's own records in the current
+ * mode. Null for anything else, such as another user's id. A conversation often cites the same
+ * record again, so each is looked up once per page.
+ */
+function citationProjects(services: Services, userId: string): (citation: Citation) => string | null {
+  const { store, config } = services;
+  const known = new Map<string, string | null>();
+  return ({ type, id }) => {
+    const seen = known.get(id);
+    if (seen !== undefined) return seen;
+    const projectId = type === 'run' ? store.getRun(userId, id)?.projectId : store.getFinding(userId, id)?.finding.projectId;
+    const project = projectId ? store.getProject(userId, projectId) : null;
+    const name = project && project.mode === config.mode ? project.repoFullName : null;
+    known.set(id, name);
+    return name;
+  };
+}
+
+/** `refused` is a question that was not accepted: the reason is shown and what the person typed is kept. */
+async function sendPersonalAgentPage(services: Services, request: FastifyRequest, reply: FastifyReply, user: User, refused: { reason: string; question: string } | null = null) {
+  const { personalAgent } = services;
+  return sendHtml(
+    reply,
+    renderPersonalAgent(pageContext(services, request), {
+      status: await personalAgent.status(user.id),
+      projects: personalAgent.projects(user.id),
+      messages: personalAgent.history(user.id),
+      projectOf: citationProjects(services, user.id),
+      refused,
+    }),
+    refused ? 400 : 200,
+  );
 }
 
 export function registerPageRoutes(app: FastifyInstance, services: Services): void {
@@ -334,5 +370,24 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
     if (!services.assistant.listNotes(user.id, project.id).some((n) => n.id === noteId)) throw new NotFoundError();
     services.assistant.deleteNote(user.id, noteId);
     return reply.redirect(`/projects/${project.id}/assistant`, 303);
+  });
+
+  app.get('/agent', async (request, reply) => {
+    const { user } = requireAuth(services, request);
+    return sendPersonalAgentPage(services, request, reply, user);
+  });
+
+  app.post('/agent/ask', async (request, reply) => {
+    const { user } = requirePost(services, request);
+    try {
+      // A browser sends each line break as two characters but counts it as one against the form's limit.
+      const question = textField(request.body, 'question', 'The question').replace(/\r\n/g, '\n');
+      await services.personalAgent.ask(user, question);
+    } catch (err) {
+      if (!(err instanceof ValidationError)) throw err;
+      const typed = formField(request.body, 'question');
+      return sendPersonalAgentPage(services, request, reply, user, { reason: err.message, question: typeof typed === 'string' ? typed : '' });
+    }
+    return reply.redirect(`/agent#${NEWEST_MESSAGE_ID}`, 303);
   });
 }

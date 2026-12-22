@@ -12,9 +12,10 @@ const WORD_CHAR = /[A-Za-z0-9_]/;
 const ELLIPSIS = '...';
 export const MAX_REPLY_CHARS = 8000;
 
-function isValid(store: Store, userId: string, projectId: string, id: string): boolean {
-  if (id.startsWith('run_')) return store.getRun(userId, id)?.projectId === projectId;
-  return store.getFinding(userId, id)?.finding.projectId === projectId;
+/** The project of the user's run or finding with this id. Null when there is none, or it is someone else's. */
+export function projectOfRecord(store: Store, userId: string, id: string): string | null {
+  if (id.startsWith('run_')) return store.getRun(userId, id)?.projectId ?? null;
+  return store.getFinding(userId, id)?.finding.projectId ?? null;
 }
 
 /**
@@ -34,15 +35,26 @@ function idsIn(text: string): string[] {
 }
 
 /**
- * Keeps only references to this user's records in this project. Others are removed from
- * the text and counted in a closing note. The reply is clipped to MAX_REPLY_CHARS first,
- * and `citations` lists only the valid ids that remain in the stored text.
+ * Keeps only references to this user's records in this project (or, given a set, in these
+ * projects). Others are removed from the text and counted in a closing note, which calls the
+ * records `recordsName`. The reply is clipped to MAX_REPLY_CHARS first, and `citations` lists
+ * only the valid ids that remain in the stored text.
  */
-export function checkModelCitations(store: Store, userId: string, projectId: string, reply: string): { content: string; citations: Citation[] } {
+export function checkModelCitations(
+  store: Store,
+  userId: string,
+  projects: string | ReadonlySet<string>,
+  reply: string,
+  recordsName = "this project's records",
+): { content: string; citations: Citation[] } {
+  const allowed = typeof projects === 'string' ? new Set([projects]) : projects;
   const clipped = clip(reply.trim(), MAX_REPLY_CHARS);
 
   const validity = new Map<string, boolean>();
-  for (const id of idsIn(clipped)) validity.set(id, isValid(store, userId, projectId, id));
+  for (const id of idsIn(clipped)) {
+    const projectId = projectOfRecord(store, userId, id);
+    validity.set(id, projectId !== null && allowed.has(projectId));
+  }
   let removed = 0;
   for (const ok of validity.values()) if (!ok) removed += 1;
 
@@ -56,7 +68,7 @@ export function checkModelCitations(store: Store, userId: string, projectId: str
       .trim();
   }
 
-  const note = removed > 0 ? `(${removed} reference(s) removed: not found in this project's records.)` : '';
+  const note = removed > 0 ? `(${removed} reference(s) removed: not found in ${recordsName}.)` : '';
   const room = MAX_REPLY_CHARS - (note ? note.length + 2 : 0);
   content = clip(content, room);
   if (note) content = content ? `${content}\n\n${note}` : note;
@@ -149,7 +161,8 @@ const STATUS_SUPPORTS: Record<string, readonly Claim[]> = {
 export interface SuppliedRecords {
   /** Newest first. */
   reports: RunReport[];
-  findings: Array<{ id: string; status: string; resolvedRunId: string | null; check?: string; title?: string }>;
+  /** `projectId` is needed only when the records are of more than one project. */
+  findings: Array<{ id: string; status: string; resolvedRunId: string | null; check?: string; title?: string; projectId?: string }>;
 }
 
 type SuppliedFinding = SuppliedRecords['findings'][number];
@@ -159,6 +172,24 @@ export interface ClaimCheck {
   contradicted: number;
   /** Statements about an outcome that cite no record sent with this question, or none that settles it. */
   unverified: number;
+}
+
+/** One claim of a statement: how it was read, what was decided, and the records that decided it. */
+export interface StatedClaim extends ClaimAt {
+  result: 'checked' | 'contradicted' | 'unverified';
+  /** Ids of the runs or findings the claim was held against. Empty when nothing cited could settle it. */
+  restsOn: string[];
+}
+
+/** One clause of a reply, as `readStatements` read it. `from` and `to` are its place in the collapsed text. */
+export interface Statement {
+  from: number;
+  to: number;
+  claims: StatedClaim[];
+  /** Ids of the checks the clause names. */
+  checks: string[];
+  /** Ids cited for the clause, its own or carried over, without those it is only compared with. */
+  cited: string[];
 }
 
 type Verdict = 'supports' | 'contradicts' | 'unknown';
@@ -178,8 +209,11 @@ function wordsOf(text: string): string[] {
   return text.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 0);
 }
 
-/** Whitespace runs collapsed (lines kept, blank lines kept as one), so every pattern below sees short gaps. */
-function collapseSpace(text: string): string {
+/**
+ * Whitespace runs collapsed (lines kept, blank lines kept as one), so every pattern below sees
+ * short gaps. Collapsing twice changes nothing more.
+ */
+export function collapseSpace(text: string): string {
   return text
     .replace(/\u2019/g, "'")
     .replace(/[^\S\n]+/g, ' ')
@@ -196,11 +230,13 @@ function citedIn(text: string): Cited[] {
   return out;
 }
 
-/** Splits a sentence into clauses (see CLAUSE_SPLIT). Linear: each piece is tested once. */
-function clausesOf(sentence: string): string[] {
+/** Splits a sentence into clauses (see CLAUSE_SPLIT), each with its place in it. Linear: each piece is tested once. */
+function clausesOf(sentence: string): Array<{ text: string; at: number }> {
   const parts = sentence.split(CLAUSE_SPLIT);
-  const clauses: string[] = [];
+  const clauses: Array<{ text: string; at: number }> = [];
   let current = parts[0] ?? '';
+  let at = 0;
+  let end = current.length;
   let currentClaims = MAY_CLAIM.test(current);
   for (let i = 1; i + 1 < parts.length; i += 2) {
     const delimiter = parts[i]!;
@@ -208,15 +244,17 @@ function clausesOf(sentence: string): string[] {
     const pieceClaims = MAY_CLAIM.test(piece);
     const split = piece.trim() !== '' && currentClaims && (!SOFT_SPLIT.test(delimiter) || pieceClaims || ELIDED_START.test(piece) || ELIDED_END.test(piece));
     if (split) {
-      clauses.push(current);
+      clauses.push({ text: current, at });
       current = piece;
+      at = end + delimiter.length;
       currentClaims = pieceClaims;
     } else {
       current += delimiter + piece;
       currentClaims ||= pieceClaims;
     }
+    end += delimiter.length + piece.length;
   }
-  clauses.push(current);
+  clauses.push({ text: current, at });
   return clauses;
 }
 
@@ -255,12 +293,26 @@ function clausesOf(sentence: string): string[] {
  * statement if it may state an outcome.
  */
 export function checkOutcomeClaims(text: string, supplied: SuppliedRecords): ClaimCheck {
+  const claims = readStatements(text, supplied).flatMap((s) => s.claims);
+  const count = (result: StatedClaim['result']) => claims.filter((c) => c.result === result).length;
+  return { contradicted: count('contradicted'), unverified: count('unverified') };
+}
+
+/**
+ * The reading behind `checkOutcomeClaims`, clause by clause: what each one claims, what was
+ * decided and on which records. Clauses that claim nothing are listed too; questions are not.
+ */
+export function readStatements(text: string, supplied: SuppliedRecords): Statement[] {
   const runs = new Map(supplied.reports.map((r) => [r.run.id, r]));
   const findings = new Map(supplied.findings.map((f) => [f.id, f]));
-  const result: ClaimCheck = { contradicted: 0, unverified: 0 };
+  const statements: Statement[] = [];
 
-  let newest: RunReport | undefined;
-  for (const r of supplied.reports) if (!newest || r.run.createdAt > newest.run.createdAt) newest = r;
+  // Per project: "since [run]" is about the newest run of that run's own project.
+  const newest = new Map<string, RunReport>();
+  for (const r of supplied.reports) {
+    const known = newest.get(r.run.projectId);
+    if (!known || r.run.createdAt > known.run.createdAt) newest.set(r.run.projectId, r);
+  }
 
   const checkIds = new Set<string>(CHECK_CATALOG.map((e) => e.ref.id));
   for (const r of supplied.reports) for (const c of r.checks) checkIds.add(c.checkId);
@@ -325,12 +377,14 @@ export function checkOutcomeClaims(text: string, supplied: SuppliedRecords): Cla
   };
 
   const runResolution = (report: RunReport, c: ClaimAt, said: Set<string>, before: SuppliedFinding[]): Verdict => {
-    const here = supplied.findings.filter((f) => f.resolvedRunId === report.run.id && STATUS_SUPPORTS[f.status]?.includes(c.claim));
+    // Findings of another project say nothing about what this run resolved.
+    const ofProject = supplied.findings.filter((f) => f.projectId === undefined || f.projectId === report.run.projectId);
+    const here = ofProject.filter((f) => f.resolvedRunId === report.run.id && STATUS_SUPPORTS[f.status]?.includes(c.claim));
     if (here.length === 0) return 'contradicts';
-    const named = supplied.findings.filter((f) => [...problemWords.get(f)!].some((w) => said.has(w)));
+    const named = ofProject.filter((f) => [...problemWords.get(f)!].some((w) => said.has(w)));
     if (named.length > 0) return named.some((f) => here.includes(f)) ? 'supports' : 'unknown';
     // "Every finding was fixed in [run]": so must every finding sent be.
-    if (c.every) return supplied.findings.every((f) => here.includes(f)) ? 'supports' : supplied.findings.some((f) => f.status === 'open') ? 'contradicts' : 'unknown';
+    if (c.every) return ofProject.every((f) => here.includes(f)) ? 'supports' : ofProject.some((f) => f.status === 'open') ? 'contradicts' : 'unknown';
     if (before.length > 0) return before.every((f) => here.includes(f)) ? 'supports' : 'unknown';
     return 'supports';
   };
@@ -384,7 +438,7 @@ export function checkOutcomeClaims(text: string, supplied: SuppliedRecords): Cla
     return { claims, unread, cited, said, named: namedChecks(lower, said), every, elided };
   };
 
-  const judge = (c: ClaimAt, cited: Cited[], carried: boolean, subject: Set<string> | null, said: Set<string>, before: SuppliedFinding[]) => {
+  const judge = (c: ClaimAt, cited: Cited[], carried: boolean, subject: Set<string> | null, said: Set<string>, before: SuppliedFinding[]): StatedClaim => {
     const aboutRuns: RunReport[] = [];
     const inRuns: string[] = [];
     const aboutFindings: SuppliedFinding[] = [];
@@ -392,7 +446,7 @@ export function checkOutcomeClaims(text: string, supplied: SuppliedRecords): Cla
       if (x.role === 'compared') continue;
       const report = runs.get(x.id);
       if (report) {
-        const about = x.role === 'since' ? (newest ?? report) : report;
+        const about = x.role === 'since' ? (newest.get(report.run.projectId) ?? report) : report;
         if (!aboutRuns.includes(about)) aboutRuns.push(about);
         if (x.role === 'about' && !inRuns.includes(x.id)) inRuns.push(x.id);
         continue;
@@ -401,33 +455,53 @@ export function checkOutcomeClaims(text: string, supplied: SuppliedRecords): Cla
       if (finding && !aboutFindings.includes(finding)) aboutFindings.push(finding);
     }
     let verdicts: Verdict[] = [];
+    let restsOn: string[] = [];
+    const byFindings = (verdict: (f: SuppliedFinding) => Verdict) => {
+      verdicts = aboutFindings.map(verdict);
+      restsOn = aboutFindings.map((f) => f.id);
+    };
     if (c.claim === 'fixed' || c.claim === 'resolved' || c.claim === 'open') {
-      if (aboutFindings.length > 0) verdicts = aboutFindings.map((f) => findingResolution(f, c, inRuns));
-      else if (c.claim !== 'open' && !c.negated) verdicts = inRuns.map((id) => runResolution(runs.get(id)!, c, said, before));
-    } else if (aboutRuns.length > 0) verdicts = aboutRuns.map((r) => runOutcome(r, c, subject));
-    else verdicts = aboutFindings.map((f) => findingOutcome(f, c));
+      if (aboutFindings.length > 0) byFindings((f) => findingResolution(f, c, inRuns));
+      else if (c.claim !== 'open' && !c.negated) {
+        verdicts = inRuns.map((id) => runResolution(runs.get(id)!, c, said, before));
+        restsOn = inRuns;
+      }
+    } else if (aboutRuns.length > 0) {
+      verdicts = aboutRuns.map((r) => runOutcome(r, c, subject));
+      restsOn = aboutRuns.map((r) => r.run.id);
+    } else byFindings((f) => findingOutcome(f, c));
 
-    if (verdicts.includes('contradicts') && !carried) result.contradicted += 1;
-    else if (verdicts.length === 0 || verdicts.some((v) => v !== 'supports')) result.unverified += 1;
+    if (verdicts.includes('contradicts') && !carried) return { ...c, result: 'contradicted', restsOn };
+    return { ...c, result: verdicts.length === 0 || verdicts.some((v) => v !== 'supports') ? 'unverified' : 'checked', restsOn };
   };
 
   let body = collapseSpace(text);
   if (body.length > MAX_CHECKED_CHARS) {
     const lastBreak = Math.max(body.lastIndexOf('\n', MAX_CHECKED_CHARS), body.lastIndexOf('. ', MAX_CHECKED_CHARS) + 1);
     const cut = lastBreak > MAX_CHECKED_CHARS / 2 ? lastBreak : MAX_CHECKED_CHARS;
-    if (MAY_CLAIM.test(body.slice(cut))) result.unverified += 1;
+    const rest = MAY_CLAIM.exec(body.slice(cut));
+    if (rest) {
+      // Read as no claim in particular: only that something here was not checked.
+      const claims: StatedClaim[] = [{ claim: 'pass', negated: false, every: false, at: rest.index, result: 'unverified', restsOn: [] }];
+      statements.push({ from: cut, to: body.length, claims, checks: [], cited: [] });
+    }
     body = body.slice(0, cut);
   }
 
   const findingsOf = (cited: Cited[]) => cited.map((x) => findings.get(x.id)).filter((f): f is SuppliedFinding => f !== undefined);
   let carryIntoList: Cited[] = [];
+  let nextParagraph = 0;
   for (const paragraph of body.split('\n\n')) {
+    let nextSentence = nextParagraph;
+    nextParagraph += paragraph.length + 2;
     const lines = paragraph.split('\n').filter((l) => l.trim() !== '');
     const isList = lines.length > 0 && lines.every((l) => LIST_ITEM.test(l));
     let context: Cited[] = isList ? carryIntoList : [];
     let last = '';
     let lastClaims: ClaimAt[] = [];
     for (const sentence of paragraph.split(SENTENCE_BREAK)) {
+      const sentenceAt = nextSentence;
+      nextSentence += sentence.length + 1; // SENTENCE_BREAK is always one character
       if (!sentence.trim()) continue;
       last = sentence;
       const own = citedIn(sentence).filter((x) => x.role !== 'compared');
@@ -436,36 +510,33 @@ export function checkOutcomeClaims(text: string, supplied: SuppliedRecords): Cla
       if (sentence.trim().endsWith('?')) continue; // a question is not a claim
       let subjectBefore: Set<string> | null = null;
       let findingsBefore = findingsOf(previous);
-      for (const clause of clausesOf(sentence)) {
+      for (const { text: clause, at } of clausesOf(sentence)) {
         const facts = read(clause);
         const ownFindings = findingsOf(facts.cited.filter((x) => x.role !== 'compared'));
         let subject: Set<string> | null = facts.named.size > 0 ? facts.named : null;
         if (!subject && ownFindings.some((f) => f.check)) subject = new Set(ownFindings.flatMap((f) => (f.check ? [f.check] : [])));
         if (!subject && !facts.every) subject = subjectBefore;
         const claims = facts.claims.length > 0 ? facts.claims : facts.elided ? lastClaims.map((c) => ({ ...c, every: facts.every, at: 0 })) : [];
-        if (claims.length > 0) {
-          lastClaims = claims;
-          let cited = facts.cited;
-          let carried = false;
-          if (cited.length === 0) cited = own.length > 0 ? own : ((carried = true), context);
-          for (const c of claims) {
-            if (facts.unread) {
-              result.unverified += 1;
-              continue;
-            }
-            // Within a clause with several claims, an id of the clause belongs to the nearest one;
-            // a claim nearest to none is read against them all.
-            const mine = claims.length > 1 && cited === facts.cited ? cited.filter((x) => nearest(claims, x.at) === c) : cited;
-            judge(c, mine.length > 0 ? mine : cited, carried, subject, facts.said, findingsBefore);
-          }
-        }
+        if (claims.length > 0) lastClaims = claims;
+        let cited = facts.cited;
+        let carried = false;
+        if (cited.length === 0) cited = own.length > 0 ? own : ((carried = true), context);
+        const stated = claims.map((c): StatedClaim => {
+          if (facts.unread) return { ...c, result: 'unverified', restsOn: [] };
+          // Within a clause with several claims, an id of the clause belongs to the nearest one;
+          // a claim nearest to none is read against them all.
+          const mine = claims.length > 1 && cited === facts.cited ? cited.filter((x) => nearest(claims, x.at) === c) : cited;
+          return judge(c, mine.length > 0 ? mine : cited, carried, subject, facts.said, findingsBefore);
+        });
+        const from = sentenceAt + at;
+        statements.push({ from, to: from + clause.length, claims: stated, checks: [...facts.named], cited: cited.filter((x) => x.role !== 'compared').map((x) => x.id) });
         subjectBefore = subject;
         if (ownFindings.length > 0) findingsBefore = ownFindings;
       }
     }
     carryIntoList = last.trim().endsWith(':') ? context : [];
   }
-  return result;
+  return statements;
 }
 
 function nearest(claims: ClaimAt[], at: number): ClaimAt {
@@ -480,6 +551,20 @@ const UNVERIFIED_NOTE = /\n*\(Not checked against the records: \d+ statement\(s\
 /** The reply as the model or agent wrote it, without the note markUnverified added for the reader. */
 export function withoutUnverifiedNote(content: string): string {
   return content.replace(UNVERIFIED_NOTE, '');
+}
+
+/**
+ * A reply as it came from the model or agent, trimmed, with any copy of the "not checked" note
+ * taken off. Such a copy is the model's, not the checker's: the stored reply carries the note
+ * only when the checker adds it.
+ */
+export function withoutCopiedNotes(content: string): string {
+  let reply = content.trim();
+  for (let before = ''; before !== reply; ) {
+    before = reply;
+    reply = withoutUnverifiedNote(reply).trimEnd();
+  }
+  return reply;
 }
 
 /**

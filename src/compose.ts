@@ -7,7 +7,7 @@ import path from 'node:path';
 import type { AppConfig } from './config.ts';
 import type { Clock } from './core/clock.ts';
 import { systemClock } from './core/clock.ts';
-import type { AgentDirectory, AssistantService, AuthService, GitHubProvider, LabAdapter, ModelClient, ReviewService, Store } from './core/ports.ts';
+import type { AgentDirectory, AssistantService, AuthService, GitHubProvider, LabAdapter, ModelClient, PersonalAgentService, ReviewService, Store } from './core/ports.ts';
 import type { LabEngine } from './lab/ports.ts';
 import { openStore } from './db/index.ts';
 import { createAuthService } from './auth/index.ts';
@@ -21,6 +21,7 @@ import { createModelClient } from './model/client.ts';
 import { createReviewService } from './reviews/index.ts';
 import { createAssistantService } from './assistant/index.ts';
 import { createHermesAgents } from './hermes/agents.ts';
+import { createPersonalAgentService } from './personal-agent/index.ts';
 
 export interface Logger {
   info(msg: string): void;
@@ -45,10 +46,12 @@ export interface Services {
   github: GitHubProvider;
   lab: LabAdapter;
   model: ModelClient;
-  /** Personal agents, one per user and project. Null when no agent host is configured. */
+  /** The agent host: one agent per user and project, plus one personal agent per user. Null when no agent host is configured. */
   agents: AgentDirectory | null;
   reviews: ReviewService;
   assistant: AssistantService;
+  /** The personal agent section: one conversation per user about all of their projects. */
+  personalAgent: PersonalAgentService;
   /** The in-process lab engine. Present in fixture mode only (unless the lab was overridden). */
   labEngine: LabEngine | null;
   /** Starts polling the lab for active runs. Safe to call once. */
@@ -115,6 +118,7 @@ export function composeServices(config: AppConfig, overrides: ServiceOverrides =
         ? createHermesAgents({ hermes: config.hermes, model: config.model, fetch: overrides.fetch, logger })
         : null;
   const assistant = createAssistantService({ store, model, agents, reviews, mode: config.mode, clock });
+  const personalAgent = createPersonalAgentService({ store, agents, reviews, mode: config.mode, clock });
 
   let timer: NodeJS.Timeout | null = null;
   let ticking = false;
@@ -131,6 +135,7 @@ export function composeServices(config: AppConfig, overrides: ServiceOverrides =
     agents,
     reviews,
     assistant,
+    personalAgent,
     labEngine,
     startPolling() {
       if (timer) return;

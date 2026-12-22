@@ -266,6 +266,21 @@ export const MIGRATIONS: readonly string[] = [
   `
   ALTER TABLE assistant_messages ADD COLUMN turn_id TEXT;
   `,
+  // A user's conversation with their personal agent. It belongs to the user, not to a project:
+  // the personal agent talks about all of the user's projects.
+  `
+  CREATE TABLE personal_agent_messages (
+    id         TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    role       TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+    content    TEXT NOT NULL,
+    citations  TEXT NOT NULL,
+    source     TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    turn_id    TEXT
+  );
+  CREATE INDEX personal_agent_messages_user ON personal_agent_messages (user_id, created_at);
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

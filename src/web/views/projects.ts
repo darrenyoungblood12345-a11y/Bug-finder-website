@@ -74,10 +74,12 @@ function repoSection(ctx: PageContext, view: ProjectsView): SafeHtml {
 
 export function renderProjects(ctx: PageContext, view: ProjectsView): string {
   return layout(ctx, {
+    section: 'projects',
     title: 'Projects',
     body: html`<h1>Your projects</h1>
       ${view.message ? notice(view.message.kind, view.message.text) : ''}
       <section class="card">${projectTable(view.projects)}</section>
+      <p class="muted">Each project has an assistant for questions about that project. To ask about all of your projects together, open the <a href="/agent">Personal agent</a> page.</p>
       <section class="card"><h2>Add a repository</h2>${repoSection(ctx, view)}</section>`,
   });
 }

@@ -10,8 +10,13 @@ export interface PageContext {
   csrfToken: string | null;
 }
 
+/** The parts of the site the header links to. */
+export type Section = 'projects' | 'agent';
+
 export interface PageOptions {
   title: string;
+  /** The section this page belongs to, marked in the navigation. Left out on pages that belong to none, such as errors. */
+  section?: Section;
   body: HtmlValue;
   /** Seconds; adds a meta refresh while a run is active. */
   refreshSeconds?: number;
@@ -23,6 +28,21 @@ export function csrfField(ctx: PageContext): SafeHtml {
 
 export function notice(kind: 'info' | 'warning' | 'error', message: HtmlValue): SafeHtml {
   return html`<div class="notice notice--${kind}" role="${kind === 'info' ? 'status' : 'alert'}">${message}</div>`;
+}
+
+const SECTIONS: Array<{ id: Section; href: string; label: string }> = [
+  { id: 'projects', href: '/projects', label: 'Projects' },
+  { id: 'agent', href: '/agent', label: 'Personal agent' },
+];
+
+function navigation(current: Section | undefined): SafeHtml {
+  return html`<nav class="site-nav" aria-label="Main">
+    ${SECTIONS.map((s) =>
+      s.id === current
+        ? html`<a class="site-nav__link site-nav__link--current" href="${s.href}" aria-current="page">${s.label}</a>`
+        : html`<a class="site-nav__link" href="${s.href}">${s.label}</a>`,
+    )}
+  </nav>`;
 }
 
 export function layout(ctx: PageContext, page: PageOptions): string {
@@ -46,6 +66,7 @@ ${refresh}
 <body>
 <header class="site-header">
   <a class="site-header__brand" href="/">Bug Finder</a>
+  ${ctx.user ? navigation(page.section) : ''}
   ${account}
 </header>
 ${banner}

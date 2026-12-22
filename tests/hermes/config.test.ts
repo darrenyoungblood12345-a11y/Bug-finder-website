@@ -91,5 +91,6 @@ describe('agent manager settings', () => {
     // Hermes' own default home has every tool: it is never a template for agents.
     expect(() => loadAgentManagerConfig({ AGENT_MANAGER_SECRET: MANAGER_SECRET, HOME: '/home/example', HERMES_TEMPLATE_PROFILE: 'default' })).toThrow(ConfigError);
     expect(() => loadAgentManagerConfig({ AGENT_MANAGER_SECRET: MANAGER_SECRET, HOME: '/home/example', HERMES_TEMPLATE_PROFILE: 'bf-0123456789abcdef01234567' })).toThrow(ConfigError);
+    expect(() => loadAgentManagerConfig({ AGENT_MANAGER_SECRET: MANAGER_SECRET, HOME: '/home/example', HERMES_TEMPLATE_PROFILE: 'bfp-0123456789abcdef01234567' })).toThrow(ConfigError);
   });
 });

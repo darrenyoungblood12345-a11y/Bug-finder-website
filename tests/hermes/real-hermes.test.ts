@@ -21,7 +21,7 @@ import type { AgentDirectory, AssistantService } from '../../src/core/ports.ts';
 import { createHermesAgents } from '../../src/hermes/agents.ts';
 import { createHermesAgentClient } from '../../src/hermes/client.ts';
 import { AGENT_MARKER_FILE, createAgentProvisioner, createManagerServer, defaultHermesRun } from '../../src/hermes/manager.ts';
-import { agentNameFor } from '../../src/hermes/names.ts';
+import { agentNameFor, personalAgentNameFor } from '../../src/hermes/names.ts';
 import { SHA_1, addRun, failResult, fakeModel, fakeReviews, world } from '../assistant/helpers.ts';
 import type { World } from '../assistant/helpers.ts';
 import { MANAGER_SECRET } from './helpers.ts';
@@ -202,6 +202,7 @@ describe.skipIf(!HERMES_BIN)('with a real Hermes install', () => {
     const templateDir = path.join(hermesHome, 'profiles', TEMPLATE);
     fs.writeFileSync(path.join(templateDir, 'config.yaml'), pointAtModel(fs.readFileSync(path.join(DEPLOY, 'template-config.yaml'), 'utf8')));
     fs.copyFileSync(path.join(DEPLOY, 'SOUL.md'), path.join(templateDir, 'SOUL.md'));
+    fs.copyFileSync(path.join(DEPLOY, 'SOUL.personal.md'), path.join(templateDir, 'SOUL.personal.md'));
     // Something the template "knows" that no agent may inherit.
     fs.mkdirSync(path.join(templateDir, 'memories'), { recursive: true });
     fs.writeFileSync(path.join(templateDir, 'memories', 'USER.md'), 'template-only-memory\n');
@@ -399,6 +400,20 @@ describe.skipIf(!HERMES_BIN)('with a real Hermes install', () => {
       fs.writeFileSync(config, original);
     }
     expect((await assistant.ask(w.bob, w.bobProject.id, 'And now?')).map((r) => r.source)).toEqual(['agent']);
+  }, 120_000);
+
+  it('gives a user a personal agent with its own instructions, apart from their project agents', async () => {
+    seen.length = 0;
+    expect(await agents.personalReadiness!(w.alice.id)).toEqual({ gateway: true, agent: 'pending' });
+    const client = await agents.personalClientFor(w.alice.id);
+    expect((await client.chat({ system: 'site rules', messages: [{ role: 'user', content: 'What is open?' }] })).content).toBe('The records show what the lab observed.');
+    const home = path.join(hermesHome, 'profiles', personalAgentNameFor(w.alice.id));
+    expect(fs.readFileSync(path.join(home, 'SOUL.md'), 'utf8')).toBe(fs.readFileSync(path.join(DEPLOY, 'SOUL.personal.md'), 'utf8'));
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.tools).toEqual(['memory']);
+    expect(seen[0]!.system).toContain('for all of their software projects');
+    expect(seen[0]!.system).not.toContain('three short bullet points'); // what the project agent was told
+    expect(await agents.personalReadiness!(w.alice.id)).toEqual({ gateway: true, agent: 'ready' });
   }, 120_000);
 
   it('answers from the records when the gateway itself is down', async () => {

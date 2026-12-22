@@ -12,7 +12,8 @@ operator-approved checks. The site shows the exact commit, which checks ran, wha
 expected and observed, sanitized evidence and a suggested fix. The developer then picks the
 corrected commit, reruns the same checks, and sees both runs side by side. A finding is
 marked fixed only when the same check passes on a newer commit. An assistant answers
-questions about the project's history from the stored records.
+questions about the project's history from the stored records. A separate section, the
+personal agent, answers questions about all of the user's projects together.
 
 ## Parts
 
@@ -25,7 +26,8 @@ questions about the project's history from the stored records.
 | Lab checks | `src/lab/checks/`, `src/lab/executors/`, `src/lab/traffic.ts`, `lab-probe/`, `fixtures/repos/` | The checks themselves and the two ways to run them (fixture, Docker), plus the traffic models that write input for the input-logging check. Implements `JobExecutor`. |
 | Reviews | `src/reviews/` | Start a review, sync results, finding lifecycle, run comparison. Implements `ReviewService`. |
 | Assistant | `src/assistant/`, `src/model/` | Record-based summaries, local model client, citations, notes. Implements `AssistantService`, `ModelClient`, `SourceReviewer`. |
-| Personal agents | `src/hermes/`, `deploy/hermes/` | Optional. One Hermes agent per user and project: naming, the gateway client, and the agent manager that creates homes. Implements `AgentDirectory`. |
+| Personal agent section | `src/personal-agent/` | One conversation per user about all of their projects, answered by the user's personal agent or from the records. Implements `PersonalAgentService`. |
+| Hermes agents | `src/hermes/`, `deploy/hermes/` | Optional. One project agent per user and project, behind the per-project assistant, and one personal agent per user: naming, the gateway client, and the agent manager that creates homes. Implements `AgentDirectory`. |
 | Web | `src/web/`, `public/` | Fastify pages and JSON API. No business rules of its own. |
 | Composition | `src/compose.ts`, `src/server.ts` | Wires real implementations together from `AppConfig`. |
 
@@ -67,7 +69,38 @@ questions about the project's history from the stored records.
    submitted; whether a check passes is decided by the lab from markers it adds itself.
 7. **No cloud inference.** If the local model is unavailable, the chat says so and reports
    stay readable.
-8. **Assistant memory is scoped by user and project**, both, on every read and write.
+8. **Assistant memory is scoped by user and project**, both, on every read and write. The
+   personal agent's memory and conversation are scoped by user, and it is given the records of
+   that user's projects only.
+
+## The personal agent section
+
+`GET /agent` shows the page and `POST /agent/ask` takes a question. It sits beside the
+per-project assistant (`/projects/:projectId/assistant`) and does not change it.
+
+- **Its own agent.** Each user has one personal agent, separate from all of their project
+  agents, with its own home and memory. `AgentDirectory.personalClientFor` returns its client.
+- **What it is given.** Every question goes out with the records of every project the user owns
+  in the site's current mode, inside the agent's context budget. Citations are checked as the
+  assistant checks them, and the page links only ids that passed.
+- **What is not checked.** The site checks that every cited record is the user's own, and checks
+  stated results against the cited records. It cannot reliably read which project a sentence is
+  about, so repository names never support or contradict a statement; they only add doubt
+  (`src/personal-agent/claims.ts`): a statement that names a project, or follows the mention of
+  one, and rests on another project's record is kept with the "not checked" note. A project
+  named only after the statement is not seen. To make the binding visible either way, each link
+  names its record's project, looked up in the user's stored records when the page is rendered.
+- **Storage.** The conversation is stored per user in `personal_agent_messages`.
+- **No agent.** In fixture mode, and in live mode without an agent host, answers come straight
+  from the records and the page says so. There is no fallback to the bare model, because the
+  section is about the person's own agent.
+- **No reply.** When the agent cannot be reached or set up, is busy, does not pass the checks
+  made before a question, or its run fails, times out or ends without an answer, the user gets
+  an outage notice followed by an answer from the records.
+- **A reply that is not shown.** A reply that is empty, cut off, or contradicted by the records
+  it cited is not shown, and a question too large for the agent's context window is not sent.
+  There is no outage notice then: the answer comes from the records and begins with the reason.
+- **State.** Unit tested with stand-ins. Never run against a real Hermes or a real model.
 
 ## Coding conventions
 
