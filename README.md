@@ -421,11 +421,13 @@ Every request carries `Authorization: Bearer <shared secret>`.
   way round, an older website may ask for a check version the updated worker no longer runs, and
   the worker refuses that review. Let running reviews finish before updating the worker: it
   cannot run a check version it no longer has.
-- **Going back to an older worker**: a worker from before `model_usage` cannot read the job files
-  this release has written, because every finished job's file holds the usage list, also when it is
-  empty. After such a rollback, a finished job whose result the website had not fetched yet is not
-  served, and the website ends that run as lost. A finished job that the website never linked to
-  its run is run again. Updating to this release is not affected.
+- **Going back to an older worker**: a worker from before `model_usage` can read every job file
+  this release writes: the usage of a finished job is in a file of its own next to it
+  (`<job_id>.model-usage`), which the older worker leaves alone. So a finished job that the
+  website has not fetched yet, or never linked to its run, is still there after such a rollback.
+  The exception is a job that finished under the one release that kept the usage inside the job
+  file: the older worker skips it, so let the website fetch those results (with that release or
+  this one) before going back.
 - **Duplicate submission**: the same `idempotency_key` returns the existing job. The same key
   with a different body is refused as `idempotency_conflict`.
 - **Worker interruption**: jobs are kept on disk. A job that was running when the worker

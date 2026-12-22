@@ -62,6 +62,7 @@ const storedJobSchema = z
     accepted_at: timestamp,
     started_at: timestamp.nullable(),
     finished_at: timestamp.nullable(),
+    // Only read here, from files of the release that kept it inside: see USAGE_SUFFIX.
     model_usage: modelUsageListSchema.optional(),
   })
   .superRefine((job, ctx) => {
@@ -76,6 +77,24 @@ const storedJobSchema = z
     }
   });
 
+/**
+ * The model use of a finished job is kept in `<job_id>.model-usage`, next to its job file. A
+ * worker from before it was counted refuses a job file with a key it does not know, and would
+ * forget the job; a file with this name it leaves alone. Any key added to the job file later
+ * needs the same care.
+ *
+ * It is written before the job file and names the ending it belongs to, so whatever a crash
+ * leaves of the two, numbers are never shown for another attempt. They are only numbers: when
+ * they are missing, damaged or cannot be saved, the job is reported without them.
+ */
+const USAGE_SUFFIX = '.model-usage';
+const storedUsageSchema = z.strictObject({
+  format: z.literal(1),
+  attempt: z.number().int().min(1),
+  finished_at: timestamp,
+  model_usage: modelUsageListSchema,
+});
+
 function clone(job: StoredJob): StoredJob {
   return structuredClone(job);
 }
@@ -84,7 +103,7 @@ function assertJobId(jobId: string): void {
   if (!isId(jobId, 'job')) throw new Error('invalid job id');
 }
 
-/** Temp files written by `writeAtomically`: `.<job_id>.<hex>.tmp`, one name per job and store. */
+/** Temp files written by `replaceFile`: `.<job_id>.<hex>.tmp`, one name per job and store. */
 const LEFTOVER_TEMP = /^\.job_[0-9a-z]{8,40}\.[0-9a-f]+\.tmp$/;
 
 /**
@@ -154,8 +173,9 @@ export function createMemoryJobStore(): JobStore {
 }
 
 /**
- * One JSON file per job, `<job_id>.json`, written atomically. Existing files are read once,
- * when the store is created; unreadable or inconsistent files are skipped with a warning.
+ * One JSON file per job, `<job_id>.json`, written atomically, and one for the model use of a
+ * finished job (see USAGE_SUFFIX). Existing files are read once, when the store is created;
+ * unreadable or inconsistent files are skipped with a warning.
  */
 export function createFileJobStore(dir: string, options: { logger?: JobStoreLogger } = {}): JobStore {
   const logger = options.logger;
@@ -170,8 +190,9 @@ export function createFileJobStore(dir: string, options: { logger?: JobStoreLogg
    */
   const tempTag = randomBytes(6).toString('hex');
   const loaded = new Map<string, StoredJob>();
+  const names = new Set(fs.readdirSync(dir).sort());
 
-  for (const name of fs.readdirSync(dir).sort()) {
+  for (const name of names) {
     if (LEFTOVER_TEMP.test(name)) {
       // A write that never reached its rename (the process stopped mid-save).
       try {
@@ -179,6 +200,11 @@ export function createFileJobStore(dir: string, options: { logger?: JobStoreLogg
       } catch {
         logger?.warn('job store: could not remove a leftover temp file');
       }
+      continue;
+    }
+    if (name.endsWith(USAGE_SUFFIX)) {
+      const jobId = name.slice(0, -USAGE_SUFFIX.length);
+      if (isId(jobId, 'job') && !names.has(`${jobId}.json`)) removeUsage(jobId);
       continue;
     }
     if (!name.endsWith('.json')) continue;
@@ -199,6 +225,10 @@ export function createFileJobStore(dir: string, options: { logger?: JobStoreLogg
         continue;
       }
       const { format: _format, ...job } = parsed.data;
+      if (names.has(`${expectedId}${USAGE_SUFFIX}`)) {
+        const usage = readUsage(job);
+        if (usage) job.model_usage = usage;
+      }
       const twin = loaded.get(job.request.idempotency_key);
       if (twin) {
         // Only an uncertain save leaves two jobs for one key: the website was not told about the
@@ -215,10 +245,61 @@ export function createFileJobStore(dir: string, options: { logger?: JobStoreLogg
   }
   for (const job of loaded.values()) memory.save(job);
 
-  function writeAtomically(job: StoredJob): void {
-    const target = path.join(dir, `${job.job_id}.json`);
-    const temp = path.join(dir, `.${job.job_id}.${tempTag}.tmp`);
-    const data = JSON.stringify({ format: 1, ...job });
+  /** Best effort: one that stays is read again at the next start, and matches no job then either. */
+  function removeUsage(jobId: string): void {
+    try {
+      fs.rmSync(path.join(dir, `${jobId}${USAGE_SUFFIX}`), { force: true });
+    } catch {
+      logger?.warn(`job store: could not remove the model use of job ${jobId}, which is no longer needed`);
+    }
+  }
+
+  /** The model use of this very ending of the job, or null. Removes one of an attempt that was cut short. */
+  function readUsage(job: StoredJob): ModelUsageV1[] | null {
+    let raw: unknown;
+    try {
+      raw = JSON.parse(fs.readFileSync(path.join(dir, `${job.job_id}${USAGE_SUFFIX}`), 'utf8'));
+    } catch {
+      raw = null;
+    }
+    const parsed = storedUsageSchema.safeParse(raw);
+    if (!parsed.success) {
+      logger?.warn(`job store: the model use of job ${job.job_id} could not be read; the job is reported without it`);
+      return null;
+    }
+    if (parsed.data.attempt === job.attempt && parsed.data.finished_at === job.finished_at) return parsed.data.model_usage;
+    removeUsage(job.job_id);
+    return null;
+  }
+
+  function saveJob(job: StoredJob): void {
+    const { model_usage, ...record } = job;
+    if (model_usage && job.finished_at !== null) {
+      try {
+        replaceFile(job.job_id, USAGE_SUFFIX, { format: 1, attempt: job.attempt, finished_at: job.finished_at, model_usage });
+      } catch {
+        logger?.warn(`job store: could not save the model use of job ${job.job_id}; after a restart the job is reported without it`);
+      }
+    }
+    replaceFile(job.job_id, '.json', { format: 1, ...record });
+    // Covers both files: they are in the same directory.
+    let synced: boolean;
+    try {
+      synced = syncDirectory(dir);
+    } catch (err) {
+      throw new UncertainWriteError(`job store: job ${job.job_id} was written but its directory could not be synced, so the save is not durable`, { cause: err });
+    }
+    if (!synced && !warnedUnsupportedSync) {
+      warnedUnsupportedSync = true;
+      logger?.warn('job store: this file system cannot sync a directory; a power loss may undo the latest job saves');
+    }
+  }
+
+  /** Writes a file of this job in one step, so that a crash leaves the old content or the new. */
+  function replaceFile(jobId: string, suffix: string, content: object): void {
+    const target = path.join(dir, `${jobId}${suffix}`);
+    const temp = path.join(dir, `.${jobId}.${tempTag}.tmp`);
+    const data = JSON.stringify(content);
     try {
       const fd = fs.openSync(temp, 'w', 0o600);
       let written = false;
@@ -244,16 +325,6 @@ export function createFileJobStore(dir: string, options: { logger?: JobStoreLogg
       }
       throw err;
     }
-    let synced: boolean;
-    try {
-      synced = syncDirectory(dir);
-    } catch (err) {
-      throw new UncertainWriteError(`job store: job ${job.job_id} was written but its directory could not be synced, so the save is not durable`, { cause: err });
-    }
-    if (!synced && !warnedUnsupportedSync) {
-      warnedUnsupportedSync = true;
-      logger?.warn('job store: this file system cannot sync a directory; a power loss may undo the latest job saves');
-    }
   }
 
   /** Best effort: removes the file of a new job whose save was uncertain. */
@@ -278,7 +349,7 @@ export function createFileJobStore(dir: string, options: { logger?: JobStoreLogg
       if (job.seq > seqFloor) seqFloor = job.seq;
       const isNew = memory.get(job.job_id) === null;
       try {
-        writeAtomically(job);
+        saveJob(job);
       } catch (err) {
         // A new job that is not acknowledged must not be run by the next start, so its file goes
         // again. An update keeps its file: the caller retries, and either record is valid to load.
