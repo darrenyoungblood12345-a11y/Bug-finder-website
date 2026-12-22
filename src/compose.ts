@@ -118,7 +118,7 @@ export function composeServices(config: AppConfig, overrides: ServiceOverrides =
         ? createHermesAgents({ hermes: config.hermes, model: config.model, fetch: overrides.fetch, logger })
         : null;
   const assistant = createAssistantService({ store, model, agents, reviews, mode: config.mode, clock });
-  const personalAgent = createPersonalAgentService({ store, agents, reviews, mode: config.mode, clock });
+  const personalAgent = createPersonalAgentService({ store, agents, reviews, mode: config.mode, clock, logger });
 
   let timer: NodeJS.Timeout | null = null;
   let ticking = false;

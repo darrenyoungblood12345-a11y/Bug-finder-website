@@ -6,7 +6,7 @@ import { C1, C2, NOTES, SHOP, addProject, closeWorlds, finishRun, makeWorld, rev
 
 afterEach(closeWorlds);
 
-const CSP = "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+const CSP = "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
 describe('requests the router refuses', () => {
   it('get the security headers and a fixed body that does not repeat the URL', async () => {

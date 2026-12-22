@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { HermesConfig, ModelConfig } from '../config.ts';
-import { InferenceUnavailableError } from '../core/errors.ts';
+import { AgentBusyError, InferenceUnavailableError } from '../core/errors.ts';
 import type { Logger } from '../compose.ts';
 import type { AgentDirectory, AgentReadiness, ModelChatRequest, ModelChatResponse, ModelClient } from '../core/ports.ts';
 import { AgentHttpError, AgentRunAbandonedError, agentPath, createHermesAgentClient } from './client.ts';
@@ -15,8 +15,11 @@ const toolsetsSchema = z.object({ data: z.array(z.object({ name: z.string(), ena
 /** How often, and how long apart, a just-created agent is retried while the host starts serving it. */
 const NEW_AGENT_ATTEMPTS = 4;
 const NEW_AGENT_WAIT_MS = 1500;
-/** Questions one agent may hold at a time: the one being answered and one waiting behind it. */
-export const MAX_IN_LINE_PER_AGENT = 2;
+/**
+ * Questions one agent may hold at a time: the one being answered and those waiting behind it.
+ * More than this is not a queue any more but a pile-up, and the question is turned away as busy.
+ */
+export const MAX_IN_LINE_PER_AGENT = 10;
 /** The only toolset an agent may have. */
 const ALLOWED_TOOLSET = 'memory';
 /**
@@ -62,6 +65,23 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
   /** One conversation turn at a time per agent, so an agent's home has a single writer. */
   const lines = new Map<string, { tail: Promise<void>; count: number }>();
 
+  /**
+   * One question at a time on the whole site, whichever agent it is for: every agent is served
+   * by the same model, so a second question beside the first only slows both. Questions wait
+   * here in the order they came. Only the run itself is in this line: an agent's own line also
+   * waits for the clean-up after an answer, which is no reason to keep other agents waiting.
+   */
+  let siteTail: Promise<void> = Promise.resolve();
+  function oneOnTheSite<T>(work: () => Promise<T>): Promise<T> {
+    const result = siteTail.then(work);
+    // A run that was given up on still occupies the model until Hermes has stopped it.
+    siteTail = result.then(
+      () => undefined,
+      (error: unknown) => (error instanceof AgentRunAbandonedError ? error.settled : undefined),
+    ).then(() => undefined, () => undefined);
+    return result;
+  }
+
   const keyFor = (name: string) => (hermes.agentKeySecret ? agentKeyFor(hermes.agentKeySecret, name) : (hermes.apiKey as string));
 
   /**
@@ -72,7 +92,7 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
    */
   function oneAtATime<T>(name: string, work: () => Promise<T>, cleanup: () => Promise<void>): Promise<T> {
     const line = lines.get(name) ?? { tail: Promise.resolve(), count: 0 };
-    if (line.count >= MAX_IN_LINE_PER_AGENT) return Promise.reject(new InferenceUnavailableError('The agent is busy with an earlier question'));
+    if (line.count >= MAX_IN_LINE_PER_AGENT) return Promise.reject(new AgentBusyError());
     lines.set(name, line);
     line.count += 1;
     const result = line.tail.then(work);
@@ -307,7 +327,7 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
       describe: inner.describe,
       available: inner.available,
       estimateTokens: inner.estimateTokens,
-      chat: (request) => oneAtATime(name, () => chat(request), () => inner.cleanupDone()),
+      chat: (request) => oneAtATime(name, () => oneOnTheSite(() => chat(request)), () => inner.cleanupDone()),
     };
   }
 

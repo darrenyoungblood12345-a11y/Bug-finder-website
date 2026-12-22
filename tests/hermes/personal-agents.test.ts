@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { InferenceUnavailableError } from '../../src/core/errors.ts';
-import { CANARY_AGENT, createHermesAgents } from '../../src/hermes/agents.ts';
+import { AgentBusyError, InferenceUnavailableError } from '../../src/core/errors.ts';
+import { CANARY_AGENT, MAX_IN_LINE_PER_AGENT, createHermesAgents } from '../../src/hermes/agents.ts';
 import { agentKeyFor, agentNameFor, personalAgentNameFor } from '../../src/hermes/names.ts';
 import { CHAT, GATEWAY, KEY_SECRET, MANAGER, MODEL_LIMITS, fakeHost, fakeTime, hermesConfig, json } from './helpers.ts';
 import type { FakeHost, RunEnd } from './helpers.ts';
@@ -65,21 +65,33 @@ describe('personal agents: the same guarantees as project agents', () => {
     expect(tooled.runStarts()).toHaveLength(0);
   });
 
-  it('answers one question at a time, turns a third away, and does not hold up a project agent', async () => {
+  it('answers one question at a time, lets the rest wait in line, and shares the site with a project agent in turn', async () => {
     const host = fakeHost();
     const releases: Array<(end: RunEnd) => void> = [];
     host.answer = (agent) => (agent === NAME ? new Promise<RunEnd>((resolve) => releases.push(resolve)) : 'from the project agent');
     const { agents } = directory(host);
     const personal = () => agents.personalClientFor('usr_alice');
-    const pending = [(await personal()).chat(CHAT), (await personal()).chat(CHAT)];
-    await expect((await personal()).chat(CHAT)).rejects.toThrow('busy');
+    const pending: Array<Promise<{ content: string }>> = [];
+    for (let i = 0; i < MAX_IN_LINE_PER_AGENT; i++) pending.push((await personal()).chat(CHAT));
+    await expect((await personal()).chat(CHAT)).rejects.toBeInstanceOf(AgentBusyError);
     await moment();
     expect(host.runStarts()).toHaveLength(1);
-    expect((await (await agents.clientFor('usr_alice', 'prj_shop')).chat(CHAT)).content).toBe('from the project agent');
-    releases[0]!('one');
+    // The project agent's question came second on the site, so it is answered second.
+    let projectAnswered = false;
+    const project = (await agents.clientFor('usr_alice', 'prj_shop')).chat(CHAT).then((r) => {
+      projectAnswered = true;
+      return r;
+    });
     await moment();
-    releases[1]!('two');
-    expect((await Promise.all(pending)).map((r) => r.content)).toEqual(['one', 'two']);
+    expect(projectAnswered).toBe(false);
+    expect(host.runStarts()).toHaveLength(1);
+    releases[0]!('answer 1');
+    expect((await project).content).toBe('from the project agent');
+    for (let i = 1; i < MAX_IN_LINE_PER_AGENT; i++) {
+      await moment();
+      releases[i]!(`answer ${i + 1}`);
+    }
+    expect((await Promise.all(pending)).map((r) => r.content)).toEqual(pending.map((_, i) => `answer ${i + 1}`));
   });
 
   it("waits for the clean-up of one question's session before the next question starts", async () => {

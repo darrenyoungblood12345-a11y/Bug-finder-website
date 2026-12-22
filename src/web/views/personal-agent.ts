@@ -1,4 +1,4 @@
-import type { PersonalAgentProject, PersonalAgentStatus } from '../../core/ports.ts';
+import type { PersonalAgentProject, PersonalAgentStatus, PersonalAgentWaiting } from '../../core/ports.ts';
 import type { PersonalAgentMessage } from '../../core/types.ts';
 import { html } from '../html.ts';
 import type { SafeHtml } from '../html.ts';
@@ -13,6 +13,8 @@ export interface PersonalAgentView {
   projects: PersonalAgentProject[];
   /** Oldest first, each question followed by its own answers. */
   messages: PersonalAgentMessage[];
+  /** The user's questions that are being answered or waiting in line (see PersonalAgentService.waiting). */
+  waiting: PersonalAgentWaiting[];
   /** Looked up in the user's own records, never taken from a message. */
   projectOf: CitationProject;
   /** A question that was not accepted, with the reason. */
@@ -65,9 +67,27 @@ const PROJECTS_NOTE = {
 
 const WAIT_NOTE = {
   records: null,
-  doubtful: 'An answer may take a while, because your agent is tried first. This page stays as it is until the answer is ready.',
-  agent: 'Your agent may take a while to answer. This page stays as it is until the answer is ready.',
+  doubtful: 'An answer may take a while, because your agent is tried first. Your question shows here at once, and you can ask another meanwhile: questions are answered one at a time, in order.',
+  agent: 'Your agent may take a while to answer. Your question shows here at once, and you can ask another meanwhile: questions are answered one at a time, in order.',
 };
+
+/** The list of messages: public/waiting.js replaces it with a fresh copy while a question waits. */
+export const CONVERSATION_ID = 'conversation';
+
+export const NOT_ANSWERED_TEXT = 'This question was not answered: the site was restarted, or something failed, while it waited. Ask it again.';
+
+function waitingText(ahead: number): string {
+  if (ahead === 0) return 'Being answered now.';
+  return `Waiting in line: ${ahead === 1 ? '1 question is' : `${ahead} questions are`} ahead of this one.`;
+}
+
+/** What stands in the place of the answer to a question that has none yet. */
+function unansweredItem(waiting: PersonalAgentWaiting | undefined): SafeHtml {
+  if (!waiting) return html`<li class="conversation__message conversation__message--outage"><p class="muted">${NOT_ANSWERED_TEXT}</p></li>`;
+  return html`<li class="conversation__message conversation__message--waiting">
+    <p class="muted">${waitingText(waiting.ahead)} The answer shows here when it is ready. <a href="/agent#${NEWEST_MESSAGE_ID}">Check now</a></p>
+  </li>`;
+}
 
 /** What the label on a link is for: the site cannot tell which project a sentence is about. */
 export const CITATION_NOTE =
@@ -94,6 +114,9 @@ function messageItem(message: PersonalAgentMessage, newest: boolean, projectOf: 
 
 export function renderPersonalAgent(ctx: PageContext, view: PersonalAgentView): string {
   const { messages, refused } = view;
+  const answered = new Set(messages.filter((m) => m.role === 'assistant').map((m) => m.turnId));
+  const waitingOf = new Map(view.waiting.map((w) => [w.turnId, w]));
+  const stillWaiting = messages.some((m) => m.role === 'user' && m.turnId !== null && !answered.has(m.turnId) && waitingOf.has(m.turnId));
   const expected = expectedAnswer(view.status);
   const waitNote = WAIT_NOTE[expected];
   // Answers from the records need no such care; an agent's earlier answers do, even once it is gone.
@@ -113,9 +136,12 @@ export function renderPersonalAgent(ctx: PageContext, view: PersonalAgentView): 
         <h2>Conversation</h2>
         ${messages.length === 0
           ? html`<p class="muted">No questions yet.</p>`
-          : html`<ol class="conversation">${messages.map((m, i) => messageItem(m, i === messages.length - 1, view.projectOf))}</ol>`}
+          : html`<ol class="conversation" id="${CONVERSATION_ID}"${stillWaiting ? html` data-pending="true"` : ''}>${messages.flatMap((m, i) => [
+              messageItem(m, i === messages.length - 1, view.projectOf),
+              ...(m.role === 'user' && m.turnId !== null && !answered.has(m.turnId) ? [unansweredItem(waitingOf.get(m.turnId))] : []),
+            ])}</ol>`}
         ${agentSpeaks ? html`<p class="muted">${CITATION_NOTE}</p>` : ''}
-        <form method="post" action="/agent/ask" class="stack-form">
+        <form method="post" action="/agent/ask" class="stack-form" data-waiting="Sending…">
           ${csrfField(ctx)}
           <label class="field">Question about any of your projects <textarea name="question" rows="3" maxlength="2000" required>
 ${refused?.question ?? ''}</textarea></label>

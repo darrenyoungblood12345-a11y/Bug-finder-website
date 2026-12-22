@@ -10,7 +10,7 @@ const IMG = '"><img src=x onerror=1>';
 const SCRIPT_ESCAPED = '&lt;script&gt;alert(1)&lt;/script&gt;';
 const IMG_ESCAPED = '&quot;&gt;&lt;img src=x onerror=1&gt;';
 
-const CSP = "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+const CSP = "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
 function hostileGitHub(): GitHubProvider {
   const base = createFixtureGitHubProvider();

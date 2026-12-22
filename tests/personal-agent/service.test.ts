@@ -184,7 +184,7 @@ describe('asking the personal agent', () => {
 });
 
 describe('the conversation', () => {
-  it('shows each question followed by its own answers when turns interleave, to its owner only', async () => {
+  it("answers one user's questions one after the other, and shows each followed by its own answers, to its owner only", async () => {
     const w = liveWorld();
     const waiting = new Map<string, (answer: string) => void>();
     const { agent, personal } = answering(w, (request) => {
@@ -195,14 +195,20 @@ describe('the conversation', () => {
     const first = personal.ask(w.alice, 'question-one');
     const second = personal.ask(w.alice, 'question-two');
     await tick();
-    waiting.get('question-two')!('answer-two');
-    await second;
+    // Both questions are stored at once; the second is not sent before the first has its answer.
+    expect(w.store.listPersonalAgentMessages(w.alice.id).map((m) => m.content)).toEqual(['question-one', 'question-two']);
+    expect([...waiting.keys()]).toEqual(['question-one']);
     waiting.get('question-one')!('answer-one');
     await first;
-    expect(w.store.listPersonalAgentMessages(w.alice.id).map((m) => m.content)).toEqual(['question-one', 'question-two', 'answer-two', 'answer-one']);
+    await tick();
+    waiting.get('question-two')!('answer-two');
+    await second;
+    expect(w.store.listPersonalAgentMessages(w.alice.id).map((m) => m.content)).toEqual(['question-one', 'question-two', 'answer-one', 'answer-two']);
     const inOrder = ['question-one', 'answer-one', 'question-two', 'answer-two'];
     expect(personal.history(w.alice.id).map((m) => m.content)).toEqual(inOrder);
     expect(personal.history(w.bob.id)).toEqual([]);
+    // The second question was sent with the first exchange, although it was asked before that answer existed.
+    expect(agent.requests[1]!.messages.slice(0, -1).map((m) => m.content)).toEqual(['question-one', 'answer-one']);
 
     const third = personal.ask(w.alice, 'question-three');
     const bobs = personal.ask(w.bob, 'question-of-bob');

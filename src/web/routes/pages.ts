@@ -204,6 +204,7 @@ async function sendPersonalAgentPage(services: Services, request: FastifyRequest
       status: await personalAgent.status(user.id),
       projects: personalAgent.projects(user.id),
       messages: personalAgent.history(user.id),
+      waiting: personalAgent.waiting(user.id),
       projectOf: citationProjects(services, user.id),
       refused,
     }),
@@ -382,7 +383,8 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
     try {
       // A browser sends each line break as two characters but counts it as one against the form's limit.
       const question = textField(request.body, 'question', 'The question').replace(/\r\n/g, '\n');
-      await services.personalAgent.ask(user, question);
+      // The answer is not waited for: the question waits in line, and the page shows it as waiting.
+      services.personalAgent.submit(user, question);
     } catch (err) {
       if (!(err instanceof ValidationError)) throw err;
       const typed = formField(request.body, 'question');
