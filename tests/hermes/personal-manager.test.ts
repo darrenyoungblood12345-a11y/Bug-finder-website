@@ -150,7 +150,7 @@ describe('agent manager: standing instructions by kind of agent', () => {
     const line = `API_SERVER_KEY=${agentKeyFor(KEY_SECRET, PERSONAL)}`;
     expect(h.read(PERSONAL, '.env').toString()).toContain(line);
     fs.writeFileSync(path.join(h.profiles, PERSONAL, '.env'), 'API_SERVER_KEY=old\n');
-    expect(await h.provisioner.reconcileAll()).toEqual({ checked: 1, updated: 1 });
+    expect(await h.provisioner.reconcileAll()).toEqual({ checked: 1, updated: 1, failed: 0 });
     expect(h.read(PERSONAL, '.env').toString()).toContain(line);
   });
 });
