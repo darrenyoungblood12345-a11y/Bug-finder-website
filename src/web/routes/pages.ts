@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Services } from '../../compose.ts';
-import { findCatalogEntry } from '../../checks/catalog.ts';
+import { findSelectableCheck } from '../../checks/catalog.ts';
 import {
   AccessRevokedError,
   AppError,
@@ -13,6 +13,7 @@ import {
   ValidationError,
 } from '../../core/errors.ts';
 import { isId } from '../../core/ids.ts';
+import { checkRefKey } from '../../lab/contract.ts';
 import type { RepoRef } from '../../core/ports.ts';
 import type { CheckRef, Citation, Project, User } from '../../core/types.ts';
 import { GITHUB_UNAVAILABLE } from '../errors.ts';
@@ -48,7 +49,7 @@ export function repoRefOf(project: Project): RepoRef {
   return { id: project.repoId, fullName: project.repoFullName, private: false, defaultBranch: project.defaultBranch, installationId: project.installationId };
 }
 
-/** Parses `id@version` values from the form against the catalog. */
+/** Parses `id@version` values from the form against the checks a new review may ask for. */
 export function parseCheckRefs(value: unknown): CheckRef[] {
   const list = value === undefined ? [] : Array.isArray(value) ? value : [value];
   if (list.length === 0) throw new ValidationError('Choose at least one check');
@@ -56,7 +57,7 @@ export function parseCheckRefs(value: unknown): CheckRef[] {
     if (typeof item !== 'string') throw new ValidationError('Unknown check');
     const match = /^([a-z][a-z0-9-]{2,48})@([0-9]{1,4})$/.exec(item);
     const ref = match ? { id: match[1] as string, version: match[2] as string } : null;
-    if (!ref || !findCatalogEntry(ref)) throw new ValidationError('Unknown check');
+    if (!ref || !findSelectableCheck(ref)) throw new ValidationError('Unknown check');
     return ref;
   });
 }
@@ -120,9 +121,10 @@ export function runsCursor(query: unknown): string | undefined {
 async function projectView(services: Services, user: User, stored: Project, message: Message | null, runsBefore?: string, selection: ReviewSelection | null = null): Promise<ProjectView> {
   let lab: ProjectView['lab'];
   try {
-    lab = await services.reviews.labStatus();
+    const status = await services.reviews.labStatus();
+    lab = { online: status.online, detail: status.detail, checks: status.checks?.map(checkRefKey) ?? null };
   } catch {
-    lab = { online: false, detail: null };
+    lab = { online: false, detail: null, checks: null };
   }
   let project = stored;
   let commits: CommitListState = { state: 'not_loaded' };

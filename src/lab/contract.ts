@@ -305,6 +305,29 @@ export const jobStatusSchema = z
   });
 export type JobStatusV1 = z.infer<typeof jobStatusSchema>;
 
+/**
+ * Result fields added after version 1 was first deployed. Every schema here is strict, so a
+ * website from before a field existed refuses the whole status that carries it. The website
+ * therefore names the added fields it can read in this request header, and the worker leaves
+ * out the ones it was not told about. An older worker ignores the header, so a reader must
+ * also accept a result without them. A new optional result field belongs in this list.
+ */
+export const RESULT_FIELDS_HEADER = 'x-lab-result-fields';
+export const ADDED_RESULT_FIELDS = ['coverage'] as const satisfies ReadonlyArray<keyof CheckResultV1>;
+
+/** The status as the reader that sent `accepted` (the header's value, if any) can parse it. */
+export function statusForReader(status: JobStatusV1, accepted: unknown): JobStatusV1 {
+  const readable = new Set(typeof accepted === 'string' ? accepted.split(',').map((name) => name.trim().toLowerCase()) : []);
+  const withheld = ADDED_RESULT_FIELDS.filter((field) => !readable.has(field));
+  if (!status.results || withheld.length === 0) return status;
+  const results = status.results.map((result) => {
+    const copy = { ...result };
+    for (const field of withheld) delete copy[field];
+    return copy;
+  });
+  return { ...status, results };
+}
+
 /** Error body the lab returns with a 4xx/5xx status. */
 export const LAB_ERROR_CODES = [
   'invalid_request',
@@ -346,6 +369,8 @@ export type LabHealthV1 = z.infer<typeof labHealthSchema>;
  *   POST /v1/jobs              -> 202 JobAcceptedV1 (new) or 200 JobAcceptedV1 (duplicate)
  *   GET  /v1/jobs/:job_id      -> 200 JobStatusV1 | 404 LabErrorBody
  * Every request carries `Authorization: Bearer <shared secret>`. Errors use LabErrorBody.
+ * A status request may carry RESULT_FIELDS_HEADER; without it the results hold only the
+ * fields version 1 started with.
  */
 export const LAB_ROUTES = {
   health: '/v1/health',

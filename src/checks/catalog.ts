@@ -1,6 +1,8 @@
 /**
- * Operator-approved checks. A review can only request checks listed here, and the lab
- * keeps its own allowlist as well. Adding a check is a code change, not a user action.
+ * Operator-approved checks. A new review can only request checks listed in CHECK_CATALOG, and
+ * the lab keeps its own allowlist as well. Adding a check is a code change, not a user action.
+ * Runs outlive the version they asked for: KNOWN_CHECKS also holds every earlier version, so
+ * that stored runs, and jobs still in the lab during an upgrade, can be read.
  */
 import type { CheckRef } from '../lab/contract.ts';
 import type { CatalogEntry } from '../core/ports.ts';
@@ -66,8 +68,40 @@ export const CHECK_CATALOG: readonly CatalogEntry[] = [
   },
 ];
 
+/**
+ * Versions that were in the catalog once and can no longer be selected. When a check gets a new
+ * version, add the replaced one here with the kind and wording it had; never remove an entry.
+ */
+const RETIRED_CHECKS: readonly CatalogEntry[] = [
+  {
+    // Its evidence proves less than version 2's; the ledger decides what it may still show.
+    ref: { id: CHECK_INPUT_NOT_LOGGED.id, version: '1' },
+    title: 'User input stays out of logs',
+    kind: 'assertion',
+    description:
+      'Local models play four kinds of users (new, power user, messy paste, other language) and write text for every form field the repository declares in bugfinder.json. The lab starts the app, signs in with a synthetic account, submits that text with a unique marker in each entry, and then reads everything the app printed. A marker or the sign-in password found in that output fails the check.',
+    notTested:
+      'Only the routes and fields listed in bugfinder.json are submitted, once per kind of user. Log files the app writes to disk, logs sent to other services, and what the app stores are not examined. A pass means none of these entries appeared in the app output on this commit.',
+    supportedStacks: 'Node apps with a server.js at the repository root, no install step, and a bugfinder.json at the root.',
+    needsModel: true,
+  },
+];
+
+/** Every check version a stored run may have asked for. Not a list to choose from: that is CHECK_CATALOG. */
+export const KNOWN_CHECKS: readonly CatalogEntry[] = [...CHECK_CATALOG, ...RETIRED_CHECKS];
+
+function findIn(entries: readonly CatalogEntry[], ref: CheckRef): CatalogEntry | null {
+  return entries.find((entry) => entry.ref.id === ref.id && entry.ref.version === ref.version) ?? null;
+}
+
+/** The entry of exactly this check version, whether or not it can still be selected. For reading runs. */
 export function findCatalogEntry(ref: CheckRef): CatalogEntry | null {
-  return CHECK_CATALOG.find((entry) => entry.ref.id === ref.id && entry.ref.version === ref.version) ?? null;
+  return findIn(KNOWN_CHECKS, ref);
+}
+
+/** The entry of a check version that a new review may ask for. */
+export function findSelectableCheck(ref: CheckRef): CatalogEntry | null {
+  return findIn(CHECK_CATALOG, ref);
 }
 
 export function catalogTitle(checkId: string): string {

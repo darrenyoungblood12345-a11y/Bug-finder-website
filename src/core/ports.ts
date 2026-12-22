@@ -539,7 +539,8 @@ export interface AccessRecheck extends Project {
 export interface ReviewService {
   /** Operator-approved checks, in display order. */
   listChecks(): CatalogEntry[];
-  labStatus(): Promise<{ online: boolean; detail: string | null }>;
+  /** `checks` is what the connected lab says it accepts. Present only when it is online. */
+  labStatus(): Promise<{ online: boolean; detail: string | null; checks?: CheckRef[] }>;
   /**
    * Rechecks repository access with GitHub and records the result on the project.
    * Returns the updated project, or null if the user does not own it.
@@ -551,7 +552,8 @@ export interface ReviewService {
    * repeated requestToken with the same commit and checks (a different selection is a
    * ValidationError), recheck access (AccessRevokedError), resolve the commit
    * (ValidationError if unknown), check the lab is online (LabUnavailableError, nothing
-   * recorded), prepare the snapshot, record the run with its exact job request, submit the
+   * recorded) and offers every chosen check (ValidationError, nothing recorded), prepare the
+   * snapshot, record the run with its exact job request, submit the
    * job and attach its id. A refusal by the lab removes the run (or fails it, when somebody
    * already opened it) and rethrows; an answer
    * that was lost keeps the run, and syncing submits the same request again.

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { CONTRACT_VERSION, checkRefKey } from '../lab/contract.ts';
 import type { CheckRef, JobAcceptedV1, JobRequestV1, JobStatusV1, LabErrorCode } from '../lab/contract.ts';
-import { CHECK_CATALOG } from '../checks/catalog.ts';
+import { CHECK_CATALOG, catalogTitle, findCatalogEntry } from '../checks/catalog.ts';
 import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
 import {
@@ -291,6 +291,13 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     const health = await lab.health();
     if (!health.online) throw new LabUnavailableError(health.detail || 'The lab cannot be reached.');
     if (!health.health.ok) throw new LabUnavailableError(health.health.detail ?? 'The lab answered but reports that it is not ready.');
+    // The lab may be on another release than this website: do not send it a job it would refuse.
+    const offered = new Set(health.health.checks.map(checkRefKey));
+    const missing = checks.filter((ref) => !offered.has(checkRefKey(ref)));
+    if (missing.length > 0) {
+      const names = missing.map((ref) => `"${catalogTitle(ref.id)}" (version ${ref.version})`).join(', ');
+      throw new ValidationError(`The connected lab does not offer ${names}. The review was not started and nothing was recorded. Choose only checks the lab offers, or ask the operator to update the lab.`);
+    }
 
     // The run row, with the exact request, exists before the lab hears of the job: whatever
     // happens to the answer, the row keeps the snapshot and lets syncing submit it again.
@@ -475,9 +482,10 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     if (status.state === 'complete' && (status.results ?? []).map((r) => checkRefKey(r.check)).join(',') !== want) {
       return 'its results do not match the requested checks';
     }
-    // Only an assertion can pass or fail: a result must be of the kind the catalog gives its check.
+    // Only an assertion can pass or fail: a result must be of the kind the catalog gives its check,
+    // in the version this run asked for. That version may since have been replaced for new reviews.
     for (const result of status.results ?? []) {
-      const entry = CHECK_CATALOG.find((candidate) => checkRefKey(candidate.ref) === checkRefKey(result.check));
+      const entry = findCatalogEntry(result.check);
       if (!entry || entry.kind !== result.kind) return 'a result is not of the kind its check has in the catalog';
     }
     return null;
@@ -614,7 +622,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       const result = await lab.health();
       if (!result.online) return { online: false, detail: result.detail || 'The lab cannot be reached.' };
       if (!result.health.ok) return { online: false, detail: result.health.detail ?? 'The lab answered but reports that it is not ready.' };
-      return { online: true, detail: null };
+      return { online: true, detail: null, checks: result.health.checks };
     },
 
     async refreshAccess(user: User, projectId: string): Promise<AccessRecheck | null> {

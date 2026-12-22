@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import Fastify from 'fastify';
 import type { FastifyInstance, FastifyReply } from 'fastify';
-import { LAB_ROUTES } from './contract.ts';
+import { LAB_ROUTES, RESULT_FIELDS_HEADER, statusForReader } from './contract.ts';
 import type { LabErrorBody, LabErrorCode } from './contract.ts';
 import { LabContractError } from './ports.ts';
 import type { LabEngine } from './ports.ts';
@@ -99,7 +99,7 @@ export function createWorkerServer(options: WorkerServerOptions): FastifyInstanc
   app.get<{ Params: { job_id: string } }>(`${LAB_ROUTES.jobs}/:job_id`, async (request, reply) => {
     const status = engine.status(request.params.job_id);
     if (!status) return sendError(reply, 404, 'not_found', 'No such job.');
-    return status;
+    return statusForReader(status, request.headers[RESULT_FIELDS_HEADER]);
   });
 
   return app;
