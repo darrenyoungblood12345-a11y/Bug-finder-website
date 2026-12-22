@@ -624,6 +624,12 @@ export interface PersonalAgentProject {
   openFindings: number;
 }
 
+export interface PersonalAgentWaiting {
+  /** The turn of the question, as on its stored message. */
+  turnId: string;
+  ahead: number;
+}
+
 /**
  * The user's own agent for all of their projects. Each question is answered from the records
  * of every project the user owns (in the site's current mode) and from nobody else's.
@@ -637,6 +643,21 @@ export interface PersonalAgentService {
    * ValidationError when the question is not text of 1 to 2000 characters.
    */
   ask(user: User, question: unknown): Promise<PersonalAgentMessage[]>;
+  /**
+   * Stores the question and returns it at once; the answer is stored when it is ready, as with
+   * `ask`. Questions are answered in the order they came. Throws ValidationError like `ask`,
+   * before anything is stored. A failure while answering is never thrown to anyone: the
+   * question then gets an answer from the records that says so.
+   */
+  submit(user: User, question: unknown): PersonalAgentMessage;
+  /**
+   * The user's questions that are still being answered or waiting, oldest first. `ahead` counts
+   * the questions of anyone that were asked before it and are not answered yet. Kept in this
+   * process only: after a restart, a question without an answer is no longer waiting.
+   */
+  waiting(userId: string): PersonalAgentWaiting[];
+  /** Resolves when no question is being answered or waiting. Never rejects. */
+  idle(): Promise<void>;
   /** The conversation as it is shown: oldest first, each question followed by its own answers. */
   history(userId: string): PersonalAgentMessage[];
   /** The projects whose records the agent is given, in the order the projects page lists them. */

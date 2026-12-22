@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { ValidationError } from '../../src/core/errors.ts';
-import type { PersonalAgentProject, PersonalAgentService, PersonalAgentStatus } from '../../src/core/ports.ts';
+import type { PersonalAgentProject, PersonalAgentService, PersonalAgentStatus, PersonalAgentWaiting } from '../../src/core/ports.ts';
 import type { PersonalAgentMessage, Project, Run } from '../../src/core/types.ts';
 import { linkCitations } from '../../src/web/views/assistant.ts';
-import { CITATION_NOTE, personalStatusLine } from '../../src/web/views/personal-agent.ts';
+import { CITATION_NOTE, NOT_ANSWERED_TEXT, personalStatusLine } from '../../src/web/views/personal-agent.ts';
 import { C1, Client, NOTES, SHOP, addProject, closeWorlds, finishRun, formValue, makeWorld, signIn, startReview, userIdOf } from './helpers.ts';
 import type { World } from './helpers.ts';
 
@@ -23,6 +23,7 @@ interface Fake extends PersonalAgentService {
   asked: Array<{ userId: string; question: unknown }>;
   conversations: Map<string, PersonalAgentMessage[]>;
   listed: Map<string, PersonalAgentProject[]>;
+  queued: Map<string, PersonalAgentWaiting[]>;
   current: PersonalAgentStatus;
 }
 
@@ -32,6 +33,7 @@ function install(world: World): Fake {
     asked: [],
     conversations: new Map(),
     listed: new Map(),
+    queued: new Map(),
     current: FIXTURE,
     status: async () => fake.current,
     async ask(user, question) {
@@ -41,11 +43,29 @@ function install(world: World): Fake {
       fake.conversations.set(user.id, [...fake.history(user.id), message('user', question), answer]);
       return [answer];
     },
+    // The stand-in answers at once, so nothing is ever left waiting unless a test says so.
+    submit(user, question) {
+      if (typeof question !== 'string' || question.trim() === '' || question.length > 2000) throw new ValidationError('The question must be between 1 and 2000 characters');
+      fake.asked.push({ userId: user.id, question });
+      const asked = message('user', question);
+      fake.conversations.set(user.id, [...fake.history(user.id), asked, message('records', `Answer to ${question}`)]);
+      return asked;
+    },
+    waiting: (userId) => fake.queued.get(userId) ?? [],
+    idle: async () => undefined,
     history: (userId) => fake.conversations.get(userId) ?? [],
     projects: (userId) => fake.listed.get(userId) ?? [],
   };
   world.services.personalAgent = fake;
   return fake;
+}
+
+/** The one script a page carries: the site's own file, named in the page's head and nowhere else. */
+const SITE_SCRIPT = '<script src="/static/waiting.js" defer></script>';
+function withoutSiteScript(body: string): string {
+  expect(body.split(SITE_SCRIPT)).toHaveLength(2);
+  expect(body.indexOf(SITE_SCRIPT)).toBeLessThan(body.indexOf('</head>'));
+  return body.replace(SITE_SCRIPT, '');
 }
 
 const NAV_CURRENT = /<a class="[^"]*site-nav__link--current" href="([^"]*)" aria-current="page">/g;
@@ -110,7 +130,7 @@ describe('personal agent: access', () => {
       expect(agent.headers[name], name).toBeDefined();
       expect(agent.headers[name], name).toBe(projects.headers[name]);
     }
-    expect(agent.body).not.toContain('<script');
+    expect(withoutSiteScript(agent.body)).not.toContain('<script');
     expect(agent.body).not.toContain('style="');
   });
 });
@@ -137,7 +157,7 @@ describe('personal agent: a refused question', () => {
     const world = makeWorld();
     const fake = install(world);
     const alex = await signIn(world.app);
-    fake.ask = async () => {
+    fake.submit = () => {
       throw new Error('SQLITE_FULL: internal detail');
     };
     const res = await alex.post('/agent/ask', { _csrf: await alex.csrf(), question: 'What changed?' });
@@ -166,11 +186,86 @@ describe('personal agent: the conversation', () => {
     expect(body).toContain('2026-12-19 12:00:00 UTC');
     expect(body).toContain('Why &lt;img src=x onerror=1&gt;?');
     expect(body).toContain('<div class="prewrap">&lt;script&gt;alert(1)&lt;/script&gt;\nSee ');
-    expect(body).not.toContain('<script');
+    expect(withoutSiteScript(body)).not.toContain('<script');
     expect(body).not.toContain('<img');
     expect(body.split(`href="/runs/${RUN_ID}"`)).toHaveLength(2); // the second mention has no citation
     expect(body).toContain(`href="/findings/${FINDING_ID}"`);
     expect(body).toContain('not [run_00000000dddd].');
+  });
+});
+
+describe('personal agent: questions that wait for their answer', () => {
+  const turn = (id: string, source: PersonalAgentMessage['source'], content: string): PersonalAgentMessage => ({ ...message(source, content), id: `msg_${id}${source}`, turnId: `msg_${id}` });
+  const LIST = /<ol class="conversation" id="conversation"( data-pending="true")?>/;
+
+  it('shows a question at once, says how many are ahead of it, and marks the list for the page script', async () => {
+    const world = makeWorld();
+    const fake = install(world);
+    const alex = await signIn(world.app);
+    const id = userIdOf(world, alex);
+    fake.conversations.set(id, [turn('1', 'user', 'answered question'), turn('1', 'agent', 'its answer'), turn('2', 'user', 'being answered'), turn('3', 'user', 'second in line'), turn('4', 'user', 'far back')]);
+    fake.queued.set(id, [
+      { turnId: 'msg_2', ahead: 0 },
+      { turnId: 'msg_3', ahead: 1 },
+      { turnId: 'msg_4', ahead: 5 },
+    ]);
+    const { body } = await alex.get('/agent');
+    expect(LIST.exec(body)![1]).toBe(' data-pending="true"');
+    const items = body.split('<li class="conversation__message').slice(1);
+    expect(items.map((item) => /^ conversation__message--(\w+)/.exec(item)![1])).toEqual(['user', 'agent', 'user', 'waiting', 'user', 'waiting', 'user', 'waiting']);
+    expect(items[3]).toContain('Being answered now. The answer shows here when it is ready.');
+    expect(items[5]).toContain('Waiting in line: 1 question is ahead of this one.');
+    expect(items[7]).toContain('Waiting in line: 5 questions are ahead of this one.');
+    // Without the script, the answer is one click away.
+    expect(items[3]).toContain('<a href="/agent#newest">Check now</a>');
+    expect(body).not.toContain(NOT_ANSWERED_TEXT);
+    // The form stays, so the next question can be asked meanwhile.
+    expect(body).toContain('<form method="post" action="/agent/ask" class="stack-form" data-waiting="Sending…">');
+  });
+
+  it('does not mark the list when every question has its answer', async () => {
+    const world = makeWorld();
+    const fake = install(world);
+    const alex = await signIn(world.app);
+    fake.conversations.set(userIdOf(world, alex), [turn('1', 'user', 'answered question'), turn('1', 'records', 'its answer')]);
+    const { body } = await alex.get('/agent');
+    expect(LIST.exec(body)![1]).toBeUndefined();
+    expect(body).not.toContain('conversation__message--waiting');
+    expect(body).not.toContain(NOT_ANSWERED_TEXT);
+  });
+
+  it('says so when a question has no answer and is not waiting any more, and stops refreshing', async () => {
+    const world = makeWorld();
+    const fake = install(world);
+    const alex = await signIn(world.app);
+    fake.conversations.set(userIdOf(world, alex), [turn('1', 'user', 'lost in a restart')]);
+    const { body } = await alex.get('/agent');
+    expect(LIST.exec(body)![1]).toBeUndefined();
+    expect(body).toContain(NOT_ANSWERED_TEXT);
+    expect(body).not.toContain('conversation__message--waiting');
+  });
+
+  it("shows only the user's own waiting questions", async () => {
+    const world = makeWorld();
+    const fake = install(world);
+    const alex = await signIn(world.app);
+    const blake = await signIn(world.app, 'fixture-blake');
+    fake.conversations.set(userIdOf(world, alex), [turn('1', 'user', 'question of Alex')]);
+    fake.queued.set(userIdOf(world, alex), [{ turnId: 'msg_1', ahead: 0 }]);
+    const other = await blake.get('/agent');
+    expect(other.body).not.toContain('question of Alex');
+    expect(other.body).not.toContain('data-pending');
+  });
+
+  it('serves the page script as a file of the site, and it holds no markup of its own', async () => {
+    const world = makeWorld();
+    const res = await world.app.inject({ method: 'GET', url: '/static/waiting.js' });
+    expect(res.statusCode).toBe(200);
+    expect(String(res.headers['content-type'])).toMatch(/javascript/);
+    expect(res.headers['x-content-type-options']).toBe('nosniff');
+    // The script only moves the server's own list into the page: it builds no HTML and evaluates nothing.
+    expect(res.body).not.toMatch(/innerHTML\s*=[^=]|insertAdjacentHTML|document\.write|eval\(|new Function/);
+    expect(res.body).toContain("getElementById(LIST_ID)");
   });
 });
 

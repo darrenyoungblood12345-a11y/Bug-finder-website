@@ -73,6 +73,16 @@ export class InferenceUnavailableError extends AppError {
   }
 }
 /**
+ * The agent is working and has no room for another question: it answers one at a time and lets
+ * one more wait. Nothing is down, so the person is told to wait, not that there is an outage.
+ * Still an InferenceUnavailableError, so every caller that handles an outage handles this too.
+ */
+export class AgentBusyError extends InferenceUnavailableError {
+  constructor(message = 'The agent is busy with an earlier question') {
+    super(message);
+  }
+}
+/**
  * GitHub answered, but lists more installations or repositories than are walked, and this one was
  * not reached. Keeps the `github_unavailable` code, so it is never recorded as a revocation, but it
  * is not an outage: trying again gives the same answer, so its message says what to do instead.

@@ -1,6 +1,6 @@
 import type { Clock } from '../core/clock.ts';
 import { newId } from '../core/ids.ts';
-import { InferenceUnavailableError, NotFoundError, ValidationError } from '../core/errors.ts';
+import { AgentBusyError, InferenceUnavailableError, NotFoundError, ValidationError } from '../core/errors.ts';
 import type { AgentDirectory, AssistantService, ModelChatResponse, ModelClient, ReviewService, Store } from '../core/ports.ts';
 import type { AssistantMessage, Citation, Mode, Project, RunReport, User } from '../core/types.ts';
 import { checkModelCitations, checkOutcomeClaims, markUnverified, withoutCopiedNotes, withoutUnverifiedNote } from './citations.ts';
@@ -15,6 +15,8 @@ const HISTORY_SCAN = 50;
 
 export const FIXTURE_PREFIX = 'Fixture mode has no model, so this answer comes straight from the records.';
 export const OUTAGE_TEXT = "The local model is unavailable, so I can't answer in my own words right now. Reports and findings are unaffected.";
+/** Not an outage: questions wait in line for the agent, and this one found the line full. */
+export const AGENT_BUSY_TEXT = 'Your agent for this project has too many questions waiting, so it was not asked this one. Wait for some of the answers, then ask again. This answer comes straight from the records.';
 export const AGENT_OUTAGE_TEXT = "Your agent for this project is unavailable, so I can't answer in my own words right now. Reports and findings are unaffected.";
 export const EMPTY_REPLY_TEXT = 'The local model returned an empty answer, so this answer comes straight from the records.';
 export const AGENT_EMPTY_REPLY_TEXT = 'Your agent for this project returned an empty answer, so this answer comes straight from the records.';
@@ -236,6 +238,7 @@ export function createAssistantService(deps: {
       response = await chatModel.chat({ system: prompt.system, messages: prompt.messages });
     } catch (error) {
       if (!(error instanceof InferenceUnavailableError)) throw error;
+      if (error instanceof AgentBusyError) return [recordsInstead(AGENT_BUSY_TEXT)];
       return outageAnswer();
     }
     const reply = withoutCopiedNotes(response.content);

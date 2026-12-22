@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { InferenceUnavailableError } from '../../src/core/errors.ts';
+import { AgentBusyError, InferenceUnavailableError } from '../../src/core/errors.ts';
 import { CANARY_AGENT, MAX_IN_LINE_PER_AGENT, createHermesAgents } from '../../src/hermes/agents.ts';
 import { agentKeyFor, agentNameFor, isAgentName } from '../../src/hermes/names.ts';
 import { CHAT, GATEWAY, KEY_SECRET, MANAGER, MANAGER_SECRET, MODEL_LIMITS, NO_REPLY, SHARED_KEY, fakeHost, fakeTime, hermesConfig, json } from './helpers.ts';
@@ -290,36 +290,54 @@ describe('agent directory: one writer per agent home', () => {
     expect(host.managerCalls()).toHaveLength(1);
   });
 
-  it('lets different agents answer at the same time', async () => {
+  it('answers one question at a time on the whole site, in the order the questions came', async () => {
     const host = fakeHost();
     const gate = gated(host);
     const { agents } = directory(host);
     const pending = [(await agents.clientFor('usr_alice', 'prj_shop')).chat(CHAT), (await agents.clientFor('usr_bob', 'prj_shop')).chat(CHAT), (await agents.clientFor('usr_alice', 'prj_blog')).chat(CHAT)];
-    await moment();
-    expect(gate.running()).toHaveLength(3);
-    expect(new Set(gate.running().map((r) => r.agent)).size).toBe(3);
-    gate.releases.forEach((release) => release('done'));
-    await Promise.all(pending);
+    const order = [agentNameFor('usr_alice', 'prj_shop'), agentNameFor('usr_bob', 'prj_shop'), agentNameFor('usr_alice', 'prj_blog')];
+    for (const [index, name] of order.entries()) {
+      await moment();
+      // Every agent is served by the same model: the others wait, none is turned away.
+      expect(gate.running().map((r) => r.agent)).toEqual([name]);
+      expect(host.runStarts()).toHaveLength(index + 1);
+      gate.releases[index]!(`answer ${index + 1}`);
+    }
+    expect((await Promise.all(pending)).map((r) => r.content)).toEqual(['answer 1', 'answer 2', 'answer 3']);
   });
 
-  it('turns a question away when the agent already has one being answered and one waiting', async () => {
-    expect(MAX_IN_LINE_PER_AGENT).toBe(2);
+  it('lets the next agent in when a question fails', async () => {
+    const host = fakeHost();
+    const { agents } = directory(host);
+    host.answer = (agent) => (agent === agentNameFor('usr_alice', 'prj_shop') ? { failed: 'model down' } : 'still answered');
+    const failing = (await agents.clientFor('usr_alice', 'prj_shop')).chat(CHAT);
+    const next = (await agents.clientFor('usr_bob', 'prj_shop')).chat(CHAT);
+    await expect(failing).rejects.toBeInstanceOf(InferenceUnavailableError);
+    expect((await next).content).toBe('still answered');
+  });
+
+  it('lets questions wait in line, and turns one away as busy only when the line is full', async () => {
+    expect(MAX_IN_LINE_PER_AGENT).toBeGreaterThanOrEqual(5);
     const host = fakeHost();
     const gate = gated(host);
     const { agents } = directory(host);
     const client = await agents.clientFor('usr_alice', 'prj_shop');
-    const pending = [client.chat(CHAT), client.chat(CHAT)];
-    await expect(client.chat(CHAT)).rejects.toThrow('busy');
-    await moment();
-    gate.releases[0]!('one');
-    await moment();
-    gate.releases[1]!('two');
-    await Promise.all(pending);
+    const pending = Array.from({ length: MAX_IN_LINE_PER_AGENT }, () => client.chat(CHAT));
+    const refused = client.chat(CHAT);
+    await expect(refused).rejects.toBeInstanceOf(AgentBusyError);
+    // Busy is still an outage to a caller that knows nothing more specific.
+    await expect(refused).rejects.toBeInstanceOf(InferenceUnavailableError);
+    for (let i = 0; i < MAX_IN_LINE_PER_AGENT; i++) {
+      await moment();
+      expect(host.runStarts()).toHaveLength(i + 1);
+      gate.releases[i]!(`answer ${i + 1}`);
+    }
+    expect((await Promise.all(pending)).map((r) => r.content)).toEqual(pending.map((_, i) => `answer ${i + 1}`));
     // The line is free again afterwards.
     const after = client.chat(CHAT);
     await moment();
-    gate.releases[2]!('three');
-    expect((await after).content).toBe('three');
+    gate.releases[MAX_IN_LINE_PER_AGENT]!('after');
+    expect((await after).content).toBe('after');
   });
 
   it('carries on after a failed turn', async () => {

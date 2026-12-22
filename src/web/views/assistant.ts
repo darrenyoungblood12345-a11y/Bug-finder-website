@@ -101,7 +101,7 @@ export function renderAssistant(ctx: PageContext, view: AssistantView): string {
             <div class="prewrap">${linkCitations(m.content, m.citations)}</div>
           </div>`,
         )}
-        <form method="post" action="/projects/${project.id}/assistant/ask" class="stack-form">
+        <form method="post" action="/projects/${project.id}/assistant/ask" class="stack-form" data-waiting="Waiting for the answer… this can take a minute">
           ${csrfField(ctx)}
           <label class="field">Question <textarea name="question" rows="3" maxlength="2000" required></textarea></label>
           <button type="submit" class="button button--primary">Ask</button>

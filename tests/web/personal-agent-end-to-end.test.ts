@@ -171,6 +171,46 @@ describe('personal agent, live mode, real service with a stand-in agent host', (
     expect(other.body).not.toContain('example-user/api');
   });
 
+  it('takes a question without waiting for its answer, shows it as waiting, and shows the answer when it is there', async () => {
+    const release: Array<(answer: string) => void> = [];
+    const host = agentHost(() => 'unused');
+    const personalClientFor = host.directory.personalClientFor.bind(host.directory);
+    host.directory.personalClientFor = async (userId) => ({
+      ...(await personalClientFor(userId)),
+      chat: async () => ({ content: await new Promise<string>((resolve) => release.push(resolve)), model: 'stand-in-agent', usage: null }),
+    });
+    const world = makeWorld({ github, lab: offlineLab, model: noModel, agents: host.directory }, liveConfig);
+    const owner = liveUser(world, 4242, 'example-user');
+
+    // The stand-in agent has not answered, and both posts are back already.
+    for (const question of ['First question', 'Second question']) {
+      const res = await owner.client.post('/agent/ask', { _csrf: await owner.client.csrf(), question });
+      expect(res.status, res.body).toBe(303);
+    }
+    const waiting = await owner.client.get('/agent');
+    expect(waiting.body).toContain('data-pending="true"');
+    expect(waiting.body).toContain('First question');
+    expect(waiting.body).toContain('Being answered now.');
+    expect(waiting.body).toContain('Second question');
+    expect(waiting.body).toContain('Waiting in line: 1 question is ahead of this one.');
+    expect(release).toHaveLength(1); // the second question is not sent before the first has its answer
+
+    release[0]!('The first answer.');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const half = await owner.client.get('/agent');
+    expect(half.body).toContain('The first answer.');
+    expect(half.body).toContain('data-pending="true"');
+    expect(half.body).toContain('Being answered now.');
+    expect(half.body).not.toContain('Waiting in line');
+
+    release[1]!('The second answer.');
+    await world.services.personalAgent.idle();
+    const done = await owner.client.get('/agent');
+    expect(done.body).toContain('The second answer.');
+    expect(done.body).not.toContain('data-pending');
+    expect(done.body.indexOf('The first answer.')).toBeLessThan(done.body.indexOf('Second question'));
+  });
+
   it('says the agent is unavailable and answers from the records when the agent host is down', async () => {
     const host = agentHost(() => 'never asked', { down: true });
     const world = makeWorld({ github, lab: offlineLab, model: noModel, agents: host.directory }, liveConfig);

@@ -62,6 +62,7 @@ export function layout(ctx: PageContext, page: PageOptions): string {
 ${refresh}
 <title>${page.title} - Bug Finder</title>
 <link rel="stylesheet" href="/static/style.css">
+<script src="/static/waiting.js" defer></script>
 </head>
 <body>
 <header class="site-header">

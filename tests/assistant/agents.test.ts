@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { AGENT_OUTAGE_TEXT, FIXTURE_PREFIX, createAssistantService } from '../../src/assistant/index.ts';
+import { AGENT_BUSY_TEXT, AGENT_OUTAGE_TEXT, FIXTURE_PREFIX, createAssistantService } from '../../src/assistant/index.ts';
 import { AGENT_MEMORY_RULES, ASSISTANT_SYSTEM_PROMPT } from '../../src/assistant/prompt.ts';
-import { InferenceUnavailableError, NotFoundError } from '../../src/core/errors.ts';
+import { AgentBusyError, InferenceUnavailableError, NotFoundError } from '../../src/core/errors.ts';
 import type { AgentDirectory } from '../../src/core/ports.ts';
 import { SHA_1, addRun, failResult, fakeModel, fakeReviews, openFinding, promptText, world } from './helpers.ts';
 import type { FakeModel } from './helpers.ts';
@@ -138,6 +138,21 @@ describe('assistant with personal agents', () => {
       // No quiet fallback to the bare model, or to anything else.
       expect(model.requests).toHaveLength(0);
     }
+  });
+
+  it('says the agent has too many questions waiting, not that it is unavailable, when its line is full', async () => {
+    const w = world();
+    addRun(w.store, w.project, { results: [failResult()] });
+    const agents = fakeAgents();
+    const assistant = createAssistantService({ store: w.store, model: fakeModel(), agents, reviews: fakeReviews(w.store), mode: 'live' });
+    await agents.clientFor(w.alice.id, w.project.id);
+    agents.clients.get(`${w.alice.id}/${w.project.id}`)!.reply = () => {
+      throw new AgentBusyError();
+    };
+    const replies = await assistant.ask(w.alice, w.project.id, 'How are we doing?');
+    expect(replies.map((r) => r.source)).toEqual(['records']);
+    expect(replies[0]!.content.startsWith(AGENT_BUSY_TEXT)).toBe(true);
+    expect(replies[0]!.content).not.toContain(AGENT_OUTAGE_TEXT);
   });
 
   it("sends the agent its own earlier answers as history, like the bare model's", async () => {

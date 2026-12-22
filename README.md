@@ -15,9 +15,9 @@ The styling in `public/style.css` is a deliberate placeholder.
 
 | | |
 |---|---|
-| Works today, tested here | Fixture mode end to end: sign-in, projects, reviews, findings, comparison, assistant and personal agent answers from records, JSON API. 1,569 automated tests. The demo path below was also clicked through in headless Chrome. |
+| Works today, tested here | Fixture mode end to end: sign-in, projects, reviews, findings, comparison, assistant and personal agent answers from records, JSON API. 1,598 automated tests. The demo path below was also clicked through in headless Chrome. |
 | Built and unit tested, not yet run for real | Live mode: GitHub App sign-in and snapshots (tested against a fake GitHub), the HTTP lab worker (tested over real local HTTP), the Docker executor (tested with a fake `docker` command; no Docker daemon was available), the local model client and model source review (tested against a local fake server). The input-logging check runs the real demo apps in tests, but with stand-in writers instead of local models. |
-| Built and unit tested, never run against a real Hermes or a real model | The Personal agent section: one personal agent per user, a Hermes agent about all of their projects. The section also works without an agent, with answers from the records. |
+| Built and unit tested, with only a first few questions asked of a real Hermes and model | The Personal agent section: one personal agent per user, a Hermes agent about all of their projects. The section also works without an agent, with answers from the records. |
 | Built, and run against a real Hermes with a stand-in model | Project agents, behind the per-project assistant: one Hermes agent per user and project, each with its own home and memory. Twelve more tests drive a real Hermes Agent 0.19.0 gateway (run them with `REAL_HERMES_BIN`); a thirteenth, for a personal agent, is written but has not been run. Not yet run against a real model. See [deploy/hermes](deploy/hermes/README.md). |
 | Not built | Deployment scripts, a reverse proxy or TLS setup, clean-up of old snapshots, any check beyond the four listed below. |
 
@@ -64,7 +64,7 @@ for the input-logging check (see the last step of the demo path). Every page car
 "Fixture mode" banner, and fixture records are kept in their own database file.
 
 ```sh
-npm test             # 1,569 tests, about 40 seconds
+npm test             # 1,598 tests, about 40 seconds
 npm run typecheck
 ```
 
@@ -195,16 +195,26 @@ change a result.
   is not seen, so compare the project in the sentence with the one on the link.
 - In fixture mode, and in live mode without an agent host, the page says that no personal agent
   answers, and answers come straight from the records. The bare local model never answers here.
+- Questions wait in line. A question shows in the conversation as soon as it is asked, marked
+  as being answered or with the number of questions ahead of it, and the next one can be asked
+  meanwhile. One user's questions are answered one after the other, so each is sent with the
+  answers before it, and the agent host answers one question at a time on the whole site, for
+  project agents and personal agents alike, in the order the questions came. The page fetches
+  the conversation again every few seconds while a question waits (`public/waiting.js`, the
+  site's only script; without it a "Check now" link does the same). The line is kept in the
+  website's memory: after a restart, a question without an answer is shown as not answered.
 - When the agent gives no reply, the conversation shows an outage notice and then an answer from
-  the records. This is the case when the agent cannot be reached or set up, is busy, does not
-  pass the checks made before a question, or when its run fails, times out or ends without an
-  answer.
+  the records. This is the case when the agent cannot be reached or set up, does not pass the
+  checks made before a question, or when its run fails, times out or ends without an answer.
+- A user with ten questions unanswered gets the next one answered from the records, with the
+  reason and no outage notice: nothing is down, the line is full.
 - When a reply came back but cannot be shown (it was empty, cut off, or contradicted by the
   records it cited), or the question was too large to send, there is no outage notice. The
   answer comes from the records and begins with the reason.
 
-This section is new. It is covered by unit tests with stand-ins only and has never been run
-against a real Hermes or a real model.
+This section is new. It is covered by unit tests with stand-ins. On a live install its first
+questions were answered by a real Hermes agent and model; nothing more systematic has been run
+there.
 
 ## Checks
 
@@ -498,7 +508,8 @@ Every value in `.env.example` is a placeholder.
   flushed every minute, for example) are not seen, and the app passes.
 - Hermes agents: agent homes are never cleaned up, and a change to the template does not reach
   existing agents. Project agents have only been run with a stand-in model, and personal agents
-  have never been run against a real Hermes. More in
+  have answered only a first few questions on a real Hermes. The lines that questions wait in
+  are kept in the website's memory and are lost when it restarts. More in
   [deploy/hermes/README.md](deploy/hermes/README.md).
 
 ## Layout

@@ -3,9 +3,9 @@ import { NAMED_RUN, completePairs, requireText, transcript } from '../assistant/
 import { DEFAULT_PROMPT_RUNS } from '../assistant/prompt.ts';
 import { buildChangeSummary } from '../assistant/summary.ts';
 import type { Clock } from '../core/clock.ts';
-import { InferenceUnavailableError } from '../core/errors.ts';
+import { AgentBusyError, InferenceUnavailableError } from '../core/errors.ts';
 import { newId } from '../core/ids.ts';
-import type { AgentDirectory, ModelChatResponse, ModelClient, PersonalAgentService, PersonalAgentStatus, ReviewService, Store } from '../core/ports.ts';
+import type { AgentDirectory, ModelChatResponse, ModelClient, PersonalAgentService, PersonalAgentStatus, PersonalAgentWaiting, ReviewService, Store } from '../core/ports.ts';
 import type { AssistantSource, Citation, Mode, PersonalAgentMessage, Project, Run, RunReport, User } from '../core/types.ts';
 import { checkPersonalClaims } from './claims.ts';
 import { buildPersonalPrompt } from './prompt.ts';
@@ -21,6 +21,12 @@ const COUNT_PAGE = 200;
 export const PERSONAL_FIXTURE_PREFIX = 'Fixture mode has no agent, so this answer comes straight from the records.';
 export const PERSONAL_NOT_SET_UP_TEXT = 'Personal agents are not set up on this site, so this answer comes straight from the records.';
 export const PERSONAL_OUTAGE_TEXT = "Your personal agent is unavailable, so it can't answer right now. Reports and findings are unaffected.";
+/** Not an outage: questions wait in line, and this one found the line full. */
+export const PERSONAL_BUSY_TEXT = 'Your personal agent has too many questions waiting, so it was not asked this one. Wait for some of the answers, then ask again. This answer comes straight from the records.';
+/** Questions of one user that may be unanswered at a time: the one being answered and those waiting. */
+export const MAX_UNANSWERED_PER_USER = 10;
+/** Something other than an outage went wrong while a question was answered in the background. */
+export const PERSONAL_FAILED_TEXT = 'Something went wrong on the site while this question was being answered, so this answer comes straight from the records. Asking again may work.';
 export const PERSONAL_EMPTY_REPLY_TEXT = 'Your personal agent returned an empty answer, so this answer comes straight from the records.';
 export const PERSONAL_CUT_OFF_TEXT = "Your personal agent's answer was cut off before it finished, so it is not shown. This answer comes straight from the records.";
 export const PERSONAL_TOO_LARGE_TEXT = "The question and the records it needs are too large for your personal agent's context window, so it was not asked. This answer comes straight from the records.";
@@ -33,6 +39,7 @@ export interface PersonalAgentDeps {
   reviews: Pick<ReviewService, 'compareRuns'>;
   mode: Mode;
   clock?: Clock;
+  logger?: { error(msg: string): void };
 }
 
 /**
@@ -116,19 +123,84 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
     );
   }
 
-  async function ask(user: User, question: unknown): Promise<PersonalAgentMessage[]> {
+  /** Questions that are stored but not answered yet, in the order they were asked, with who asked. */
+  const unanswered = new Map<string, string>();
+  /** The end of each user's line: a question is started when the one before it has its answer. */
+  const tails = new Map<string, Promise<void>>();
+  const inBackground = new Set<Promise<void>>();
+
+  /** An answer from the records, stored as the reply to this turn; `why` says why the agent did not answer. */
+  function recordsReply(userId: string, text: string, turnId: string, why?: string): PersonalAgentMessage {
+    const records = personalRecordsAnswer(store, reviews, userId, store.listProjects(userId, mode), text);
+    return store.addPersonalAgentMessage({ userId, role: 'assistant', content: why ? `${why}\n\n${records.text}` : records.text, citations: records.citations, source: 'records', turnId });
+  }
+
+  /**
+   * Validates and stores the question, then puts it in the user's line. Nothing is stored for a
+   * question that is refused. A user's questions are answered one after the other, so that each
+   * is sent with the answers before it; the agent host lines the users up against each other.
+   */
+  function begin(user: User, question: unknown): { asked: PersonalAgentMessage; answers: Promise<PersonalAgentMessage[]> } {
     const text = requireText(question, 'The question');
     const turnId = newId('msg');
-    store.addPersonalAgentMessage({ userId: user.id, role: 'user', content: text, citations: [], source: 'user', turnId });
+    const asked = store.addPersonalAgentMessage({ userId: user.id, role: 'user', content: text, citations: [], source: 'user', turnId });
+    const mine = [...unanswered.values()].filter((owner) => owner === user.id).length;
+    if (mine >= MAX_UNANSWERED_PER_USER) return { asked, answers: Promise.resolve().then(() => [recordsReply(user.id, text, turnId, PERSONAL_BUSY_TEXT)]) };
 
+    unanswered.set(turnId, user.id);
+    const before = tails.get(user.id) ?? Promise.resolve();
+    const answers = before.then(() => answerTurn(user, text, turnId)).finally(() => unanswered.delete(turnId));
+    const tail = answers.then(
+      () => undefined,
+      () => undefined,
+    );
+    tails.set(user.id, tail);
+    void tail.then(() => {
+      if (tails.get(user.id) === tail) tails.delete(user.id);
+    });
+    return { asked, answers };
+  }
+
+  async function ask(user: User, question: unknown): Promise<PersonalAgentMessage[]> {
+    return begin(user, question).answers;
+  }
+
+  function submit(user: User, question: unknown): PersonalAgentMessage {
+    const { asked, answers } = begin(user, question);
+    const turnId = asked.turnId as string;
+    const settled = answers
+      .then(() => undefined)
+      .catch((error: unknown) => {
+        // Nobody is waiting on this promise, so the failure is told in the conversation instead.
+        deps.logger?.error(`personal agent: a question could not be answered: ${error instanceof Error ? error.message : 'unknown error'}`);
+        try {
+          recordsReply(user.id, asked.content, turnId, PERSONAL_FAILED_TEXT);
+        } catch (again) {
+          deps.logger?.error(`personal agent: the failure could not be stored either: ${again instanceof Error ? again.message : 'unknown error'}`);
+        }
+      })
+      .finally(() => {
+        inBackground.delete(settled);
+      });
+    inBackground.add(settled);
+    return asked;
+  }
+
+  function waiting(userId: string): PersonalAgentWaiting[] {
+    return [...unanswered.entries()].flatMap(([turnId, owner], ahead) => (owner === userId ? [{ turnId, ahead }] : []));
+  }
+
+  async function idle(): Promise<void> {
+    while (inBackground.size > 0) await Promise.allSettled([...inBackground]);
+  }
+
+  async function answerTurn(user: User, text: string, turnId: string): Promise<PersonalAgentMessage[]> {
     const answer = (content: string, citations: Citation[], source: AssistantSource) =>
       store.addPersonalAgentMessage({ userId: user.id, role: 'assistant', content, citations, source, turnId });
-    const fromRecords = (why?: string) => {
-      const records = personalRecordsAnswer(store, reviews, user.id, store.listProjects(user.id, mode), text);
-      return answer(why ? `${why}\n\n${records.text}` : records.text, records.citations, 'records');
-    };
+    const fromRecords = (why?: string) => recordsReply(user.id, text, turnId, why);
     const outage = (error: unknown) => {
       if (!(error instanceof InferenceUnavailableError)) throw error;
+      if (error instanceof AgentBusyError) return [fromRecords(PERSONAL_BUSY_TEXT)];
       return [answer(PERSONAL_OUTAGE_TEXT, [], 'outage'), fromRecords()];
     };
 
@@ -186,6 +258,9 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
   return {
     status,
     ask,
+    submit,
+    waiting,
+    idle,
     history: (userId) => transcript(messages(userId, HISTORY_LIMIT)),
     projects: (userId) =>
       store.listProjects(userId, mode).map((project) => ({

@@ -94,13 +94,20 @@ per-project assistant (`/projects/:projectId/assistant`) and does not change it.
 - **No agent.** In fixture mode, and in live mode without an agent host, answers come straight
   from the records and the page says so. There is no fallback to the bare model, because the
   section is about the person's own agent.
-- **No reply.** When the agent cannot be reached or set up, is busy, does not pass the checks
-  made before a question, or its run fails, times out or ends without an answer, the user gets
-  an outage notice followed by an answer from the records.
+- **The line.** `submit` stores a question and returns; the answer is stored when it is ready,
+  and `waiting` tells the page which questions have none yet and how many are ahead of each.
+  One user's questions run one after the other in the service, so each prompt is built after
+  the answer before it. The agent directory (`src/hermes/agents.ts`) lets one question run at a
+  time on the whole site, for every kind of agent, since they share one model; each agent's own
+  line still keeps a single writer per home. Both lines live in the website's memory. A user's
+  eleventh unanswered question is answered from the records with the reason.
+- **No reply.** When the agent cannot be reached or set up, does not pass the checks made
+  before a question, or its run fails, times out or ends without an answer, the user gets an
+  outage notice followed by an answer from the records.
 - **A reply that is not shown.** A reply that is empty, cut off, or contradicted by the records
   it cited is not shown, and a question too large for the agent's context window is not sent.
   There is no outage notice then: the answer comes from the records and begins with the reason.
-- **State.** Unit tested with stand-ins. Never run against a real Hermes or a real model.
+- **State.** Unit tested with stand-ins. On a live install the first questions were answered by a real Hermes agent and model; nothing more systematic has been run.
 
 ## Coding conventions
 
