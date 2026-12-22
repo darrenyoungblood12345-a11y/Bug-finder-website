@@ -428,7 +428,10 @@ export function createManagerServer(options: { provisioner?: AgentProvisioner; c
     const names = statsAgentNames(request.query.agent);
     if (names === null) return sendError(reply, 400, 'invalid_name', 'Not the names of agents.');
     try {
-      return statsReply('profiles', profiles.readStats(names), null, new Date().toISOString());
+      const read = profiles.readStats(names);
+      if (!read.complete) options.onError?.('stats: not all of the agent homes asked about could be measured');
+      if (read.agents === null) options.onError?.('stats: the memory of the agents asked about could not be read');
+      return statsReply('profiles', read, null, new Date().toISOString());
     } catch (err) {
       // The caller learns nothing about the host's files; the operator's own log does.
       options.onError?.(`stats: the agent homes could not be read: ${err instanceof Error ? err.message : String(err)}`);

@@ -143,7 +143,7 @@ describe('agent manager: the stats read with one container per user', () => {
 
   it("answers with the user's storage against its cap and the memory of the agents named", async () => {
     const { app, asked } = containersManager(async (_c, agents) => ({
-      read: { usedKb: 1520, agents: agents.map((name) => ({ name, setUp: name === OWN, memory: { 'MEMORY.md': name === OWN ? { text: 'notes', truncated: false } : null, 'USER.md': null } })) },
+      read: { usedKb: 1520, complete: true, agents: agents.map((name) => ({ name, setUp: name === OWN, memory: { 'MEMORY.md': name === OWN ? { text: 'notes', truncated: false } : null, 'USER.md': null } })) },
       measuredAt: Date.parse('2026-12-22T14:00:00.000Z'),
       capMb: 3072,
     }));
@@ -151,7 +151,7 @@ describe('agent manager: the stats read with one container per user', () => {
     expect(res.statusCode).toBe(200);
     expect(statsReplySchema.parse(res.json())).toEqual({
       isolation: 'containers',
-      storage: { used_kb: 1520, cap_mb: 3072, measured_at: '2026-12-22T14:00:00.000Z' },
+      storage: { used_kb: 1520, at_least_kb: null, cap_mb: 3072, measured_at: '2026-12-22T14:00:00.000Z' },
       agents: [
         { name: OWN, set_up: true, memory: { 'MEMORY.md': { text: 'notes', truncated: false }, 'USER.md': null } },
         { name: SHOP, set_up: false, memory: { 'MEMORY.md': null, 'USER.md': null } },

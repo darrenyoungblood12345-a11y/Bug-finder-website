@@ -20,7 +20,7 @@ export const STATS_MAX_AGENTS = 32;
 export const MEMORY_READ_BYTES = 8192;
 /** Written into an agent's home once it is fully set up (as in manager.ts and the container's scripts). */
 const MARKER = '.bug-finder-agent';
-/** Most entries of the agent homes that are looked at to add up their size. */
+/** Most entries of the agent homes that are looked at to add up their size. With more, only a part is known. */
 const MAX_ENTRIES = 500_000;
 
 export interface MemoryFileRead {
@@ -36,11 +36,14 @@ export interface AgentStatsRead {
   memory: Record<MemoryFileName, MemoryFileRead | null>;
 }
 
+/** The size and the memory are read apart: either can be missing while the other was read. */
 export interface HostStatsRead {
-  /** Kilobytes on disk: of the user's whole storage with containers, of the homes of the agents named without. */
-  usedKb: number;
-  /** One entry per agent asked for, in the order asked. */
-  agents: AgentStatsRead[];
+  /** Kilobytes on disk: of the user's whole storage with containers, of the homes of the agents named without. Null when nothing was measured. */
+  usedKb: number | null;
+  /** False: not all of it is known to have been counted, so there are at least `usedKb`. */
+  complete: boolean;
+  /** One entry per agent asked for, in the order asked. Null when their memory could not be read. */
+  agents: AgentStatsRead[] | null;
 }
 
 /** The names of a read: between one and STATS_MAX_AGENTS agent names, none twice. Null for anything else. */
@@ -57,10 +60,23 @@ function clean(text: string): string {
 }
 
 const fileSchema = z.object({ text: z.string().max(MEMORY_READ_BYTES * 4), truncated: z.boolean() }).nullable();
+const kilobytes = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).nullable();
+/**
+ * A size, as the script gives it to the manager and the manager to the website. `used_kb` is
+ * all there is, or null. What was counted when that is not known to be all is `at_least_kb`:
+ * a name of its own, so that an older manager or website never takes it for the whole.
+ */
+const sizeFields = { used_kb: kilobytes, at_least_kb: kilobytes.optional() };
 const scriptSchema = z.object({
-  used_kb: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
-  agents: z.record(z.string(), z.object({ set_up: z.boolean(), memory: z.object({ 'MEMORY.md': fileSchema, 'USER.md': fileSchema }) })),
+  ...sizeFields,
+  agents: z.record(z.string(), z.object({ set_up: z.boolean(), memory: z.object({ 'MEMORY.md': fileSchema, 'USER.md': fileSchema }) })).nullable(),
 });
+
+/** A size off the wire. An older script or manager keeps it to itself when a part was not counted, so its number is only the least there is. */
+export function sizeRead(size: { used_kb: number | null; at_least_kb?: number | null }): Pick<HostStatsRead, 'usedKb' | 'complete'> {
+  if (size.used_kb !== null && size.at_least_kb !== undefined) return { usedKb: size.used_kb, complete: true };
+  return { usedKb: size.used_kb ?? size.at_least_kb ?? null, complete: false };
+}
 
 /**
  * What read_stats.py printed, checked. A container is not trusted with the shape of its
@@ -76,20 +92,23 @@ export function parseScriptStats(stdout: string, names: readonly string[]): Host
   }
   const checked = scriptSchema.safeParse(parsed);
   if (!checked.success) return null;
+  const { agents: printed } = checked.data;
+  const size = sizeRead(checked.data);
+  if (printed === null) return size.usedKb === null ? null : { ...size, agents: null };
   const agents = names.map((name): AgentStatsRead => {
-    const seen = Object.hasOwn(checked.data.agents, name) ? checked.data.agents[name] : undefined;
+    const seen = Object.hasOwn(printed, name) ? printed[name] : undefined;
     const file = (which: MemoryFileName) => {
       const read = seen?.set_up ? seen.memory[which] : null;
       return read ? { text: clean(read.text), truncated: read.truncated } : null;
     };
     return { name, setUp: seen?.set_up === true, memory: { 'MEMORY.md': file('MEMORY.md'), 'USER.md': file('USER.md') } };
   });
-  return { usedKb: checked.data.used_kb, agents };
+  return { ...size, agents };
 }
 
-/** A read for a user who has nothing on the agent host yet. */
+/** A read for a user who has nothing on the agent host yet: only for one of whom that was found out. */
 export function emptyStats(names: readonly string[]): HostStatsRead {
-  return { usedKb: 0, agents: names.map((name) => ({ name, setUp: false, memory: { 'MEMORY.md': null, 'USER.md': null } })) };
+  return { usedKb: 0, complete: true, agents: names.map((name) => ({ name, setUp: false, memory: { 'MEMORY.md': null, 'USER.md': null } })) };
 }
 
 /** True for a folder that is really there: not a link to one. */
@@ -97,45 +116,64 @@ function isRealDir(target: string): boolean {
   return fs.lstatSync(target, { throwIfNoEntry: false })?.isDirectory() === true;
 }
 
-/** The start of a plain file, or null when there is none. A link in the file's place is not followed. */
+/** How a file fails to open when no plain file is there: nothing, or something else in its place. Any other failure means that it cannot be told. */
+const NOT_THERE = new Set(['ENOENT', 'ENOTDIR', 'ELOOP', 'ENXIO']);
+const codeOf = (error: unknown) => (error as NodeJS.ErrnoException).code ?? '';
+
+/** The start of a plain file, or null when there is none. A link in the file's place is not followed. Throws when it is there and cannot be read. */
 function readPlainFile(file: string): MemoryFileRead | null {
   let handle: number;
   try {
     handle = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-  } catch {
-    return null;
+  } catch (error) {
+    if (NOT_THERE.has(codeOf(error))) return null;
+    throw error;
   }
   try {
     if (!fs.fstatSync(handle).isFile()) return null;
     const buffer = Buffer.alloc(MEMORY_READ_BYTES + 1);
     const read = fs.readSync(handle, buffer, 0, buffer.length, 0);
     return { text: clean(buffer.subarray(0, Math.min(read, MEMORY_READ_BYTES)).toString('utf8')), truncated: read > MEMORY_READ_BYTES };
-  } catch {
-    return null;
   } finally {
     fs.closeSync(handle);
   }
 }
 
-/** Kilobytes on disk under a folder, links counted as links and never followed. */
-function diskKb(root: string, budget: { left: number }): number {
+/** Kilobytes on disk under some folders, links counted as links and never followed. Not complete when a part could not be looked at. */
+function diskKb(roots: readonly string[]): { usedKb: number; complete: boolean } {
   let blocks = 0;
-  const pending = [root];
+  let left = MAX_ENTRIES;
+  let complete = true;
+  const pending = [...roots];
   while (pending.length > 0) {
+    if (left === 0) {
+      complete = false;
+      break;
+    }
+    left -= 1;
     const target = pending.pop() as string;
-    const entry = fs.lstatSync(target, { throwIfNoEntry: false });
-    if (!entry) continue;
-    budget.left -= 1;
-    if (budget.left < 0) throw new Error('too many files to measure');
-    blocks += entry.blocks;
-    if (!entry.isDirectory()) continue;
     try {
-      for (const name of fs.readdirSync(target)) pending.push(path.join(target, name));
-    } catch {
-      // A folder that cannot be listed counts as itself.
+      const entry = fs.lstatSync(target, { throwIfNoEntry: false });
+      if (!entry) continue;
+      blocks += entry.blocks;
+      if (entry.isDirectory()) for (const name of fs.readdirSync(target)) pending.push(path.join(target, name));
+    } catch (error) {
+      // A folder that went away since it was found holds nothing any more.
+      if (codeOf(error) !== 'ENOENT') complete = false;
     }
   }
-  return Math.ceil((blocks * 512) / 1024);
+  return { usedKb: Math.ceil((blocks * 512) / 1024), complete };
+}
+
+/** What one agent remembers. Throws when that cannot be told. */
+function readProfileAgent(profilesDir: string, name: string): AgentStatsRead {
+  const home = path.join(profilesDir, name);
+  if (agentKindOf(name) === null || !isRealDir(home) || fs.lstatSync(path.join(home, MARKER), { throwIfNoEntry: false })?.isFile() !== true) {
+    return { name, setUp: false, memory: { 'MEMORY.md': null, 'USER.md': null } };
+  }
+  const memories = path.join(home, 'memories');
+  const file = (which: MemoryFileName) => (isRealDir(memories) ? readPlainFile(path.join(memories, which)) : null);
+  return { name, setUp: true, memory: { 'MEMORY.md': file('MEMORY.md'), 'USER.md': file('USER.md') } };
 }
 
 /**
@@ -143,36 +181,35 @@ function diskKb(root: string, budget: { left: number }): number {
  * `profilesDir` is the manager's; the names must have been checked (`statsAgentNames`).
  */
 export function readProfileStats(profilesDir: string, names: readonly string[]): HostStatsRead {
-  const budget = { left: MAX_ENTRIES };
-  let usedKb = 0;
-  const agents = names.map((name): AgentStatsRead => {
-    const nothing: AgentStatsRead = { name, setUp: false, memory: { 'MEMORY.md': null, 'USER.md': null } };
-    if (agentKindOf(name) === null) return nothing;
-    const home = path.join(profilesDir, name);
-    if (!isRealDir(home)) return nothing;
-    usedKb += diskKb(home, budget);
-    if (fs.lstatSync(path.join(home, MARKER), { throwIfNoEntry: false })?.isFile() !== true) return nothing;
-    const memories = path.join(home, 'memories');
-    const file = (which: MemoryFileName) => (isRealDir(memories) ? readPlainFile(path.join(memories, which)) : null);
-    return { name, setUp: true, memory: { 'MEMORY.md': file('MEMORY.md'), 'USER.md': file('USER.md') } };
-  });
-  return { usedKb, agents };
+  // The template every agent is made from is in it as well, so a folder that is not there means
+  // a home that is not mounted or not set up, not a user without agents.
+  if (fs.statSync(profilesDir, { throwIfNoEntry: false })?.isDirectory() !== true) throw new Error('the folder of the agent homes is not there');
+  const size = diskKb(names.filter((name) => agentKindOf(name) !== null).map((name) => path.join(profilesDir, name)).filter(isRealDir));
+  let agents: AgentStatsRead[] | null;
+  try {
+    agents = names.map((name) => readProfileAgent(profilesDir, name));
+  } catch {
+    // Something is there that cannot be read. That is not an agent without a memory.
+    agents = null;
+  }
+  return { ...size, agents };
 }
 
 /** How a read goes over the wire from the agent manager to the website. */
 export const statsReplySchema = z.object({
   isolation: z.enum(['profiles', 'containers']),
-  storage: z.object({ used_kb: z.number().int().min(0), cap_mb: z.number().int().min(1).nullable(), measured_at: z.string().min(1).max(40) }),
+  storage: z.object({ ...sizeFields, cap_mb: z.number().int().min(1).nullable(), measured_at: z.string().min(1).max(40) }),
   agents: z
     .array(z.object({ name: z.string(), set_up: z.boolean(), memory: z.object({ 'MEMORY.md': fileSchema, 'USER.md': fileSchema }) }))
-    .max(STATS_MAX_AGENTS),
+    .max(STATS_MAX_AGENTS)
+    .nullable(),
 });
 export type StatsReply = z.infer<typeof statsReplySchema>;
 
 export function statsReply(isolation: StatsReply['isolation'], read: HostStatsRead, capMb: number | null, measuredAt: string): StatsReply {
   return {
     isolation,
-    storage: { used_kb: read.usedKb, cap_mb: capMb, measured_at: measuredAt },
-    agents: read.agents.map((a) => ({ name: a.name, set_up: a.setUp, memory: a.memory })),
+    storage: { used_kb: read.complete ? read.usedKb : null, at_least_kb: read.complete ? null : read.usedKb, cap_mb: capMb, measured_at: measuredAt },
+    agents: read.agents?.map((a) => ({ name: a.name, set_up: a.setUp, memory: a.memory })) ?? null,
   };
 }

@@ -272,6 +272,8 @@ no form and no other route, so nothing on it can be changed from the site.
 - Each card loads on its own. When the agent host does not answer, the two cards that need it
   say so and the token card is still shown. In fixture mode there are no agents, and those two
   cards say that.
+- A storage size that may leave something out is shown as "at least" so much, without the bar
+  against the limit.
 - The website never reads the agent host's files. It asks the agent manager with names it
   derives itself from the signed-in user's id and the ids of that user's own projects; nothing a
   browser sent is part of the request. The manager's two stats routes only read (see

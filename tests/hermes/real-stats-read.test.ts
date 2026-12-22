@@ -114,6 +114,7 @@ describe.skipIf(!AGENT_IMAGE)('stats read of a stopped container, with a real Do
     expect(logged).toEqual([]);
     expect(answer.capMb).toBe(3072);
     // The 3 MB of logs count: the whole storage is measured, not only the memory.
+    expect(answer.read.complete).toBe(true);
     expect(answer.read.usedKb).toBeGreaterThanOrEqual(3072);
     expect(answer.read.usedKb).toBeLessThan(8192);
     expect(answer.read.agents).toEqual([

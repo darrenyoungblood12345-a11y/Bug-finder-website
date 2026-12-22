@@ -42,7 +42,7 @@ function setup(overrides: Partial<ContainerSettings> = {}) {
     const agents = Object.fromEntries(
       names.map((name) => [name, { set_up: setUp.has(name), memory: { 'MEMORY.md': held.memory[name] !== undefined ? { text: held.memory[name], truncated: false } : null, 'USER.md': null } }]),
     );
-    return printed({ used_kb: held.usedKb, agents });
+    return printed({ used_kb: held.usedKb, at_least_kb: null, agents });
   };
 
   const run: DockerRun = async (args, options) => {
@@ -115,6 +115,7 @@ describe('container manager: reading for the stats page', () => {
     expect(answer).toEqual({
       read: {
         usedKb: 1520,
+        complete: true,
         agents: [
           { name: ALICE_OWN, setUp: true, memory: { 'MEMORY.md': { text: 'likes short answers', truncated: false }, 'USER.md': null } },
           { name: ALICE_SHOP, setUp: false, memory: { 'MEMORY.md': null, 'USER.md': null } },
@@ -140,7 +141,7 @@ describe('container manager: reading for the stats page', () => {
     const before = docker.commands.length;
 
     const answer = await containers.readStats(ALICE, [ALICE_OWN]);
-    expect(answer.read).toEqual({ usedKb: 2048, agents: [{ name: ALICE_OWN, setUp: true, memory: { 'MEMORY.md': { text: 'remembered', truncated: false }, 'USER.md': null } }] });
+    expect(answer.read).toEqual({ usedKb: 2048, complete: true, agents: [{ name: ALICE_OWN, setUp: true, memory: { 'MEMORY.md': { text: 'remembered', truncated: false }, 'USER.md': null } }] });
     expect(containers.running()).toEqual([]);
     expect(docker.containers.has(ALICE)).toBe(false);
 
@@ -171,7 +172,7 @@ describe('container manager: reading for the stats page', () => {
     const { docker, containers, reads, dataDir } = setup();
     await containers.start();
     const answer = await containers.readStats(BOB, [BOB_OWN]);
-    expect(answer.read).toEqual({ usedKb: 0, agents: [{ name: BOB_OWN, setUp: false, memory: { 'MEMORY.md': null, 'USER.md': null } }] });
+    expect(answer.read).toEqual({ usedKb: 0, complete: true, agents: [{ name: BOB_OWN, setUp: false, memory: { 'MEMORY.md': null, 'USER.md': null } }] });
     expect(answer.capMb).toBe(3072);
     expect(reads).toEqual([]);
     expect(docker.volumes.has(BOB)).toBe(false);
@@ -278,7 +279,38 @@ describe('container manager: reading for the stats page', () => {
     ]);
     // A failed read is not kept: the next one asks again.
     setScript(null);
-    expect((await containers.readStats(ALICE, [ALICE_OWN])).read.agents[0]?.setUp).toBe(true);
+    expect((await containers.readStats(ALICE, [ALICE_OWN])).read.agents?.[0]?.setUp).toBe(true);
+  });
+
+  it('passes on what was read when the storage could not be fully measured, and does not keep that for long', async () => {
+    const { containers, setScript, stored, log, time, reads } = setup({ idleMs: 1000 });
+    await containers.start();
+    await containers.ensure(ALICE, ALICE_OWN);
+    time.t += 5000;
+    await containers.sweep();
+    const agents = { [ALICE_OWN]: { set_up: true, memory: { 'MEMORY.md': { text: 'notes', truncated: false }, 'USER.md': null } } };
+    setScript(() => ({ ...printed({ used_kb: null, at_least_kb: 40, agents }), stderr: '[read stats] du ended with code 1: du: cannot read directory\n' }));
+    const part = await containers.readStats(ALICE, [ALICE_OWN]);
+    expect([part.read.usedKb, part.read.complete, part.read.agents?.[0]?.memory['MEMORY.md']?.text]).toEqual([40, false, 'notes']);
+    expect(log.at(-1)).toBe(`WARN the stats of ${ALICE} are incomplete: [read stats] du ended with code 1: du: cannot read directory`);
+
+    // Kept for a few seconds. A full read of a stopped container is kept until it starts; this one is tried again.
+    time.t += 5000;
+    await containers.readStats(ALICE, [ALICE_OWN]);
+    expect(reads).toHaveLength(1);
+    setScript(null);
+    stored.set(ALICE, { usedKb: 9000, memory: {} });
+    time.t += 6000;
+    expect((await containers.readStats(ALICE, [ALICE_OWN])).read).toMatchObject({ usedKb: 9000, complete: true });
+  });
+
+  it('takes the size an older agent image gives for the least there is, and tells the operator', async () => {
+    const { containers, setScript, log } = setup();
+    await containers.start();
+    await containers.ensure(ALICE, ALICE_OWN);
+    setScript(() => printed({ used_kb: 1520, agents: {} }));
+    expect((await containers.readStats(ALICE, [ALICE_OWN])).read).toMatchObject({ usedKb: 1520, complete: false });
+    expect(log.at(-1)).toBe(`WARN the stats of ${ALICE} are incomplete: the read script it has is older and does not say whether it measured everything (build the agent image again; a running container has it from its next start)`);
   });
 
   it('shows nothing of another user: each read has its own storage and nothing else', async () => {
@@ -293,7 +325,7 @@ describe('container manager: reading for the stats page', () => {
 
     // Asked for Bob's agent in Alice's storage: it is not there, so there is nothing to show.
     const crossed = await containers.readStats(ALICE, [BOB_OWN]);
-    expect(crossed.read).toEqual({ usedKb: 10, agents: [{ name: BOB_OWN, setUp: false, memory: { 'MEMORY.md': null, 'USER.md': null } }] });
+    expect(crossed.read).toEqual({ usedKb: 10, complete: true, agents: [{ name: BOB_OWN, setUp: false, memory: { 'MEMORY.md': null, 'USER.md': null } }] });
     const volumes = reads.map((r) => r.args.filter((arg) => arg.includes(':/data')));
     expect(volumes).toEqual([[`${ALICE}:/data:ro`]]);
   });

@@ -684,6 +684,9 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
       { timeoutMs: READ_TIMEOUT_MS },
     );
 
+  /** One that lacks something is kept for a short while only, so that the rest is soon tried again. */
+  const isWhole = (read: HostStatsRead) => read.complete && read.agents !== null;
+
   async function readStatsNow(container: string, agents: string[]): Promise<StatsAnswer> {
     const key = agents.join(' ');
     // Held as busy while it is read, so that it is not stopped under the read. It is not started
@@ -695,7 +698,7 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     });
     try {
       const seen = statsSeen.get(container);
-      if (seen && seen.key === key && seen.live === live && now() - seen.at < (live ? STATS_FRESH_MS : STATS_KEPT_MS)) return seen.answer;
+      if (seen && seen.key === key && seen.live === live && now() - seen.at < (live || !isWhole(seen.answer.read) ? STATS_FRESH_MS : STATS_KEPT_MS)) return seen.answer;
       let result: Awaited<ReturnType<DockerRun>>;
       if (live) {
         result = await readInside(container, agents);
@@ -714,6 +717,7 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
         log?.warn(`the storage of ${container} could not be read for the stats page (code ${result.code}): ${firstLine(result.stderr)}`);
         throw new ContainerError('read_failed', 'The storage of this user could not be read.');
       }
+      if (!isWhole(read)) log?.warn(`the stats of ${container} are incomplete: ${firstLine(result.stderr) || 'the read script it has is older and does not say whether it measured everything (build the agent image again; a running container has it from its next start)'}`);
       const answer = { read, measuredAt: now(), capMb: settings.storageCapMb };
       for (const [name, kept] of statsSeen) if (now() - kept.at >= STATS_KEPT_MS) statsSeen.delete(name);
       statsSeen.set(container, { key, at: now(), live, answer });

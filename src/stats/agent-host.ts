@@ -4,7 +4,7 @@ import type { Mode, Project, User } from '../core/types.ts';
 import { readJson } from '../hermes/client.ts';
 import { MANAGER_ROUTES } from '../hermes/manager.ts';
 import { agentNameFor, personalAgentNameFor, userContainerNameFor } from '../hermes/names.ts';
-import { STATS_MAX_AGENTS, statsReplySchema } from '../hermes/stats-read.ts';
+import { STATS_MAX_AGENTS, sizeRead, statsReplySchema } from '../hermes/stats-read.ts';
 import type { StatsReply } from '../hermes/stats-read.ts';
 import { StatUnavailableError } from './index.ts';
 import type { StatSource } from './index.ts';
@@ -30,6 +30,9 @@ const SHARED_MS = 3000;
 export const NO_AGENTS_FIXTURE_TEXT = 'Fixture mode has no agents, so there is nothing to show here.';
 export const NO_AGENTS_TEXT = 'Agents are not set up on this site, so there is nothing to show here.';
 export const HOST_DOWN_TEXT = 'The agent host is not answering right now, so this cannot be shown. Your agents and their memory are not affected.';
+/** The host answered, and could read only one of the two things it was asked. */
+export const MEMORY_NOT_READ_TEXT = 'The agent host could not read the memory of your agents right now, so it is not known what is in it. Reloading the page may help.';
+export const STORAGE_NOT_MEASURED_TEXT = 'The agent host could not measure your storage right now, so its size is not known. Reloading the page may help.';
 
 export interface AgentHostDeps {
   hermes: HermesConfig;
@@ -116,6 +119,7 @@ export function createAgentHostStats(deps: AgentHostDeps): { memory: StatSource;
 
   async function memory(user: User): Promise<AgentMemoryStat> {
     const { reply, projects, projectsNotShown } = await read(user);
+    if (reply.agents === null) throw new StatUnavailableError(MEMORY_NOT_READ_TEXT);
     const byName = new Map(reply.agents.map((agent) => [agent.name, agent]));
     // Only the agents that were asked about are shown, each under the name derived here: what
     // else the answer may hold is not this user's to see.
@@ -132,8 +136,10 @@ export function createAgentHostStats(deps: AgentHostDeps): { memory: StatSource;
 
   async function storage(user: User): Promise<StorageStat> {
     const { reply } = await read(user);
-    const { used_kb: usedKb, cap_mb: capMb, measured_at: measuredAt } = reply.storage;
-    return { usedBytes: usedKb * 1024, capBytes: capMb === null ? null : capMb * 1024 * 1024, measuredAt };
+    const { cap_mb: capMb, measured_at: measuredAt } = reply.storage;
+    const { usedKb, complete } = sizeRead(reply.storage);
+    if (usedKb === null) throw new StatUnavailableError(STORAGE_NOT_MEASURED_TEXT);
+    return { usedBytes: usedKb * 1024, complete, capBytes: capMb === null ? null : capMb * 1024 * 1024, measuredAt };
   }
 
   return {

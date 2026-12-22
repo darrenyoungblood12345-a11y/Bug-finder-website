@@ -3,7 +3,7 @@ import type { AgentMemoryStat, StatData, StorageStat } from '../../src/core/port
 import type { Project, User } from '../../src/core/types.ts';
 import { agentNameFor, personalAgentNameFor, userContainerNameFor } from '../../src/hermes/names.ts';
 import { STATS_MAX_AGENTS } from '../../src/hermes/stats-read.ts';
-import { HOST_DOWN_TEXT, MEMORY_LIMITS, NO_AGENTS_FIXTURE_TEXT, NO_AGENTS_TEXT, createAgentHostStats, memoryFile } from '../../src/stats/agent-host.ts';
+import { HOST_DOWN_TEXT, MEMORY_LIMITS, MEMORY_NOT_READ_TEXT, NO_AGENTS_FIXTURE_TEXT, NO_AGENTS_TEXT, STORAGE_NOT_MEASURED_TEXT, createAgentHostStats, memoryFile } from '../../src/stats/agent-host.ts';
 import { StatUnavailableError } from '../../src/stats/index.ts';
 import { MANAGER, MANAGER_SECRET, hermesConfig, json } from '../hermes/helpers.ts';
 
@@ -22,7 +22,7 @@ const none = { 'MEMORY.md': null, 'USER.md': null };
 const agent = (name: string, memory: Record<string, { text: string; truncated: boolean } | null> | null) => ({ name, set_up: memory !== null, memory: { ...none, ...(memory ?? {}) } });
 const reply = (isolation: 'profiles' | 'containers', agents: unknown[], storage: Record<string, unknown> = {}) => ({
   isolation,
-  storage: { used_kb: 2048, cap_mb: isolation === 'containers' ? 3072 : null, measured_at: '2026-12-22T14:00:00.000Z', ...storage },
+  storage: { used_kb: 2048, at_least_kb: null, cap_mb: isolation === 'containers' ? 3072 : null, measured_at: '2026-12-22T14:00:00.000Z', ...storage },
   agents,
 });
 
@@ -93,12 +93,12 @@ describe('stats from the agent host', () => {
     expect(init.signal).toBeInstanceOf(AbortSignal);
     expect(listed).toEqual([[ALICE.id, 'live']]);
     expect(m.agents.map((a) => a.project?.repoFullName ?? null)).toEqual([null, 'alice/shop', 'alice/notes']);
-    expect(s).toEqual<StorageStat>({ usedBytes: 2048 * 1024, capBytes: 3072 * 1024 * 1024, measuredAt: '2026-12-22T14:00:00.000Z' });
+    expect(s).toEqual<StorageStat>({ usedBytes: 2048 * 1024, complete: true, capBytes: 3072 * 1024 * 1024, measuredAt: '2026-12-22T14:00:00.000Z' });
   });
 
   it('asks for the profiles when agents are kept as profiles, and shows no limit', async () => {
     const { seen, storage } = setup({ isolation: 'profiles' });
-    expect(await storage(ALICE)).toEqual<StorageStat>({ usedBytes: 2048 * 1024, capBytes: null, measuredAt: '2026-12-22T14:00:00.000Z' });
+    expect(await storage(ALICE)).toEqual<StorageStat>({ usedBytes: 2048 * 1024, complete: true, capBytes: null, measuredAt: '2026-12-22T14:00:00.000Z' });
     expect(seen[0]!.url.pathname).toBe('/v1/stats');
     expect(seen[0]!.url.searchParams.getAll('agent')).toHaveLength(3);
   });
@@ -145,6 +145,25 @@ describe('stats from the agent host', () => {
     const stat = await memory(ALICE);
     expect(stat.agents.map((a) => a.setUp)).toEqual([false, false, false]);
     expect(JSON.stringify(stat)).not.toContain('left behind');
+  });
+
+  it('shows each of the two without the other when only one could be read', async () => {
+    const own = personalAgentNameFor(ALICE.id);
+    const agents = [agent(own, { 'MEMORY.md': { text: 'mine', truncated: false } })];
+    const unmeasured = setup({ answer: () => json(reply('containers', agents, { used_kb: null, at_least_kb: null })) });
+    expect(await unavailable(unmeasured.storage(ALICE))).toBe(STORAGE_NOT_MEASURED_TEXT);
+    expect((await unmeasured.memory(ALICE)).agents[0]!.files[0]!.entries).toEqual(['mine']);
+
+    const unread = setup({ answer: () => json({ ...reply('containers', []), agents: null }) });
+    expect(await unavailable(unread.memory(ALICE))).toBe(MEMORY_NOT_READ_TEXT);
+    expect((await unread.storage(ALICE)).usedBytes).toBe(2048 * 1024);
+  });
+
+  it('does not take a part of the storage for all of it, nor the number of a manager that does not say which it is', async () => {
+    const part = setup({ answer: () => json(reply('containers', [], { used_kb: null, at_least_kb: 40 })) });
+    expect(await part.storage(ALICE)).toMatchObject({ usedBytes: 40 * 1024, complete: false });
+    const older = setup({ answer: () => json(reply('containers', [], { at_least_kb: undefined })) });
+    expect(await older.storage(ALICE)).toMatchObject({ usedBytes: 2048 * 1024, complete: false });
   });
 
   it('never mixes two users: each gets a read of their own', async () => {
