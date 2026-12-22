@@ -149,6 +149,17 @@ export function formatTime(iso: string | null | undefined): string {
   return iso.replace('T', ' ').replace(/\.\d+Z$/, ' UTC').replace(/Z$/, ' UTC');
 }
 
+/** A whole number with thousands separators: 1,048,576. */
+export function formatCount(n: number): string {
+  return n.toLocaleString('en-US');
+}
+
+/** A share as a whole percentage. A small share is never rounded to nothing. */
+export function formatShare(part: number, whole: number): string {
+  const percent = (part / whole) * 100;
+  return part > 0 && percent < 1 ? 'less than 1%' : `${formatCount(Math.floor(percent))}%`;
+}
+
 export function formatDuration(ms: number): string {
   if (ms < 1000) return `${ms} ms`;
   return `${(ms / 1000).toFixed(1)} s`;

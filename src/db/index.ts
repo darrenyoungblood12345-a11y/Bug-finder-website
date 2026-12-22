@@ -73,6 +73,7 @@ const RUN_PATCH_KEYS = [
   'reconciled',
   'startedAt',
   'finishedAt',
+  'modelUsage',
 ] as const;
 
 const FINDING_PATCH_KEYS = ['title', 'severity', 'status', 'lastSeenRunId', 'lastSeenCommitSha', 'resolvedRunId'] as const;
@@ -224,7 +225,7 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     updateRun: db.prepare(
       `UPDATE runs SET lab_job_id = @labJobId, state = @state, attempt = @attempt, progress = @progress, failure = @failure,
          lab_runner = @labRunner, lab_worker_id = @labWorkerId, lab_unreachable_since = @labUnreachableSince,
-         reconciled = @reconciled, started_at = @startedAt, finished_at = @finishedAt
+         reconciled = @reconciled, started_at = @startedAt, finished_at = @finishedAt, model_usage = @modelUsage
        WHERE id = @id`,
     ),
 
@@ -407,6 +408,7 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       reconciled: run.reconciled ? 1 : 0,
       startedAt: run.startedAt,
       finishedAt: run.finishedAt,
+      modelUsage: toJsonOrNull(run.modelUsage ?? null),
     });
   }
 

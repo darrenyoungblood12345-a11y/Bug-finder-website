@@ -171,6 +171,24 @@ browser ── website (src/server.ts) ──────────── GitH
 More detail, including the rules the code is held to, is in
 [docs/architecture.md](docs/architecture.md).
 
+## Model and token use of a review
+
+While a review runs, and afterwards, its page has a **Model** block with one entry per local model
+the checks used: whether it is answering a request right now, how much of its context window the
+largest prompt took, how many calls it answered, and the input, output and total tokens. Cached
+and reasoning tokens are shown when the model server reports them. `GET /api/v1/runs/:runId`
+carries the same numbers as `run.modelUsage`.
+
+- The counts are the model server's own and arrive with each reply. While a model is still
+  writing, the page shows only the estimated size of the prompt, marked as an estimate.
+- Replies without token counts are listed as not counted. Calls that failed, timed out or were
+  cancelled are not counted at all.
+- The window is `MODEL_CONTEXT_TOKENS` and belongs to `MODEL_NAME`. For another model named in
+  `TRAFFIC_MODELS` the size is not known, so no percentage is shown.
+- When the lab worker restarts in the middle of a review, the counts start again with the next
+  attempt and the page says so.
+- Answers of the assistant and of the Hermes agents are not counted.
+
 ## The personal agent
 
 The site has two places to ask questions. Both answer from the stored records, and neither can
@@ -313,10 +331,11 @@ Every request carries `Authorization: Bearer <shared secret>`.
 - Outcomes: `pass` or `fail` (assertions only), `flagged` or `nothing_flagged` (source reviews
   only), and `skipped`, `unsupported` or `error` for either kind, always with a reason and no
   observations.
-- **Different releases**: result fields added after the first release (so far `coverage`, how
-  much of the source a source review read) are only sent to a website that lists them in the
+- **Different releases**: fields added after the first release (so far `coverage`, how much of
+  the source a source review read, and `model_usage`, what the job asked of each model) are only sent to a website that lists them in the
   `x-lab-result-fields` header of its status request. A website from before a field existed can
-  still read the result, and a result without `coverage` counts as unknown coverage.
+  still read the result, a result without `coverage` counts as unknown coverage, and a status
+  without `model_usage` is shown as not reported.
 - **Upgrade order**: update the website first, then the worker. The project page offers and
   preselects only the check versions the connected worker lists in its health answer, says which
   ones are not available, and refuses any other selection before it downloads anything. The other
