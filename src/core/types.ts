@@ -298,6 +298,29 @@ export interface AssistantMessage {
   createdAt: string;
   /** Shared by a question and its answers. Null for messages stored before turns existed. */
   turnId?: string | null;
+  /** The chat the message is part of. Null only for a message stored without one. */
+  chatId: string | null;
+}
+
+/**
+ * One conversation of a user: with their personal agent (`projectId` null) or with the assistant
+ * of one of their projects. Each chat starts clean: only its own earlier exchanges are sent
+ * along with a question asked in it.
+ */
+export interface Chat {
+  id: string; // chat_…
+  userId: string;
+  /** Null for a chat with the personal agent. */
+  projectId: string | null;
+  title: string;
+  createdAt: string;
+  /** When the newest message was stored; the time the chat was made while it has none. */
+  lastMessageAt: string;
+}
+
+/** A chat as a list shows it. */
+export interface ChatSummary extends Chat {
+  messageCount: number;
 }
 
 /**
@@ -316,6 +339,8 @@ export interface PersonalAgentMessage {
   createdAt: string;
   /** Shared by a question and its answers. */
   turnId: string | null;
+  /** The chat the message is part of. Null only for a message stored without one. */
+  chatId: string | null;
 }
 
 export interface ProjectNote {

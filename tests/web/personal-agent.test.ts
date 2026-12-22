@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { ValidationError } from '../../src/core/errors.ts';
 import type { PersonalAgentProject, PersonalAgentService, PersonalAgentStatus, PersonalAgentWaiting } from '../../src/core/ports.ts';
-import type { PersonalAgentMessage, Project, Run } from '../../src/core/types.ts';
+import type { Chat, PersonalAgentMessage, Project, Run } from '../../src/core/types.ts';
 import { linkCitations } from '../../src/web/views/assistant.ts';
+import { NEW_CHAT_HINT } from '../../src/web/views/chats.ts';
 import { CITATION_NOTE, NOT_ANSWERED_TEXT, personalStatusLine } from '../../src/web/views/personal-agent.ts';
 import { C1, Client, NOTES, SHOP, addProject, closeWorlds, finishRun, formValue, makeWorld, signIn, startReview, userIdOf } from './helpers.ts';
 import type { World } from './helpers.ts';
@@ -16,7 +17,7 @@ const FINDING_ID = 'fnd_00000000bbbb';
 const TIME = '2026-12-19T12:00:00.000Z';
 
 function message(source: PersonalAgentMessage['source'], content: string, citations: PersonalAgentMessage['citations'] = []): PersonalAgentMessage {
-  return { id: 'msg_00000000cccc', userId: 'usr_view0000', role: source === 'user' ? 'user' : 'assistant', content, citations, source, createdAt: TIME, turnId: null };
+  return { id: 'msg_00000000cccc', userId: 'usr_view0000', role: source === 'user' ? 'user' : 'assistant', content, citations, source, createdAt: TIME, turnId: null, chatId: null };
 }
 
 interface Fake extends PersonalAgentService {
@@ -26,6 +27,10 @@ interface Fake extends PersonalAgentService {
   queued: Map<string, PersonalAgentWaiting[]>;
   current: PersonalAgentStatus;
 }
+
+/** The stand-in gives each user one chat, which exists from their first message on. */
+const chatIdOf = (userId: string) => `chat_${userId.slice(4)}`;
+const chatOf = (userId: string): Chat => ({ id: chatIdOf(userId), userId, projectId: null, title: 'The one chat', createdAt: TIME, lastMessageAt: TIME });
 
 /** Everything is keyed by user id, as in the real service. Installed after the routes are registered. */
 function install(world: World): Fake {
@@ -47,14 +52,18 @@ function install(world: World): Fake {
     submit(user, question) {
       if (typeof question !== 'string' || question.trim() === '' || question.length > 2000) throw new ValidationError('The question must be between 1 and 2000 characters');
       fake.asked.push({ userId: user.id, question });
-      const asked = message('user', question);
+      const asked = { ...message('user', question), chatId: chatIdOf(user.id) };
       fake.conversations.set(user.id, [...fake.history(user.id), asked, message('records', `Answer to ${question}`)]);
       return asked;
     },
     waiting: (userId) => fake.queued.get(userId) ?? [],
     idle: async () => undefined,
     stop: async () => undefined,
-    history: (userId) => fake.conversations.get(userId) ?? [],
+    history: (userId, chatId) => (chatId === undefined || chatId === chatIdOf(userId) ? (fake.conversations.get(userId) ?? []) : []),
+    chats: (userId) => (fake.conversations.has(userId) ? [{ ...chatOf(userId), messageCount: fake.history(userId).length }] : []),
+    chat: (userId, chatId) => (fake.conversations.has(userId) && chatId === chatIdOf(userId) ? chatOf(userId) : null),
+    renameChat: (userId) => chatOf(userId),
+    deleteChat: (userId) => void fake.conversations.delete(userId),
     projects: (userId) => fake.listed.get(userId) ?? [],
   };
   world.services.personalAgent = fake;
@@ -93,11 +102,11 @@ describe('personal agent: access', () => {
     expect(fake.asked).toEqual([]);
 
     const page = await alex.get('/agent');
-    expect(page.body).toContain('No questions yet.');
+    expect(page.body).toContain(NEW_CHAT_HINT);
     expect(page.body).toMatch(/<textarea name="question"[^>]*maxlength="2000"[^>]*required>/);
     const res = await alex.post('/agent/ask', { _csrf: formValue(page.body, '_csrf'), question: 'What changed?\r\nAnd why?' });
     expect(res.status).toBe(303);
-    expect(res.location).toBe('/agent#newest');
+    expect(res.location).toBe(`/agent/chats/${chatIdOf(userIdOf(world, alex))}#newest`);
     expect(fake.asked).toEqual([{ userId: userIdOf(world, alex), question: 'What changed?\nAnd why?' }]);
 
     const after = (await alex.get('/agent')).body;
@@ -117,7 +126,7 @@ describe('personal agent: access', () => {
     const other = (await blake.get('/agent')).body;
     expect(other).not.toContain('only Alex asked');
     expect(other).not.toContain('alex-repo');
-    expect(other).toContain('No questions yet.');
+    expect(other).toContain(NEW_CHAT_HINT);
   });
 
   it('carries the same security headers as the other pages', async () => {
@@ -197,7 +206,7 @@ describe('personal agent: the conversation', () => {
 
 describe('personal agent: questions that wait for their answer', () => {
   const turn = (id: string, source: PersonalAgentMessage['source'], content: string): PersonalAgentMessage => ({ ...message(source, content), id: `msg_${id}${source}`, turnId: `msg_${id}` });
-  const LIST = /<ol class="conversation" id="conversation"( data-pending="true")?>/;
+  const LIST = /<ol class="conversation" id="conversation" data-source="\/agent\/chats\/chat_[0-9a-z]+"( data-pending="true")?>/;
 
   it('shows a question at once, says how many are ahead of it, and marks the list for the page script', async () => {
     const world = makeWorld();
@@ -206,9 +215,9 @@ describe('personal agent: questions that wait for their answer', () => {
     const id = userIdOf(world, alex);
     fake.conversations.set(id, [turn('1', 'user', 'answered question'), turn('1', 'agent', 'its answer'), turn('2', 'user', 'being answered'), turn('3', 'user', 'second in line'), turn('4', 'user', 'far back')]);
     fake.queued.set(id, [
-      { turnId: 'msg_2', ahead: 0 },
-      { turnId: 'msg_3', ahead: 1 },
-      { turnId: 'msg_4', ahead: 5 },
+      { turnId: 'msg_2', chatId: chatIdOf(id), ahead: 0 },
+      { turnId: 'msg_3', chatId: chatIdOf(id), ahead: 1 },
+      { turnId: 'msg_4', chatId: chatIdOf(id), ahead: 5 },
     ]);
     const { body } = await alex.get('/agent');
     expect(LIST.exec(body)![1]).toBe(' data-pending="true"');
@@ -218,10 +227,10 @@ describe('personal agent: questions that wait for their answer', () => {
     expect(items[5]).toContain('Waiting in line: 1 question is ahead of this one.');
     expect(items[7]).toContain('Waiting in line: 5 questions are ahead of this one.');
     // Without the script, the answer is one click away.
-    expect(items[3]).toContain('<a href="/agent#newest">Check now</a>');
+    expect(items[3]).toContain(`<a href="/agent/chats/${chatIdOf(id)}#newest">Check now</a>`);
     expect(body).not.toContain(NOT_ANSWERED_TEXT);
     // The form stays, so the next question can be asked meanwhile.
-    expect(body).toContain('<form method="post" action="/agent/ask" class="stack-form" data-waiting="Sending…">');
+    expect(body).toContain(`<form method="post" action="/agent/chats/${chatIdOf(id)}/ask" class="stack-form" data-waiting="Sending…">`);
   });
 
   it('does not mark the list when every question has its answer', async () => {
@@ -252,7 +261,7 @@ describe('personal agent: questions that wait for their answer', () => {
     const alex = await signIn(world.app);
     const blake = await signIn(world.app, 'fixture-blake');
     fake.conversations.set(userIdOf(world, alex), [turn('1', 'user', 'question of Alex')]);
-    fake.queued.set(userIdOf(world, alex), [{ turnId: 'msg_1', ahead: 0 }]);
+    fake.queued.set(userIdOf(world, alex), [{ turnId: 'msg_1', chatId: chatIdOf(userIdOf(world, alex)), ahead: 0 }]);
     const other = await blake.get('/agent');
     expect(other.body).not.toContain('question of Alex');
     expect(other.body).not.toContain('data-pending');
@@ -264,9 +273,10 @@ describe('personal agent: questions that wait for their answer', () => {
     expect(res.statusCode).toBe(200);
     expect(String(res.headers['content-type'])).toMatch(/javascript/);
     expect(res.headers['x-content-type-options']).toBe('nosniff');
-    // The script only moves the server's own list into the page: it builds no HTML and evaluates nothing.
-    expect(res.body).not.toMatch(/innerHTML\s*=[^=]|insertAdjacentHTML|document\.write|eval\(|new Function/);
-    expect(res.body).toContain("getElementById(LIST_ID)");
+    // The script only moves the server's own lists into the page: it builds no HTML and evaluates nothing.
+    expect(res.body).not.toMatch(/innerHTML\s*=[^=]|outerHTML\s*=[^=]|insertAdjacentHTML|document\.write|eval\(|new Function/);
+    expect(res.body).toContain("var LIST_IDS = ['conversation', 'chat-list'];");
+    expect(res.body).toContain('document.importNode(fresh, true)');
   });
 });
 
@@ -351,12 +361,13 @@ describe('personal agent: the project of each cited record', () => {
     const before =
       '&lt;b&gt;See&lt;/b&gt; [<a href="/runs/run_00000000aaaa">run_00000000aaaa</a>],\n[<a href="/findings/fnd_00000000bbbb">fnd_00000000bbbb</a>] &amp; [run_00000000dddd].';
     expect(linkCitations(content, citations).value).toBe(before);
+    world.services.store.createChat({ userId: userIdOf(world, alex), projectId, title: 'A chat' });
     world.services.assistant.history = () => [{ ...message('agent', content, citations), projectId }];
     const { body } = await alex.get(`/projects/${projectId}/assistant`);
-    expect(body).toContain(`<div class="message message--assistant">
-            <p class="message__meta"><strong>Your agent</strong> <span class="muted">2026-12-19 12:00:00 UTC</span></p>
+    expect(body).toContain(`<li class="conversation__message conversation__message--agent" id="newest">
+            <p class="conversation__meta"><strong>Your agent</strong> <span class="muted">2026-12-19 12:00:00 UTC</span></p>
             <div class="prewrap">${before}</div>
-          </div>`);
+          </li>`);
     expect(body).not.toContain(CITATION_NOTE);
   });
 

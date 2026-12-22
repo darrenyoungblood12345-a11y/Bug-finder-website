@@ -91,7 +91,14 @@ per-project assistant (`/projects/:projectId/assistant`) and does not change it.
   every reply that cites a record and holds a sentence not positively checked
   (`src/assistant/verified.ts`). To make the binding visible either way, each link
   names its record's project, looked up in the user's stored records when the page is rendered.
-- **Storage.** The conversation is stored per user in `personal_agent_messages`.
+- **Storage.** Messages are stored per user in `personal_agent_messages`, each in one chat.
+- **Chats.** Table `chats` holds the chats of both places: a personal chat has no project, an
+  assistant chat has one. Every message row names its chat, and deleting a chat deletes its
+  messages. A question names its chat, asks for a new one, or joins the chat with the newest
+  message (`src/chats/index.ts`); a chat is created with its first question, never before.
+  Only the exchanges of that chat go into the prompt. A chat with a question that has no answer
+  yet cannot be deleted. The migration that added the table put each existing conversation into
+  one chat titled "Earlier conversation".
 - **No agent.** In fixture mode, and in live mode without an agent host, answers come straight
   from the records and the page says so. There is no fallback to the bare model, because the
   section is about the person's own agent.

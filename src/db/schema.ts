@@ -297,6 +297,42 @@ export const MIGRATIONS: readonly string[] = [
   `
   ALTER TABLE runs ADD COLUMN model_usage TEXT;
   `,
+  // Chats: a user has any number of conversations with their personal agent (project_id NULL)
+  // and with the assistant of each of their projects, and every message belongs to one of them.
+  // The messages stored before this become one chat per user (and per project for the
+  // assistant), named "Earlier conversation", so nothing that was said is lost.
+  // `last_message_at` orders the list of chats; it is the time the chat was made until a
+  // message is stored in it.
+  `
+  CREATE TABLE chats (
+    id              TEXT PRIMARY KEY,
+    user_id         TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    project_id      TEXT,
+    title           TEXT NOT NULL,
+    created_at      TEXT NOT NULL,
+    last_message_at TEXT NOT NULL,
+    FOREIGN KEY (project_id, user_id) REFERENCES projects (id, user_id) ON DELETE CASCADE
+  );
+  CREATE INDEX chats_scope ON chats (user_id, project_id, last_message_at);
+
+  ALTER TABLE personal_agent_messages ADD COLUMN chat_id TEXT REFERENCES chats (id) ON DELETE CASCADE;
+  ALTER TABLE assistant_messages ADD COLUMN chat_id TEXT REFERENCES chats (id) ON DELETE CASCADE;
+
+  INSERT INTO chats (id, user_id, project_id, title, created_at, last_message_at)
+    SELECT 'chat_' || lower(hex(randomblob(12))), user_id, NULL, 'Earlier conversation', MIN(created_at), MAX(created_at)
+    FROM personal_agent_messages GROUP BY user_id;
+  UPDATE personal_agent_messages SET chat_id =
+    (SELECT c.id FROM chats c WHERE c.user_id = personal_agent_messages.user_id AND c.project_id IS NULL);
+
+  INSERT INTO chats (id, user_id, project_id, title, created_at, last_message_at)
+    SELECT 'chat_' || lower(hex(randomblob(12))), user_id, project_id, 'Earlier conversation', MIN(created_at), MAX(created_at)
+    FROM assistant_messages GROUP BY user_id, project_id;
+  UPDATE assistant_messages SET chat_id =
+    (SELECT c.id FROM chats c WHERE c.user_id = assistant_messages.user_id AND c.project_id = assistant_messages.project_id);
+
+  CREATE INDEX personal_agent_messages_chat ON personal_agent_messages (chat_id, created_at);
+  CREATE INDEX assistant_messages_chat ON assistant_messages (chat_id, created_at);
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

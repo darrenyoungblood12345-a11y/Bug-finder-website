@@ -12,19 +12,23 @@ import {
   RepoNotApprovedError,
   ValidationError,
 } from '../../core/errors.ts';
+import { CHAT_LIST_LIMIT, LATEST_CHAT, NEW_CHAT, searchText } from '../../chats/index.ts';
+import type { ChatChoice } from '../../chats/index.ts';
 import { isId } from '../../core/ids.ts';
 import { checkRefKey } from '../../lab/contract.ts';
 import type { RepoRef } from '../../core/ports.ts';
-import type { CheckRef, Citation, Project, Run, User } from '../../core/types.ts';
+import type { Chat, ChatSummary, CheckRef, Citation, Project, Run, User } from '../../core/types.ts';
 import { GITHUB_UNAVAILABLE } from '../errors.ts';
 import { collectProjectExport, collectRunExport, exportFileName, projectExportMarkdown, runExportMarkdown } from '../../reviews/export.ts';
 import { formField, idParam, newRequestToken, pageContext, requireAuth, requirePost, sendHtml, textField } from '../context.ts';
 import { formatTime, shortSha } from '../labels.ts';
 import { renderAssistant } from '../views/assistant.ts';
+import { NEWEST_MESSAGE_ID, chatHref } from '../views/chats.ts';
+import type { ChatListView } from '../views/chats.ts';
 import { renderCompare } from '../views/compare.ts';
 import { renderExport } from '../views/export.ts';
 import { renderFinding } from '../views/finding.ts';
-import { NEWEST_MESSAGE_ID, renderPersonalAgent } from '../views/personal-agent.ts';
+import { renderPersonalAgent } from '../views/personal-agent.ts';
 import { renderProject } from '../views/project.ts';
 import type { CommitListState, ProjectView, ReviewSelection } from '../views/project.ts';
 import { renderProjects } from '../views/projects.ts';
@@ -219,20 +223,78 @@ function citationProjects(services: Services, userId: string): (citation: Citati
   };
 }
 
-/** `refused` is a question that was not accepted: the reason is shown and what the person typed is kept. */
-async function sendPersonalAgentPage(services: Services, request: FastifyRequest, reply: FastifyReply, user: User, refused: { reason: string; question: string } | null = null) {
+/** What was asked of a chat and not done: a question that was not accepted (what the person typed is kept), or a title or a delete. */
+interface ChatFailure {
+  refused?: { reason: string; question: string };
+  problem?: string;
+}
+
+/** The most chats a list shows when it is asked for in full. */
+const ALL_CHATS_LIMIT = 500;
+const PERSONAL_CHATS = '/agent';
+const assistantChats = (project: Project): string => `/projects/${project.id}/assistant`;
+
+/** The list of chats beside a chat, searched and cut as the address asks (`q`, `all`). */
+function chatList(
+  base: string,
+  list: (options: { search?: string; limit: number }) => ChatSummary[],
+  current: Chat | null,
+  request: FastifyRequest,
+  answering: ReadonlySet<string>,
+): ChatListView {
+  const query = (request.query ?? {}) as Record<string, unknown>;
+  const search = searchText(query['q']);
+  const all = query['all'] === '1';
+  const limit = all ? ALL_CHATS_LIMIT : CHAT_LIST_LIMIT;
+  const listed = list({ ...(search ? { search } : {}), limit: limit + 1 });
+  return { base, chats: listed.slice(0, limit), current, search: search ?? '', more: listed.length > limit, all, answering };
+}
+
+/** What a person typed into a form field, to show it again when it was not accepted. */
+function typedField(body: unknown, name: string): string {
+  const typed = formField(body, name);
+  return typeof typed === 'string' ? typed : '';
+}
+
+/** A question as the form sent it. A browser sends each line break as two characters but counts it as one against the form's limit. */
+const questionField = (body: unknown): string => textField(body, 'question', 'The question').replace(/\r\n/g, '\n');
+
+/** The personal agent page with one chat open; `chat` null is the page of a new chat. */
+async function sendPersonalAgentPage(services: Services, request: FastifyRequest, reply: FastifyReply, user: User, chat: Chat | null, failure: ChatFailure | null = null) {
   const { personalAgent } = services;
+  const waiting = personalAgent.waiting(user.id);
   return sendHtml(
     reply,
     renderPersonalAgent(pageContext(services, request), {
       status: await personalAgent.status(user.id),
       projects: personalAgent.projects(user.id),
-      messages: personalAgent.history(user.id),
-      waiting: personalAgent.waiting(user.id),
+      chats: chatList(PERSONAL_CHATS, (options) => personalAgent.chats(user.id, options), chat, request, new Set(waiting.map((w) => w.chatId))),
+      messages: chat ? personalAgent.history(user.id, chat.id) : [],
+      waiting,
       projectOf: citationProjects(services, user.id),
-      refused,
+      refused: failure?.refused ?? null,
+      problem: failure?.problem ?? null,
     }),
-    refused ? 400 : 200,
+    failure ? 400 : 200,
+  );
+}
+
+/** A project's assistant page with one chat open; `chat` null is the page of a new chat. */
+async function sendAssistantPage(services: Services, request: FastifyRequest, reply: FastifyReply, user: User, project: Project, chat: Chat | null, failure: ChatFailure | null = null) {
+  const { assistant } = services;
+  return sendHtml(
+    reply,
+    renderAssistant(pageContext(services, request), {
+      project,
+      status: await assistant.status(user.id, project.id),
+      changes: assistant.whatChanged(user.id, project.id),
+      chats: chatList(assistantChats(project), (options) => assistant.chats(user.id, project.id, options), chat, request, new Set()),
+      messages: chat ? assistant.history(user.id, project.id, chat.id) : [],
+      notes: assistant.listNotes(user.id, project.id),
+      refused: failure?.refused ?? null,
+      problem: failure?.problem ?? null,
+    }),
+    failure ? 400 : 200,
   );
 }
 
@@ -422,27 +484,87 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
     return sendHtml(reply, renderCompare(pageContext(services, request), project.id, project.repoFullName, comparison));
   });
 
+  // ---- the assistant of one project, and its chats --------------------------------------
+
+  /** One of the user's chats with this project's assistant, or a 404 like any other record that is not theirs. */
+  const assistantChat = (userId: string, project: Project, rawId: unknown): Chat => {
+    const chat = services.assistant.chat(userId, project.id, idParam(rawId, 'chat'));
+    if (!chat) throw new NotFoundError();
+    return chat;
+  };
+
+  /** Asks in a chat and opens it at the answer. The page waits for the answer. */
+  async function askAssistant(request: FastifyRequest, reply: FastifyReply, choice: (userId: string, project: Project) => { ask: ChatChoice; shown: Chat | null }) {
+    const { user } = requirePost(services, request);
+    const project = ownedProject(services, user.id, params(request)['projectId']);
+    const chat = choice(user.id, project);
+    try {
+      const answers = await services.assistant.ask(user, project.id, questionField(request.body), chat.ask);
+      return reply.redirect(`${chatHref(assistantChats(project), answers[0]?.chatId ?? '')}#${NEWEST_MESSAGE_ID}`, 303);
+    } catch (err) {
+      if (!(err instanceof ValidationError)) throw err;
+      return sendAssistantPage(services, request, reply, user, project, chat.shown, { refused: { reason: err.message, question: typedField(request.body, 'question') } });
+    }
+  }
+
+  // The chat with the newest message, as the page of the project links to it.
   app.get('/projects/:projectId/assistant', async (request, reply) => {
     const { user } = requireAuth(services, request);
     const project = ownedProject(services, user.id, params(request)['projectId']);
-    const { assistant } = services;
-    return sendHtml(
-      reply,
-      renderAssistant(pageContext(services, request), {
-        project,
-        status: await assistant.status(user.id, project.id),
-        changes: assistant.whatChanged(user.id, project.id),
-        messages: assistant.history(user.id, project.id),
-        notes: assistant.listNotes(user.id, project.id),
-      }),
-    );
+    return sendAssistantPage(services, request, reply, user, project, services.assistant.chats(user.id, project.id, { limit: 1 })[0] ?? null);
   });
 
-  app.post('/projects/:projectId/assistant/ask', async (request, reply) => {
+  app.get('/projects/:projectId/assistant/chats/new', async (request, reply) => {
+    const { user } = requireAuth(services, request);
+    const project = ownedProject(services, user.id, params(request)['projectId']);
+    return sendAssistantPage(services, request, reply, user, project, null);
+  });
+
+  app.get('/projects/:projectId/assistant/chats/:chatId', async (request, reply) => {
+    const { user } = requireAuth(services, request);
+    const project = ownedProject(services, user.id, params(request)['projectId']);
+    return sendAssistantPage(services, request, reply, user, project, assistantChat(user.id, project, params(request)['chatId']));
+  });
+
+  // A question without a chat goes on in the chat with the newest message: a page that was
+  // open before chats existed still sends its question here.
+  app.post('/projects/:projectId/assistant/ask', (request, reply) =>
+    askAssistant(request, reply, (userId, project) => ({ ask: LATEST_CHAT, shown: services.assistant.chats(userId, project.id, { limit: 1 })[0] ?? null })),
+  );
+
+  app.post('/projects/:projectId/assistant/chats/new/ask', (request, reply) => askAssistant(request, reply, () => ({ ask: NEW_CHAT, shown: null })));
+
+  app.post('/projects/:projectId/assistant/chats/:chatId/ask', (request, reply) =>
+    askAssistant(request, reply, (userId, project) => {
+      const chat = assistantChat(userId, project, params(request)['chatId']);
+      return { ask: chat.id, shown: chat };
+    }),
+  );
+
+  app.post('/projects/:projectId/assistant/chats/:chatId/rename', async (request, reply) => {
     const { user } = requirePost(services, request);
     const project = ownedProject(services, user.id, params(request)['projectId']);
-    await services.assistant.ask(user, project.id, textField(request.body, 'question', 'The question'));
-    return reply.redirect(`/projects/${project.id}/assistant`, 303);
+    const chat = assistantChat(user.id, project, params(request)['chatId']);
+    try {
+      services.assistant.renameChat(user.id, project.id, chat.id, formField(request.body, 'title'));
+    } catch (err) {
+      if (!(err instanceof ValidationError)) throw err;
+      return sendAssistantPage(services, request, reply, user, project, chat, { problem: `The chat was not renamed. ${err.message}.` });
+    }
+    return reply.redirect(chatHref(assistantChats(project), chat.id), 303);
+  });
+
+  app.post('/projects/:projectId/assistant/chats/:chatId/delete', async (request, reply) => {
+    const { user } = requirePost(services, request);
+    const project = ownedProject(services, user.id, params(request)['projectId']);
+    const chat = assistantChat(user.id, project, params(request)['chatId']);
+    try {
+      services.assistant.deleteChat(user.id, project.id, chat.id);
+    } catch (err) {
+      if (!(err instanceof ValidationError)) throw err;
+      return sendAssistantPage(services, request, reply, user, project, chat, { problem: `The chat was not deleted. ${err.message}` });
+    }
+    return reply.redirect(assistantChats(project), 303);
   });
 
   app.post('/projects/:projectId/notes', async (request, reply) => {
@@ -461,23 +583,79 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
     return reply.redirect(`/projects/${project.id}/assistant`, 303);
   });
 
-  app.get('/agent', async (request, reply) => {
-    const { user } = requireAuth(services, request);
-    return sendPersonalAgentPage(services, request, reply, user);
-  });
+  // ---- the personal agent, and its chats -------------------------------------------------
 
-  app.post('/agent/ask', async (request, reply) => {
+  /** One of the user's chats with their personal agent, or a 404 like any other record that is not theirs. */
+  const personalChat = (userId: string, rawId: unknown): Chat => {
+    const chat = services.personalAgent.chat(userId, idParam(rawId, 'chat'));
+    if (!chat) throw new NotFoundError();
+    return chat;
+  };
+  const latestPersonalChat = (userId: string): Chat | null => services.personalAgent.chats(userId, { limit: 1 })[0] ?? null;
+
+  /** Puts a question in line in a chat and opens the chat at it. The answer is not waited for: the page shows the question as waiting. */
+  async function askPersonalAgent(request: FastifyRequest, reply: FastifyReply, choice: (userId: string) => { ask: ChatChoice; shown: Chat | null }) {
     const { user } = requirePost(services, request);
+    const chat = choice(user.id);
     try {
-      // A browser sends each line break as two characters but counts it as one against the form's limit.
-      const question = textField(request.body, 'question', 'The question').replace(/\r\n/g, '\n');
-      // The answer is not waited for: the question waits in line, and the page shows it as waiting.
-      services.personalAgent.submit(user, question);
+      const asked = services.personalAgent.submit(user, questionField(request.body), chat.ask);
+      return reply.redirect(`${chatHref(PERSONAL_CHATS, asked.chatId ?? '')}#${NEWEST_MESSAGE_ID}`, 303);
     } catch (err) {
       if (!(err instanceof ValidationError)) throw err;
-      const typed = formField(request.body, 'question');
-      return sendPersonalAgentPage(services, request, reply, user, { reason: err.message, question: typeof typed === 'string' ? typed : '' });
+      return sendPersonalAgentPage(services, request, reply, user, chat.shown, { refused: { reason: err.message, question: typedField(request.body, 'question') } });
     }
-    return reply.redirect(`/agent#${NEWEST_MESSAGE_ID}`, 303);
+  }
+
+  // The chat with the newest message, as the header links to it.
+  app.get('/agent', async (request, reply) => {
+    const { user } = requireAuth(services, request);
+    return sendPersonalAgentPage(services, request, reply, user, latestPersonalChat(user.id));
+  });
+
+  app.get('/agent/chats/new', async (request, reply) => {
+    const { user } = requireAuth(services, request);
+    return sendPersonalAgentPage(services, request, reply, user, null);
+  });
+
+  app.get('/agent/chats/:chatId', async (request, reply) => {
+    const { user } = requireAuth(services, request);
+    return sendPersonalAgentPage(services, request, reply, user, personalChat(user.id, params(request)['chatId']));
+  });
+
+  // A question without a chat goes on in the chat with the newest message: a page that was
+  // open before chats existed still sends its question here.
+  app.post('/agent/ask', (request, reply) => askPersonalAgent(request, reply, (userId) => ({ ask: LATEST_CHAT, shown: latestPersonalChat(userId) })));
+
+  app.post('/agent/chats/new/ask', (request, reply) => askPersonalAgent(request, reply, () => ({ ask: NEW_CHAT, shown: null })));
+
+  app.post('/agent/chats/:chatId/ask', (request, reply) =>
+    askPersonalAgent(request, reply, (userId) => {
+      const chat = personalChat(userId, params(request)['chatId']);
+      return { ask: chat.id, shown: chat };
+    }),
+  );
+
+  app.post('/agent/chats/:chatId/rename', async (request, reply) => {
+    const { user } = requirePost(services, request);
+    const chat = personalChat(user.id, params(request)['chatId']);
+    try {
+      services.personalAgent.renameChat(user.id, chat.id, formField(request.body, 'title'));
+    } catch (err) {
+      if (!(err instanceof ValidationError)) throw err;
+      return sendPersonalAgentPage(services, request, reply, user, chat, { problem: `The chat was not renamed. ${err.message}.` });
+    }
+    return reply.redirect(chatHref(PERSONAL_CHATS, chat.id), 303);
+  });
+
+  app.post('/agent/chats/:chatId/delete', async (request, reply) => {
+    const { user } = requirePost(services, request);
+    const chat = personalChat(user.id, params(request)['chatId']);
+    try {
+      services.personalAgent.deleteChat(user.id, chat.id);
+    } catch (err) {
+      if (!(err instanceof ValidationError)) throw err;
+      return sendPersonalAgentPage(services, request, reply, user, chat, { problem: `The chat was not deleted. ${err.message}` });
+    }
+    return reply.redirect(PERSONAL_CHATS, 303);
   });
 }

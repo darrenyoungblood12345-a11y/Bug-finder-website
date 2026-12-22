@@ -149,6 +149,12 @@ export function formatTime(iso: string | null | undefined): string {
   return iso.replace('T', ' ').replace(/\.\d+Z$/, ' UTC').replace(/Z$/, ' UTC');
 }
 
+/** The month, day, hour and minute of a time, for a list where the year and the seconds are in the way: 12-21 18:01 UTC. */
+export function shortTime(iso: string | null | undefined): string {
+  if (!iso || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(iso)) return '';
+  return `${iso.slice(5, 10)} ${iso.slice(11, 16)} UTC`;
+}
+
 /** A whole number with thousands separators: 1,048,576. */
 export function formatCount(n: number): string {
   return n.toLocaleString('en-US');

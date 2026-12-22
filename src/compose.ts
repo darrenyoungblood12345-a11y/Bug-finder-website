@@ -140,8 +140,8 @@ export function composeServices(config: AppConfig, overrides: ServiceOverrides =
   const asks = new Set<Promise<unknown>>();
   const assistant: AssistantService = {
     ...projectAssistant,
-    ask(user, projectId, question) {
-      const answers = projectAssistant.ask(user, projectId, question);
+    ask(user, projectId, question, chat) {
+      const answers = projectAssistant.ask(user, projectId, question, chat);
       asks.add(answers);
       const over = () => asks.delete(answers);
       answers.then(over, over);

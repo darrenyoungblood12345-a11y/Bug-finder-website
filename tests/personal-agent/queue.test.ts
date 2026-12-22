@@ -23,7 +23,7 @@ describe('the line of questions to the personal agent', () => {
     const asked = personal.submit(w.alice, 'first');
     expect(asked).toMatchObject({ role: 'user', content: 'first', userId: w.alice.id });
     expect(personal.history(w.alice.id).map((m) => m.content)).toEqual(['first']);
-    expect(personal.waiting(w.alice.id)).toEqual([{ turnId: asked.turnId, ahead: 0 }]);
+    expect(personal.waiting(w.alice.id)).toEqual([{ turnId: asked.turnId, chatId: asked.chatId, ahead: 0 }]);
 
     await tick();
     release.get('first')!('the answer');
@@ -50,20 +50,20 @@ describe('the line of questions to the personal agent', () => {
     const bobs = personal.submit(w.bob, 'bob-one');
     const two = personal.submit(w.alice, 'alice-two');
     expect(personal.waiting(w.alice.id)).toEqual([
-      { turnId: one.turnId, ahead: 0 },
-      { turnId: two.turnId, ahead: 2 },
+      { turnId: one.turnId, chatId: one.chatId, ahead: 0 },
+      { turnId: two.turnId, chatId: two.chatId, ahead: 2 },
     ]);
     // Bob learns how many are ahead of him and nothing else about them.
-    expect(personal.waiting(w.bob.id)).toEqual([{ turnId: bobs.turnId, ahead: 1 }]);
+    expect(personal.waiting(w.bob.id)).toEqual([{ turnId: bobs.turnId, chatId: bobs.chatId, ahead: 1 }]);
 
     await tick();
     release.get('alice-one')!('answer-one');
     await tick();
-    expect(personal.waiting(w.alice.id)).toEqual([{ turnId: two.turnId, ahead: 1 }]);
+    expect(personal.waiting(w.alice.id)).toEqual([{ turnId: two.turnId, chatId: two.chatId, ahead: 1 }]);
     release.get('bob-one')!('answer-bob');
     await tick();
     expect(personal.waiting(w.bob.id)).toEqual([]);
-    expect(personal.waiting(w.alice.id)).toEqual([{ turnId: two.turnId, ahead: 0 }]);
+    expect(personal.waiting(w.alice.id)).toEqual([{ turnId: two.turnId, chatId: two.chatId, ahead: 0 }]);
     release.get('alice-two')!('answer-two');
     await personal.idle();
 
@@ -86,7 +86,7 @@ describe('the line of questions to the personal agent', () => {
     expect(reply[0]!.content.startsWith(PERSONAL_BUSY_TEXT)).toBe(true);
     // Another user's line is their own.
     const bobs = personal.submit(w.bob, 'bob-asks');
-    expect(personal.waiting(w.bob.id)).toEqual([{ turnId: bobs.turnId, ahead: MAX_UNANSWERED_PER_USER }]);
+    expect(personal.waiting(w.bob.id)).toEqual([{ turnId: bobs.turnId, chatId: bobs.chatId, ahead: MAX_UNANSWERED_PER_USER }]);
 
     for (let i = 0; i < MAX_UNANSWERED_PER_USER; i++) {
       await tick();

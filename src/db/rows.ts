@@ -3,6 +3,8 @@ import type {
   AccessState,
   AssistantMessage,
   AssistantSource,
+  Chat,
+  ChatSummary,
   PersonalAgentMessage,
   CheckKind,
   CheckOutcome,
@@ -185,6 +187,17 @@ export interface AssistantMessageRow {
   source: string;
   created_at: string;
   turn_id: string | null;
+  chat_id: string | null;
+}
+
+export interface ChatRow {
+  id: string;
+  user_id: string;
+  project_id: string | null;
+  title: string;
+  created_at: string;
+  last_message_at: string;
+  message_count?: number;
 }
 
 export interface PersonalAgentMessageRow {
@@ -196,6 +209,7 @@ export interface PersonalAgentMessageRow {
   source: string;
   created_at: string;
   turn_id: string | null;
+  chat_id: string | null;
 }
 
 export interface ProjectNoteRow {
@@ -419,6 +433,7 @@ export function toAssistantMessage(row: AssistantMessageRow): AssistantMessage {
     source: row.source as AssistantSource,
     createdAt: row.created_at,
     turnId: row.turn_id ?? null,
+    chatId: row.chat_id ?? null,
   };
 }
 
@@ -443,5 +458,21 @@ export function toPersonalAgentMessage(row: PersonalAgentMessageRow): PersonalAg
     source: row.source as AssistantSource,
     createdAt: row.created_at,
     turnId: row.turn_id ?? null,
+    chatId: row.chat_id ?? null,
   };
+}
+
+export function toChat(row: ChatRow): Chat {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    projectId: row.project_id ?? null,
+    title: row.title,
+    createdAt: row.created_at,
+    lastMessageAt: row.last_message_at,
+  };
+}
+
+export function toChatSummary(row: ChatRow): ChatSummary {
+  return { ...toChat(row), messageCount: row.message_count ?? 0 };
 }

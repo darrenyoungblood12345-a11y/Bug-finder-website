@@ -10,7 +10,7 @@ import {
   PERSONAL_OUTAGE_TEXT,
 } from '../../src/personal-agent/index.ts';
 import { NO_PROJECTS_TEXT } from '../../src/personal-agent/records.ts';
-import { SHA_1, SHA_2, addRun, failResult, fakeModel, openFinding, outage, passResult, promptText, world } from '../assistant/helpers.ts';
+import { SHA_1, SHA_2, addRun, chatIn, failResult, fakeModel, openFinding, outage, passResult, promptText, world } from '../assistant/helpers.ts';
 import { answering, fakeAgents, liveWorld, sentRecords, service } from './helpers.ts';
 
 describe('asking the personal agent', () => {
@@ -232,7 +232,7 @@ describe('the conversation', () => {
 
   it('shows the newest 100 messages', async () => {
     const w = liveWorld();
-    for (let i = 0; i < 101; i++) w.store.addPersonalAgentMessage({ userId: w.alice.id, role: 'user', content: `q${i}`, citations: [], source: 'user', turnId: `t${i}` });
+    for (let i = 0; i < 101; i++) w.store.addPersonalAgentMessage({ userId: w.alice.id, chatId: chatIn(w.store, w.alice.id), role: 'user', content: `q${i}`, citations: [], source: 'user', turnId: `t${i}` });
     const shown = service(w).history(w.alice.id);
     expect(shown).toHaveLength(100);
     expect(shown[0]!.content).toBe('q1');
