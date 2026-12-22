@@ -80,7 +80,7 @@ function assertJobId(jobId: string): void {
   if (!isId(jobId, 'job')) throw new Error('invalid job id');
 }
 
-/** Temp files written by `writeAtomically`: `.<job_id>.<hex>.tmp`. */
+/** Temp files written by `writeAtomically`: `.<job_id>.<hex>.tmp`, one name per job and store. */
 const LEFTOVER_TEMP = /^\.job_[0-9a-z]{8,40}\.[0-9a-f]+\.tmp$/;
 
 /**
@@ -160,6 +160,11 @@ export function createFileJobStore(dir: string, options: { logger?: JobStoreLogg
   /** Highest seq ever written, including saves that failed: a retry must not reuse it. */
   let seqFloor = -1;
   let warnedUnsupportedSync = false;
+  /**
+   * The same for every save, so a job whose saves keep failing never has more than one temp
+   * file, even when removing it fails too. Saves are synchronous: two never share the file.
+   */
+  const tempTag = randomBytes(6).toString('hex');
   const loaded = new Map<string, StoredJob>();
 
   for (const name of fs.readdirSync(dir).sort()) {
@@ -208,19 +213,31 @@ export function createFileJobStore(dir: string, options: { logger?: JobStoreLogg
 
   function writeAtomically(job: StoredJob): void {
     const target = path.join(dir, `${job.job_id}.json`);
-    const temp = path.join(dir, `.${job.job_id}.${randomBytes(6).toString('hex')}.tmp`);
+    const temp = path.join(dir, `.${job.job_id}.${tempTag}.tmp`);
     const data = JSON.stringify({ format: 1, ...job });
-    const fd = fs.openSync(temp, 'w', 0o600);
     try {
-      fs.writeFileSync(fd, data);
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-    try {
+      const fd = fs.openSync(temp, 'w', 0o600);
+      let written = false;
+      try {
+        fs.writeFileSync(fd, data);
+        fs.fsyncSync(fd);
+        written = true;
+      } finally {
+        try {
+          fs.closeSync(fd);
+        } catch (err) {
+          // A write or sync error came first and says more about what is wrong.
+          if (written) throw err;
+        }
+      }
       fs.renameSync(temp, target);
     } catch (err) {
-      fs.rmSync(temp, { force: true });
+      try {
+        fs.rmSync(temp, { force: true });
+      } catch {
+        // The next save of this job writes to the same name, and the next start removes it.
+        logger?.warn('job store: could not remove the temp file of a failed save');
+      }
       throw err;
     }
     let synced: boolean;
