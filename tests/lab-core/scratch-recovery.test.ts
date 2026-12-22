@@ -75,24 +75,42 @@ describe('docker executor: recovery and new jobs do not overlap', () => {
     expect(readdirSync(workDir)).toEqual([]);
   });
 
-  it('a job that arrives while scratch directories are being listed waits, and keeps its own directory', async () => {
-    const docker = stateDocker();
+  it.each(['startup recovery', 'retry'])('a job that arrives while scratch directories are being listed (%s) waits, and keeps its own directory', async (when) => {
+    let down = when === 'retry';
+    const probe = gate();
+    const docker = stateDocker(async (args) => {
+      if (down && args[0] === 'ps') return { code: 1, stdout: '', stderr: 'no answer' };
+      // Holds the job in its probe, so its directory is in use for as long as the test needs.
+      if (args[0] === 'run' && args.includes('--rm')) await probe.pass();
+      return undefined;
+    });
     const { executor, job, workDir } = await setup(docker.run);
     seedStale(workDir);
+    if (down) await executor.recoverLeftovers();
+    down = false;
     const listing = gate();
     vi.mocked(fsp.readdir).mockImplementation((async (dir: string) => {
       if (dir === workDir) await listing.pass();
       return real.readdir(dir);
     }) as unknown as typeof fsp.readdir);
-    const recovery = executor.recoverLeftovers();
+    const recovery = when === 'retry' ? executor.retryCleanup() : executor.recoverLeftovers();
     await listing.waiting;
     const running = executor.execute(job, makeContext().ctx);
     await settle();
-    // Nothing of the job may exist yet: the listing under way would take it for a leftover.
-    expect(readdirSync(workDir)).toEqual([STALE]);
+    const early = readdirSync(workDir);
     listing.open();
-    expect((await recovery).scratchRemoved).toBe(1);
-    expect((await running).map((r) => r.outcome)).toEqual(['pass', 'nothing_flagged']);
+    await recovery;
+    await probe.waiting;
+    // The stale directory is gone, and the one the job is using is not.
+    const live = readdirSync(workDir);
+    probe.open();
+    const outcomes = (await running).map((r) => r.outcome);
+    expect(live).toHaveLength(1);
+    expect(live).not.toContain(STALE);
+    expect(outcomes).toEqual(['pass', 'nothing_flagged']);
+    // Nothing of the job may exist before that: the listing under way would take it for a leftover.
+    expect(early).toEqual([STALE]);
+    expect(readdirSync(workDir)).toEqual([]);
   });
 
   it('a job that arrives while leftover containers are being removed waits, and keeps its own containers', async () => {
