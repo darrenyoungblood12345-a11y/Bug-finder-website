@@ -81,6 +81,31 @@ export function snapshotModes(config: AppConfig): { dir: number; file: number } 
   return config.snapshotSharedGroup === true ? { dir: 0o2750, file: 0o640 } : { dir: 0o700, file: 0o600 };
 }
 
+/**
+ * Makes sure the snapshot directory exists, with the mode the hand-off needs. mkdir ignores the
+ * setgid bit and applies the umask, so what is created here gets its mode set explicitly, parents
+ * included: the worker has to pass through them. An existing directory is left as the operator set
+ * it up, except that a shared hand-off adds the group bits it cannot work without (a directory made
+ * before the setting was turned on is 0700). Only the owner may do that, so a directory of
+ * another account is left alone.
+ */
+async function ensureSnapshotDir(dir: string, mode: number, shared: boolean): Promise<void> {
+  const target = path.resolve(dir);
+  const created = await fs.mkdir(target, { recursive: true, mode });
+  if (created !== undefined) {
+    const first = path.resolve(created);
+    for (let current = target; ; current = path.dirname(current)) {
+      await fs.chmod(current, mode);
+      if (current === first || current === path.dirname(current)) break;
+    }
+    return;
+  }
+  if (!shared) return;
+  const stat = await fs.stat(target);
+  const wanted = (stat.mode & 0o7777) | 0o2050;
+  if (wanted !== (stat.mode & 0o7777) && stat.uid === process.getuid?.()) await fs.chmod(target, wanted);
+}
+
 /** A walk cut short by its bounds cannot tell "not there" from "not reached". */
 function accessInconclusive(): AppError {
   return new GitHubAccessInconclusiveError(
@@ -328,10 +353,7 @@ export function createRealGitHubProvider(deps: { config: AppConfig; store: Store
       throw new ValidationError('The repository snapshot is too large');
     }
     const modes = snapshotModes(config);
-    // mkdir ignores the setgid bit and applies the umask, so a directory created here gets its mode
-    // set explicitly. An existing directory is left as the operator set it up.
-    const created = await fs.mkdir(config.snapshotDir, { recursive: true, mode: modes.dir });
-    if (created !== undefined) await fs.chmod(config.snapshotDir, modes.dir);
+    await ensureSnapshotDir(config.snapshotDir, modes.dir, config.snapshotSharedGroup === true);
     const tmpPath = path.join(config.snapshotDir, `.download-${randomBytes(12).toString('hex')}.part`);
     const handle = await fs.open(tmpPath, 'wx', modes.file);
     let closed = false;

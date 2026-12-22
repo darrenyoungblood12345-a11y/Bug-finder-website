@@ -351,7 +351,11 @@ Every request carries `Authorization: Bearer <shared secret>`.
 
    The setgid bit gives every archive the directory's group, and the website then writes
    archives as `0640`: readable by the worker, never writable by it, and closed to other
-   accounts. Restart both services after changing group membership. On a shared mount the
+   accounts. Choose a `SNAPSHOT_DIR` outside `DATA_DIR`: the website creates `DATA_DIR` as
+   `0700`, so the worker's account cannot reach a directory inside it. If the website's own
+   account made `SNAPSHOT_DIR` before the setting was turned on, the website opens it to the
+   directory's group with the next snapshot; that group must be the shared one, so run the
+   `install` line for an existing directory too. Restart both services after changing group membership. On a shared mount the
    two accounts must see the same group id.
 
 6. Optional: Hermes agents (project agents and personal agents). Follow
