@@ -303,6 +303,10 @@ Every request carries `Authorization: Bearer <shared secret>`.
 - Outcomes: `pass` or `fail` (assertions only), `flagged` or `nothing_flagged` (source reviews
   only), and `skipped`, `unsupported` or `error` for either kind, always with a reason and no
   observations.
+- **Different releases**: result fields added after the first release (so far `coverage`, how
+  much of the source a source review read) are only sent to a website that lists them in the
+  `x-lab-result-fields` header of its status request. A website from before a field existed can
+  still read the result, and a result without `coverage` counts as unknown coverage.
 - **Duplicate submission**: the same `idempotency_key` returns the existing job. The same key
   with a different body is refused as `idempotency_conflict`.
 - **Worker interruption**: jobs are kept on disk. A job that was running when the worker

@@ -1,4 +1,4 @@
-import { LAB_ROUTES, jobAcceptedSchema, jobStatusSchema, labErrorSchema, labHealthSchema } from './contract.ts';
+import { ADDED_RESULT_FIELDS, LAB_ROUTES, RESULT_FIELDS_HEADER, jobAcceptedSchema, jobStatusSchema, labErrorSchema, labHealthSchema } from './contract.ts';
 import type { JobAcceptedV1, JobRequestV1, JobStatusV1, LabHealthV1 } from './contract.ts';
 import { LabContractError } from './ports.ts';
 import type { LabEngine } from './ports.ts';
@@ -122,6 +122,8 @@ export function createHttpLabAdapter(options: HttpLabAdapterOptions): LabAdapter
         headers: {
           authorization: `Bearer ${options.sharedSecret}`,
           accept: 'application/json',
+          // The worker leaves out result fields a website has not said it can read.
+          [RESULT_FIELDS_HEADER]: ADDED_RESULT_FIELDS.join(','),
           ...(body === undefined ? {} : { 'content-type': 'application/json' }),
         },
         body: body === undefined ? undefined : JSON.stringify(body),
