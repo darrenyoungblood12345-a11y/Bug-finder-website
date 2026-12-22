@@ -202,7 +202,7 @@ export function renderProject(ctx: PageContext, view: ProjectView): string {
           <dt>Last run</dt><dd>${last ? html`<a href="/runs/${last.id}">${shortSha(last.commitSha)} ${last.commitSummary}</a> ${runStateBadge(last.state)}` : 'No runs yet'}</dd>
         </dl>
         ${project.accessState === 'revoked' ? '' : recheckForm(ctx, project)}
-        <p><a href="/projects/${project.id}/assistant">Ask the assistant about this project</a></p>
+        <p><a href="/projects/${project.id}/assistant">Ask the assistant about this project</a> &middot; <a href="/projects/${project.id}/export">Export all findings</a></p>
       </section>
       <section class="card">
         <h2>Start a review</h2>

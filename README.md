@@ -202,8 +202,8 @@ change a result.
   meanwhile. One user's questions are answered one after the other, so each is sent with the
   answers before it, and the agent host answers one question at a time on the whole site, for
   project agents and personal agents alike, in the order the questions came. The page fetches
-  the conversation again every few seconds while a question waits (`public/waiting.js`, the
-  site's only script; without it a "Check now" link does the same). The line is kept in the
+  the conversation again every few seconds while a question waits (`public/waiting.js`;
+  without it a "Check now" link does the same). The line is kept in the
   website's memory. When the site is stopped normally, questions without an answer are answered
   from the records and say that the site was restarted; after a crash they are shown as not
   answered. Neither is asked again by itself.
@@ -221,6 +221,35 @@ change a result.
 This section is new. It is covered by unit tests with stand-ins. On a live install its first
 questions were answered by a real Hermes agent and model; nothing more systematic has been run
 there.
+
+## Exporting a report
+
+"Export report" on a run page, and "Export all findings" on a project page, give the whole
+report as one block of Markdown to paste into a chat, an issue or a document.
+
+| Address | What it gives |
+|---|---|
+| `/runs/<id>/export` | A page with the text in one box, a Copy button and a download link |
+| `/runs/<id>/export.md` | The same text as a file |
+| `/projects/<id>/export`, `/projects/<id>/export.md` | The same pair for every finding of the project |
+
+- A run export has the commit and state of the review, its model use when that was recorded,
+  every check that was asked for with its outcome, and each bug on its own: severity, state now,
+  whether it is proven by a test or suspected from source, where, expected and observed, all
+  stored evidence, and its history. Then come the findings the review fixed or no longer flags,
+  and what the report does not cover: what each check does not test, files that were not read,
+  and checks without a verdict. A run that failed or is still active can be exported too, and
+  the text says so.
+- A project export has every finding, open ones first, with the evidence of the review that last
+  saw it, and the limits of the latest finished review.
+- The excerpts are the stored evidence, which was redacted before it was stored (see the limits
+  of that under Security notes). The export never reads the source again.
+- Text from the repository or a model is escaped so that it stays text, and every excerpt is in a
+  fenced block that its content cannot close. That keeps the document's structure intact. It does
+  not stop an AI from acting on words it reads, so each bug says that its excerpts are quoted
+  material.
+- The Copy button needs `public/copy.js`. Without scripts the text can be selected by hand or
+  downloaded.
 
 ## Checks
 

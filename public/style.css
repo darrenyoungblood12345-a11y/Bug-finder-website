@@ -235,6 +235,24 @@ h1, h2, h3, h4, h5 { line-height: 1.25; margin: 0 0 0.5rem; }
 .citation__project { font-size: 0.875em; font-weight: 600; }
 .agent-projects__item { overflow-wrap: anywhere; }
 
+/* Export: the whole report in one box */
+
+.export__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; }
+
+.export__text {
+  display: block;
+  width: 100%;
+  margin: 0.25rem 0 var(--space);
+  padding: 0.75rem;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  font-size: 0.875rem;
+  resize: vertical;
+}
+
 /* Forms */
 
 .inline-form { display: inline; }
@@ -268,6 +286,7 @@ h1, h2, h3, h4, h5 { line-height: 1.25; margin: 0 0 0.5rem; }
   text-decoration: none;
   cursor: pointer;
 }
+.button[hidden] { display: none; }
 .button--primary { background: var(--color-link); border-color: var(--color-link); color: #ffffff; }
 .button--small { padding: 0.15rem 0.6rem; font-size: 0.875rem; }
 

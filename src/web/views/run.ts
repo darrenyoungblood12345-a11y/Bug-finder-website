@@ -167,7 +167,7 @@ export function renderRun(ctx: PageContext, view: RunView): string {
         <h2>What this run changed in findings</h2>
         ${events}
       </section>
-      <p class="links"><a href="/projects/${project.id}">Back to the project</a>
+      <p class="links"><a href="/projects/${project.id}">Back to the project</a> &middot; <a href="/runs/${run.id}/export">Export report</a>
         ${view.previousRunId ? html` &middot; <a href="/projects/${project.id}/compare?base=${view.previousRunId}&amp;head=${run.id}">Compare with the previous run</a>` : ''}</p>`,
   });
 }
