@@ -146,14 +146,18 @@ website ── PUT /v1/users/<user>/agents/<name> ─► agent manager ── do
 - Each container has **its own storage** (a folder under `AGENT_DATA_DIR` that no other
   container is given), **its own key** (derived from `HERMES_AGENT_KEY_SECRET` and the
   container's name, so one user's key opens nothing of another's) and **its own private
-  network** with no way out. It runs as an unprivileged user, with a read-only system, no
-  Linux capabilities and limits on memory, CPU and processes.
+  network** with no way out, on which the machine itself has no address either. It runs as an
+  unprivileged user, with a read-only system, no Linux capabilities and limits on memory, CPU
+  and processes.
 - The **agent door** is one more small container, and the only member of every user's network
   besides that user's container. It passes the website's requests to the container they name
   and to nothing else, and it passes the containers' model requests to the one model server
   in `MODEL_BASE_URL`. The door adds the model server's key itself, so no agent container
   holds it. A container can reach the door's model port and nothing else: not another user's
-  container, not the internet, not the model server directly, not the agent manager.
+  container, not the internet, not the model server directly, not the agent manager, not the
+  machine it runs on. Both sides of the door need a key: the website and the manager show the
+  door's own, and each container shows a token made for it alone. Like the containers' keys,
+  both are derived from `HERMES_AGENT_KEY_SECRET`, so there is nothing more to set.
 - Containers are **started when needed and stopped when idle**: the first question of a user
   starts theirs (about two seconds on a test machine), and one that nobody has asked anything
   for `AGENT_IDLE_MS` (ten minutes) is stopped. At most `AGENT_MAX_RUNNING` (three) run at
@@ -171,8 +175,9 @@ website ── PUT /v1/users/<user>/agents/<name> ─► agent manager ── do
 
 ### Set-up with containers
 
-You need Docker on the agent host, and the account that runs the agent manager must be able to
-use it. Rootless Docker under that account is the better choice: whoever can use a root
+You need Docker 28 or later on the agent host (older versions cannot keep the machine off a
+container's network; the manager checks every network it makes and refuses to use one that is
+not private), and the account that runs the agent manager must be able to use it. Rootless Docker under that account is the better choice: whoever can use a root
 Docker daemon is root on the machine. The website needs no access to Docker. Neither the
 Hermes gateway of the set-up above nor a template profile is needed in this mode.
 
@@ -238,8 +243,30 @@ containers' storage). Remove the old homes only when you are sure you will not g
   with a stand-in model server (`tests/hermes/real-containers.test.ts`; build the two images
   and run it with `REAL_AGENT_IMAGE=bugfinder-agent:0.19.0 REAL_DOOR_IMAGE=bugfinder-door:1`).
   That test looks out from inside a user's container and finds no way to another user's
-  container, the internet or the model server except through the door. It ran against a root
-  Docker daemon. **It has not been run under rootless Docker or with a real model yet.**
+  container, the internet, the machine or the model server except through the door, floods
+  the door with connections, and restarts and removes the door under the manager. A second
+  reviewer then attacked the set-up from inside a container; what that found is fixed and is
+  part of the test now. All of it ran against a root Docker daemon. **It has not been run
+  under rootless Docker or with a real model yet.**
+- **Assume a container can be taken over.** The design goal is that an agent which is fully
+  under someone else's control (through text hidden in a repository, or a fault in Hermes)
+  reaches nothing but its own user's storage and the model. It does not make that user's
+  agent trustworthy again: the settings files are written anew at every start and nothing is
+  loaded from the storage when the container starts, but the rest of Hermes's home is the
+  user's own and stays. To reset one user's agents, remove their storage (see the end of this
+  list).
+- **What a container may ask the model server.** Anything under `MODEL_BASE_URL`, with the
+  operator's key, as often as it likes: the door limits connections, not requests or tokens.
+  That fits a model server of your own. With a paid provider, or one that stores things per
+  key, one user's agent could run up cost or read what another's stored there.
+- **One user cannot hold up the others for long.** A container that hangs while it starts or
+  while an agent is set up in it keeps its own user waiting, not the rest. Starting and
+  stopping containers is still done one at a time. If the door is lost, the manager starts
+  it again with the next question, which stops every running container once.
+- **All containers run as the same unprivileged user id.** They are kept apart by Docker, not
+  by that id: a way out of a container that gives its user id on the machine would reach
+  every user's storage. Rootless Docker maps that id to one of the account's subordinate ids,
+  which is one more reason to use it.
 - **Limits under rootless Docker.** Memory, CPU and process limits need cgroup v2 with the
   controllers delegated to the account (see "Limiting resources" in Docker's rootless
   documentation). The manager checks at start and logs a warning naming the limits this
