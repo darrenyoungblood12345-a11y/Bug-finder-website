@@ -46,7 +46,9 @@ type TurnMessage = Pick<AssistantMessage, 'role' | 'source' | 'turnId'>;
  * answer to that same question. A question and its answers share a turn id, so questions
  * asked side by side (two tabs) are never paired with each other's answers. Messages stored
  * before turn ids existed have none; among those, a question immediately followed by an
- * answer still counts as an exchange. Questions that got only outage/records answers are left
+ * answer still counts as an exchange, but only while no earlier question is waiting for its
+ * answer: after "Q1, Q2, A1" nothing says whose answer comes next, and an exchange left out
+ * misleads the model less than a wrong one. Questions that got only outage/records answers are left
  * out, so the chat strictly alternates user/assistant. Keeps the last MAX_HISTORY_PAIRS
  * exchanges, oldest first.
  */
@@ -55,27 +57,38 @@ export function completePairs<T extends TurnMessage>(messages: T[]): T[] {
   const answers = new Map<string, T>();
   for (const m of messages) if (m.turnId && answered(m) && !answers.has(m.turnId)) answers.set(m.turnId, m);
   const out: T[] = [];
+  let waiting = 0; // questions without a turn id that have no answer yet
   for (let i = 0; i < messages.length; i++) {
     const question = messages[i]!;
-    if (question.role !== 'user') continue;
+    if (question.role !== 'user') {
+      // An outage notice is always followed by the records answer, so it does not end a turn.
+      if (question.turnId || question.source === 'outage') continue;
+      if (waiting > 0) waiting -= 1;
+      // One answer too many: its question came before this list, so the answers seen so far
+      // may each belong to the question before the one they follow.
+      else out.splice(0, out.length, ...out.filter((m) => m.turnId));
+      continue;
+    }
     if (question.turnId) {
       const answer = answers.get(question.turnId);
       if (answer) out.push(question, answer);
       continue;
     }
     const next = messages[i + 1];
-    if (next && !next.turnId && answered(next)) {
+    if (waiting === 0 && next && !next.turnId && answered(next)) {
       out.push(question, next);
       i += 1;
-    }
+    } else waiting += 1;
   }
   return out.slice(-MAX_HISTORY_PAIRS * 2);
 }
 
 /**
  * The conversation as it is shown: each question followed by its own answers, whatever order
- * the answers were stored in. Messages without a turn id (stored before turns existed), and
- * answers whose question is not in the list, stay where they are.
+ * the answers were stored in. Messages without a turn id (stored before turns existed) stay
+ * where they are. The list is the newest part of the conversation, so it can start between a
+ * question and its answer; such an answer is left out, or it would read as the answer to the
+ * question shown above it.
  */
 export function transcript<T extends TurnMessage>(messages: T[]): T[] {
   const questions = new Set(messages.filter((m) => m.role === 'user' && m.turnId).map((m) => m.turnId as string));
@@ -86,7 +99,7 @@ export function transcript<T extends TurnMessage>(messages: T[]): T[] {
   }
   const out: T[] = [];
   for (const m of messages) {
-    if (m.role === 'assistant' && m.turnId && questions.has(m.turnId)) continue;
+    if (m.role === 'assistant' && m.turnId) continue;
     out.push(m);
     if (m.role === 'user' && m.turnId) out.push(...(answersOf.get(m.turnId) ?? []));
   }
