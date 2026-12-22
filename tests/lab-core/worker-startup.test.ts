@@ -7,8 +7,9 @@ import { loadWorkerConfig } from '../../src/config.ts';
 import type { WorkerConfig } from '../../src/config.ts';
 import { startWorker } from '../../src/lab/worker-startup.ts';
 import type { RunningWorker } from '../../src/lab/worker-startup.ts';
-import { acquireWorkerLock, systemProbe, WorkerLockError } from '../../src/lab/worker-lock.ts';
-import type { LockProbe } from '../../src/lab/worker-lock.ts';
+import { systemProbe } from '../../src/core/process-lock.ts';
+import type { LockProbe } from '../../src/core/process-lock.ts';
+import { acquireWorkerLock, WorkerLockError } from '../../src/lab/worker-lock.ts';
 import { makeJob } from '../lab-checks/helpers.ts';
 import { makeTempDirs, stateDocker, writeProbeDir, writeSnapshot } from '../lab-checks/docker-fakes.ts';
 

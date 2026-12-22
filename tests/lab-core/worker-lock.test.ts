@@ -2,8 +2,9 @@ import fs, { mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFi
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { acquireWorkerLock, breakStaleLock, ownerKeyFor, systemProbe, WorkerLockError } from '../../src/lab/worker-lock.ts';
-import type { LockProbe, LockRecord } from '../../src/lab/worker-lock.ts';
+import { breakStaleLock, ownerKeyFor, systemProbe } from '../../src/core/process-lock.ts';
+import type { LockProbe, LockRecord } from '../../src/core/process-lock.ts';
+import { acquireWorkerLock, WorkerLockError } from '../../src/lab/worker-lock.ts';
 
 const temps: string[] = [];
 function tempDir(): string {
@@ -153,7 +154,7 @@ describe('worker lock', () => {
       vi.mocked(fs.renameSync).mockRestore();
       c = acquireWorkerLock(dir, probe(400, { 200: '6000', 300: '7000', 400: '8000' }));
     });
-    expect(() => breakStaleLock(lockPath, stale)).toThrow(WorkerLockError);
+    expect(() => breakStaleLock(lockPath, stale, 'lab worker')).toThrow(WorkerLockError);
 
     expect(c).not.toBeNull();
     expect(c!.held()).toBe(true);
