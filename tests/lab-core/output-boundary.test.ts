@@ -141,7 +141,7 @@ async function runDocker(answer: (args: string[], body: () => string) => DockerR
       const dir = args[args.indexOf('-v') + 1]!.replace(/:\/probe:ro$/, '');
       const plan = JSON.parse(readFileSync(path.join(dir, 'inputs.json'), 'utf8')) as { submissions: Array<{ fields: Record<string, string> }> };
       body = JSON.stringify(plan.submissions[0]!.fields);
-      return ok(`${JSON.stringify({ reachable: true, signIn: { status: 302, cookieCount: 1 }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, submissions: plan.submissions.map(() => ({ status: 303 })), error: null })}\n`);
+      return ok(`${JSON.stringify({ reachable: true, signIn: { status: 302, cookieCount: 1 }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, submissions: plan.submissions.map(() => ({ status: 303 })), error: null })}\n`);
     }
     return answer(args, () => body) ?? (args[0] === 'logs' ? ok('listening\n') : undefined);
   });

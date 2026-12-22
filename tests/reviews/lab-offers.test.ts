@@ -25,7 +25,7 @@ describe('starting a review with a worker on another release', () => {
     const { w, lab, reviews } = advertising([...ALL_CHECKS, INPUT_V1]);
     const start = reviews.startReview(w.alex, w.shop.id, { commitSha: C1, checks: [COOKIE, CHECK_INPUT_NOT_LOGGED], requestToken: token() });
     await expect(start).rejects.toBeInstanceOf(ValidationError);
-    await expect(start).rejects.toThrow('The connected lab does not offer "User input stays out of logs" (version 2).');
+    await expect(start).rejects.toThrow('The connected lab does not offer "Generated input not in captured output" (version 2).');
     expect(w.github.calls.prepareSnapshot).toBe(0);
     expect(lab.submits).toBe(0);
     expect(w.store.listRuns(w.alex.id, w.shop.id, {})).toEqual([]);

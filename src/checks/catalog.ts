@@ -76,12 +76,13 @@ const RETIRED_CHECKS: readonly CatalogEntry[] = [
   {
     // Its evidence proves less than version 2's; the ledger decides what it may still show.
     ref: { id: CHECK_INPUT_NOT_LOGGED.id, version: '1' },
-    title: 'User input stays out of logs',
+    // The title of version 2: both versions submit generated entries, and neither proves anything about all user input.
+    title: 'Generated input not in captured output',
     kind: 'assertion',
     description:
       'Local models play four kinds of users (new, power user, messy paste, other language) and write text for every form field the repository declares in bugfinder.json. The lab starts the app, signs in with a synthetic account, submits that text with a unique marker in each entry, and then reads everything the app printed. A marker or the sign-in password found in that output fails the check.',
     notTested:
-      'Only the routes and fields listed in bugfinder.json are submitted, once per kind of user. Log files the app writes to disk, logs sent to other services, and what the app stores are not examined. A pass means none of these entries appeared in the app output on this commit.',
+      'Only the routes and fields listed in bugfinder.json are submitted, once per kind of user. Log files the app writes to disk, logs sent to other services, and what the app stores are not examined. A pass means that the markers of these generated entries were not found in the captured output of this commit. This version did not look for the text of an entry without its marker, so it is weaker evidence than version 2, and it is not proof about all user input.',
     supportedStacks: 'Node apps with a server.js at the repository root, no install step, and a bugfinder.json at the root.',
     needsModel: true,
   },
