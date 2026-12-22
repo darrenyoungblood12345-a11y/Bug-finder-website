@@ -62,6 +62,11 @@ export function sessionEstablished(session: ProbeSession | undefined): boolean {
   return withCookies >= 200 && withCookies <= 299 && turnedAway;
 }
 
+/** Text the app chose, with secret-like values removed, as plain text. */
+function safeText(text: string): string {
+  return plainText(redactText(text, 'output').text);
+}
+
 /**
  * App output for a reason: redacted, as plain text, and without a first line that clipping cut
  * in two (its start, perhaps a name that marks a secret, is gone).
@@ -72,7 +77,7 @@ function safeLogTail(tail: string): string {
     const newline = text.indexOf('\n');
     text = newline === -1 ? '' : text.slice(newline + 1);
   }
-  return plainText(redactText(text, 'output').text).trim();
+  return safeText(text).trim();
 }
 
 /** Parses probe stdout: the last non-empty line must be one JSON object of the right shape. */
@@ -124,17 +129,17 @@ function statusText(status: number): string {
 export function sessionCookieResult(input: SessionCookieInput): CheckResultV1 {
   const { durationMs } = input;
   const check = CHECK_SESSION_COOKIE_HTTPONLY;
-  // Cookie names and attributes are chosen by the app under test: show them as plain text.
+  // Cookie names and attributes are chosen by the app under test: show them redacted, as plain text.
   const probe: ProbeResult = {
     ...input.probe,
-    error: input.probe.error === null ? null : plainText(redactText(input.probe.error, 'output').text),
+    error: input.probe.error === null ? null : safeText(input.probe.error),
     signIn: input.probe.signIn && {
       ...input.probe.signIn,
       cookies: input.probe.signIn.cookies.map((cookie) => ({
         ...cookie,
-        name: plainText(cookie.name),
-        attributes: cookie.attributes.map(plainText),
-        sameSite: cookie.sameSite === null ? null : plainText(cookie.sameSite),
+        name: safeText(cookie.name),
+        attributes: cookie.attributes.map(safeText),
+        sameSite: cookie.sameSite === null ? null : safeText(cookie.sameSite),
       })),
     },
   };
@@ -186,7 +191,7 @@ export function sessionCookieResult(input: SessionCookieInput): CheckResultV1 {
   if (!sessionEstablished(session)) {
     const followUp = session
       ? `The ${session.target === 'redirect' ? 'page the sign-in redirected to' : 'root page'} answered ${statusText(session.withCookies)} with the cookies the sign-in set and ${statusText(session.withoutCookies)} without them, so they did not show a signed-in session.`
-      : 'No follow-up request could be made with the cookies it set.';
+      : 'No follow-up request was made with the cookies it set: it redirected to another site or back to the sign-in page, or left no cookie with a value.';
     return noVerdictResult(
       check,
       KIND,

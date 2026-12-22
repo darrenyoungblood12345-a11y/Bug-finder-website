@@ -5,7 +5,7 @@ import type { ModelClient } from '../../core/ports.ts';
 import { checkResultSchema, SEVERITIES } from '../contract.ts';
 import type { CheckRef, CheckResultV1, ObservationV1, Severity } from '../contract.ts';
 import type { SourceFile, SourceReviewer, SourceReviewInput } from '../ports.ts';
-import { redactClipped, redactText, redactWindow, valueScrubber } from '../redact.ts';
+import { modeForFile, redactText, redactWindow, valueScrubber } from '../redact.ts';
 import type { Scrubber } from '../redact.ts';
 import { clipText, elapsedMs, noVerdictResult, omittedCoverage, sourceCoverage } from './common.ts';
 
@@ -186,6 +186,7 @@ function observationKey(path: string, category: string, quote: string): string {
 }
 
 interface ReviewedFile {
+  path: string;
   lines: string[];
   /**
    * The whitespace-normalized lines joined by newlines, and where each starts, computed once on
@@ -194,6 +195,40 @@ interface ReviewedFile {
   normalized: { text: string; starts: number[] } | null;
   /** Scrubs every value the redactor removes from this file out of other text, prepared once on first use. */
   scrub: Scrubber | null;
+  /** The same for the file's own lines: only values long enough not to be ordinary code. */
+  scrubLine: Scrubber | null;
+}
+
+const MIN_LINE_SCRUB = 8;
+
+/**
+ * Finds the file's secrets with the whole file in view, once. A removed block (a private key) is
+ * also split into its lines, since one of them can be cited or repeated alone.
+ */
+function prepareScrubbers(file: ReviewedFile): { prose: Scrubber; line: Scrubber } {
+  if (!file.scrub || !file.scrubLine) {
+    const removed = redactText(file.lines.join('\n'), modeForFile(file.path)).removed;
+    const long: string[] = [];
+    for (const value of removed) {
+      for (const part of value.split('\n')) if (part.trim().length >= MIN_LINE_SCRUB) long.push(part);
+    }
+    file.scrub = valueScrubber([...removed, ...long]);
+    file.scrubLine = valueScrubber(long);
+  }
+  return { prose: file.scrub, line: file.scrubLine };
+}
+
+/** One line of the file as kept in a result. */
+function safeLine(text: string, file: ReviewedFile): { text: string; redactions: string[] } {
+  const scrub = prepareScrubbers(file).line;
+  let scrubbed = 0;
+  const result = redactWindow(text, EXCERPT_MAX, (window) => {
+    const redacted = redactText(window, modeForFile(file.path));
+    const clean = scrub(redacted.text);
+    scrubbed = clean.count;
+    return { ...redacted, text: clean.text };
+  });
+  return { text: result.text, redactions: [...result.redactions, ...(scrubbed > 0 ? ['a value found to be secret-like elsewhere in the file'] : [])] };
 }
 
 /**
@@ -201,8 +236,7 @@ interface ReviewedFile {
  * a model explaining a hard-coded secret tends to repeat it.
  */
 function safeProse(text: string, file: ReviewedFile, max: number): { text: string; changed: boolean } {
-  file.scrub ??= valueScrubber(redactText(file.lines.join('\n'), 'source').removed);
-  const scrub = file.scrub;
+  const scrub = prepareScrubbers(file).prose;
   let scrubbed = 0;
   // The reply has no length limit: only a bounded window at its start is scrubbed and redacted.
   // Model prose is not code: an unquoted value in it (`token=abc123`) is the value itself.
@@ -262,7 +296,6 @@ interface MatchedClaim {
   claim: Claim;
   file: ReviewedFile;
   key: string;
-  category: string;
   line: number;
 }
 
@@ -283,22 +316,22 @@ function matchClaim(claim: Claim, key: string, files: Map<string, ReviewedFile>)
   const file = files.get(claim.path);
   if (!file) return null;
   const line = locateQuote(file, normalizeSpace(claim.quote), toLine(claim.line));
-  return line === null ? null : { claim, file, key, category: kebab(claim.category), line };
+  return line === null ? null : { claim, file, key, line };
 }
 
 /** Builds the observation for a kept claim. Only kept claims get here, so the prose is built at most once per reported result. */
-function buildObservation({ claim, file, key, category, line: best }: MatchedClaim): ObservationV1 {
+function buildObservation({ claim, file, key, line: best }: MatchedClaim): ObservationV1 {
   const { lines } = file;
   // The cited line is repository text and the rest is model text about it: both may repeat a
   // value hard-coded in the file, so both go through the shared redactor before they are kept.
-  const line = redactClipped(lines[best - 1] ?? '', EXCERPT_MAX, 'source');
+  const line = safeLine(lines[best - 1] ?? '', file);
   let proseChanged = false;
   const prose = (text: string, max: number): string => {
     const safe = safeProse(text, file, max);
     proseChanged ||= safe.changed;
     return safe.text;
   };
-  const title = clipText(prose(normalizeSpace(claim.title ?? ''), 200) || category, 200);
+  const title = clipText(prose(normalizeSpace(claim.title ?? ''), 200) || kebab(prose(claim.category ?? '', 200)), 200);
   const observed = clipText(prose((claim.explanation ?? '').trim(), 1000) || title, 1000);
   const remediation = prose((claim.remediation ?? '').trim(), 2000);
   return {
@@ -419,7 +452,7 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
       if (input.signal.aborted) return cancelled();
       if (claims === null) return fail('The model source review did not produce a result.', truncated ? REASON_TRUNCATED : REASON_UNREADABLE);
 
-      const fileLines = new Map<string, ReviewedFile>(included.map((f) => [f.path, { lines: f.lines, normalized: null, scrub: null }] as const));
+      const fileLines = new Map<string, ReviewedFile>(included.map((f) => [f.path, { path: f.path, lines: f.lines, normalized: null, scrub: null, scrubLine: null }] as const));
       const observations: ObservationV1[] = [];
       // Whether each key seen so far matched the source. Claims with one key share a file and a
       // normalized quote, so they match or fail alike: each key is looked up once. The reply has

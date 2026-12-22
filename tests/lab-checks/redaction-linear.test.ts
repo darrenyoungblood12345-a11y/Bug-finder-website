@@ -67,12 +67,19 @@ const HOSTILE: Record<string, string> = {
   'cookie calls, open values': rep('.cookie(a, "\\"'),
   'cookie calls, no value': rep('.cookie(a,'),
   'cookie pair in a literal': rep('a', '"sid=', '"'),
+  'lone cookie pairs': rep("'a=b',", 'cookie '),
+  'lone cookie pair, placeholders': rep('${', 'cookie `a=', '`'),
+  'joined values': rep("='+'"),
+  'joined values, open': rep('=" + "\\"'),
+  'cookies.set calls': rep('cookies.set('),
   // Token shapes.
   'mixed token run': rep('aA1'),
   'short case pieces': rep('Ab1'),
   'hex': rep('0a'),
   // Source assignments.
   'assignment of quotes': rep("'", 'token = '),
+  'assignments with their value on the next line': rep('token =\n'),
+  'comparisons': rep('token === '),
   'assignment of a number': rep('1', 'token = '),
 };
 
