@@ -57,6 +57,33 @@ describe('operator approval is bound to the repository id a name was first seen 
     expect(store.bindApprovedRepo('https://ghe.example.com/api/v3', 'o/n', 2)).toBe(2);
   });
 
+  it('keeps the binding when the same instance is spelled another way in the settings', async () => {
+    let current = [repo(11, 'example-org/approved-repo')];
+    const { store, config, user } = setup(oneInstallation(() => current));
+    const spelled = (apiBaseUrl: string) =>
+      createRealGitHubProvider({ config: { ...config, github: { ...config.github, apiBaseUrl } }, store, fetch: fakeFetch(oneInstallation(() => current)).fetch });
+    expect((await spelled('https://API.example.com').checkRepoAccess(user.id, 11))?.id).toBe(11);
+
+    // Another repository takes the name. No project was made from the first one.
+    current = [repo(33, 'example-org/approved-repo')];
+    for (const address of ['https://api.example.com', 'https://api.example.com:443', 'HTTPS://Api.Example.com']) {
+      await expect(spelled(address).checkRepoAccess(user.id, 33)).rejects.toThrow(RepoNotApprovedError);
+    }
+  });
+
+  it('honours and forgets a binding stored under another spelling of the instance', () => {
+    const { store } = memoryStore();
+    // Earlier versions stored the address as it was typed.
+    expect(store.bindApprovedRepo('https://API.example.com:443', 'o/n', 1)).toBe(1);
+    expect(store.bindApprovedRepo('https://api.example.com', 'o/n', 2)).toBe(1);
+    // The path is part of the instance, and its case matters.
+    expect(store.bindApprovedRepo('https://api.example.com/api/v3', 'o/n', 3)).toBe(3);
+    expect(store.forgetApprovedRepo('https://api.example.com', 'o/n')).toBe(true);
+    expect(store.bindApprovedRepo('https://api.example.com', 'o/n', 2)).toBe(2);
+    expect(store.bindApprovedRepo('https://API.example.com:443', 'o/n', 1)).toBe(2);
+    expect(store.bindApprovedRepo('https://api.example.com/api/v3', 'o/n', 4)).toBe(3);
+  });
+
   it('"*" still approves whatever the app can see, and binds nothing', async () => {
     let current = [repo(11, 'example-org/approved-repo')];
     const { provider, store, config, user } = setup(oneInstallation(() => current), { approveAnyRepo: true });

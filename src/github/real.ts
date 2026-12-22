@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
+import { assertShareableWithGroup, githubIssuer } from '../config.ts';
 import type { AppConfig } from '../config.ts';
 import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
@@ -70,14 +71,59 @@ function clampLimit(limit: number | undefined): number {
   return Math.min(PAGE_SIZE, Math.max(1, Math.floor(limit)));
 }
 
-/** The GitHub instance an operator approval is bound to: the API base URL, without a trailing slash. */
+/** The GitHub instance an operator approval is bound to, spelled as the database's own instance is. */
 export function approvalInstance(config: AppConfig): string {
-  return config.github.apiBaseUrl.replace(/\/+$/, '');
+  return githubIssuer(config.github.apiBaseUrl);
 }
 
 /** Directory and archive modes for snapshots: private to this account, or shared with the worker's group. */
 export function snapshotModes(config: AppConfig): { dir: number; file: number } {
   return config.snapshotSharedGroup === true ? { dir: 0o2750, file: 0o640 } : { dir: 0o700, file: 0o600 };
+}
+
+/**
+ * Makes sure the snapshot directory exists, with the mode the hand-off needs. mkdir ignores the
+ * setgid bit and applies the umask, so what is created here gets its mode set explicitly, parents
+ * included: the worker has to pass through them. An existing directory is left as the operator set
+ * it up, except that a shared hand-off adds the group bits it cannot work without (a directory made
+ * before the setting was turned on is 0700). Only the owner may do that, so a directory of
+ * another account is left alone.
+ *
+ * No directory is opened to the group when that would expose the website's own data. The
+ * configuration is checked for that at start-up too, but paths can change while the website runs.
+ */
+async function ensureSnapshotDir(config: AppConfig): Promise<void> {
+  const target = path.resolve(config.snapshotDir);
+  const mode = snapshotModes(config).dir;
+  const shared = config.snapshotSharedGroup === true;
+  if (shared) {
+    assertShareableWithGroup(target, config);
+    // Missing parents are created for the group to pass through, so the same goes for them.
+    for (let parent = path.dirname(target); parent !== path.dirname(parent) && !(await exists(parent)); parent = path.dirname(parent)) {
+      assertShareableWithGroup(parent, config);
+    }
+  }
+  // Created private; the group gets access only by the checked chmod below.
+  const created = await fs.mkdir(target, { recursive: true, mode: 0o700 });
+  if (created !== undefined) {
+    const first = path.resolve(created);
+    for (let current = target; ; current = path.dirname(current)) {
+      if (shared) assertShareableWithGroup(current, config);
+      await fs.chmod(current, mode);
+      if (current === first || current === path.dirname(current)) break;
+    }
+    return;
+  }
+  if (!shared) return;
+  const stat = await fs.stat(target);
+  const wanted = (stat.mode & 0o7777) | 0o2050;
+  if (wanted === (stat.mode & 0o7777) || stat.uid !== process.getuid?.()) return;
+  assertShareableWithGroup(target, config);
+  await fs.chmod(target, wanted);
+}
+
+async function exists(target: string): Promise<boolean> {
+  return fs.stat(target).then(() => true, () => false);
 }
 
 /** A walk cut short by its bounds cannot tell "not there" from "not reached". */
@@ -327,10 +373,12 @@ export function createRealGitHubProvider(deps: { config: AppConfig; store: Store
       throw new ValidationError('The repository snapshot is too large');
     }
     const modes = snapshotModes(config);
-    // mkdir ignores the setgid bit and applies the umask, so a directory created here gets its mode
-    // set explicitly. An existing directory is left as the operator set it up.
-    const created = await fs.mkdir(config.snapshotDir, { recursive: true, mode: modes.dir });
-    if (created !== undefined) await fs.chmod(config.snapshotDir, modes.dir);
+    try {
+      await ensureSnapshotDir(config);
+    } catch (err) {
+      await response.body?.cancel().catch(() => undefined);
+      throw err;
+    }
     const tmpPath = path.join(config.snapshotDir, `.download-${randomBytes(12).toString('hex')}.part`);
     const handle = await fs.open(tmpPath, 'wx', modes.file);
     let closed = false;

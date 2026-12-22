@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import Database from 'better-sqlite3';
+import { githubIssuer } from '../config.ts';
 import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
 import { NotFoundError, ValidationError } from '../core/errors.ts';
@@ -167,7 +168,8 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     setProjectAccess: db.prepare('UPDATE projects SET access_state = ?, access_checked_at = ? WHERE id = ?'),
     updateProjectRepo: db.prepare('UPDATE projects SET repo_full_name = ?, default_branch = ?, installation_id = ? WHERE id = ?'),
     bindApprovedRepo: db.prepare('INSERT INTO approved_repo_bindings (instance, full_name, repo_id, bound_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING'),
-    approvedRepoBinding: db.prepare('SELECT repo_id FROM approved_repo_bindings WHERE instance = ? AND full_name = ?'),
+    approvedRepoBindings: db.prepare('SELECT instance, repo_id FROM approved_repo_bindings WHERE full_name = ? ORDER BY bound_at, rowid'),
+    deleteApprovedRepoBinding: db.prepare('DELETE FROM approved_repo_bindings WHERE instance = ? AND full_name = ?'),
     oldestLiveProjectRepoId: db.prepare(
       "SELECT repo_id FROM projects WHERE mode = 'live' AND lower(repo_full_name) = ? ORDER BY created_at, rowid LIMIT 1",
     ),
@@ -350,6 +352,16 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     const row = q.projectOwned.get(projectId, userId) as ProjectRow | undefined;
     if (!row) throw new NotFoundError('Project not found');
     return toProject(row);
+  }
+
+  /**
+   * The bindings of an approved name on one GitHub instance, oldest first. Earlier versions stored
+   * the instance as the operator typed it, so one instance can be on record under several spellings
+   * (upper case, an explicit default port); the oldest is the one that counts.
+   */
+  function approvedRepoBindings(instance: string, fullName: string): { instance: string; repo_id: number }[] {
+    const issuer = githubIssuer(instance);
+    return (q.approvedRepoBindings.all(fullName) as { instance: string; repo_id: number }[]).filter((row) => githubIssuer(row.instance) === issuer);
   }
 
   function runUnscoped(runId: string): Run | null {
@@ -563,7 +575,7 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
 
     bindApprovedRepo(instance, fullName, repoId) {
       return tx(() => {
-        const bound = q.approvedRepoBinding.get(instance, fullName) as { repo_id: number } | undefined;
+        const bound = approvedRepoBindings(instance, fullName)[0];
         if (bound === undefined) {
           // First sight since bindings began (for example just after an upgrade): if a project was
           // already made from a repository with this name, that is the one the operator approved,
@@ -571,17 +583,18 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
           const existing = q.oldestLiveProjectRepoId.get(fullName) as { repo_id: number } | undefined;
           q.bindApprovedRepo.run(instance, fullName, existing?.repo_id ?? repoId, now());
         } else if (bound.repo_id === 0) {
-          q.rebindForgottenRepo.run(repoId, now(), instance, fullName);
+          q.rebindForgottenRepo.run(repoId, now(), bound.instance, fullName);
         }
-        return (q.approvedRepoBinding.get(instance, fullName) as { repo_id: number }).repo_id;
+        return (approvedRepoBindings(instance, fullName)[0] as { repo_id: number }).repo_id;
       });
     },
 
     forgetApprovedRepo(instance, fullName) {
       return tx(() => {
-        const bound = q.approvedRepoBinding.get(instance, fullName) as { repo_id: number } | undefined;
+        const bound = approvedRepoBindings(instance, fullName);
+        for (const row of bound) q.deleteApprovedRepoBinding.run(row.instance, fullName);
         q.forgetApprovedRepo.run(instance, fullName, now());
-        return bound !== undefined && bound.repo_id !== 0;
+        return bound.some((row) => row.repo_id !== 0);
       });
     },
 

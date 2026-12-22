@@ -15,7 +15,7 @@ import {
 import { isId } from '../../core/ids.ts';
 import { checkRefKey } from '../../lab/contract.ts';
 import type { RepoRef } from '../../core/ports.ts';
-import type { CheckRef, Citation, Project, User } from '../../core/types.ts';
+import type { CheckRef, Citation, Project, Run, User } from '../../core/types.ts';
 import { GITHUB_UNAVAILABLE } from '../errors.ts';
 import { formField, idParam, newRequestToken, pageContext, requireAuth, requirePost, sendHtml, textField } from '../context.ts';
 import { formatTime } from '../labels.ts';
@@ -118,7 +118,25 @@ export function runsCursor(query: unknown): string | undefined {
   return value;
 }
 
-async function projectView(services: Services, user: User, stored: Project, message: Message | null, runsBefore?: string, selection: ReviewSelection | null = null): Promise<ProjectView> {
+/** Which part of the run history a project page shows. */
+interface HistoryQuery {
+  before?: string;
+  /** The run chosen as comparison base, kept while the person moves between pages. */
+  compareBase?: Run;
+}
+
+/** Reads `runs_before` and `compare_base`. The base must be a run of this project. */
+function historyQuery(services: Services, userId: string, projectId: string, query: unknown): HistoryQuery {
+  const before = runsCursor(query);
+  const value = ((query ?? {}) as Record<string, unknown>)['compare_base'];
+  if (value === undefined || value === '') return { before };
+  if (!isId(value, 'run')) throw new ValidationError('compare_base must be a run id');
+  const compareBase = services.store.getRun(userId, value);
+  if (!compareBase || compareBase.projectId !== projectId) throw new NotFoundError();
+  return { before, compareBase };
+}
+
+async function projectView(services: Services, user: User, stored: Project, message: Message | null, history: HistoryQuery = {}, selection: ReviewSelection | null = null): Promise<ProjectView> {
   let lab: ProjectView['lab'];
   try {
     const status = await services.reviews.labStatus();
@@ -146,6 +164,7 @@ async function projectView(services: Services, user: User, stored: Project, mess
       else commits = { state: 'unavailable' };
     }
   }
+  const runsBefore = history.before;
   const page = services.store.listRunsPage(user.id, project.id, { before: runsBefore });
   return {
     project,
@@ -153,6 +172,7 @@ async function projectView(services: Services, user: User, stored: Project, mess
     runs: page.runs,
     runsBefore: runsBefore ?? null,
     nextRunsBefore: page.nextBefore,
+    compareBase: history.compareBase ?? null,
     latestRun: runsBefore === undefined ? (page.runs[0] ?? null) : (services.store.listRuns(user.id, project.id, { limit: 1 })[0] ?? null),
     findings: services.store.listFindings(user.id, project.id),
     commits,
@@ -171,11 +191,11 @@ async function sendProjectPage(
   projectId: string,
   message: Message | null,
   status = 200,
-  runsBefore?: string,
+  history: HistoryQuery = {},
   selection: ReviewSelection | null = null,
 ) {
   const project = ownedProject(services, user.id, projectId);
-  return sendHtml(reply, renderProject(pageContext(services, request), await projectView(services, user, project, message, runsBefore, selection)), status);
+  return sendHtml(reply, renderProject(pageContext(services, request), await projectView(services, user, project, message, history, selection)), status);
 }
 
 /**
@@ -251,7 +271,8 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
 
   app.get('/projects/:projectId', async (request, reply) => {
     const { user } = requireAuth(services, request);
-    return sendProjectPage(services, request, reply, user, params(request)['projectId'] ?? '', null, 200, runsCursor(request.query));
+    const project = ownedProject(services, user.id, params(request)['projectId']);
+    return sendProjectPage(services, request, reply, user, project.id, null, 200, historyQuery(services, user.id, project.id, request.query));
   });
 
   app.post('/projects/:projectId/reviews', async (request, reply) => {

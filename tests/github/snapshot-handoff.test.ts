@@ -69,6 +69,58 @@ describe('snapshot hand-off to the lab worker', () => {
     expect(fs.statSync(path.join(snapshotDir, `${snapshotId}.tar.gz`)).mode & 0o777).toBe(0o640);
   });
 
+  it('with SNAPSHOT_SHARED_GROUP, a directory left private by an earlier run is opened to the group, and its old archives are not', async () => {
+    const snapshotDir = path.join(tempDir('bf-snap'), 'snapshots');
+    const before = setup(direct, { snapshotDir });
+    await before.provider.prepareSnapshot(before.user.id, REPO, SHA1);
+    expect(fs.statSync(snapshotDir).mode & 0o7777).toBe(0o700);
+    const older = path.join(snapshotDir, `${'b'.repeat(64)}.tar.gz`);
+    fs.writeFileSync(older, 'older archive', { mode: 0o600 });
+
+    // The operator turns the setting on; the next review downloads the same commit again.
+    const after = setup(direct, { sharedGroup: true, snapshotDir });
+    const { snapshotId } = await after.provider.prepareSnapshot(after.user.id, REPO, SHA1);
+    expect(fs.statSync(snapshotDir).mode & 0o7777).toBe(0o2750);
+    expect(fs.statSync(path.join(snapshotDir, `${snapshotId}.tar.gz`)).mode & 0o777).toBe(0o640);
+    expect(fs.statSync(older).mode & 0o777).toBe(0o600);
+  });
+
+  it('with SNAPSHOT_SHARED_GROUP, missing parent directories are created so that the group can pass through them', async () => {
+    const root = tempDir('bf-snap');
+    const snapshotDir = path.join(root, 'shared', 'bugfinder', 'snapshots');
+    const { provider, user } = setup(direct, { sharedGroup: true, snapshotDir });
+    await withUmask(0o077, () => provider.prepareSnapshot(user.id, REPO, SHA1));
+    for (const dir of ['shared', 'shared/bugfinder', 'shared/bugfinder/snapshots']) {
+      expect(fs.statSync(path.join(root, dir)).mode & 0o7777).toBe(0o2750);
+    }
+  });
+
+  it('never has the archive under its final name with another mode, and leaves an existing directory alone when private', async () => {
+    const snapshotDir = path.join(tempDir('bf-snap'), 'snapshots');
+    fs.mkdirSync(snapshotDir);
+    fs.chmodSync(snapshotDir, 0o710);
+    const modesSeen: number[] = [];
+    const slow: Handler = () => {
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          // The download is under way: only the temporary file may exist, already with its final mode.
+          const names = fs.readdirSync(snapshotDir);
+          expect(names.every((name) => name.endsWith('.part'))).toBe(true);
+          for (const name of names) modesSeen.push(fs.statSync(path.join(snapshotDir, name)).mode & 0o777);
+          controller.enqueue(new Uint8Array(tarball));
+          if (names.length > 0) controller.close();
+        },
+      });
+      return new Response(body, { status: 200 });
+    };
+    const { provider, user } = setup(slow, { snapshotDir });
+    const { snapshotId } = await withUmask(0o000, () => provider.prepareSnapshot(user.id, REPO, SHA1));
+    expect(modesSeen.length).toBeGreaterThan(0);
+    expect(new Set(modesSeen)).toEqual(new Set([0o600]));
+    expect(fs.statSync(path.join(snapshotDir, `${snapshotId}.tar.gz`)).mode & 0o777).toBe(0o600);
+    expect(fs.statSync(snapshotDir).mode & 0o7777).toBe(0o710);
+  });
+
   it('SNAPSHOT_SHARED_GROUP is off unless set, and must be true or false', () => {
     expect(loadAppConfig({}).snapshotSharedGroup).toBe(false);
     expect(loadAppConfig({ SNAPSHOT_SHARED_GROUP: 'true' }).snapshotSharedGroup).toBe(true);
