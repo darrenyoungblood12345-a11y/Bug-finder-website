@@ -4,6 +4,7 @@ import type { ContainerProvisioner } from '../../src/hermes/containers.ts';
 import { MANAGER_ROUTES, createManagerServer } from '../../src/hermes/manager.ts';
 import type { AgentProvisioner } from '../../src/hermes/manager.ts';
 import { agentNameFor, personalAgentNameFor, userContainerNameFor } from '../../src/hermes/names.ts';
+import { emptyStats } from '../../src/hermes/stats-read.ts';
 import { MANAGER_SECRET } from './helpers.ts';
 
 const ALICE = userContainerNameFor('usr_alice');
@@ -27,6 +28,7 @@ function stub(overrides: Partial<ContainerProvisioner> = {}) {
     health: async () => ({ ok: true, problem: null }),
     sweep: async () => undefined,
     importMemory: async () => ({ written: [] }),
+    readStats: async (_container, agents) => ({ read: emptyStats(agents), measuredAt: 0, capMb: 3072 }),
     running: () => [],
     stop: async () => undefined,
     ...overrides,

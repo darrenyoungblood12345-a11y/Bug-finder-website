@@ -22,6 +22,7 @@ import { createReviewService } from './reviews/index.ts';
 import { createAssistantService } from './assistant/index.ts';
 import { createHermesAgents } from './hermes/agents.ts';
 import { createPersonalAgentService } from './personal-agent/index.ts';
+import { createAgentHostStats } from './stats/agent-host.ts';
 import { createStatsService } from './stats/index.ts';
 import { tokenUseSource } from './stats/tokens.ts';
 
@@ -154,7 +155,8 @@ export function composeServices(config: AppConfig, overrides: ServiceOverrides =
   };
   const personalAgent = createPersonalAgentService({ store, agents, reviews, mode: config.mode, clock, logger, waitMs: config.model.timeoutMs });
   // One source per card of the stats page, in the order they are shown.
-  const stats = createStatsService({ sources: [tokenUseSource({ store, mode: config.mode, clock })], logger });
+  const agentHostStats = createAgentHostStats({ hermes: config.hermes, store, mode: config.mode, fetch: overrides.fetch, logger });
+  const stats = createStatsService({ sources: [agentHostStats.memory, agentHostStats.storage, tokenUseSource({ store, mode: config.mode, clock })], logger });
 
   let answersStopped: Promise<void> | null = null;
   function stopAnswering(): Promise<void> {

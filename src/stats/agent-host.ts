@@ -1,0 +1,143 @@
+import type { HermesConfig } from '../config.ts';
+import type { AgentMemoryFile, AgentMemoryStat, StorageStat, Store } from '../core/ports.ts';
+import type { Mode, Project, User } from '../core/types.ts';
+import { readJson } from '../hermes/client.ts';
+import { MANAGER_ROUTES } from '../hermes/manager.ts';
+import { agentNameFor, personalAgentNameFor, userContainerNameFor } from '../hermes/names.ts';
+import { STATS_MAX_AGENTS, statsReplySchema } from '../hermes/stats-read.ts';
+import type { StatsReply } from '../hermes/stats-read.ts';
+import { StatUnavailableError } from './index.ts';
+import type { StatSource } from './index.ts';
+
+/**
+ * The two stats that live on the agent host: the memory of the user's agents and the storage
+ * they hold. The website has no access to that host's files, so it asks the agent manager,
+ * with names it derives itself from the signed-in user's id and the ids of that user's own
+ * projects. Nothing a browser sent is part of the request, and the request only reads.
+ */
+
+/** Hermes' own limits on its two memory files (its defaults, which the agents here run with). */
+export const MEMORY_LIMITS = { notes: 2200, user: 1375 } as const;
+/** How Hermes separates the entries of a memory file. */
+const ENTRY_DELIMITER = '\n\u00a7\n';
+/** Longest a page waits for the agent manager. A read of a stopped container takes about a second. */
+const READ_TIMEOUT_MS = 12_000;
+/** Most the manager's answer may be: the memory of every agent of one read, with room to spare. */
+const MAX_ANSWER_BYTES = 4 * 1024 * 1024;
+/** The cards of one page load share one read. */
+const SHARED_MS = 3000;
+
+export const NO_AGENTS_FIXTURE_TEXT = 'Fixture mode has no agents, so there is nothing to show here.';
+export const NO_AGENTS_TEXT = 'Agents are not set up on this site, so there is nothing to show here.';
+export const HOST_DOWN_TEXT = 'The agent host is not answering right now, so this cannot be shown. Your agents and their memory are not affected.';
+
+export interface AgentHostDeps {
+  hermes: HermesConfig;
+  store: Pick<Store, 'listProjects'>;
+  mode: Mode;
+  fetch?: typeof fetch;
+  logger?: { warn(msg: string): void };
+  /** Test hooks. */
+  now?: () => number;
+  timeoutMs?: number;
+}
+
+interface HostRead {
+  reply: StatsReply;
+  /** The projects whose agents were asked about, in the order of the names sent after the personal agent's. */
+  projects: Project[];
+  projectsNotShown: number;
+}
+
+/** The entries of a memory file, and how full it is: split, trimmed and counted as Hermes does. */
+export function memoryFile(id: AgentMemoryFile['id'], read: { text: string; truncated: boolean } | null): AgentMemoryFile {
+  const entries = (read?.text ?? '')
+    .split(ENTRY_DELIMITER)
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  // Hermes counts characters, not bytes, of the entries joined as they are stored.
+  return { id, entries, characters: [...entries.join(ENTRY_DELIMITER)].length, limit: MEMORY_LIMITS[id], truncated: read?.truncated === true };
+}
+
+export function createAgentHostStats(deps: AgentHostDeps): { memory: StatSource; storage: StatSource } {
+  const { hermes, store, mode } = deps;
+  const doFetch = deps.fetch ?? globalThis.fetch;
+  const now = deps.now ?? Date.now;
+  const containers = hermes.isolation === 'containers';
+  const configured = mode === 'live' && Boolean(hermes.baseUrl && hermes.managerUrl && hermes.managerSecret);
+  const shared = new Map<string, { at: number; read: Promise<HostRead> }>();
+
+  async function ask(user: User): Promise<HostRead> {
+    const all = store.listProjects(user.id, mode);
+    // One read covers so many agents. The personal agent is always one of them.
+    const projects = all.slice(0, STATS_MAX_AGENTS - 1);
+    const names = [personalAgentNameFor(user.id), ...projects.map((project) => agentNameFor(user.id, project.id))];
+    const route = containers ? MANAGER_ROUTES.userStats(userContainerNameFor(user.id), names) : MANAGER_ROUTES.stats(names);
+    let response: Response;
+    try {
+      response = await doFetch(`${hermes.managerUrl}${route}`, {
+        method: 'GET',
+        headers: { accept: 'application/json', authorization: `Bearer ${hermes.managerSecret}` },
+        signal: AbortSignal.timeout(deps.timeoutMs ?? READ_TIMEOUT_MS),
+        redirect: 'error',
+      });
+    } catch {
+      throw new StatUnavailableError(HOST_DOWN_TEXT);
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      // The status is for the operator (an older manager has no such route: 404; one that keeps agents the other way: 409).
+      deps.logger?.warn(`stats: the agent manager answered a stats read with status ${response.status}`);
+      throw new StatUnavailableError(HOST_DOWN_TEXT);
+    }
+    let reply: StatsReply;
+    try {
+      reply = statsReplySchema.parse(await readJson(response, MAX_ANSWER_BYTES));
+    } catch {
+      deps.logger?.warn('stats: the answer of the agent manager to a stats read could not be read');
+      throw new StatUnavailableError(HOST_DOWN_TEXT);
+    }
+    return { reply, projects, projectsNotShown: all.length - projects.length };
+  }
+
+  /** One read per user and page load, whichever card asks first. A failed read is not kept. */
+  function read(user: User): Promise<HostRead> {
+    if (!configured) return Promise.reject(new StatUnavailableError(mode === 'fixture' ? NO_AGENTS_FIXTURE_TEXT : NO_AGENTS_TEXT));
+    for (const [id, kept] of shared) if (now() - kept.at >= SHARED_MS) shared.delete(id);
+    const kept = shared.get(user.id);
+    if (kept) return kept.read;
+    const fresh = ask(user);
+    shared.set(user.id, { at: now(), read: fresh });
+    fresh.catch(() => {
+      if (shared.get(user.id)?.read === fresh) shared.delete(user.id);
+    });
+    return fresh;
+  }
+
+  async function memory(user: User): Promise<AgentMemoryStat> {
+    const { reply, projects, projectsNotShown } = await read(user);
+    const byName = new Map(reply.agents.map((agent) => [agent.name, agent]));
+    // Only the agents that were asked about are shown, each under the name derived here: what
+    // else the answer may hold is not this user's to see.
+    const of = (name: string, project: Project | null): AgentMemoryStat['agents'][number] => {
+      const agent = byName.get(name);
+      return {
+        project: project ? { id: project.id, repoFullName: project.repoFullName } : null,
+        setUp: agent?.set_up === true,
+        files: [memoryFile('notes', agent?.set_up ? agent.memory['MEMORY.md'] : null), memoryFile('user', agent?.set_up ? agent.memory['USER.md'] : null)],
+      };
+    };
+    return { agents: [of(personalAgentNameFor(user.id), null), ...projects.map((project) => of(agentNameFor(user.id, project.id), project))], projectsNotShown };
+  }
+
+  async function storage(user: User): Promise<StorageStat> {
+    const { reply } = await read(user);
+    const { used_kb: usedKb, cap_mb: capMb, measured_at: measuredAt } = reply.storage;
+    return { usedBytes: usedKb * 1024, capBytes: capMb === null ? null : capMb * 1024 * 1024, measuredAt };
+  }
+
+  return {
+    memory: { id: 'memory', title: 'Agent memory', load: async (user) => ({ kind: 'memory', memory: await memory(user) }) },
+    storage: { id: 'storage', title: 'Storage', load: async (user) => ({ kind: 'storage', storage: await storage(user) }) },
+  };
+}

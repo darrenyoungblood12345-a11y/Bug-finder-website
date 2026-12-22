@@ -1,5 +1,5 @@
 # The image every user's agent container runs from: Hermes Agent, the standing instructions
-# of both kinds of agent, and the three small scripts in this directory. Build it from
+# of both kinds of agent, and the small scripts in this directory. Build it from
 # deploy/hermes, so that the instructions are part of what is sent to Docker:
 #   docker build -f container/Dockerfile -t bugfinder-agent:0.19.0 .
 FROM python:3.12-slim
@@ -17,7 +17,7 @@ RUN groupadd --gid 10001 agent \
     && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /data agent \
     && mkdir /data && chown 10001:10001 /data && chmod 700 /data
 
-COPY container/common.py container/entrypoint.py container/ensure_agent.py container/import_memory.py /opt/bugfinder/bin/
+COPY container/common.py container/entrypoint.py container/ensure_agent.py container/import_memory.py container/read_stats.py /opt/bugfinder/bin/
 COPY SOUL.md SOUL.personal.md /opt/bugfinder/template/
 
 # Nothing that runs here is loaded from the user's storage: Python does not look for packages

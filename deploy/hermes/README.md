@@ -278,6 +278,37 @@ containers' storage). Remove the old homes only when you are sure you will not g
   While the manager is stopped: `docker volume rm <bfu-name>`, then delete
   `AGENT_DATA_DIR/homes/<bfu-name>` and `AGENT_DATA_DIR/index/<bfu-name>.json`.
 
+## The read for the stats page
+
+The website's Stats page shows each user the memory of their own agents and how much storage
+they hold. The agent manager answers both with one read, and that is all the two routes do:
+
+- `GET /v1/stats?agent=<name>&agent=<name>…` with agents as profiles: the size of the homes
+  named and their two memory files. There is no storage limit in this mode.
+- `GET /v1/users/<user>/stats?agent=<name>…` with one container per user: the size of the
+  user's whole storage against `AGENT_STORAGE_CAP_MB`, and the memory files of the agents named.
+
+Both need the manager's secret, take up to 32 agent names of the usual shapes, and answer 409
+when asked the way this manager does not keep its agents. The website derives every name from
+the signed-in user; no text from a browser reaches a command.
+
+With containers, the manager's account cannot read a user's files, so the read runs
+`read_stats.py` from the agent image: inside the user's container when it is running, and
+otherwise in a short-lived container of its own that has the user's storage read-only, no
+network, no keys, a read-only file system and a 20 second limit. A page load never starts a
+user's container and does not count as use, so it keeps none running. The short-lived
+containers run one at a time. The script opens every path step by step without following
+links and reads at most 8 KB of each memory file.
+
+**Build the agent image again** after updating to a version with this page: an older image has
+no `read_stats.py`, and the two cards then say that the agent host is not answering (the
+manager logs the failed read). Nothing else stops working with an older image.
+
+Tested with a fake Docker throughout, and the read of a stopped container against a real
+Docker with a stand-in image that holds the script (`tests/hermes/real-stats-read.test.ts`,
+run it with `REAL_AGENT_IMAGE`). **Not yet run with the real agent image or under rootless
+Docker.**
+
 ## What to know before relying on it
 
 - **The gateway key is access to Hermes on that host.** In Hermes 0.19.0 one key covers every
