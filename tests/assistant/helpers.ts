@@ -168,3 +168,8 @@ export function promptText(request: ModelChatRequest | undefined): string {
   if (!request) throw new Error('the model was not called');
   return [request.system, ...request.messages.map((m) => m.content)].join('\n---\n');
 }
+
+/** The chat that earlier messages are stored in for a test: the user's newest one here, made when there is none. `projectId` null is the personal agent's. */
+export function chatIn(store: Store, userId: string, projectId: string | null = null): string {
+  return (store.listChats(userId, projectId, { limit: 1 })[0] ?? store.createChat({ userId, projectId, title: 'Earlier conversation' })).id;
+}

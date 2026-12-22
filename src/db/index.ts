@@ -23,6 +23,8 @@ import type {
 import type { CheckResultV1, JobRequestV1 } from '../lab/contract.ts';
 import {
   toAssistantMessage,
+  toChat,
+  toChatSummary,
   toPersonalAgentMessage,
   toCheckResult,
   toEvidence,
@@ -40,6 +42,7 @@ import {
 } from './rows.ts';
 import type {
   AssistantMessageRow,
+  ChatRow,
   PersonalAgentMessageRow,
   CheckResultRow,
   EvidenceRow,
@@ -309,8 +312,8 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     ),
 
     insertMessage: db.prepare(
-      `INSERT INTO assistant_messages (id, user_id, project_id, role, content, citations, source, created_at, turn_id)
-       VALUES (@id, @userId, @projectId, @role, @content, @citations, @source, @createdAt, @turnId)`,
+      `INSERT INTO assistant_messages (id, user_id, project_id, role, content, citations, source, created_at, turn_id, chat_id)
+       VALUES (@id, @userId, @projectId, @role, @content, @citations, @source, @createdAt, @turnId, @chatId)`,
     ),
     messageById: db.prepare('SELECT * FROM assistant_messages WHERE id = ?'),
     listMessages: db.prepare(
@@ -321,8 +324,8 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
        ) ORDER BY created_at, seq`,
     ),
     insertPersonalMessage: db.prepare(
-      `INSERT INTO personal_agent_messages (id, user_id, role, content, citations, source, created_at, turn_id)
-       VALUES (@id, @userId, @role, @content, @citations, @source, @createdAt, @turnId)`,
+      `INSERT INTO personal_agent_messages (id, user_id, role, content, citations, source, created_at, turn_id, chat_id)
+       VALUES (@id, @userId, @role, @content, @citations, @source, @createdAt, @turnId, @chatId)`,
     ),
     personalMessageById: db.prepare('SELECT * FROM personal_agent_messages WHERE id = ?'),
     listPersonalMessages: db.prepare(
@@ -331,6 +334,46 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
          WHERE m.user_id = ?
          ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?
        ) ORDER BY created_at, seq`,
+    ),
+    listMessagesInChat: db.prepare(
+      `SELECT * FROM (
+         SELECT m.*, m.rowid AS seq FROM assistant_messages m JOIN projects p ON p.id = m.project_id AND p.user_id = m.user_id
+         WHERE m.user_id = ? AND m.project_id = ? AND m.chat_id = ?
+         ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?
+       ) ORDER BY created_at, seq`,
+    ),
+    listPersonalMessagesInChat: db.prepare(
+      `SELECT * FROM (
+         SELECT m.*, m.rowid AS seq FROM personal_agent_messages m
+         WHERE m.user_id = ? AND m.chat_id = ?
+         ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?
+       ) ORDER BY created_at, seq`,
+    ),
+    insertChat: db.prepare(
+      `INSERT INTO chats (id, user_id, project_id, title, created_at, last_message_at)
+       VALUES (@id, @userId, @projectId, @title, @createdAt, @createdAt)`,
+    ),
+    chatOwned: db.prepare('SELECT * FROM chats WHERE id = ? AND user_id = ?'),
+    touchChat: db.prepare('UPDATE chats SET last_message_at = ? WHERE id = ?'),
+    renameChat: db.prepare('UPDATE chats SET title = ? WHERE id = ? AND user_id = ?'),
+    deleteChat: db.prepare('DELETE FROM chats WHERE id = ? AND user_id = ?'),
+    // @search is the text in lower case, or NULL for every chat. Matching is by plain text, so
+    // nothing in it is a pattern.
+    listPersonalChats: db.prepare(
+      `SELECT c.*, (SELECT COUNT(*) FROM personal_agent_messages m WHERE m.chat_id = c.id) AS message_count
+       FROM chats c
+       WHERE c.user_id = @userId AND c.project_id IS NULL
+         AND (@search IS NULL OR instr(lower(c.title), @search) > 0
+              OR EXISTS (SELECT 1 FROM personal_agent_messages m WHERE m.chat_id = c.id AND instr(lower(m.content), @search) > 0))
+       ORDER BY c.last_message_at DESC, c.rowid DESC LIMIT @limit`,
+    ),
+    listProjectChats: db.prepare(
+      `SELECT c.*, (SELECT COUNT(*) FROM assistant_messages m WHERE m.chat_id = c.id) AS message_count
+       FROM chats c
+       WHERE c.user_id = @userId AND c.project_id = @projectId
+         AND (@search IS NULL OR instr(lower(c.title), @search) > 0
+              OR EXISTS (SELECT 1 FROM assistant_messages m WHERE m.chat_id = c.id AND instr(lower(m.content), @search) > 0))
+       ORDER BY c.last_message_at DESC, c.rowid DESC LIMIT @limit`,
     ),
     insertNote: db.prepare(
       `INSERT INTO project_notes (id, user_id, project_id, body, author, created_at)
@@ -348,6 +391,14 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     ),
     deleteNote: db.prepare('DELETE FROM project_notes WHERE id = ? AND user_id = ?'),
   };
+
+  /** The chat a message is stored in: this user's, and of this project (null: a personal agent chat). */
+  function requireChat(userId: string, chatId: string, projectId: string | null): void {
+    const row = q.chatOwned.get(chatId, userId) as ChatRow | undefined;
+    if (!row || (row.project_id ?? null) !== projectId) throw new NotFoundError('Chat not found');
+  }
+
+  const listLimit = (requested: number | undefined): number => (requested === undefined || !Number.isFinite(requested) ? -1 : Math.max(0, Math.floor(requested)));
 
   function requireOwnedProject(userId: string, projectId: string): Project {
     const row = q.projectOwned.get(projectId, userId) as ProjectRow | undefined;
@@ -901,7 +952,10 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     addAssistantMessage(input) {
       return tx(() => {
         requireOwnedProject(input.userId, input.projectId);
+        const chatId = input.chatId ?? null;
+        if (chatId !== null) requireChat(input.userId, chatId, input.projectId);
         const id = newId('msg');
+        const createdAt = now();
         q.insertMessage.run({
           id,
           userId: input.userId,
@@ -910,17 +964,19 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
           content: input.content,
           citations: toJson(input.citations),
           source: input.source,
-          createdAt: now(),
+          createdAt,
           turnId: input.turnId ?? null,
+          chatId,
         });
+        if (chatId !== null) q.touchChat.run(createdAt, chatId);
         return toAssistantMessage(q.messageById.get(id) as AssistantMessageRow);
       });
     },
 
     listAssistantMessages(userId, projectId, options) {
-      const requested = options?.limit;
-      const limit = requested === undefined || !Number.isFinite(requested) ? -1 : Math.max(0, Math.floor(requested));
-      return (q.listMessages.all(userId, projectId, limit) as AssistantMessageRow[]).map(toAssistantMessage);
+      const limit = listLimit(options?.limit);
+      const rows = options?.chatId === undefined ? q.listMessages.all(userId, projectId, limit) : q.listMessagesInChat.all(userId, projectId, options.chatId, limit);
+      return (rows as AssistantMessageRow[]).map(toAssistantMessage);
     },
 
     addProjectNote(input) {
@@ -951,7 +1007,10 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     addPersonalAgentMessage(input) {
       return tx(() => {
         if (!store.getUser(input.userId)) throw new NotFoundError('User not found');
+        const chatId = input.chatId ?? null;
+        if (chatId !== null) requireChat(input.userId, chatId, null);
         const id = newId('msg');
+        const createdAt = now();
         q.insertPersonalMessage.run({
           id,
           userId: input.userId,
@@ -959,17 +1018,53 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
           content: input.content,
           citations: toJson(input.citations),
           source: input.source,
-          createdAt: now(),
+          createdAt,
           turnId: input.turnId ?? null,
+          chatId,
         });
+        if (chatId !== null) q.touchChat.run(createdAt, chatId);
         return toPersonalAgentMessage(q.personalMessageById.get(id) as PersonalAgentMessageRow);
       });
     },
 
     listPersonalAgentMessages(userId, options) {
-      const requested = options?.limit;
-      const limit = requested === undefined || !Number.isFinite(requested) ? -1 : Math.max(0, Math.floor(requested));
-      return (q.listPersonalMessages.all(userId, limit) as PersonalAgentMessageRow[]).map(toPersonalAgentMessage);
+      const limit = listLimit(options?.limit);
+      const rows = options?.chatId === undefined ? q.listPersonalMessages.all(userId, limit) : q.listPersonalMessagesInChat.all(userId, options.chatId, limit);
+      return (rows as PersonalAgentMessageRow[]).map(toPersonalAgentMessage);
+    },
+
+    // ---- chats --------------------------------------------------------------------------
+    createChat(input) {
+      return tx(() => {
+        if (input.projectId === null) {
+          if (!store.getUser(input.userId)) throw new NotFoundError('User not found');
+        } else {
+          requireOwnedProject(input.userId, input.projectId);
+        }
+        const id = newId('chat');
+        q.insertChat.run({ id, userId: input.userId, projectId: input.projectId, title: input.title, createdAt: now() });
+        return toChat(q.chatOwned.get(id, input.userId) as ChatRow);
+      });
+    },
+
+    getChat(userId, chatId) {
+      const row = q.chatOwned.get(chatId, userId) as ChatRow | undefined;
+      return row ? toChat(row) : null;
+    },
+
+    listChats(userId, projectId, options) {
+      const text = options?.search?.trim().toLowerCase();
+      const params = { userId, search: text ? text : null, limit: listLimit(options?.limit) };
+      const rows = projectId === null ? q.listPersonalChats.all(params) : q.listProjectChats.all({ ...params, projectId });
+      return (rows as ChatRow[]).map(toChatSummary);
+    },
+
+    renameChat(userId, chatId, title) {
+      return q.renameChat.run(title, chatId, userId).changes > 0;
+    },
+
+    deleteChat(userId, chatId) {
+      return q.deleteChat.run(chatId, userId).changes > 0;
     },
 
     // ---- runs on the agent host ---------------------------------------------------------
