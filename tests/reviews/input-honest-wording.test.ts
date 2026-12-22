@@ -139,6 +139,7 @@ describe('a real pass says what was done and no more', () => {
     const entry = CHECK_CATALOG.find((e) => e.ref.id === CHECK_INPUT_NOT_LOGGED.id)!;
     expect(`${entry.title} ${entry.description} ${entry.notTested}`).not.toMatch(NEVER);
     expect(entry.notTested).toContain('It is evidence about these entries, not proof about all user input');
+    expect(entry.notTested).toContain('Texts that are too short to search for, or mostly symbols, are not looked for, only their markers, and the result lists them as such.');
   });
 });
 

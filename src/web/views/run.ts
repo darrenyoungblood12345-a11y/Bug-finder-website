@@ -1,5 +1,6 @@
 import { CHECK_INPUT_NOT_LOGGED, catalogTitle, findCatalogEntry } from '../../checks/catalog.ts';
 import type { CheckResultWithObservations, EvidenceRecord, FindingEvent, ModelUsage, ObservationWithEvidence, Run, RunReport } from '../../core/types.ts';
+import { countedCalls, modelTotalsLine, modelUsageNotes, noAnswerLine, noModelUsageLine } from '../../reviews/model-use.ts';
 import { html, jsonBlock } from '../html.ts';
 import type { SafeHtml } from '../html.ts';
 import {
@@ -114,21 +115,10 @@ function checkBlock(title: string, kindLabel: string, result: CheckResultWithObs
   </article>`;
 }
 
-/** Why there are no numbers, in one line. */
-function noModelUsageLine(run: Run): string {
-  const active = run.state === 'queued' || run.state === 'running';
-  if (run.modelUsage) {
-    if (active) return 'No model has been asked yet.';
-    return run.state === 'complete' ? 'No model was used by the checks of this review.' : 'No model had been asked when this review ended.';
-  }
-  if (run.state === 'queued') return 'The checks have not started, so no model has been asked yet.';
-  return active ? 'The lab has not reported any model use for this review.' : 'The lab did not report model use for this review, so there are no numbers to show.';
-}
-
 /** `stale`: the lab could not be asked just now, so what is shown is what it said last. */
-function modelUsageBlock(usage: ModelUsage, active: boolean, stale: boolean): SafeHtml {
+function modelUsageBlock(usage: ModelUsage, run: Run, stale: boolean): SafeHtml {
+  const active = run.state === 'queued' || run.state === 'running';
   const { contextTokens: window, inFlight } = usage;
-  const counted = usage.calls - usage.callsWithoutUsage;
   const waiting = active && inFlight !== null;
   const largest = active ? 'largest prompt so far' : 'largest prompt';
   const context =
@@ -141,13 +131,13 @@ function modelUsageBlock(usage: ModelUsage, active: boolean, stale: boolean): Sa
       ${waiting
         ? html`<dt>${stale ? 'When last reported' : 'Right now'}</dt>
           <dd><span class="badge badge--active">Waiting for the model's reply</span> since ${formatTime(inFlight.startedAt)}.
-            Prompt: about ${formatCount(inFlight.promptTokensEstimate)} tokens${window === null ? '' : `, ${formatShare(inFlight.promptTokensEstimate, window)} of the context window`} (estimate).</dd>`
+            Prompt: about ${formatCount(inFlight.promptTokensEstimate)} tokens${window === null ? '' : `, ${formatShare(inFlight.promptTokensEstimate, window)} of the configured context window`} (estimate).</dd>`
         : active
           ? html`<dt>${stale ? 'When last reported' : 'Right now'}</dt><dd>Not working on a request</dd>`
           : ''}
       <dt>Answered calls</dt><dd>${formatCount(usage.calls)}</dd>
-      ${counted > 0
-        ? html`<dt>Context window</dt><dd>${context}</dd>
+      ${countedCalls(usage) > 0
+        ? html`<dt>Configured context window</dt><dd>${context}</dd>
           <dt>Input tokens</dt><dd>${formatCount(usage.inputTokens)}${usage.cachedInputTokens === null ? '' : `, of which ${formatCount(usage.cachedInputTokens)} reported as cached`}</dd>
           <dt>Output tokens</dt><dd>${formatCount(usage.outputTokens)}${usage.reasoningTokens === null ? '' : `, of which ${formatCount(usage.reasoningTokens)} reported as reasoning`}</dd>
           <dt>Total tokens</dt><dd>${formatCount(usage.totalTokens)}</dd>`
@@ -156,12 +146,11 @@ function modelUsageBlock(usage: ModelUsage, active: boolean, stale: boolean): Sa
         ? html`<dt>Not counted</dt><dd>${formatCount(usage.callsWithoutUsage)} of ${formatCount(usage.calls)} answered calls: the model server sent no token counts with ${usage.callsWithoutUsage === 1 ? 'that reply' : 'those replies'}.</dd>`
         : ''}
     </dl>
-    ${usage.calls === 0 ? html`<p class="muted">${active ? 'No reply from this model yet, so there are no token counts.' : 'This model was asked but gave no answer, so there are no token counts.'}</p>` : ''}
+    ${usage.calls === 0 ? html`<p class="muted">${noAnswerLine(run)}</p>` : ''}
   </div>`;
 }
 
 function modelSection(run: Run, stale: boolean): SafeHtml {
-  const active = run.state === 'queued' || run.state === 'running';
   const usage = run.modelUsage ?? [];
   if (usage.length === 0) {
     return html`<section class="card">
@@ -169,10 +158,12 @@ function modelSection(run: Run, stale: boolean): SafeHtml {
         <p class="muted">${noModelUsageLine(run)}</p>
       </section>`;
   }
+  const totals = modelTotalsLine(usage);
   return html`<section class="card">
         <h2>Model</h2>
-        ${usage.map((entry) => modelUsageBlock(entry, active, stale))}
-        <p class="muted">Token counts are the model server's own and arrive with each reply, not while the model writes. Calls that failed or were cancelled are not counted.${run.state === 'failed' ? ' The review did not finish, so these are the last counts the lab reported.' : ''}${run.attempt > 1 ? ` This is attempt ${run.attempt}: what earlier, interrupted attempts used is not included.` : ''}</p>
+        ${usage.map((entry) => modelUsageBlock(entry, run, stale))}
+        ${totals ? html`<p>${totals}</p>` : ''}
+        <p class="muted">${modelUsageNotes(run)}</p>
       </section>`;
 }
 
@@ -221,6 +212,7 @@ export function renderRun(ctx: PageContext, view: RunView): string {
     title: `Run on ${run.commitSha.slice(0, 7)}`,
     refreshSeconds: active ? 3 : undefined,
     body: html`<h1>Review of ${project.repoFullName}</h1>
+      <p><a class="button" href="/runs/${run.id}/export">Export report</a></p>
       ${view.syncFailed ? notice('warning', 'The latest status could not be fetched from the lab. Showing the stored run.') : ''}
       ${run.labUnreachableSince ? notice('warning', `The lab has been unreachable since ${formatTime(run.labUnreachableSince)}.`) : ''}
       ${failure}
@@ -232,7 +224,7 @@ export function renderRun(ctx: PageContext, view: RunView): string {
         <h2>What this run changed in findings</h2>
         ${events}
       </section>
-      <p class="links"><a href="/projects/${project.id}">Back to the project</a> &middot; <a href="/runs/${run.id}/export">Export report</a>
+      <p class="links"><a href="/projects/${project.id}">Back to the project</a>
         ${view.previousRunId ? html` &middot; <a href="/projects/${project.id}/compare?base=${view.previousRunId}&amp;head=${run.id}">Compare with the previous run</a>` : ''}</p>`,
   });
 }

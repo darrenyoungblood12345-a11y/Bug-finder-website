@@ -2,12 +2,15 @@ import { describe, expect, it } from 'vitest';
 import { CHECK_INPUT_NOT_LOGGED } from '../../src/checks/catalog.ts';
 import type { ModelUsage, Run } from '../../src/core/types.ts';
 import type { CheckResultV1, JobFailureInfo } from '../../src/lab/contract.ts';
+import { code, fenced, inline } from '../../src/reviews/markdown.ts';
+import { noModelUsageLine } from '../../src/reviews/model-use.ts';
 import { collectProjectExport, collectRunExport, exportFileName, modelUsageLines, projectExportMarkdown, runExportMarkdown } from '../../src/reviews/export.ts';
 import type { RunExport } from '../../src/reviews/export.ts';
 import { ALL_CHECKS, C1, C2, C3, COOKIE, MODEL, SOURCE, cookieResult, scriptedLab, service, sourceResult, token, world } from './helpers.ts';
 import type { Script } from './helpers.ts';
 
 const NOW = '2026-12-20T09:00:00.000Z';
+const SITE = { baseUrl: 'https://bugs.example' };
 
 function setup() {
   const w = world();
@@ -31,8 +34,8 @@ async function follow(ctx: Ctx, commitSha: string, script: Script, checks = ALL_
 function dataOf(ctx: Ctx, run: Run): RunExport {
   return collectRunExport(ctx.w.store, ctx.w.alex.id, run.id, NOW)!;
 }
-const textOf = (ctx: Ctx, run: Run) => runExportMarkdown(dataOf(ctx, run));
-const projectText = (ctx: Ctx) => projectExportMarkdown(collectProjectExport(ctx.w.store, ctx.w.alex.id, ctx.w.shop.id, NOW)!);
+const textOf = (ctx: Ctx, run: Run) => runExportMarkdown(dataOf(ctx, run), SITE);
+const projectText = (ctx: Ctx) => projectExportMarkdown(collectProjectExport(ctx.w.store, ctx.w.alex.id, ctx.w.shop.id, NOW)!, SITE);
 
 const modelSkipped: CheckResultV1 = { check: MODEL, kind: 'source_review', outcome: 'skipped', summary: 'The model source review did not run.', reason: 'No model is configured.', observations: [], duration_ms: 0 };
 
@@ -120,7 +123,7 @@ describe('the export of a run', () => {
     const data = dataOf(ctx, await review(ctx, C2, mixedResults()));
     data.report.run.modelUsage = [USAGE];
     data.report.run.finishedAt = '2026-12-19T12:02:10.000Z'; // the scripted lab always answers 12:00:05
-    await expect(stableIds(runExportMarkdown(data))).toMatchFileSnapshot('./export-example.md');
+    await expect(stableIds(runExportMarkdown(data, SITE))).toMatchFileSnapshot('./export-example.md');
   });
 
   it('gives the same text for the same records', async () => {
@@ -201,7 +204,7 @@ describe('the export of a run', () => {
     const ctx = setup();
     const data = dataOf(ctx, await review(ctx, C1, [cookieResult('pass')]));
     data.report.run.checksRequested.push(SOURCE, { id: 'retired-check', version: '7' });
-    const text = runExportMarkdown(data);
+    const text = runExportMarkdown(data, SITE);
     expect(text).toContain('### Check 2: Cookie settings in source');
     expect(text).toContain('No result (the finished run has no result for this check)');
     expect(text).toContain('### Check 3: retired-check');
@@ -218,20 +221,169 @@ describe('the export of a run', () => {
 });
 
 describe('model use', () => {
-  it('says so when nothing was recorded', () => {
-    for (const none of [undefined, null, []]) expect(modelUsageLines(none)).toEqual(['Model use was not recorded for this review.']);
+  const run = (modelUsage: Run['modelUsage'], extra: Partial<Run> = {}) => ({ state: 'complete' as const, attempt: 1, modelUsage, ...extra });
+  const usageText = (...args: Parameters<typeof run>) => modelUsageLines(run(...args)).join('\n');
+
+  it('says why there are no numbers in the words of the run page, by state', () => {
+    expect(modelUsageLines(run([]))).toEqual(['No model was used by the checks of this review.']);
+    expect(modelUsageLines(run(null))).toEqual(['The lab did not report model use for this review, so there are no numbers to show.']);
+    expect(modelUsageLines(run(null, { state: 'queued' }))).toEqual(['The checks have not started, so no model has been asked yet.']);
+    for (const state of ['queued', 'running', 'complete', 'failed'] as const) {
+      for (const none of [undefined, null, []]) expect(modelUsageLines(run(none, { state }))).toEqual([noModelUsageLine(run(none, { state }))]);
+    }
   });
 
   it('shows optional counts only when the server reported them, and what the totals leave out', () => {
-    const [plain, full] = modelUsageLines([
-      USAGE,
-      { ...USAGE, model: 'other', contextTokens: null, calls: 1, callsWithoutUsage: 1, cachedInputTokens: 0, reasoningTokens: 900, inFlight: { promptTokensEstimate: 5000, startedAt: NOW } },
+    const [plain, full] = modelUsageLines(run([USAGE, { ...USAGE, model: 'other', contextTokens: null, callsWithoutUsage: 1, cachedInputTokens: 0, reasoningTokens: 900 }]));
+    expect(plain).toBe('- `example-model`: 3 answered calls; largest prompt 20,100 tokens, 15% of the configured context window of 131,072; 41,200 input tokens, 1,850 output tokens, 43,050 in total.');
+    expect(full).toContain('the size of its context window is not configured');
+    expect(full).toContain('41,200 input tokens (0 of them reported as cached), 1,850 output tokens (900 of them reported as reasoning)');
+    expect(full).toContain('1 of the answered calls came without token counts, so the real totals are higher.');
+  });
+
+  it('prints no zeros that nobody measured', () => {
+    const zeros = { ...USAGE, inputTokens: 0, outputTokens: 0, totalTokens: 0, largestPromptTokens: 0 };
+    expect(modelUsageLines(run([{ ...zeros, calls: 2, callsWithoutUsage: 2 }]))[0]).toBe('- `example-model`: 2 answered calls. The model server sent no token counts with those replies.');
+    expect(modelUsageLines(run([{ ...zeros, calls: 0 }]))[0]).toBe('- `example-model`: This model was asked but gave no answer, so there are no token counts.');
+  });
+
+  it('carries the caveats of the run page', () => {
+    expect(usageText([USAGE])).toContain('Calls that failed or were cancelled are not counted.');
+    expect(usageText([USAGE])).not.toMatch(/last counts|attempt/);
+    const failed = usageText([USAGE], { state: 'failed', attempt: 2 });
+    expect(failed).toContain('The review did not finish, so these are the last counts the lab reported.');
+    expect(failed).toContain('This is attempt 2: what earlier, interrupted attempts used is not included.');
+    const open = [{ ...USAGE, calls: 0, inFlight: { promptTokensEstimate: 5000, startedAt: NOW } }];
+    expect(usageText(open, { state: 'running' })).toContain('No reply from this model yet, so there are no token counts. When last reported, a call was waiting for its reply since 2026-12-20 09:00:00 UTC, with a prompt of about 5,000 tokens (an estimate, not in the counts).');
+    expect(usageText(open)).not.toContain('5,000');
+  });
+
+  it('adds one line with the sum of several models, without numbers that were not reported', () => {
+    expect(usageText([USAGE])).not.toContain('together');
+    const silent = { ...USAGE, model: 'silent', calls: 2, callsWithoutUsage: 2, inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+    expect(usageText([USAGE, { ...USAGE, model: 'b' }])).toContain('\n- All 2 models together (sum of the lines above): 6 answered calls, 82,400 input tokens, 3,700 output tokens, 86,100 in total.\n');
+    expect(usageText([USAGE, silent])).toContain('5 answered calls, 41,200 input tokens, 1,850 output tokens, 43,050 in total. The token sums cover only the 3 of 5 calls that came with token counts.');
+    expect(usageText([silent, { ...silent, model: 'c' }])).toContain('4 answered calls, no token counts.');
+  });
+});
+
+describe('text that is not ours', () => {
+  it('shows mail addresses without making links of them, as web addresses', () => {
+    expect(inline('write to attacker@evil.example.')).toBe('write to `attacker@evil.example`.');
+    expect(inline('(a.b+c_d@evil.example)')).toBe('(`a.b+c_d@evil.example`)');
+    expect(inline('mailto:x@evil.example, XMPP:y@evil.example/z')).toBe('`mailto:x@evil.example`, `XMPP:y@evil.example/z`');
+    // No second address starts right after a neutralised one.
+    for (const tricky of ['@a.b@evil.example', 'a@b.c@evil.example', '@x)y@evil.example', 'http://x.example,y@evil.example']) {
+      expect(inline(tricky).replace(/`[^`]*`/g, 'CODE'), tricky).not.toContain('evil.example');
+    }
+    // A check version is not an address.
+    expect(inline('Scenario synthetic-sign-in@1, step sign-in')).toBe('Scenario synthetic-sign-in@1, step sign-in');
+  });
+
+  // One of each kind: joiners, marks and controls of direction, soft hyphen, fillers, variation
+  // selectors, tags, annotation marks, separators, controls, half a surrogate pair, blank Braille.
+  const HIDDEN = [
+    0x200b, 0x200c, 0x200d, 0x200e, 0x200f, 0x061c, 0x00ad, 0x180e, 0x3164, 0xfe0f, 0x2028, 0x2029, 0x202a, 0x202e, 0x2060, 0x2064, 0x2065, 0x2066, 0x2069, 0x206a, 0x206f, 0x034f, 0x115f, 0x1160,
+    0x17b4, 0x17b5, 0x180b, 0x180f, 0xfe00, 0xfeff, 0xffa0, 0xfff0, 0xfff9, 0xfffb, 0x1bca0, 0x1d173, 0xe0000, 0xe0001, 0xe0020, 0xe007f, 0xe0100, 0xe01ef, 0x0000, 0x001b, 0x007f, 0x0085, 0xd800, 0x2800,
+  ];
+
+  it('writes out every invisible character in prose, code and fences', () => {
+    for (const point of HIDDEN) {
+      const value = `a${String.fromCodePoint(point)}b`;
+      const shown = `\\u{${point.toString(16).padStart(4, '0')}}`;
+      expect(inline(value), shown).toBe(`a\\${shown}b`);
+      expect(code(value), shown).toBe(`\`a${shown}b\``);
+      expect(fenced(value), shown).toBe(`\`\`\`text\na${shown}b\n\`\`\``);
+    }
+    // Letters, emoji and Arabic number signs are visible and stay.
+    for (const value of ['\u00e9\u4e2d\u0628\u{1f600}', 'x\u06ddy']) expect([inline(value), code(value)]).toEqual([value, `\`${value}\``]);
+    expect(fenced('a\tb\nc')).toBe('```text\na\tb\nc\n```');
+  });
+
+  it('shows a path or a stored value exactly', () => {
+    expect(code('docs/a  b.js')).toBe('`docs/a  b.js`');
+    expect(code('l1\nl2  x\ty\r')).toBe('`l1\\nl2  x\\ty\\r`');
+    expect(code('a\u00a0b\u000bc')).toBe('`a\\u{00a0}b\\u{000b}c`');
+    // One space comes off each end when both have one.
+    expect(code(' a ')).toBe('`  a  `');
+    expect(code(' a')).toBe('` a`');
+    expect(code('  ')).toBe('`  `');
+    expect(code('')).toBe('(empty)');
+  });
+
+  it('keeps file names and stored values as they are in a report', async () => {
+    const ctx = setup();
+    const flagged = sourceResult('flagged');
+    const location = { type: 'source' as const, path: 'docs/a  b.js', line_start: 3, line_end: null };
+    const evidence = [{ type: 'note' as const, summary: 'A note', data: { text: 'x', other: 'l1\nl2  x' }, redactions: [] }];
+    const text = textOf(ctx, await review(ctx, C1, [{ ...flagged, observations: [{ ...flagged.observations[0]!, location, evidence }], coverage: { complete: false, unreviewed_paths: ['lib/c  d.js', 'e\nf\tg.js'], indeterminate: false } }]));
+    expect(text).toContain('- **Where:** `docs/a  b.js`, line 3');
+    expect(text).toContain('(2 files): `lib/c  d.js`, `e\\nf\\tg.js`.');
+    expect(text).toContain('Stored with it: other `l1\\nl2  x`.');
+  });
+});
+
+describe('what a reader gets first, and what repeats', () => {
+  it('puts the bugs directly after the summary', async () => {
+    const ctx = setup();
+    expect(headings(textOf(ctx, await review(ctx, C1, mixedResults()))).filter((h) => h.startsWith('## '))).toEqual([
+      '## Summary', '## Bugs found', '## Fixed or no longer flagged in this review', '## Checks', '## Model use', '## What this report does not cover',
     ]);
-    expect(plain).toBe('- `example-model`: 3 finished calls; largest prompt 20,100 of a context window of 131,072 tokens; 41,200 input tokens, 1,850 output tokens, 43,050 in total.');
-    expect(full).toContain('context window size not known');
-    expect(full).toContain('of which 0 cached input tokens and 900 reasoning tokens.');
-    expect(full).toContain('1 call came back without token counts, so the real totals are higher.');
-    expect(full).toContain('about 5,000 tokens (an estimate, not in the totals)');
+  });
+
+  it('gathers events of the same type in a row, and keeps the first and the last of every type', async () => {
+    const ctx = setup();
+    const runs: Run[] = [];
+    for (let i = 0; i < 6; i++) runs.push(await review(ctx, C1, [cookieResult('fail')]));
+    await review(ctx, C1, [cookieResult('error')]);
+    const last = await review(ctx, C1, [cookieResult('fail')]);
+    const text = projectText(ctx);
+    const history = text.slice(text.indexOf('**History**'), text.indexOf('## What this')).trim().split('\n').slice(2);
+    expect(history).toHaveLength(4);
+    expect(history[0]).toMatch(new RegExp(`^1\\. 2026-12-19 12:00:00 UTC: Opened\\. .*\\(run \`${runs[0]!.id}\`\\)$`));
+    expect(history[1]).toMatch(new RegExp(`^2\\. 2026-12-19 12:01:00 UTC to 2026-12-19 12:05:00 UTC: Seen again, 5 times in a row\\. First: .*\\(run \`${runs[1]!.id}\`\\) Last: .*\\(run \`${runs[5]!.id}\`\\)$`));
+    expect(history[2]).toMatch(/^3\. .*: Not evaluated/);
+    expect(history[3]).toContain(`(run \`${last.id}\`)`);
+  });
+
+  it('gives addresses that work outside the site', async () => {
+    const ctx = setup();
+    await review(ctx, C1, [cookieResult('fail'), sourceResult('flagged')]);
+    const run = await review(ctx, C2, [cookieResult('pass')]);
+    const text = textOf(ctx, run);
+    expect(text).toContain(`page on the site: https://bugs.example/runs/${run.id}\n`);
+    expect(text).toContain(`The export of the project has every finding: https://bugs.example/projects/${ctx.w.shop.id}/export`);
+    const project = projectText(ctx);
+    expect(project).toContain(`page on the site: https://bugs.example/projects/${ctx.w.shop.id}\n`);
+    for (const t of [text, project]) {
+      expect(t).toMatch(/page on the site: https:\/\/bugs\.example\/findings\/fnd_/);
+      expect(t).not.toMatch(/`\/(runs|findings|projects)\//);
+    }
+  });
+
+  it('names the attempt only when the review was tried again', async () => {
+    const ctx = setup();
+    const data = dataOf(ctx, await review(ctx, C1, [cookieResult('pass')]));
+    expect(runExportMarkdown(data, SITE)).not.toContain('**Attempt:**');
+    data.report.run.attempt = 3;
+    expect(runExportMarkdown(data, SITE)).toContain('\n- **Attempt:** 3\n');
+  });
+
+  it('ends the sentence before the note on what version 1 of the generated-input check proves', async () => {
+    const ctx = setup();
+    const failed = cookieResult('fail');
+    const check = { id: CHECK_INPUT_NOT_LOGGED.id, version: '1' };
+    const data = dataOf(ctx, await review(ctx, C1, [{ ...failed, observations: [failed.observations[0]!, { ...cookieResult('pass').observations[0]!, key: 'other' }] }]));
+    data.report.run.checksRequested = [check];
+    Object.assign(data.report.checks[0]!, { checkId: check.id, checkVersion: check.version });
+    expect(runExportMarkdown(data, SITE)).toContain('Observed: HttpOnly is set. This version of the check could report');
+  });
+
+  it('says at the top when the lab could not be asked', async () => {
+    const ctx = setup();
+    const data = dataOf(ctx, await follow(ctx, C1, { kind: 'status', state: 'running' }));
+    expect(runExportMarkdown(data, SITE)).not.toContain('**Lab:**');
+    expect(runExportMarkdown(data, { ...SITE, syncFailed: true })).toContain('- **Lab:** could not be asked for the latest status when this was exported. This report shows the stored state');
   });
 });
 
@@ -268,12 +420,12 @@ describe('hostile text', () => {
     ]);
     const data = dataOf(ctx, run);
     data.report.run.commitSummary = '<!-- <h1>Hi</h1> --> ```';
-    return { ctx, text: runExportMarkdown(data) };
+    return { ctx, text: runExportMarkdown(data, SITE) };
   }
 
   it('cannot add headings, links, markup or mentions, or leave its line', async () => {
     const { text } = await hostile();
-    expect(headings(text).map((h) => h.replace(/:.*/, ''))).toEqual(['# Bug report', '## Model use', '## Summary', '## Checks', '### Check 1', '### Check 2', '## Bugs found', '### Bug 1', '## Fixed or no longer flagged in this review', '## What this report does not cover']);
+    expect(headings(text).map((h) => h.replace(/:.*/, ''))).toEqual(['# Bug report', '## Summary', '## Bugs found', '### Bug 1', '## Fixed or no longer flagged in this review', '## Checks', '### Check 1', '### Check 2', '## Model use', '## What this report does not cover']);
     const lines = outsideFences(text);
     // Code spans hold their text literally; what is left is what a reader would interpret.
     const prose = lines.map((line) => line.replace(/(?<![\\`])(`+)(?!`).*?(?<!`)\1(?!`)/g, 'CODE')).join('\n');

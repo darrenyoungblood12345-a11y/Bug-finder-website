@@ -4,7 +4,8 @@ import vm from 'node:vm';
 import { afterEach, describe, expect, it } from 'vitest';
 import { PUBLIC_DIR } from '../../src/web/app.ts';
 import { fixedClock } from '../../src/core/clock.ts';
-import { C1, Client, SHOP, addProject, closeWorlds, escapeHtml, finishRun, makeWorld, signIn, startReview, userIdOf } from './helpers.ts';
+import { scriptedLab } from '../reviews/helpers.ts';
+import { C1, Client, SHOP, addProject, closeWorlds, escapeHtml, finishRun, fixtureConfig, makeWorld, signIn, startReview, userIdOf } from './helpers.ts';
 
 afterEach(closeWorlds);
 
@@ -41,9 +42,10 @@ describe('export routes', () => {
       expect(page.body).not.toMatch(/<script(?! src=)/);
     }
     const runPage = await alex.get(`/runs/${runId}`);
-    expect(runPage.body).toContain(`<a href="/runs/${runId}/export">Export report</a>`);
+    // A button right under the heading, before anything else.
+    expect(runPage.body).toMatch(new RegExp(`</h1>\\s*<p><a class="button" href="/runs/${runId}/export">Export report</a></p>`));
     expect(runPage.body).not.toContain('copy.js');
-    expect((await alex.get(`/projects/${projectId}`)).body).toContain(`<a href="/projects/${projectId}/export">Export all findings</a>`);
+    expect((await alex.get(`/projects/${projectId}`)).body).toMatch(new RegExp(`</h1>\\s*<p><a class="button" href="/projects/${projectId}/export">Export all findings</a></p>`));
   });
 
   it("answers 404 for another user's records exactly as for ids that do not exist, and asks for sign-in", async () => {
@@ -86,6 +88,32 @@ describe('export routes', () => {
     const page = await alex.get(`/runs/${runId}/export`);
     expect(page.status).toBe(200);
     expect(page.body).toContain('This export is made from the stored run.');
+    expect((await alex.get(`/runs/${runId}/export.md`)).body).toContain('- **Lab:** could not be asked for the latest status when this was exported.');
+  });
+
+  it('warns on the page and in the text when the lab cannot be reached', async () => {
+    const lab = scriptedLab();
+    const world = makeWorld({ clock: fixedClock(), lab });
+    const alex = await signIn(world.app);
+    lab.nextScript = { kind: 'unreachable' };
+    const runId = await startReview(alex, await addProject(alex, SHOP.id), C1);
+    const warning = 'The lab has been unreachable since 2026-12-19 12:00:00 UTC.';
+    const page = await alex.get(`/runs/${runId}/export`);
+    expect(page.body).toContain(warning);
+    const header = '- **Lab:** could not be reached since 2026-12-19 12:00:00 UTC. This report shows the stored state as of that time';
+    expect(page.body).toContain(header);
+    const file = await alex.get(`/runs/${runId}/export.md`);
+    expect(file.body.slice(0, file.body.indexOf('## '))).toContain(header);
+    expect((await alex.get(`/runs/${runId}`)).body).toContain(warning);
+  });
+
+  it('writes addresses with the public address of the site', async () => {
+    const world = makeWorld({ clock: fixedClock() }, (dir) => ({ ...fixtureConfig(dir), publicBaseUrl: 'https://bugs.example' }));
+    const alex = await signIn(world.app);
+    const projectId = await addProject(alex, SHOP.id);
+    const runId = await startReview(alex, projectId, C1);
+    expect((await alex.get(`/runs/${runId}/export.md`)).body).toContain(`https://bugs.example/runs/${runId}`);
+    expect((await alex.get(`/projects/${projectId}/export.md`)).body).toContain(`https://bugs.example/projects/${projectId}`);
   });
 });
 

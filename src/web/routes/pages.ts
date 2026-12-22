@@ -242,7 +242,7 @@ interface Export {
 }
 
 /** A run's export under the rules of the run page: synced first, and a 404 for another user's run or another mode's. */
-async function runExport(services: Services, userId: string, rawId: unknown): Promise<Export & { runId: string; syncFailed: boolean }> {
+async function runExport(services: Services, userId: string, rawId: unknown): Promise<Export & { runId: string; syncFailed: boolean; labUnreachableSince: string | null }> {
   const runId = idParam(rawId, 'run');
   let syncFailed = false;
   try {
@@ -255,14 +255,20 @@ async function runExport(services: Services, userId: string, rawId: unknown): Pr
   const data = collectRunExport(services.store, userId, runId, services.clock.now().toISOString());
   if (!data || data.report.run.mode !== services.config.mode) throw new NotFoundError();
   const { run, project } = data.report;
-  return { markdown: runExportMarkdown(data), fileName: exportFileName(project.repoFullName, shortSha(run.commitSha)), runId, syncFailed };
+  return {
+    markdown: runExportMarkdown(data, { baseUrl: services.config.publicBaseUrl, syncFailed }),
+    fileName: exportFileName(project.repoFullName, shortSha(run.commitSha)),
+    runId,
+    syncFailed,
+    labUnreachableSince: run.labUnreachableSince,
+  };
 }
 
 function projectExport(services: Services, userId: string, rawId: unknown): Export & { projectId: string } {
   const project = ownedProject(services, userId, rawId);
   const data = collectProjectExport(services.store, userId, project.id, services.clock.now().toISOString());
   if (!data) throw new NotFoundError();
-  return { markdown: projectExportMarkdown(data), fileName: exportFileName(project.repoFullName, 'all-findings'), projectId: project.id };
+  return { markdown: projectExportMarkdown(data, { baseUrl: services.config.publicBaseUrl }), fileName: exportFileName(project.repoFullName, 'all-findings'), projectId: project.id };
 }
 
 function sendMarkdown(reply: FastifyReply, { markdown, fileName }: Export): FastifyReply {
@@ -377,8 +383,8 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
 
   app.get('/runs/:runId/export', async (request, reply) => {
     const { user } = requireAuth(services, request);
-    const { runId, markdown, syncFailed } = await runExport(services, user.id, params(request)['runId']);
-    const view = { heading: 'Export of this review', markdown, syncFailed, downloadUrl: `/runs/${runId}/export.md`, back: { href: `/runs/${runId}`, label: 'Back to the review' } };
+    const { runId, markdown, syncFailed, labUnreachableSince } = await runExport(services, user.id, params(request)['runId']);
+    const view = { heading: 'Export of this review', markdown, syncFailed, labUnreachableSince, downloadUrl: `/runs/${runId}/export.md`, back: { href: `/runs/${runId}`, label: 'Back to the review' } };
     return sendHtml(reply, renderExport(pageContext(services, request), view));
   });
 

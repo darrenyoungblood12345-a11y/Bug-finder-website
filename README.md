@@ -179,11 +179,14 @@ largest prompt took, how many calls it answered, and the input, output and total
 and reasoning tokens are shown when the model server reports them. `GET /api/v1/runs/:runId`
 carries the same numbers as `run.modelUsage`.
 
-- The counts are the model server's own and arrive with each reply. While a model is still
-  writing, the page shows only the estimated size of the prompt, marked as an estimate.
+- The counts come from the model server with each reply. When a reply gives no total, its input
+  plus its output is used. While a model is still writing, the page shows only the estimated size
+  of the prompt, marked as an estimate.
+- A review that used more than one model also gets a line with the sum over them.
 - Replies without token counts are listed as not counted. Calls that failed, timed out or were
   cancelled are not counted at all.
-- The window is `MODEL_CONTEXT_TOKENS` and belongs to `MODEL_NAME`. For another model named in
+- The window is the configured `MODEL_CONTEXT_TOKENS` (not something the model reports) and
+  belongs to `MODEL_NAME`. For another model named in
   `TRAFFIC_MODELS` the size is not known, so no percentage is shown.
 - When the lab worker restarts in the middle of a review, the counts start again with the next
   attempt and the page says so.
@@ -251,13 +254,15 @@ report as one block of Markdown to paste into a chat, an issue or a document.
 | `/runs/<id>/export.md` | The same text as a file |
 | `/projects/<id>/export`, `/projects/<id>/export.md` | The same pair for every finding of the project |
 
-- A run export has the commit and state of the review, its model use when that was recorded,
-  every check that was asked for with its outcome, and each bug on its own: severity, state now,
-  whether it is proven by a test or suspected from source, where, expected and observed, all
-  stored evidence, and its history. Then come the findings the review fixed or no longer flags,
-  and what the report does not cover: what each check does not test, files that were not read,
-  and checks without a verdict. A run that failed or is still active can be exported too, and
-  the text says so.
+- A run export has the commit and state of the review and then each bug on its own: severity,
+  state now, whether it is proven by a test or suspected from source, where, expected and
+  observed, all stored evidence, and its history. Events of the same type in a row share one line
+  of the history, with their number and the first and last of them. Then come the findings the
+  review fixed or no longer flags, every check that was asked for with its outcome, the model use
+  the run page shows, and what the report does not cover: what each check does not test, files
+  that were not read, and checks without a verdict. A run that failed or is still active can be
+  exported too, and the text says so. It also says so when the lab could not be reached.
+- Addresses in the text begin with `PUBLIC_BASE_URL`, so they work outside the site.
 - A project export has every finding, open ones first, with the evidence of the review that last
   saw it, and the limits of the latest finished review.
 - The excerpts are the stored evidence, which was redacted before it was stored (see the limits
@@ -371,6 +376,11 @@ Every request carries `Authorization: Bearer <shared secret>`.
   way round, an older website may ask for a check version the updated worker no longer runs, and
   the worker refuses that review. Let running reviews finish before updating the worker: it
   cannot run a check version it no longer has.
+- **Going back to an older worker**: a worker from before `model_usage` cannot read the job files
+  this release has written, because every finished job's file holds the usage list, also when it is
+  empty. After such a rollback, a finished job whose result the website had not fetched yet is not
+  served, and the website ends that run as lost. A finished job that the website never linked to
+  its run is run again. Updating to this release is not affected.
 - **Duplicate submission**: the same `idempotency_key` returns the existing job. The same key
   with a different body is refused as `idempotency_conflict`.
 - **Worker interruption**: jobs are kept on disk. A job that was running when the worker

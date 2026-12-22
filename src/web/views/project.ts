@@ -192,6 +192,7 @@ export function renderProject(ctx: PageContext, view: ProjectView): string {
     section: 'projects',
     title: project.repoFullName,
     body: html`<h1>${project.repoFullName}</h1>
+      <p><a class="button" href="/projects/${project.id}/export">Export all findings</a></p>
       ${view.message ? notice(view.message.kind, view.message.text) : ''}
       ${view.lab.online ? '' : notice('warning', LAB_OFFLINE_TEXT)}
       <section class="card">
@@ -202,7 +203,7 @@ export function renderProject(ctx: PageContext, view: ProjectView): string {
           <dt>Last run</dt><dd>${last ? html`<a href="/runs/${last.id}">${shortSha(last.commitSha)} ${last.commitSummary}</a> ${runStateBadge(last.state)}` : 'No runs yet'}</dd>
         </dl>
         ${project.accessState === 'revoked' ? '' : recheckForm(ctx, project)}
-        <p><a href="/projects/${project.id}/assistant">Ask the assistant about this project</a> &middot; <a href="/projects/${project.id}/export">Export all findings</a></p>
+        <p><a href="/projects/${project.id}/assistant">Ask the assistant about this project</a></p>
       </section>
       <section class="card">
         <h2>Start a review</h2>
