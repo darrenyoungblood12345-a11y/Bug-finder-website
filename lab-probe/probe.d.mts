@@ -21,7 +21,7 @@ export interface ProbeSignIn {
 }
 
 /**
- * The page the sign-in led to (its same-origin redirect target, else the root), requested once
+ * The page the sign-in led to (its redirect target, else the root), requested once
  * with the cookies the sign-in set and once without. Status 0 means no response.
  */
 export interface ProbeSession {
@@ -30,11 +30,33 @@ export interface ProbeSession {
   withoutCookies: number;
 }
 
+/**
+ * The control for a sign-in: the same sign-in once more, last, with a wrong password. Absent from
+ * a probe that made none; the lab then confirms no session.
+ */
+export interface ProbeWrongPassword {
+  /** What the attempt answered. 0 means no response: nothing after it was asked. */
+  status: number;
+  /** Whether it set cookies of exactly the names the real sign-in set. */
+  sameCookies?: boolean;
+  /** The page of `session`, requested with the cookies of this attempt. */
+  page?: number;
+  /** The page this attempt was itself redirected to, when that is another page of the app. */
+  ownPage?: { withCookies: number; withoutCookies: number };
+  /** Input probe only: the first declared route, posted with the cookies of this attempt (as `control`). */
+  post?: { status: number; toSignIn: boolean };
+}
+
 export interface ProbeResult {
   reachable: boolean;
   signIn: ProbeSignIn | null;
-  /** Present only when the sign-in answered 2xx/3xx and set at least one cookie with a value. */
+  /**
+   * Present only when the sign-in answered 2xx/3xx, set at least one cookie with a value, and did
+   * not redirect to another origin or back to the sign-in page.
+   */
   session?: ProbeSession;
+  /** Present when `session` is, unless the probe is older than this control. */
+  wrongPassword?: ProbeWrongPassword;
   error: string | null;
 }
 
@@ -68,13 +90,18 @@ export interface InputProbeResult {
   signIn: { status: number; cookieCount: number; cookieNames?: string[] } | null;
   /** When the sign-in request was sent (milliseconds since the epoch), when one was. */
   signInSentAt?: number;
-  /** After a sign-in that answered 2xx/3xx and set a cookie: the page it led to, with and without the cookies. */
+  /**
+   * After a sign-in that answered 2xx/3xx and set a cookie: the page it led to, with and without the
+   * cookies. Absent when it redirected to another origin or back to the sign-in page.
+   */
   session?: ProbeSession;
   /**
    * After the same sign-in: the first declared route posted once without the cookies, with a
    * fixed value and no marker. `toSignIn`: answered with a redirect to the declared sign-in path.
    */
   control?: { status: number; toSignIn: boolean };
+  /** After the submissions: the control for the sign-in itself. */
+  wrongPassword?: ProbeWrongPassword;
   /**
    * One entry per submission made, in order. Status 0 means no response. `toSignIn`: answered
    * with a redirect to the declared sign-in path. Empty when the sign-in failed or set no cookie.
@@ -101,6 +128,9 @@ export interface InputProbeOptions {
 export function inputPlanProblem(plan: unknown): string | null;
 
 export function runInputProbe(options: InputProbeOptions): Promise<InputProbeResult>;
+
+/** A password of the same length that is certainly not `password`, even to an app that ignores case. */
+export function wrongPasswordFor(password: string): string;
 
 export function describeSetCookie(header: string): ProbeCookie;
 

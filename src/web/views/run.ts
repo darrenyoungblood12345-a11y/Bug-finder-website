@@ -1,4 +1,4 @@
-import { findCatalogEntry } from '../../checks/catalog.ts';
+import { CHECK_INPUT_NOT_LOGGED, catalogTitle, findCatalogEntry } from '../../checks/catalog.ts';
 import type { CheckResultWithObservations, EvidenceRecord, FindingEvent, ObservationWithEvidence, RunReport } from '../../core/types.ts';
 import { html, jsonBlock } from '../html.ts';
 import type { SafeHtml } from '../html.ts';
@@ -42,10 +42,10 @@ function writingBlock(e: EvidenceRecord): SafeHtml | null {
       <strong>Written by ${model} as ${userType}</strong>
       <span class="muted">for ${input ? `${input} \u203a ` : ''}${field}</span>
       ${inLogs === true
-        ? html`<span class="badge badge--fail">Found in the logs</span>`
+        ? html`<span class="badge badge--fail">Found in the captured output</span>`
         : inLogs === false
-          ? html`<span class="badge badge--pass">Not in the logs</span>`
-          : ''}
+          ? html`<span class="badge badge--neutral">${e.data.text_searched === true ? 'Marker and text not found in the captured output' : 'Marker not found in the captured output'}</span>`
+          : html`<span class="badge badge--noverdict">Not evaluated</span>`}
     </p>
     <blockquote class="writing" dir="auto">${text}</blockquote>
   </div>`;
@@ -89,6 +89,10 @@ export function observationBlock(o: ObservationWithEvidence): SafeHtml {
   </div>`;
 }
 
+/** Shown with every input-logging result, older stored ones included, whatever their own words say. */
+const INPUT_MARKER_NOTE =
+  'This check submits generated test entries and looks for them, and for the synthetic password, in the output the lab captured. Not finding them is evidence about those entries, not proof about all user input.';
+
 function checkBlock(title: string, kindLabel: string, result: CheckResultWithObservations | null, finished: boolean): SafeHtml {
   if (!result) {
     return html`<article class="card check">
@@ -102,6 +106,7 @@ function checkBlock(title: string, kindLabel: string, result: CheckResultWithObs
     <p class="muted">${kindLabel} &middot; ${formatDuration(result.durationMs)}</p>
     <p>${outcomeBadge(result.outcome)}</p>
     <p>${result.summary}</p>
+    ${result.checkId === CHECK_INPUT_NOT_LOGGED.id ? html`<p class="muted">${INPUT_MARKER_NOTE}</p>` : ''}
     ${result.reason ? html`<p><strong>Reason:</strong> ${result.reason}</p>` : ''}
     ${result.observations.map(observationBlock)}
   </article>`;
@@ -135,7 +140,8 @@ export function renderRun(ctx: PageContext, view: RunView): string {
   const checkBlocks = run.checksRequested.map((ref) => {
     const result = checks.find((c) => c.checkId === ref.id && c.checkVersion === ref.version) ?? null;
     const entry = findCatalogEntry(ref);
-    const title = entry?.title ?? ref.id;
+    // A retired version keeps the title of its check: the bare id (`input-not-logged`) says more than the check shows.
+    const title = entry?.title ?? catalogTitle(ref.id);
     const kind = result?.kind ?? entry?.kind ?? 'assertion';
     return checkBlock(title, CHECK_KIND_LABELS[kind], result, finished);
   });

@@ -95,14 +95,15 @@ npm run typecheck
 9. Sign out and sign in as Blake. Alex's project, runs and findings answer 404, exactly like
    ids that do not exist, and Blake's "Personal agent" page shows none of Alex's conversation.
 
-User input stays out of logs (needs local models): start the site with a model server and the
-models that should write the traffic, for example
+Generated input not in captured output (needs local models): start the site with a model server
+and the models that should write the traffic, for example
 
 ```sh
 MODEL_BASE_URL=http://127.0.0.1:8080/v1 TRAFFIC_MODELS=first-local-model,second-local-model npm start
 ```
 
-then add `fixture-lab/team-notes` and review its commits with "User input stays out of logs".
+then add `fixture-lab/team-notes` and review its commits with "Generated input not in captured
+output".
 Without `TRAFFIC_MODELS` this check ends as **Skipped (did not run)**.
 
 Before the first real-model review, an operator can check the configured server and traffic
@@ -130,7 +131,8 @@ guarantee of realistic traffic, model quality, full-review speed, or an app's se
   shows what every model wrote, as which kind of user, and the log lines with the markers and
   the password masked.
 - `f6a8b0c` ("Stop logging request bodies"): **Passed**. All three findings become
-  **Verified fixed**.
+  **Verified fixed**. The report says what that rests on: the generated entries were not found in
+  the captured output of this commit, which is not proof about all user input.
 - `0a7c9e1` ("Move note storage into its own module"): the app does not start, so the check
   ends as **Error (no verdict)** and no finding changes.
 - `fixture-lab/demo-shop` has no `bugfinder.json`, so on that repository the check ends as
@@ -224,8 +226,8 @@ there.
 
 | Id | Kind | What it does |
 |---|---|---|
-| `session-cookie-httponly@1` | assertion (runs the app) | Starts the app from the snapshot, signs in with a synthetic account (`POST /login`), and checks that every cookie set by the sign-in response carries `HttpOnly`. It gives a verdict only when the sign-in is confirmed: the page the sign-in redirects to (else `/`) must accept the request with those cookies and turn it away (redirect, 401 or 403) without them. Otherwise the result is an error, never a pass. Cookie values are never stored. |
-| `input-not-logged@2` | assertion (runs the app, needs local models) | Local models play four kinds of users (new user, power user, messy paste, other language) and write text for every form field declared in `bugfinder.json`. The lab signs in with a synthetic account, posts that text with a unique marker in each entry, and fails the check if a marker or the sign-in password appears in the app's stdout or stderr. |
+| `session-cookie-httponly@1` | assertion (runs the app) | Starts the app from the snapshot, signs in with a synthetic account (`POST /login`), and checks that every cookie set by the sign-in response carries `HttpOnly`. It gives a verdict only when the sign-in is confirmed: the page the sign-in redirects to (else `/`) must accept the request with those cookies and turn it away (redirect, 401 or 403) without them, and also with the cookies of a second sign-in made with a wrong password. Otherwise the result is an error, never a pass. Cookie values are never stored. |
+| `input-not-logged@2` | assertion (runs the app, needs local models) | Local models play four kinds of users (new user, power user, messy paste, other language) and write text for every form field declared in `bugfinder.json`. The lab signs in with a synthetic account, posts that text with a unique marker in each entry, and fails the check if a marker or the sign-in password appears in the app's stdout or stderr. The text of an entry found without its marker gives no verdict. A pass is evidence about these entries only, not proof about all user input. |
 | `cookie-flags-source@1` | source review (rule based) | Reads JavaScript and TypeScript files and flags places where a cookie appears to be set without `HttpOnly`. |
 | `model-source-review@1` | source review (local model) | Asks the local model for concerns, and keeps only those whose file and line match the real source. |
 
@@ -280,9 +282,12 @@ Entries are dealt to the models field by field, so every configured model writes
 and each field gets text from several models; with fewer entries than models, the kinds of
 users come round again. Each entry is `bfm-<8 hex digits>`, the model's text, then
 `ref bfm-<16 hex digits>`: the short marker at the start survives an app that logs only the
-beginning of a value. Both markers are searched for in any case, and so are the first 24
-characters of a text at least that long (as typed, form-encoded, percent-encoded or
-JSON-escaped), as is the password. The result does not depend on how the app formats its logs.
+beginning of a value. Both markers are searched for in any case, as is the password. So are the
+first 24 characters of a text at least that long (as typed, form-encoded, percent-encoded or
+JSON-escaped), but words found without a marker prove nothing by themselves, because the app may
+print the same words on its own: they never count as a leak, and the entry is not evaluated.
+What the app printed counts even when the sign-in was refused: a password or marker found then
+is still reported, and nothing else is evaluated.
 A password found in what the app printed before the lab sent the sign-in is reported as a
 secret the app printed from its environment at start-up, not as a logged sign-in. Log lines
 kept as evidence have the markers and the password removed, and cookie values and tokens
@@ -525,7 +530,8 @@ Every value in `.env.example` is a placeholder.
   an app that prints more than that ends with no verdict unless an entry was already found.
 - The input-logging check cannot detect an app that logs a hash, an encryption or another
   encoding (base64, for example) of what users type, or only a piece of it that holds neither
-  marker and is shorter than 24 characters. Such an app passes.
+  marker and is shorter than 24 characters. Such an app passes: a pass says that the markers were
+  not in the captured output, not that user content is never logged.
 - The input-logging check gives no verdict for an app with a declared sign-in whose first
   declared route takes posts from anyone and whose landing page is public, or which sends a
   stranger to a page other than the declared sign-in path with the same kind of redirect a

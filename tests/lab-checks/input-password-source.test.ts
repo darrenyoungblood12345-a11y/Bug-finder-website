@@ -40,6 +40,7 @@ async function check(atStart: string[], onSignIn: (form: URLSearchParams) => str
       if (req.method === 'POST' && req.url === '/login') {
         const line = onSignIn(form);
         if (line !== null) lines.push(line);
+        if (form.get('password') !== PASSWORD) return void res.writeHead(401).end();
         res.writeHead(302, { Location: '/', 'Set-Cookie': `sid=${SESSION}; Path=/; HttpOnly` });
       } else if (req.method === 'POST') {
         res.statusCode = req.headers.cookie?.includes(SESSION) ? 201 : 401;

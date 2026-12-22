@@ -65,7 +65,7 @@ const probeLine = (httpOnly: boolean) =>
       withoutHttpOnly: httpOnly ? 0 : 1,
       cookies: [{ name: 'sid', valueLength: 43, attributes: httpOnly ? ['Path=/', 'HttpOnly', 'SameSite=Lax'] : ['Path=/', 'SameSite=Lax'], unknownAttributes: 0, httpOnly, secure: false, sameSite: 'Lax' }],
     },
-    session: { target: 'redirect', withCookies: 200, withoutCookies: 302 },
+    session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 },
     error: null,
   });
 
@@ -544,7 +544,7 @@ describe('docker executor', () => {
   });
 });
 
-describe('docker executor: user input stays out of logs', () => {
+describe('docker executor: generated input not in captured output', () => {
   interface Plan {
     signIn: { path: string; usernameField: string; passwordField: string } | null;
     submissions: Array<{ path: string; fields: Record<string, string> }>;
@@ -563,7 +563,7 @@ describe('docker executor: user input stays out of logs', () => {
         if (args[0] === 'run' && args.includes('--rm')) {
           const dir = args[args.indexOf('-v') + 1]!.replace(/:\/probe:ro$/, '');
           plan = JSON.parse(readFileSync(path.join(dir, 'inputs.json'), 'utf8')) as Plan;
-          const line = { reachable: true, signIn: { status: 302, cookieCount: 1 }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, submissions: plan.submissions.map(() => ({ status: probeStatus })), error: null };
+          const line = { reachable: true, signIn: { status: 302, cookieCount: 1 }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, submissions: plan.submissions.map(() => ({ status: probeStatus })), error: null };
           return { code: 0, stdout: `${JSON.stringify(line)}\n`, stderr: '' };
         }
         if (args[0] === 'logs') return { code: 0, stdout: appOutput(plan!, password), stderr: '' };

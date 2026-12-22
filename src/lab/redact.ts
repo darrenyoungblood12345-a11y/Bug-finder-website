@@ -93,8 +93,29 @@ const REST_OF_LINE = /[^\r\n]*/y;
 const NAMED_VALUE = new RegExp(`(?<![${NAME_CH}])(["'\`]?)(${SECRET_NAME})\\1(\\s{0,20}(?:=>|=|:)\\s{0,20})(${VALUE})`, 'gi');
 /** `--password value` on a command line, in output or in code. */
 const FLAG_VALUE = new RegExp(`(?=--)(${SECRET_NAME})([ \\t]{1,20})(${QUOTED}|(?!-)${BARE})`, 'gi');
-/** A secret-like name assigned in code, with the rest of its statement on the line. */
-const SOURCE_ASSIGNMENT = new RegExp(`((?<![${NAME_CH}])(["'\`]?)${SECRET_NAME}\\2\\s{0,20}(?:=>|=|:)(?!=))([^;\\n]*)`, 'gi');
+/**
+ * A secret-like name assigned in code or compared with something, with the rest of its statement
+ * on the line, or on the next line that has text when it ends there.
+ */
+const SOURCE_ASSIGNMENT = new RegExp(`((?<![${NAME_CH}])(["'\`]?)${SECRET_NAME}\\2\\s{0,20}(?:[=!]==?|=>|=(?!=)|:))(\\s{0,200}[^;\\n]*)`, 'gi');
+/**
+ * A call that takes a secret-like name and then its value, in code or in a logged statement:
+ * `headers.set('x-api-key', 'abc')`, `define('DB_PASSWORD', 'abc')`, `os.environ.get("TOKEN", "abc")`.
+ * Only calls named like a setter or a getter with a default: `t('session.title', 'Welcome')` is no secret.
+ */
+const NAME_THEN_VALUE = new RegExp(
+  `((?<![A-Za-z0-9_$])(?:(?:set|add|put|with|get)[A-Za-z]{0,30}|append|define|header|env)\\s{0,20}\\(\\s{0,20}(["'\`])${SECRET_NAME}\\2\\s{0,20},\\s{0,20})(${QUOTED})`,
+  'gi',
+);
+const EQUALS_METHOD = '(?:equals|equalsIgnoreCase|contentEquals|compareTo|localeCompare|eq)';
+/** `password.equals("abc")`: a comparison written as a method. */
+const COMPARED_BY_METHOD = new RegExp(`(${SECRET_NAME}(?<=\\.${EQUALS_METHOD})\\s{0,20}\\(\\s{0,20})(${QUOTED})`, 'gi');
+/** What follows a literal compared with a secret-like name: `'abc' === password`, `"abc".equals(password)`. */
+const COMPARED_AFTER = new RegExp(`\\s{0,20}(?:[=!]==?\\s{0,20}|\\.${EQUALS_METHOD}\\s{0,20}\\(\\s{0,20})${SECRET_NAME}`, 'iy');
+/** `<password>abc</password>` in XML. The value is bounded, and ends at the next tag. */
+const ELEMENT_VALUE = new RegExp(`(<${SECRET_NAME}(?:\\s[^<>]{0,200})?>)([^<>]{1,1000})(?=</)`, 'gi');
+/** `ENV DB_PASSWORD abc` in a Dockerfile, `setenv NAME abc` in a shell or server configuration: a value after a space. */
+const ENV_LINE = new RegExp(`^([ \\t]{0,20}(?:ENV|setenv)[ \\t]{1,20}${SECRET_NAME}[ \\t]{1,20})(?![= \\t])([^\\r\\n]+)`, 'gim');
 /** `Cookie:` and `Set-Cookie:` headers, in logs or as an object key in code. */
 const COOKIE_HEADER = /\b((?:set-)?cookie)(['"]?\s{0,20}:\s{0,20})([^\r\n]*)/gi;
 const COOKIE_NAME_CH = 'A-Za-z0-9_.!#$%&*+^|~-';
@@ -108,8 +129,17 @@ const COOKIE_LIST_PAIR = new RegExp(
   'g',
 );
 const COOKIE_PAIR_IN_LITERAL = /^(\s*[A-Za-z0-9_.!#$%&*+^|~{}-]+=)([^;]*)(?=;\s*(?:path|domain|expires|max-age|samesite|secure|httponly|partitioned|priority)\b)/i;
-/** `.cookie(name, `: the string literal that follows is a cookie value written into the code. */
-const COOKIE_CALL_HEAD = /\.cookie\s{0,20}\(\s{0,20}(?:"[^"\n]{0,200}"|'[^'\n]{0,200}'|`[^`\n]{0,200}`|[A-Za-z0-9_.$]{1,200})\s{0,20},\s{0,20}(?=["'`])/g;
+/** `.cookie(name, ` or `cookies.set(name, `: the string literal that follows is a cookie value written into the code. */
+const COOKIE_CALL_HEAD = /(?:\.cookie|\bcookies?(?:\(\))?\.set)\s{0,20}\(\s{0,20}(?:"[^"\n]{0,200}"|'[^'\n]{0,200}'|`[^`\n]{0,200}`|[A-Za-z0-9_.$]{1,200})\s{0,20},\s{0,20}(?=["'`])/g;
+/** A literal that holds one `name=value` and nothing else, as in `setHeader('Set-Cookie', 'sid=abc')`. */
+const LONE_PAIR = /^(\s*([A-Za-z0-9_.!#$%&*+^|~{}-]+)=)([^;]+)$/;
+/** `'sid=' + 'abc'`: a value joined to its name. */
+const JOINED_VALUE = new RegExp(`(=["'\`]\\s{0,20}\\+\\s{0,20})(${QUOTED})`, 'g');
+/** How far from a lone pair the word "cookie", or a cookie attribute after it, is looked for. */
+const COOKIE_CONTEXT = 200;
+const COOKIE_ATTRIBUTE_AFTER = /^["'`]\s*\+\s*["'`]\s*;\s*(?:path|domain|expires|max-age|samesite|secure|httponly|partitioned|priority)\b/i;
+/** What `typeof` answers: `typeof token === 'string'` compares no secret. */
+const TYPE_NAMES = new Set(['string', 'number', 'boolean', 'object', 'function', 'symbol', 'bigint']);
 const COOKIE_ATTRIBUTES = new Set(['path', 'domain', 'expires', 'max-age', 'samesite', 'secure', 'httponly', 'partitioned', 'priority']);
 /** A run that may be a token. `/` and `.` end a run, so file paths and dotted names are read part by part. */
 const TOKEN_LIKE = /[A-Za-z0-9+_=-]{24,}/g;
@@ -165,7 +195,7 @@ function literalEnd(text: string, start: number): number {
  * kind has no closing quote, no later quote of that kind has one either, so it is not looked for
  * again. That keeps the scan linear.
  */
-function mapLiterals(text: string, openEnd: boolean, fn: (q: string, inner: string, closed: boolean) => string | null): string {
+function mapLiterals(text: string, openEnd: boolean, fn: (q: string, inner: string, closed: boolean, start: number) => string | null): string {
   const dead = new Set<string>();
   let out = '';
   let from = 0;
@@ -180,7 +210,7 @@ function mapLiterals(text: string, openEnd: boolean, fn: (q: string, inner: stri
     const closed = end !== -1;
     const stop = closed ? end + 1 : text.length;
     const whole = text.slice(i, stop);
-    const replaced = fn(q, text.slice(i + 1, closed ? end : text.length), closed);
+    const replaced = fn(q, text.slice(i + 1, closed ? end : text.length), closed, i);
     out += text.slice(from, i) + (replaced ?? whole);
     from = stop;
     i = stop - 1;
@@ -253,7 +283,7 @@ export function redactText(input: string, mode: RedactionMode = 'output'): Redac
     text = text.replace(SOURCE_ASSIGNMENT, (_whole, head: string, _quote: string, rest: string) => {
       // A literal cut off at the end of the line (a clipped excerpt) is still a literal.
       const literals = mapLiterals(rest, true, (q, inner, closed) => {
-        if (inner.startsWith('[') || KEPT_WORDS.has(inner.trim().toLowerCase()) || (q === '`' && onlyPlaceholders(inner))) return null;
+        if (isMarker(inner) || KEPT_WORDS.has(inner.trim().toLowerCase()) || TYPE_NAMES.has(inner) || (q === '`' && onlyPlaceholders(inner))) return null;
         note('named_value', inner);
         return `${q}${MARK}${closed ? q : ''}`;
       });
@@ -328,12 +358,64 @@ export function redactText(input: string, mode: RedactionMode = 'output'): Redac
     }
     text = out + text.slice(from);
   }
-  text = mapLiterals(text, false, (q, inner) => {
+  // The shapes below put the value in a literal or an element of its own. A name, a type or a
+  // placeholder there is not a secret.
+  const holdsNoValue = (inner: string): boolean => isMarker(inner) || KEPT_WORDS.has(inner.trim().toLowerCase()) || TYPE_NAMES.has(inner) || onlyPlaceholders(inner);
+  const valueLiteral = (whole: string, head: string, literal: string): string => {
+    const q = literal[0] as string;
+    const inner = literal.slice(1, literal.length > 1 && literal.endsWith(q) ? -1 : undefined);
+    // What the token and scheme patterns already took out (`Bearer [redacted]`) is not taken out again.
+    if (holdsNoValue(inner) || inner.includes(MARK)) return whole;
+    note('named_value', inner);
+    return `${head}${q}${MARK}${literal.length > 1 && literal.endsWith(q) ? q : ''}`;
+  };
+  text = text.replace(NAME_THEN_VALUE, (whole, head: string, _quote: string, literal: string) => valueLiteral(whole, head, literal));
+  text = text.replace(COMPARED_BY_METHOD, valueLiteral);
+  text = text.replace(ELEMENT_VALUE, (whole, open: string, value: string) => {
+    // In code an element is markup: words between its tags are for the reader, `{token}` is an expression.
+    if (holdsNoValue(value) || (mode === 'source' && (/\s/.test(value.trim()) || /^\s*\{/.test(value)))) return whole;
+    note('named_value', value);
+    return `${open}${MARK}`;
+  });
+  if (mode === 'output') {
+    text = text.replace(ENV_LINE, (whole, head: string, value: string) => {
+      if (holdsNoValue(value) || /^\$(?:\w+|\{\w+\})\s*$/.test(value)) return whole;
+      note('named_value', value);
+      return `${head}${MARK}`;
+    });
+  }
+  text = text.replace(JOINED_VALUE, (whole, head: string, literal: string) => {
+    const q = literal[0] as string;
+    const inner = literal.slice(1, literal.length > 1 && literal.endsWith(q) ? -1 : undefined);
+    // `'sid=' + id + '; Path=/'` joins an attribute, not a value.
+    if (!inner.trim() || inner.trimStart().startsWith(';') || isMarker(inner) || (q === '`' && onlyPlaceholders(inner))) return whole;
+    note('cookie_value', inner);
+    return `${head}${q}${MARK}${q}`;
+  });
+  const beforePairs = text;
+  text = mapLiterals(text, false, (q, inner, closed, start) => {
     if (inner === MARK) return null;
+    if (closed && mode !== 'prose' && !holdsNoValue(inner)) {
+      COMPARED_AFTER.lastIndex = start + inner.length + 2;
+      if (COMPARED_AFTER.test(beforePairs)) {
+        note('named_value', inner);
+        return `${q}${MARK}${q}`;
+      }
+    }
     // A literal holding nothing but a hex or token-like value, as in `const key = "9f86d081..."`.
     if (isSecretShapedLiteral(inner)) {
       note('token_like', inner);
       return `${q}${MARK}${q}`;
+    }
+    const lone = LONE_PAIR.exec(inner);
+    if (lone) {
+      const value = lone[3] as string;
+      const end = start + inner.length + 1;
+      const near = beforePairs.slice(Math.max(0, start - COOKIE_CONTEXT), end);
+      const aboutCookies = /cookie/i.test(near) || COOKIE_ATTRIBUTE_AFTER.test(beforePairs.slice(end, end + COOKIE_CONTEXT));
+      if (!aboutCookies || COOKIE_ATTRIBUTES.has((lone[2] as string).toLowerCase()) || !value.trim() || isMarker(value) || onlyPlaceholders(value)) return null;
+      note('cookie_value', value);
+      return `${q}${lone[1]}${MARK}${q}`;
     }
     const match = COOKIE_PAIR_IN_LITERAL.exec(inner);
     if (!match) return null;
@@ -434,10 +516,30 @@ export function clip(text: string, max: number): string {
 /**
  * Also removes, from text derived from the same source (a model's explanation of a line), every
  * value the redactor removed from that source. Values shorter than 4 characters are too likely
- * to match ordinary words, and are left to the redactor's own rules.
+ * to match ordinary words, and are left to the redactor's own rules; so are values that are only
+ * the name of a field (see isKeyName).
  */
 export function scrubValues(input: string, values: readonly string[]): { text: string; count: number } {
   return valueScrubber(values)(input);
+}
+
+/** Words that names of secrets, and of the fields around them, are made of. */
+const KEY_WORDS = new Set(
+  ('password passwords passwd passphrase pwd pass pw secret secrets token tokens key keys api apikey credential credentials auth authtoken authorization authentication ' +
+    'authenticate bearer basic digest session sessions sessionid cookie cookies csrf xsrf jwt oauth signature salt dsn connection string user username usernames email login ' +
+    'signin sign in id name value header field type access accesstoken refresh refreshtoken private public client server admin db database app x new old current confirm confirmation ' +
+    'repeat reset forgot change invalid missing required').split(' '),
+);
+
+/**
+ * Whether a value is itself only a name of such a field: `{ password: 'password' }` names a form
+ * field, `'x-api-key'` a header. It is removed where it stands, but taking the word out of every
+ * other line would hide code that holds no secret.
+ */
+function isKeyName(value: string): boolean {
+  if (value.length > 60) return false;
+  const words = value.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  return words.length > 0 && words.every((word) => KEY_WORDS.has(word));
 }
 
 export type Scrubber = (input: string) => { text: string; count: number };
@@ -453,7 +555,7 @@ export function valueScrubber(values: readonly string[]): Scrubber {
   const unique = new Set<string>();
   for (const value of values) {
     const v = value.trim();
-    if (v.length >= 4) unique.add(v);
+    if (v.length >= 4 && !isKeyName(v)) unique.add(v);
   }
   if (unique.size === 0) return (input) => ({ text: input, count: 0 });
 
@@ -527,6 +629,17 @@ export function valueScrubber(values: readonly string[]): Scrubber {
     }
     return { text: text + input.slice(from), count };
   };
+}
+
+/** Files whose lines are code, where an unquoted value after a name is an expression. */
+const CODE_FILE = /\.(?:[cm]?[jt]sx?|vue|svelte|html?|s?css|py|rb|go|rs|java|kt|scala|swift|php|cs|c|h|cc|cpp|hpp|sql)$/i;
+
+/**
+ * How to redact text from a repository file. Anything not known to be code (`.env`, YAML, shell,
+ * properties) is read like output: there `DB_PASSWORD=abc` holds the secret itself, unquoted.
+ */
+export function modeForFile(filePath: string): RedactionMode {
+  return CODE_FILE.test(filePath) ? 'source' : 'output';
 }
 
 /** Merges two redaction lists into at most `max` entries for an evidence record. */

@@ -38,7 +38,7 @@ async function runCheck(logs: (args: string[], plan: Plan, password: string) => 
       const line = {
         reachable: true,
         signIn: { status: 302, cookieCount: 1 },
-        session: { target: 'redirect', withCookies: 200, withoutCookies: 302 },
+        session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 },
         submissions: plan.submissions.map(() => ({ status: 303, toSignIn: false })),
         error: null,
         ...probeExtra,
@@ -94,7 +94,7 @@ describe('docker executor: app output larger than the lab reads', () => {
   it('takes output whose bytes reach the cap as cut off even without the flag', async () => {
     const { result } = await runCheck(() => ({ code: 1, stdout: 'é'.repeat(CAP / 2), stderr: '' }));
     expect(result.outcome).toBe('error');
-    expect(result.summary).toBe('The app printed more than the lab keeps, so the check has no verdict.');
+    expect(result.summary).toBe('The lab could not confirm that it read everything the app printed, so the check has no verdict.');
   });
 
   it('does not let the app imitate the lab\'s "stopped" note to force a no-verdict', async () => {

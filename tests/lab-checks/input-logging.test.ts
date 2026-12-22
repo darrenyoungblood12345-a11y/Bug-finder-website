@@ -20,7 +20,7 @@ async function planFor(manifest: InputManifest = MANIFEST) {
 
 function allAccepted(count: number, signIn: InputProbeResult['signIn'] = { status: 302, cookieCount: 1 }): InputProbeResult {
   // With a sign-in, the probe also confirmed the session it set (see input-sign-in-confirmed.test.ts).
-  const session = signIn ? { session: { target: 'redirect' as const, withCookies: 200, withoutCookies: 302 } } : {};
+  const session = signIn ? { session: { target: 'redirect' as const, withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 } } : {};
   return { reachable: true, signIn, ...session, submissions: Array.from({ length: count }, () => ({ status: 303 })), error: null };
 }
 
@@ -50,7 +50,16 @@ describe('input-logging result', () => {
       ['input:/notes:body', 'satisfied'],
       ['sign-in-password', 'satisfied'],
     ]);
-    expect(result.summary).toBe('None of the 8 entries written by 2 local models for 2 declared fields, nor the sign-in password, appeared in the app output.');
+    expect(result.summary).toBe(
+      'The lab submitted 8 test entries written by 2 local models for 2 declared fields. Neither their markers nor their text, nor the sign-in password, were found in the captured app output. ' +
+        'This is evidence about these test entries, not proof about all user input: content the app logs shortened, changed or outside this output is not detected.',
+    );
+    expect(result.observations.map((o) => o.title)).toEqual([
+      'Input "New note \u203a title": test entries not found in the app output',
+      'Input "New note \u203a body": test entries not found in the app output',
+      'Sign-in password not found in the app output',
+    ]);
+    expect(result.observations[0]!.observed).toMatch(/^4 generated test entries were submitted in this field\. Neither their markers nor their text were found in the \d+ characters of captured output\. This is evidence about these test entries, not proof about all user input/);
     expect(result.duration_ms).toBe(1234);
     const notes = result.observations[0]!.evidence;
     expect(notes).toHaveLength(4);
@@ -65,9 +74,9 @@ describe('input-logging result', () => {
     const result = inputLoggingResult(input(plan, { output }));
     expectValidResult(result);
     expect(result.outcome).toBe('fail');
-    expect(result.summary).toBe('The app printed text from 1 of 2 declared fields and the sign-in password to its logs.');
+    expect(result.summary).toBe('The app printed test markers from 1 of 2 declared fields and the sign-in password to its logs.');
     const [title, body, password] = result.observations;
-    expect(title).toMatchObject({ status: 'violated', title: 'Input "New note \u203a title" written to the logs', severity: 'medium', observed: '2 of 4 test entries submitted in this field appeared in the app output.' });
+    expect(title).toMatchObject({ status: 'violated', title: 'Input "New note \u203a title": test marker found in the app output', severity: 'medium', observed: 'The markers of 2 of 4 test entries submitted in this field were found in the captured app output.' });
     expect(title?.remediation).toContain('Do not print request bodies');
     expect(title?.location).toEqual({ type: 'scenario', scenario: 'declared-input@1', step: 'POST /notes field title' });
     expect(body?.status).toBe('satisfied');
@@ -102,7 +111,7 @@ describe('input-logging result', () => {
     expect(result.outcome).toBe('fail');
     expect(result.observations.map((o) => [o.key, o.status])).toEqual([['input:/notes:title', 'violated']]);
     expect(result.observations[0]!.evidence.filter((e) => e.type === 'note').map((e) => e.data.in_logs)).toEqual([true, null, null, null]);
-    expect(result.summary).toContain('output');
+    expect(result.summary).toContain('entries not found in it were not evaluated');
 
     const passwordResult = inputLoggingResult(input(plan, { outputComplete: false, output: `login ${PASSWORD}` }));
     expectValidResult(passwordResult);
@@ -124,6 +133,15 @@ describe('input-logging result', () => {
     ]);
     expect(result.summary).toContain('1 field could not be confirmed because the app did not accept the submission.');
     expect(result.summary).toContain('output was incomplete');
+  });
+
+  it('says that an entry whose post was refused was not evaluated, next to one that leaked', async () => {
+    const plan = await planFor();
+    const [first] = plan.writings.filter((w) => w.field === 'title');
+    const probe = { ...allAccepted(plan.submissions.length), submissions: plan.submissions.map((_, i) => ({ status: i === 1 ? 500 : 303 })) };
+    const result = inputLoggingResult(input(plan, { probe, output: logLine(first!) }));
+    expectValidResult(result);
+    expect(result.observations[0]!.evidence.filter((e) => e.type === 'note').map((e) => e.data.in_logs)).toEqual([true, null, false, false]);
   });
 
   it('has no password observation when the app declares no sign-in', async () => {

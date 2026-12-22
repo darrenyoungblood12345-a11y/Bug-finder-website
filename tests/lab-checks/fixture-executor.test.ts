@@ -150,7 +150,7 @@ describe('fixture executor', () => {
   });
 });
 
-describe('fixture executor: user input stays out of logs', () => {
+describe('fixture executor: generated input not in captured output', () => {
   const INPUT = [CHECK_INPUT_NOT_LOGGED];
 
   it('team-notes rev-1: fails both note fields and the sign-in password, with nothing raw in the result', async () => {

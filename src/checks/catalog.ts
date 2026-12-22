@@ -35,12 +35,12 @@ export const CHECK_CATALOG: readonly CatalogEntry[] = [
   },
   {
     ref: CHECK_INPUT_NOT_LOGGED,
-    title: 'User input stays out of logs',
+    title: 'Generated input not in captured output',
     kind: 'assertion',
     description:
-      'Local models play four kinds of users (new, power user, messy paste, other language) and write text for every form field the repository declares in bugfinder.json. The lab starts the app, signs in with a synthetic account, submits that text with a unique marker in each entry, and then reads everything the app printed. A marker or the sign-in password found in that output fails the check.',
+      'Local models play four kinds of users (new, power user, messy paste, other language) and write text for every form field the repository declares in bugfinder.json. The lab starts the app, signs in with a synthetic account, submits that text with a unique marker in each entry, and then reads everything the app printed. A marker or the sign-in password found in that output fails the check; the text of an entry found without its marker leaves it without a verdict.',
     notTested:
-      'Only the routes and fields listed in bugfinder.json are submitted, once per kind of user. Log files the app writes to disk, logs sent to other services, and what the app stores are not examined. A pass means none of these entries appeared in the app output on this commit.',
+      'Only the routes and fields listed in bugfinder.json are submitted, once per kind of user. Log files the app writes to disk, logs sent to other services, and what the app stores are not examined. A pass means that neither the markers nor the text of these generated entries were found in the captured output of this commit. It is evidence about these entries, not proof about all user input: content the app logs shortened or changed can be missed.',
     supportedStacks: 'Node apps with a server.js at the repository root, no install step, and a bugfinder.json at the root.',
     needsModel: true,
   },
