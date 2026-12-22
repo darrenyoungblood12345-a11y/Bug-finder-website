@@ -10,6 +10,7 @@ import {
   SHA_3,
   SOURCE,
   addRun,
+  chatIn,
   errorResult,
   failResult,
   fakeModel,
@@ -279,16 +280,16 @@ describe('ask', () => {
     const otherRun = addRun(w.store, w.otherProject, { summary: 'OTHERPROJECT-commit', results: [failResult('OTHERPROJECT-observed')] });
     openFinding(w.store, w.otherProject, otherRun, 'OTHERPROJECT finding');
     w.store.addProjectNote({ userId: w.alice.id, projectId: w.otherProject.id, body: 'OTHERPROJECT-note', author: 'user' });
-    w.store.addAssistantMessage({ userId: w.alice.id, projectId: w.otherProject.id, role: 'user', content: 'OTHERPROJECT-message', citations: [], source: 'user' });
+    w.store.addAssistantMessage({ userId: w.alice.id, chatId: chatIn(w.store, w.alice.id, w.otherProject.id), projectId: w.otherProject.id, role: 'user', content: 'OTHERPROJECT-message', citations: [], source: 'user' });
 
     const bobRun = addRun(w.store, w.bobProject, { summary: 'BOB-commit', results: [failResult('BOB-observed')] });
     openFinding(w.store, w.bobProject, bobRun, 'BOB finding');
     w.store.addProjectNote({ userId: w.bob.id, projectId: w.bobProject.id, body: 'BOB-note', author: 'user' });
-    w.store.addAssistantMessage({ userId: w.bob.id, projectId: w.bobProject.id, role: 'user', content: 'BOB-message', citations: [], source: 'user' });
+    w.store.addAssistantMessage({ userId: w.bob.id, chatId: chatIn(w.store, w.bob.id, w.bobProject.id), projectId: w.bobProject.id, role: 'user', content: 'BOB-message', citations: [], source: 'user' });
 
-    w.store.addAssistantMessage({ userId: w.alice.id, projectId: w.project.id, role: 'user', content: 'MINE-earlier-question', citations: [], source: 'user' });
-    w.store.addAssistantMessage({ userId: w.alice.id, projectId: w.project.id, role: 'assistant', content: 'MINE-earlier-answer', citations: [], source: 'model' });
-    w.store.addAssistantMessage({ userId: w.alice.id, projectId: w.project.id, role: 'assistant', content: 'MINE-outage-text', citations: [], source: 'outage' });
+    w.store.addAssistantMessage({ userId: w.alice.id, chatId: chatIn(w.store, w.alice.id, w.project.id), projectId: w.project.id, role: 'user', content: 'MINE-earlier-question', citations: [], source: 'user' });
+    w.store.addAssistantMessage({ userId: w.alice.id, chatId: chatIn(w.store, w.alice.id, w.project.id), projectId: w.project.id, role: 'assistant', content: 'MINE-earlier-answer', citations: [], source: 'model' });
+    w.store.addAssistantMessage({ userId: w.alice.id, chatId: chatIn(w.store, w.alice.id, w.project.id), projectId: w.project.id, role: 'assistant', content: 'MINE-outage-text', citations: [], source: 'outage' });
 
     const model = fakeModel({ reply: () => 'ok' });
     const assistant = createAssistantService({ store: w.store, model, reviews: fakeReviews(w.store), mode: 'live' });
@@ -335,8 +336,8 @@ describe('ask', () => {
     const w = world();
     addRun(w.store, w.project, { summary: 'only-run', results: [failResult('z'.repeat(900))] });
     for (let i = 0; i < 3; i++) {
-      w.store.addAssistantMessage({ userId: w.alice.id, projectId: w.project.id, role: 'user', content: `history-${i}-${'h'.repeat(3000)}`, citations: [], source: 'user' });
-      w.store.addAssistantMessage({ userId: w.alice.id, projectId: w.project.id, role: 'assistant', content: `answer-${i}-${'a'.repeat(3000)}`, citations: [], source: 'model' });
+      w.store.addAssistantMessage({ userId: w.alice.id, chatId: chatIn(w.store, w.alice.id, w.project.id), projectId: w.project.id, role: 'user', content: `history-${i}-${'h'.repeat(3000)}`, citations: [], source: 'user' });
+      w.store.addAssistantMessage({ userId: w.alice.id, chatId: chatIn(w.store, w.alice.id, w.project.id), projectId: w.project.id, role: 'assistant', content: `answer-${i}-${'a'.repeat(3000)}`, citations: [], source: 'model' });
     }
     const model = fakeModel({ contextTokens: 256 + 2000 + 2500, maxOutputTokens: 256, reply: () => 'ok' });
     const assistant = createAssistantService({ store: w.store, model, reviews: fakeReviews(w.store), mode: 'live' });
@@ -371,7 +372,7 @@ describe('ownership, history, notes and status', () => {
   it("treats another user's project as missing", async () => {
     const w = world();
     w.store.addProjectNote({ userId: w.alice.id, projectId: w.project.id, body: 'private', author: 'user' });
-    w.store.addAssistantMessage({ userId: w.alice.id, projectId: w.project.id, role: 'user', content: 'private', citations: [], source: 'user' });
+    w.store.addAssistantMessage({ userId: w.alice.id, chatId: chatIn(w.store, w.alice.id, w.project.id), projectId: w.project.id, role: 'user', content: 'private', citations: [], source: 'user' });
     const model = fakeModel();
     const assistant = createAssistantService({ store: w.store, model, reviews: fakeReviews(w.store), mode: 'live' });
 

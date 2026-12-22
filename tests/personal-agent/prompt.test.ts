@@ -3,7 +3,7 @@ import { RECORD_RULES } from '../../src/assistant/prompt.ts';
 import type { Project } from '../../src/core/types.ts';
 import { PERSONAL_TOO_LARGE_TEXT } from '../../src/personal-agent/index.ts';
 import { PERSONAL_MEMORY_RULES } from '../../src/personal-agent/prompt.ts';
-import { addRun, failResult, openFinding } from '../assistant/helpers.ts';
+import { addRun, chatIn, failResult, openFinding } from '../assistant/helpers.ts';
 import type { World } from '../assistant/helpers.ts';
 import { answering, budgetOf, liveWorld, sentRecords, sizeOf } from './helpers.ts';
 
@@ -126,8 +126,8 @@ describe('the personal prompt', () => {
 
   it('keeps the newest exchanges before older runs', async () => {
     const { w } = unevenWorld();
-    w.store.addPersonalAgentMessage({ userId: w.alice.id, role: 'user', content: 'earlier-question', citations: [], source: 'user', turnId: 't1' });
-    w.store.addPersonalAgentMessage({ userId: w.alice.id, role: 'assistant', content: 'earlier-answer', citations: [], source: 'agent', turnId: 't1' });
+    w.store.addPersonalAgentMessage({ userId: w.alice.id, chatId: chatIn(w.store, w.alice.id), role: 'user', content: 'earlier-question', citations: [], source: 'user', turnId: 't1' });
+    w.store.addPersonalAgentMessage({ userId: w.alice.id, chatId: chatIn(w.store, w.alice.id), role: 'assistant', content: 'earlier-answer', citations: [], source: 'agent', turnId: 't1' });
     const { agent, personal } = answering(w, () => 'ok', budgetOf(13_000));
     await personal.ask(w.alice, 'And now?');
     const request = agent.requests[0]!;

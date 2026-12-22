@@ -6,10 +6,13 @@
  * when the record does not exist OR belongs to someone else. Callers cannot tell the
  * two apart, and neither can the person at the browser.
  */
+import type { ChatChoice } from '../chats/index.ts';
 import type { CheckRef, CheckResultV1, JobAcceptedV1, JobRequestV1, JobStatusV1, LabHealthV1 } from '../lab/contract.ts';
 import type {
   AccessState,
   AssistantMessage,
+  Chat,
+  ChatSummary,
   AssistantSource,
   CheckOutcome,
   Citation,
@@ -241,9 +244,11 @@ export interface Store {
     source: AssistantSource;
     /** Shared by a question and its answers. */
     turnId?: string | null;
+    /** The chat the message is part of: one of this user's chats of this project, or NotFoundError is thrown. */
+    chatId?: string | null;
   }): AssistantMessage;
-  /** Oldest first. Scoped by BOTH user and project. */
-  listAssistantMessages(userId: string, projectId: string, options?: { limit?: number }): AssistantMessage[];
+  /** Oldest first. Scoped by BOTH user and project; with `chatId`, the messages of that chat only. */
+  listAssistantMessages(userId: string, projectId: string, options?: { limit?: number; chatId?: string }): AssistantMessage[];
   addProjectNote(input: { userId: string; projectId: string; body: string; author: 'user' | 'assistant' }): ProjectNote;
   /** Oldest first. Scoped by BOTH user and project. */
   listProjectNotes(userId: string, projectId: string): ProjectNote[];
@@ -259,9 +264,27 @@ export interface Store {
     source: AssistantSource;
     /** Shared by a question and its answers. */
     turnId?: string | null;
+    /** The chat the message is part of: one of this user's personal agent chats, or NotFoundError is thrown. */
+    chatId?: string | null;
   }): PersonalAgentMessage;
-  /** Oldest first; with a limit, the newest `limit` messages, still oldest first. Scoped by user. */
-  listPersonalAgentMessages(userId: string, options?: { limit?: number }): PersonalAgentMessage[];
+  /** Oldest first; with a limit, the newest `limit` messages, still oldest first. Scoped by user; with `chatId`, the messages of that chat only. */
+  listPersonalAgentMessages(userId: string, options?: { limit?: number; chatId?: string }): PersonalAgentMessage[];
+
+  // ---- chats (personal agent and assistant) -------------------------------------------
+  /** `projectId` null makes a chat with the personal agent. Throws NotFoundError when the user, or the project as this user's, does not exist. */
+  createChat(input: { userId: string; projectId: string | null; title: string }): Chat;
+  /** Null when there is no such chat or it is someone else's. */
+  getChat(userId: string, chatId: string): Chat | null;
+  /**
+   * The user's chats with the personal agent (`projectId` null) or with one project's assistant,
+   * the one with the newest message first. `search` keeps the chats whose title or whose
+   * messages contain the text, whatever its case.
+   */
+  listChats(userId: string, projectId: string | null, options?: { limit?: number; search?: string }): ChatSummary[];
+  /** False when there is no such chat of this user. */
+  renameChat(userId: string, chatId: string, title: string): boolean;
+  /** Removes the chat and every message in it. False when there is no such chat of this user. */
+  deleteChat(userId: string, chatId: string): boolean;
 
   // ---- runs on the agent host (src/hermes/client.ts) ------------------------------------
   /** Records that a run of this agent is about to be started. Returns the id of the record. */
@@ -631,8 +654,17 @@ export interface AssistantService {
    * the model is unavailable (plus, where it applies, a "records" summary).
    * Throws NotFoundError when the project is not the user's.
    */
-  ask(user: User, projectId: string, question: string): Promise<AssistantMessage[]>;
-  history(userId: string, projectId: string): AssistantMessage[];
+  ask(user: User, projectId: string, question: string, chat?: ChatChoice): Promise<AssistantMessage[]>;
+  /** The messages of one chat, oldest first; without `chatId`, of the chat with the newest message. Empty for a chat that is not this user's chat of this project. */
+  history(userId: string, projectId: string, chatId?: string): AssistantMessage[];
+  /** The user's chats with this project's assistant, the one with the newest message first. Throws NotFoundError when not the user's project. */
+  chats(userId: string, projectId: string, options?: { search?: string; limit?: number }): ChatSummary[];
+  /** Null when it is not one of this user's chats of this project. */
+  chat(userId: string, projectId: string, chatId: string): Chat | null;
+  /** Throws ValidationError for a title that is not 1 to 80 characters of text, NotFoundError when it is not the user's chat of this project. */
+  renameChat(userId: string, projectId: string, chatId: string, title: unknown): Chat;
+  /** Removes the chat and its messages. Throws NotFoundError like `renameChat`, and ValidationError while a question asked in it has no answer yet. */
+  deleteChat(userId: string, projectId: string, chatId: string): void;
   /** Deterministic: compares the two most recent finished runs. Throws NotFoundError when not the user's project. */
   whatChanged(userId: string, projectId: string): ChangeSummary;
   addNote(user: User, projectId: string, body: string): ProjectNote;
@@ -668,6 +700,8 @@ export interface PersonalAgentProject {
 export interface PersonalAgentWaiting {
   /** The turn of the question, as on its stored message. */
   turnId: string;
+  /** The chat the question was asked in. */
+  chatId: string;
   ahead: number;
 }
 
@@ -683,14 +717,19 @@ export interface PersonalAgentService {
    * an agent outage: the reply then has source "outage" plus a "records" answer. Throws
    * ValidationError when the question is not text of 1 to 2000 characters.
    */
-  ask(user: User, question: unknown): Promise<PersonalAgentMessage[]>;
+  ask(user: User, question: unknown, chat?: ChatChoice): Promise<PersonalAgentMessage[]>;
   /**
    * Stores the question and returns it at once; the answer is stored when it is ready, as with
    * `ask`. Questions are answered in the order they came. Throws ValidationError like `ask`,
    * before anything is stored. A failure while answering is never thrown to anyone: the
    * question then gets an answer from the records that says so.
+   *
+   * For both: `chat` says which of the user's chats the question is asked in (see ChatChoice in
+   * src/chats); left out, it is the chat with the newest message. Only that chat's earlier
+   * exchanges are sent along. Throws NotFoundError, before anything is stored, for a chat that
+   * is not one of this user's chats with the personal agent.
    */
-  submit(user: User, question: unknown): PersonalAgentMessage;
+  submit(user: User, question: unknown, chat?: ChatChoice): PersonalAgentMessage;
   /**
    * The user's questions that are still being answered or waiting, oldest first. `ahead` counts
    * the questions of anyone that were asked before it and are not answered yet. Kept in this
@@ -704,8 +743,19 @@ export interface PersonalAgentService {
    * from the records at once, with the reason. Resolves when those answers are stored.
    */
   stop(): Promise<void>;
-  /** The conversation as it is shown: oldest first, each question followed by its own answers. */
-  history(userId: string): PersonalAgentMessage[];
+  /**
+   * One chat as it is shown: oldest first, each question followed by its own answers. Without
+   * `chatId`, the chat with the newest message. Empty for a chat that is not this user's.
+   */
+  history(userId: string, chatId?: string): PersonalAgentMessage[];
+  /** The user's chats with their personal agent, the one with the newest message first. */
+  chats(userId: string, options?: { search?: string; limit?: number }): ChatSummary[];
+  /** Null when it is not one of this user's chats with the personal agent. */
+  chat(userId: string, chatId: string): Chat | null;
+  /** Throws ValidationError for a title that is not 1 to 80 characters of text, NotFoundError when it is not the user's chat. */
+  renameChat(userId: string, chatId: string, title: unknown): Chat;
+  /** Removes the chat and its messages. Throws NotFoundError like `renameChat`, and ValidationError while a question asked in it has no answer yet. */
+  deleteChat(userId: string, chatId: string): void;
   /** The projects whose records the agent is given, in the order the projects page lists them. */
   projects(userId: string): PersonalAgentProject[];
 }

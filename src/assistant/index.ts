@@ -1,8 +1,10 @@
+import { CHAT_BUSY_TEXT, chatForQuestion, createAskingCount, latestChat, ownedChat, requireTitle } from '../chats/index.ts';
+import type { ChatChoice } from '../chats/index.ts';
 import type { Clock } from '../core/clock.ts';
 import { newId } from '../core/ids.ts';
 import { AgentBusyError, InferenceUnavailableError, NotFoundError, ValidationError } from '../core/errors.ts';
 import type { AgentDirectory, AssistantService, ModelChatResponse, ModelClient, ReviewService, Store } from '../core/ports.ts';
-import type { AssistantMessage, Citation, Mode, Project, RunReport, User } from '../core/types.ts';
+import type { AssistantMessage, Chat, Citation, Mode, Project, RunReport, User } from '../core/types.ts';
 import { checkModelCitations, checkOutcomeClaims, markUnverified, withoutCopiedNotes, withoutUnverifiedNote } from './citations.ts';
 import { buildAssistantPrompt, DEFAULT_PROMPT_RUNS, MAX_HISTORY_PAIRS } from './prompt.ts';
 import { buildChangeSummary, openFindingLine, runOutcomeLine } from './summary.ts';
@@ -180,30 +182,46 @@ export function createAssistantService(deps: {
     return { text: lines.map((l) => l.text).join('\n'), citations: mergeCitations(lines) };
   }
 
-  function addAssistant(user: User, projectId: string, turnId: string, content: string, citations: Citation[], source: AssistantMessage['source']) {
-    return store.addAssistantMessage({ userId: user.id, projectId, role: 'assistant', content, citations, source, turnId });
-  }
+  /** Chats with a question that is being answered: the answer is stored in the chat, so it is not deleted meanwhile. */
+  const asking = createAskingCount();
 
-  async function ask(user: User, projectId: string, question: unknown): Promise<AssistantMessage[]> {
+  /**
+   * Validates the question, finds or makes its chat, and answers in it. Nothing is stored, and
+   * no chat is made, for a question that is refused.
+   */
+  async function ask(user: User, projectId: string, question: unknown, choice?: ChatChoice): Promise<AssistantMessage[]> {
     const project = ownedProject(user.id, projectId);
     const text = requireText(question, 'The question');
+    const chatId = chatForQuestion(store, user.id, projectId, choice, text).id;
+    asking.begin(chatId);
+    try {
+      return await answerIn(user, project, chatId, text);
+    } finally {
+      asking.end(chatId);
+    }
+  }
+
+  async function answerIn(user: User, project: Project, chatId: string, text: string): Promise<AssistantMessage[]> {
+    const projectId = project.id;
     const turnId = newId('msg');
-    const asked = store.addAssistantMessage({ userId: user.id, projectId, role: 'user', content: text, citations: [], source: 'user', turnId });
+    const addAssistant = (content: string, citations: Citation[], source: AssistantMessage['source']) =>
+      store.addAssistantMessage({ userId: user.id, projectId, chatId, role: 'assistant', content, citations, source, turnId });
+    const asked = store.addAssistantMessage({ userId: user.id, projectId, chatId, role: 'user', content: text, citations: [], source: 'user', turnId });
 
     if (mode === 'fixture') {
       const answer = recordsAnswer(user.id, projectId, text);
-      return [addAssistant(user, projectId, turnId, `${FIXTURE_PREFIX}\n\n${answer.text}`, answer.citations, 'records')];
+      return [addAssistant(`${FIXTURE_PREFIX}\n\n${answer.text}`, answer.citations, 'records')];
     }
 
     const outageAnswer = () => {
-      const outage = addAssistant(user, projectId, turnId, agents ? AGENT_OUTAGE_TEXT : OUTAGE_TEXT, [], 'outage');
+      const outage = addAssistant(agents ? AGENT_OUTAGE_TEXT : OUTAGE_TEXT, [], 'outage');
       const answer = recordsAnswer(user.id, projectId, text);
-      return [outage, addAssistant(user, projectId, turnId, answer.text, answer.citations, 'records')];
+      return [outage, addAssistant(answer.text, answer.citations, 'records')];
     };
 
     const recordsInstead = (why: string) => {
       const answer = recordsAnswer(user.id, projectId, text);
-      return addAssistant(user, projectId, turnId, `${why}\n\n${answer.text}`, answer.citations, 'records');
+      return addAssistant(`${why}\n\n${answer.text}`, answer.citations, 'records');
     };
 
     // With an agent host, the answer comes from this user's own agent for this project. Its
@@ -227,8 +245,9 @@ export function createAssistantService(deps: {
     const runIds = store.listRuns(user.id, projectId, { limit: DEFAULT_PROMPT_RUNS }).map((r) => r.id);
     for (const id of new Set(text.match(NAMED_RUN) ?? [])) if (!runIds.includes(id)) runIds.push(id);
     const reports = runIds.map((id) => store.getRunReport(user.id, id)).filter((r): r is RunReport => r !== null && r.run.projectId === projectId);
+    // Only this chat's earlier exchanges go along: a new chat starts clean.
     // The "not checked" note is for the reader; the model sees its earlier answers as written.
-    const history = completePairs(store.listAssistantMessages(user.id, projectId, { limit: HISTORY_SCAN }).filter((m) => m.id !== asked.id)).map((m) =>
+    const history = completePairs(store.listAssistantMessages(user.id, projectId, { limit: HISTORY_SCAN, chatId }).filter((m) => m.id !== asked.id)).map((m) =>
       m.role === 'assistant' ? { ...m, content: withoutUnverifiedNote(m.content) } : m,
     );
     const prompt = buildAssistantPrompt(
@@ -274,7 +293,7 @@ export function createAssistantService(deps: {
     const claims = checkOutcomeClaims(checked.content, prompt.supplied, text);
     if (claims.contradicted > 0) return [recordsInstead(agents ? AGENT_CONTRADICTED_TEXT : CONTRADICTED_TEXT)];
     const marked = markUnverified(checked, claims.unverified);
-    return [addAssistant(user, projectId, turnId, marked.content, marked.citations, agents ? 'agent' : 'model')];
+    return [addAssistant(marked.content, marked.citations, agents ? 'agent' : 'model')];
   }
 
   return {
@@ -296,8 +315,24 @@ export function createAssistantService(deps: {
       return { available: await model.available(), configured: description.configured, model: description.model, mode, backend: description.configured ? ('model' as const) : ('none' as const) };
     },
     ask,
-    history(userId, projectId) {
-      return transcript(store.listAssistantMessages(userId, projectId, { limit: HISTORY_LIMIT }));
+    history(userId, projectId, chatId) {
+      const chat = chatId === undefined ? latestChat(store, userId, projectId) : ownedChat(store, userId, projectId, chatId);
+      return chat ? transcript(store.listAssistantMessages(userId, projectId, { limit: HISTORY_LIMIT, chatId: chat.id })) : [];
+    },
+    chats(userId, projectId, options) {
+      ownedProject(userId, projectId);
+      return store.listChats(userId, projectId, options);
+    },
+    chat: (userId, projectId, chatId) => ownedChat(store, userId, projectId, chatId),
+    renameChat(userId, projectId, chatId, title) {
+      const text = requireTitle(title);
+      if (!ownedChat(store, userId, projectId, chatId) || !store.renameChat(userId, chatId, text)) throw new NotFoundError('Chat not found');
+      return store.getChat(userId, chatId) as Chat;
+    },
+    deleteChat(userId, projectId, chatId) {
+      if (!ownedChat(store, userId, projectId, chatId)) throw new NotFoundError('Chat not found');
+      if (asking.has(chatId)) throw new ValidationError(CHAT_BUSY_TEXT);
+      store.deleteChat(userId, chatId);
     },
     whatChanged,
     addNote(user, projectId, body) {

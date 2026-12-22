@@ -2,12 +2,14 @@ import { checkModelCitations, markUnverified, projectOfRecord, withoutCopiedNote
 import { NAMED_RUN, completePairs, requireText, transcript } from '../assistant/index.ts';
 import { DEFAULT_PROMPT_RUNS } from '../assistant/prompt.ts';
 import { buildChangeSummary } from '../assistant/summary.ts';
+import { CHAT_BUSY_TEXT, chatForQuestion, latestChat, ownedChat, requireTitle } from '../chats/index.ts';
+import type { ChatChoice } from '../chats/index.ts';
 import { orAborted } from '../core/abort.ts';
 import type { Clock } from '../core/clock.ts';
-import { AgentBusyError, InferenceUnavailableError } from '../core/errors.ts';
+import { AgentBusyError, InferenceUnavailableError, NotFoundError, ValidationError } from '../core/errors.ts';
 import { newId } from '../core/ids.ts';
 import type { AgentClient, AgentDirectory, ModelChatResponse, ModelClient, PersonalAgentService, PersonalAgentStatus, PersonalAgentWaiting, ReviewService, Store } from '../core/ports.ts';
-import type { AssistantSource, Citation, Mode, PersonalAgentMessage, Project, Run, RunReport, User } from '../core/types.ts';
+import type { AssistantSource, Chat, Citation, Mode, PersonalAgentMessage, Project, Run, RunReport, User } from '../core/types.ts';
 import { checkPersonalClaims } from './claims.ts';
 import { buildPersonalPrompt } from './prompt.ts';
 import type { PersonalPrompt, ProjectRecords } from './prompt.ts';
@@ -51,8 +53,9 @@ export interface PersonalAgentDeps {
 }
 
 /**
- * The personal agent section's service: one conversation per user, about all of the user's
- * projects, answered by the user's own Hermes agent.
+ * The personal agent section's service: each user's chats about all of their projects,
+ * answered by the user's own Hermes agent. The agent and its memory are one per user; a chat
+ * decides only which earlier exchanges are sent along with a question.
  *
  * Every read is by the authenticated user's id and starts from the user's projects in the
  * site's current mode. There is no bare model here on purpose: without the user's agent, the
@@ -68,11 +71,11 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
   const host = (): AgentDirectory | null => (mode === 'live' && deps.agents?.describe().configured ? deps.agents : null);
 
   /**
-   * The newest stored messages, without turns that cite a project of the other mode. A database
-   * normally holds one mode only; should it hold both, neither shows the other's records.
+   * The newest stored messages of a chat, without turns that cite a project of the other mode. A
+   * database normally holds one mode only; should it hold both, neither shows the other's records.
    */
-  function messages(userId: string, limit: number): PersonalAgentMessage[] {
-    const stored = store.listPersonalAgentMessages(userId, { limit });
+  function messages(userId: string, chatId: string, limit: number): PersonalAgentMessage[] {
+    const stored = store.listPersonalAgentMessages(userId, { limit, chatId });
     const current = new Set(store.listProjects(userId, mode).map((p) => p.id));
     const foreign = new Map<string, boolean>();
     const isForeign = ({ id }: Citation) => {
@@ -117,9 +120,10 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
     };
   }
 
-  function promptFor(userId: string, projects: Project[], question: string, turnId: string, client: ModelClient): PersonalPrompt {
+  function promptFor(userId: string, chatId: string, projects: Project[], question: string, turnId: string, client: ModelClient): PersonalPrompt {
+    // Only this chat's earlier exchanges go along: a new chat starts clean.
     // The "not checked" note is for the reader; the agent sees its earlier answers as written.
-    const history = completePairs(messages(userId, HISTORY_SCAN).filter((m) => m.turnId !== turnId)).map((m) =>
+    const history = completePairs(messages(userId, chatId, HISTORY_SCAN).filter((m) => m.turnId !== turnId)).map((m) =>
       m.role === 'assistant' ? { ...m, content: withoutUnverifiedNote(m.content) } : m,
     );
     return buildPersonalPrompt(
@@ -135,8 +139,8 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
     );
   }
 
-  /** Questions that are stored but not answered yet, in the order they were asked, with who asked. */
-  const unanswered = new Map<string, string>();
+  /** Questions that are stored but not answered yet, in the order they were asked, with who asked and in which chat. */
+  const unanswered = new Map<string, { userId: string; chatId: string }>();
   /** The end of each user's line: a question is started when the one before it has its answer. */
   const tails = new Map<string, Promise<void>>();
   const inBackground = new Set<Promise<void>>();
@@ -156,30 +160,32 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
   const notAsked = () => (stopping.signal.aborted ? PERSONAL_STOPPED_TEXT : PERSONAL_BUSY_TEXT);
 
   /** An answer from the records, stored as the reply to this turn; `why` says why the agent did not answer. */
-  function recordsReply(userId: string, text: string, turnId: string, why?: string): PersonalAgentMessage {
+  function recordsReply(userId: string, chatId: string, text: string, turnId: string, why?: string): PersonalAgentMessage {
     const records = personalRecordsAnswer(store, reviews, userId, store.listProjects(userId, mode), text);
-    return store.addPersonalAgentMessage({ userId, role: 'assistant', content: why ? `${why}\n\n${records.text}` : records.text, citations: records.citations, source: 'records', turnId });
+    return store.addPersonalAgentMessage({ userId, chatId, role: 'assistant', content: why ? `${why}\n\n${records.text}` : records.text, citations: records.citations, source: 'records', turnId });
   }
 
   /**
-   * Validates and stores the question, then puts it in the user's line. Nothing is stored for a
-   * question that is refused. A user's questions are answered one after the other, so that each
-   * is sent with the answers before it; the agent host lines the users up against each other.
+   * Validates and stores the question in its chat, then puts it in the user's line. Nothing is
+   * stored, and no chat is made, for a question that is refused. A user's questions are answered
+   * one after the other, whichever chats they are in: the user has one agent, and its home has
+   * one writer. The agent host lines the users up against each other.
    */
-  function begin(user: User, question: unknown): { asked: PersonalAgentMessage; answers: Promise<PersonalAgentMessage[]> } {
+  function begin(user: User, question: unknown, choice: ChatChoice | undefined): { asked: PersonalAgentMessage; answers: Promise<PersonalAgentMessage[]> } {
     const text = requireText(question, 'The question');
+    const chatId = chatForQuestion(store, user.id, null, choice, text).id;
     const turnId = newId('msg');
-    const asked = store.addPersonalAgentMessage({ userId: user.id, role: 'user', content: text, citations: [], source: 'user', turnId });
-    const mine = [...unanswered.values()].filter((owner) => owner === user.id).length;
+    const asked = store.addPersonalAgentMessage({ userId: user.id, chatId, role: 'user', content: text, citations: [], source: 'user', turnId });
+    const mine = [...unanswered.values()].filter((q) => q.userId === user.id).length;
     if (stopping.signal.aborted || mine >= MAX_UNANSWERED_PER_USER || unanswered.size >= MAX_UNANSWERED_ON_SITE) {
-      return { asked, answers: Promise.resolve().then(() => [recordsReply(user.id, text, turnId, notAsked())]) };
+      return { asked, answers: Promise.resolve().then(() => [recordsReply(user.id, chatId, text, turnId, notAsked())]) };
     }
 
-    unanswered.set(turnId, user.id);
+    unanswered.set(turnId, { userId: user.id, chatId });
     const before = tails.get(user.id) ?? Promise.resolve();
     const giveUpAt = performance.now() + waitMs;
     const answers = turnCame(before, waitMs)
-      .then((came) => (came ? answerTurn(user, text, turnId, giveUpAt) : [recordsReply(user.id, text, turnId, notAsked())]))
+      .then((came) => (came ? answerTurn(user, chatId, text, turnId, giveUpAt) : [recordsReply(user.id, chatId, text, turnId, notAsked())]))
       .finally(() => unanswered.delete(turnId));
     // A question that waited too long has its answer while the one before it may still have none:
     // the next one waits for both.
@@ -191,20 +197,21 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
     return { asked, answers };
   }
 
-  async function ask(user: User, question: unknown): Promise<PersonalAgentMessage[]> {
-    return begin(user, question).answers;
+  async function ask(user: User, question: unknown, chat?: ChatChoice): Promise<PersonalAgentMessage[]> {
+    return begin(user, question, chat).answers;
   }
 
-  function submit(user: User, question: unknown): PersonalAgentMessage {
-    const { asked, answers } = begin(user, question);
+  function submit(user: User, question: unknown, chat?: ChatChoice): PersonalAgentMessage {
+    const { asked, answers } = begin(user, question, chat);
     const turnId = asked.turnId as string;
+    const chatId = asked.chatId as string;
     const settled = answers
       .then(() => undefined)
       .catch((error: unknown) => {
         // Nobody is waiting on this promise, so the failure is told in the conversation instead.
         deps.logger?.error(`personal agent: a question could not be answered: ${error instanceof Error ? error.message : 'unknown error'}`);
         try {
-          recordsReply(user.id, asked.content, turnId, PERSONAL_FAILED_TEXT);
+          recordsReply(user.id, chatId, asked.content, turnId, PERSONAL_FAILED_TEXT);
         } catch (again) {
           deps.logger?.error(`personal agent: the failure could not be stored either: ${again instanceof Error ? again.message : 'unknown error'}`);
         }
@@ -217,7 +224,7 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
   }
 
   function waiting(userId: string): PersonalAgentWaiting[] {
-    return [...unanswered.entries()].flatMap(([turnId, owner], ahead) => (owner === userId ? [{ turnId, ahead }] : []));
+    return [...unanswered.entries()].flatMap(([turnId, q], ahead) => (q.userId === userId ? [{ turnId, chatId: q.chatId, ahead }] : []));
   }
 
   async function idle(): Promise<void> {
@@ -229,10 +236,10 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
     return idle();
   }
 
-  async function answerTurn(user: User, text: string, turnId: string, giveUpAt: number): Promise<PersonalAgentMessage[]> {
+  async function answerTurn(user: User, chatId: string, text: string, turnId: string, giveUpAt: number): Promise<PersonalAgentMessage[]> {
     const answer = (content: string, citations: Citation[], source: AssistantSource) =>
-      store.addPersonalAgentMessage({ userId: user.id, role: 'assistant', content, citations, source, turnId });
-    const fromRecords = (why?: string) => recordsReply(user.id, text, turnId, why);
+      store.addPersonalAgentMessage({ userId: user.id, chatId, role: 'assistant', content, citations, source, turnId });
+    const fromRecords = (why?: string) => recordsReply(user.id, chatId, text, turnId, why);
     const outage = (error: unknown) => {
       if (!(error instanceof InferenceUnavailableError)) throw error;
       if (error instanceof AgentBusyError || stopping.signal.aborted) return [fromRecords(notAsked())];
@@ -253,7 +260,7 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
     }
 
     const projects = store.listProjects(user.id, mode);
-    const prompt = promptFor(user.id, projects, text, turnId, client);
+    const prompt = promptFor(user.id, chatId, projects, text, turnId, client);
     if (!prompt.fits) return [fromRecords(PERSONAL_TOO_LARGE_TEXT)];
 
     let response: ModelChatResponse;
@@ -299,7 +306,23 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
     waiting,
     idle,
     stop,
-    history: (userId) => transcript(messages(userId, HISTORY_LIMIT)),
+    history(userId, chatId) {
+      const chat = chatId === undefined ? latestChat(store, userId, null) : ownedChat(store, userId, null, chatId);
+      return chat ? transcript(messages(userId, chat.id, HISTORY_LIMIT)) : [];
+    },
+    chats: (userId, options) => store.listChats(userId, null, options),
+    chat: (userId, chatId) => ownedChat(store, userId, null, chatId),
+    renameChat(userId, chatId, title) {
+      const text = requireTitle(title);
+      if (!ownedChat(store, userId, null, chatId) || !store.renameChat(userId, chatId, text)) throw new NotFoundError('Chat not found');
+      return store.getChat(userId, chatId) as Chat;
+    },
+    deleteChat(userId, chatId) {
+      if (!ownedChat(store, userId, null, chatId)) throw new NotFoundError('Chat not found');
+      // The answer to a waiting question is stored in its chat, so the chat stays until then.
+      if ([...unanswered.values()].some((q) => q.chatId === chatId)) throw new ValidationError(CHAT_BUSY_TEXT);
+      store.deleteChat(userId, chatId);
+    },
     projects: (userId) =>
       store.listProjects(userId, mode).map((project) => ({
         project,

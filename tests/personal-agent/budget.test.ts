@@ -3,7 +3,7 @@ import { safeJson } from '../../src/assistant/prompt.ts';
 import type { ModelChatRequest } from '../../src/core/ports.ts';
 import type { Finding, Project } from '../../src/core/types.ts';
 import { PERSONAL_TOO_LARGE_TEXT } from '../../src/personal-agent/index.ts';
-import { addRun, failResult, openFinding, passResult } from '../assistant/helpers.ts';
+import { addRun, chatIn, failResult, openFinding, passResult } from '../assistant/helpers.ts';
 import type { World } from '../assistant/helpers.ts';
 import { answering, budgetOf, liveWorld, sentRecords, sizeOf } from './helpers.ts';
 import type { SentProject } from './helpers.ts';
@@ -19,8 +19,8 @@ function findingWithEvents(w: World, project: Project, title: string, events: nu
 }
 
 function addExchange(w: World, n: number, size = 10) {
-  w.store.addPersonalAgentMessage({ userId: w.alice.id, role: 'user', content: `q${n} ${'q'.repeat(size)}`, citations: [], source: 'user', turnId: `t${n}` });
-  w.store.addPersonalAgentMessage({ userId: w.alice.id, role: 'assistant', content: `a${n} ${'a'.repeat(size)}`, citations: [], source: 'agent', turnId: `t${n}` });
+  w.store.addPersonalAgentMessage({ userId: w.alice.id, chatId: chatIn(w.store, w.alice.id), role: 'user', content: `q${n} ${'q'.repeat(size)}`, citations: [], source: 'user', turnId: `t${n}` });
+  w.store.addPersonalAgentMessage({ userId: w.alice.id, chatId: chatIn(w.store, w.alice.id), role: 'assistant', content: `a${n} ${'a'.repeat(size)}`, citations: [], source: 'agent', turnId: `t${n}` });
 }
 
 async function requestAt(w: World, budget: number, question = 'How is everything?'): Promise<ModelChatRequest | undefined> {
