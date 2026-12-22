@@ -275,9 +275,12 @@ Entries are dealt to the models field by field, so every configured model writes
 and each field gets text from several models; with fewer entries than models, the kinds of
 users come round again. Each entry is `bfm-<8 hex digits>`, the model's text, then
 `ref bfm-<16 hex digits>`: the short marker at the start survives an app that logs only the
-beginning of a value. Both markers are searched for in any case, and so are the first 24
-characters of a text at least that long (as typed, form-encoded, percent-encoded or
-JSON-escaped), as is the password. The result does not depend on how the app formats its logs.
+beginning of a value. Both markers are searched for in any case, as is the password. So are the
+first 24 characters of a text at least that long (as typed, form-encoded, percent-encoded or
+JSON-escaped), but words found without a marker prove nothing by themselves, because the app may
+print the same words on its own: they never count as a leak, and the entry is not evaluated.
+What the app printed counts even when the sign-in was refused: a password or marker found then
+is still reported, and nothing else is evaluated.
 A password found in what the app printed before the lab sent the sign-in is reported as a
 secret the app printed from its environment at start-up, not as a logged sign-in. Log lines
 kept as evidence have the markers and the password removed, and cookie values and tokens
@@ -496,7 +499,8 @@ Every value in `.env.example` is a placeholder.
   an app that prints more than that ends with no verdict unless an entry was already found.
 - The input-logging check cannot detect an app that logs a hash, an encryption or another
   encoding (base64, for example) of what users type, or only a piece of it that holds neither
-  marker and is shorter than 24 characters. Such an app passes.
+  marker and is shorter than 24 characters. Such an app passes: a pass says that the markers were
+  not in the captured output, not that user content is never logged.
 - The input-logging check gives no verdict for an app with a declared sign-in whose first
   declared route takes posts from anyone and whose landing page is public, or which sends a
   stranger to a page other than the declared sign-in path with the same kind of redirect a

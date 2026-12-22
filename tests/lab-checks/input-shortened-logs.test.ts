@@ -78,13 +78,14 @@ describe('input-logging: an app that shortens or changes what it logs', () => {
     expect(result.observations.filter((o) => o.status === 'violated')).toHaveLength(2);
   });
 
-  it('fails an app that logs the text with the markers stripped, by a piece of the text itself', async () => {
+  it('gives no verdict, and no pass, when an app logs the text with the markers stripped', async () => {
     const { result } = await run((body) => {
       const form = new URLSearchParams(body);
       return `note ${JSON.stringify({ body: form.get('body')?.replace(/bfm-[0-9a-f]+/g, '').replace(/ ref /, '').trim() })}`;
     });
-    expect(result.outcome).toBe('fail');
-    expect(result.observations.find((o) => o.key === 'input:/notes:body')?.status).toBe('violated');
+    expect(result.outcome).toBe('error');
+    expect(result.reason).toContain('the app may have printed submitted input');
+    expect(result.observations).toEqual([]);
   });
 
   it('still passes an app that logs only lengths', async () => {

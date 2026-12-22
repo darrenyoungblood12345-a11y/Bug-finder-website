@@ -204,3 +204,31 @@ describe('input-logging: a sign-in the lab cannot confirm gives no verdict', () 
     expect(result.outcome).toBe('fail');
   });
 });
+
+describe('input-logging: what the app printed counts even when the sign-in failed', () => {
+  const RUNS: Array<[string, Parameters<typeof serve>[0], string]> = [
+    ['is refused with HTTP 401', (req, res, log) => { if (req.path === '/login') { log(`login ${req.form.get('password')}`); res.statusCode = 401; } }, 'answered HTTP 401'],
+    ['redirects without a cookie', (req, res, log) => { if (req.path === '/login') { log(`login ${req.form.get('password')}`); redirect(res, '/login?error=1'); } }, 'without setting a cookie'],
+    ['sets a cookie that shows no session', (req, res, log) => { if (req.path === '/login') { log(`login ${req.form.get('password')}`); redirect(res, '/', 'theme=dark; Path=/'); } }, 'nothing showed that it signed the lab in'],
+    ['gets no answer', (req, res, log) => { if (req.path === '/login') { log(`login ${req.form.get('password')}`); res.destroy(); } }, 'got no response'],
+  ];
+  it.each(RUNS)('keeps the logged password, and evaluates no field, when the sign-in %s', async (_name, app, why) => {
+    const { result, probe } = await check(app);
+    expect(probe.signInSentAt).toEqual(expect.any(Number));
+    expect(result.outcome).toBe('fail');
+    expect(result.observations.map((o) => [o.key, o.status])).toEqual([['sign-in-password', 'violated']]);
+    expect(result.observations[0]!.evidence[0]!.data.lines).toEqual(['login [password]']);
+    expect(result.summary).toContain(why);
+    expect(result.summary).toContain('No other result is given for the declared inputs');
+    expect(JSON.stringify(result)).not.toContain(PASSWORD);
+  });
+
+  it('keeps a logged entry when the session could not be confirmed, and clears nothing else', async () => {
+    const { result } = await check((req, res, log) => {
+      if (req.path === '/login') return redirect(res, '/', 'theme=dark; Path=/');
+      if (req.method === 'POST') log(`title ${req.form.get('title')}`);
+    });
+    expect(result.outcome).toBe('fail');
+    expect(result.observations.map((o) => [o.key, o.status])).toEqual([['input:/notes:title', 'violated']]);
+  });
+});

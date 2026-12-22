@@ -1,4 +1,4 @@
-import { findCatalogEntry } from '../../checks/catalog.ts';
+import { CHECK_INPUT_NOT_LOGGED, findCatalogEntry } from '../../checks/catalog.ts';
 import type { CheckResultWithObservations, EvidenceRecord, FindingEvent, ObservationWithEvidence, RunReport } from '../../core/types.ts';
 import { html, jsonBlock } from '../html.ts';
 import type { SafeHtml } from '../html.ts';
@@ -42,10 +42,10 @@ function writingBlock(e: EvidenceRecord): SafeHtml | null {
       <strong>Written by ${model} as ${userType}</strong>
       <span class="muted">for ${input ? `${input} \u203a ` : ''}${field}</span>
       ${inLogs === true
-        ? html`<span class="badge badge--fail">Found in the logs</span>`
+        ? html`<span class="badge badge--fail">Found in the captured output</span>`
         : inLogs === false
-          ? html`<span class="badge badge--pass">Not in the logs</span>`
-          : ''}
+          ? html`<span class="badge badge--neutral">Marker not found in the captured output</span>`
+          : html`<span class="badge badge--noverdict">Not evaluated</span>`}
     </p>
     <blockquote class="writing" dir="auto">${text}</blockquote>
   </div>`;
@@ -89,6 +89,10 @@ export function observationBlock(o: ObservationWithEvidence): SafeHtml {
   </div>`;
 }
 
+/** Shown with every input-logging result, older stored ones included, whatever their own words say. */
+const INPUT_MARKER_NOTE =
+  'This check looks for test markers, and the synthetic password, in the output the lab captured. A marker that was not found is not proof that user content was not logged.';
+
 function checkBlock(title: string, kindLabel: string, result: CheckResultWithObservations | null, finished: boolean): SafeHtml {
   if (!result) {
     return html`<article class="card check">
@@ -102,6 +106,7 @@ function checkBlock(title: string, kindLabel: string, result: CheckResultWithObs
     <p class="muted">${kindLabel} &middot; ${formatDuration(result.durationMs)}</p>
     <p>${outcomeBadge(result.outcome)}</p>
     <p>${result.summary}</p>
+    ${result.checkId === CHECK_INPUT_NOT_LOGGED.id ? html`<p class="muted">${INPUT_MARKER_NOTE}</p>` : ''}
     ${result.reason ? html`<p><strong>Reason:</strong> ${result.reason}</p>` : ''}
     ${result.observations.map(observationBlock)}
   </article>`;

@@ -22,26 +22,22 @@ async function setup(reply: (field: string, userType: string) => string = () => 
 }
 
 describe('ambiguous generated text', () => {
-  it('attributes text shared only within one field without identifying an entry', async () => {
+  it('gives no verdict on text shared only within one field', async () => {
     const { run } = await setup((field, userType) => field === 'title' ? text : `Different body content for ${userType} and our meeting`);
     const result = run(text.slice(0, MIN_TEXT_PIECE));
-    expect(result.outcome).toBe('fail');
-    const title = result.observations.find((o) => o.key === 'input:/notes:title')!;
-    expect(title.status).toBe('violated');
-    expect(title.evidence.filter((e) => e.type === 'note').every((e) => e.data?.in_logs === null)).toBe(true);
-    expect(title.evidence.some((e) => e.type === 'process_log')).toBe(true);
-    expect(result.observations.find((o) => o.key === 'input:/notes:body')?.status).toBe('satisfied');
+    expect(result.outcome).toBe('error');
+    expect(result.observations).toEqual([]);
+    expect(result.reason).toContain('Nothing ties those words to a submission');
   });
 
-  it.each(['raw', 'form', 'percent', 'json'])('attributes same-field %s-encoded text with incomplete output', async (encoding) => {
+  it.each(['raw', 'form', 'percent', 'json'])('gives no verdict on same-field %s-encoded text with incomplete output', async (encoding) => {
     const shared = 'Café "meeting" tomorrow with the entire team';
     const { run } = await setup((field) => field === 'title' ? shared : 'A completely different body message for this test');
     const prefix = Array.from(shared).slice(0, MIN_TEXT_PIECE).join('');
     const variants: Record<string, string> = { raw: prefix, form: new URLSearchParams({ v: prefix }).toString().slice(2), percent: encodeURIComponent(prefix), json: JSON.stringify(prefix).slice(1, -1) };
     const result = run(variants[encoding]!.toUpperCase(), false);
-    expect(result.outcome).toBe('fail');
-    expect(result.observations.map((o) => [o.key, o.status])).toEqual([['input:/notes:title', 'violated']]);
-    expect(result.observations[0]!.evidence.filter((e) => e.type === 'note').every((e) => e.data?.in_logs === null)).toBe(true);
+    expect(result.outcome).toBe('error');
+    expect(result.observations).toEqual([]);
   });
 
   it('preserves entry confirmation alongside same-field shared text', async () => {
@@ -65,14 +61,13 @@ describe('ambiguous generated text', () => {
     expect(result.observations).toHaveLength(0);
   });
 
-  it('attributes a field-specific match without clearing a separate cross-field overlap', async () => {
+  it('confirms neither a field-specific match nor a cross-field overlap', async () => {
     const local = 'Title-only generated prefix about the meeting';
     const shared = 'Cross-field generated prefix about the weather';
     const { run } = await setup((field, userType) => field === 'title' && userType !== 'other-language' ? local : shared);
     const result = run(`${local.slice(0, MIN_TEXT_PIECE)} ${shared.slice(0, MIN_TEXT_PIECE)}`);
-    expect(result.outcome).toBe('fail');
-    expect(result.observations.map((o) => [o.key, o.status])).toEqual([['input:/notes:title', 'violated']]);
-    expect(result.observations[0]!.evidence.filter((e) => e.type === 'note').every((e) => e.data?.in_logs === null)).toBe(true);
+    expect(result.outcome).toBe('error');
+    expect(result.observations).toEqual([]);
   });
 
   it('does not attribute a shared prefix to either field or pass', async () => {
@@ -122,13 +117,28 @@ describe('ambiguous generated text', () => {
     expect(result.observations.some((o) => o.key === 'input:/notes:body')).toBe(false);
   });
 
-  it('still attributes a distinctive text prefix and passes clean output', async () => {
+  it('gives no verdict on words only one entry has, and passes clean output', async () => {
     const { run, writings } = await setup((field, userType) => `${field} ${userType} uniquely generated message about our meeting`);
     const target = writings.find((w) => w.field === 'title')!;
-    const result = run(target.text.slice(0, MIN_TEXT_PIECE));
-    expect(result.outcome).toBe('fail');
-    expect(result.observations.find((o) => o.key === 'input:/notes:title')?.status).toBe('violated');
-    expect(result.observations.find((o) => o.key === 'input:/notes:body')?.status).toBe('satisfied');
+    // The app may print the same words by itself, for example a sample text at start-up.
+    const result = run(`sample note: ${target.text.slice(0, MIN_TEXT_PIECE)}\nlistening`);
+    expect(result.outcome).toBe('error');
+    expect(result.summary).toContain('no test marker');
+    expect(result.observations).toEqual([]);
     expect(run('saved lengths only').outcome).toBe('pass');
+  });
+
+  it('leaves a field out when only its words were seen, next to a leak confirmed by its marker', async () => {
+    const { run, writings } = await setup((field, userType) => `${field} ${userType} uniquely generated message about our meeting`);
+    const title = writings.find((w) => w.field === 'title')!;
+    const body = writings.find((w) => w.field === 'body')!;
+    const result = run(`sample: ${body.text.slice(0, MIN_TEXT_PIECE)}\nsample: ${title.text.slice(0, MIN_TEXT_PIECE)}\nsaved ${title.value}`);
+    expect(result.outcome).toBe('fail');
+    expect(result.observations.map((o) => [o.key, o.status])).toEqual([['input:/notes:title', 'violated']]);
+    expect(result.summary).toContain('Words of 1 other test entry were there without a marker');
+    // The evidence is the line with the marker, not the app's own lines with the same words.
+    const lines = result.observations[0]!.evidence.find((e) => e.type === 'process_log')!.data.lines as string[];
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain('saved [marker]');
   });
 });

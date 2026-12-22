@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import type { EvidenceRecord } from '../../src/core/types.ts';
-import { evidenceBlock } from '../../src/web/views/run.ts';
+import { CHECK_INPUT_NOT_LOGGED, CHECK_SESSION_COOKIE_HTTPONLY } from '../../src/checks/catalog.ts';
+import type { EvidenceRecord, RunReport } from '../../src/core/types.ts';
+import { evidenceBlock, renderRun } from '../../src/web/views/run.ts';
 
 function record(type: EvidenceRecord['type'], data: EvidenceRecord['data'], redactions: string[] = []): EvidenceRecord {
   return { id: 'evd_1', observationId: 'obs_1', checkResultId: 'chk_1', runId: 'run_1', projectId: 'prj_1', type, summary: 'A summary', data, redactions, position: 0 };
@@ -13,7 +14,7 @@ describe('input-logging evidence on the run page', () => {
     ).toString();
     expect(out).toContain('Written by example-small as Messy paste');
     expect(out).toContain('for New note \u203a body');
-    expect(out).toContain('Found in the logs');
+    expect(out).toContain('Found in the captured output');
     expect(out).toContain('<blockquote class="writing" dir="auto">&lt;script&gt;alert(1)&lt;/script&gt; &quot;list&quot; &amp; more</blockquote>');
     expect(out).not.toContain('<script>');
     expect(out).not.toContain('class="json"');
@@ -21,7 +22,14 @@ describe('input-logging evidence on the run page', () => {
 
   it('says when a writing was not found', () => {
     const out = evidenceBlock(record('note', { model: 'm', user_type: 'New user', field: 'title', text: 'hello', in_logs: false })).toString();
-    expect(out).toContain('Not in the logs');
+    // A marker that is not there is no proof about the text, so it is not shown as a success.
+    expect(out).toContain('Marker not found in the captured output');
+    expect(out).not.toContain('badge--pass');
+  });
+
+  it('says when a writing was not evaluated', () => {
+    const out = evidenceBlock(record('note', { model: 'm', user_type: 'New user', field: 'title', text: 'hello', in_logs: null })).toString();
+    expect(out).toContain('Not evaluated');
   });
 
   it('shows masked log lines as lines', () => {
@@ -34,5 +42,26 @@ describe('input-logging evidence on the run page', () => {
     const out = evidenceBlock(record('note', { reason: 'something else' })).toString();
     expect(out).toContain('class="json"');
     expect(out).toContain('Evidence (note):');
+  });
+});
+
+describe('an input-logging result on the run page', () => {
+  function page(checkId: string, version: string): string {
+    const report = {
+      run: { id: 'run_1', commitSha: 'a'.repeat(40), commitSummary: '', mode: 'fixture', state: 'complete', attempt: 1, createdAt: '2026-01-01T00:00:00Z', checksRequested: [{ id: checkId, version }] },
+      project: { id: 'prj_1', repoFullName: 'example-org/app' },
+      checks: [{ checkId, checkVersion: version, kind: 'assertion', outcome: 'pass', summary: 'Stored words.', reason: null, durationMs: 1, observations: [] }],
+    } as unknown as RunReport;
+    return renderRun({ mode: 'fixture', user: null, csrfToken: null }, { report, syncFailed: false, events: [], previousRunId: null });
+  }
+  const NOTE = 'A marker that was not found is not proof that user content was not logged.';
+
+  it('says what a missing marker does not prove, for results stored by an older version too', () => {
+    expect(page(CHECK_INPUT_NOT_LOGGED.id, CHECK_INPUT_NOT_LOGGED.version)).toContain(NOTE);
+    expect(page(CHECK_INPUT_NOT_LOGGED.id, '1')).toContain(NOTE);
+  });
+
+  it('says it for no other check', () => {
+    expect(page(CHECK_SESSION_COOKIE_HTTPONLY.id, CHECK_SESSION_COOKIE_HTTPONLY.version)).not.toContain(NOTE);
   });
 });
