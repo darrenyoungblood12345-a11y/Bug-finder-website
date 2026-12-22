@@ -157,9 +157,10 @@ async function startFixtureApp(dir: string, signal: AbortSignal): Promise<Fixtur
     stderrTail: () => stderr,
     output: () => kept.output(),
     async drain() {
-      child.kill(DRAIN_SIGNAL);
+      // An app that ended before it was asked to did not drain, whatever its exit code.
+      const asked = !exited && child.kill(DRAIN_SIGNAL);
       const ended = await endsWithin(outputEnded, DRAIN_WAIT_MS, signal);
-      if (ended) return exitCode === DRAINED_EXIT_CODE;
+      if (ended) return asked && exitCode === DRAINED_EXIT_CODE;
       if (!exited) child.kill('SIGKILL');
       // What it had printed can still be in the pipe. A process it started may hold that open.
       await endsWithin(outputEnded, 1000, signal);
