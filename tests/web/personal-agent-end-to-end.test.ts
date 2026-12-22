@@ -16,8 +16,9 @@ const labelled = (runId: string, repository: string) => `<a href="/runs/${runId}
 async function ask(client: Client, question: string) {
   const res = await client.post('/agent/ask', { _csrf: await client.csrf(), question });
   expect(res.status, res.body).toBe(303);
-  expect(res.location).toBe('/agent#newest');
-  const page = await client.get('/agent');
+  // The page opens the chat the question went into, at its newest message.
+  expect(res.location).toMatch(/^\/agent\/chats\/chat_[0-9a-z]+#newest$/);
+  const page = await client.get(res.location!.replace('#newest', ''));
   expect(page.status).toBe(200);
   return page.body;
 }

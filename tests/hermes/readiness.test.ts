@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { createAssistantService } from '../../src/assistant/index.ts';
 import { createHermesAgents } from '../../src/hermes/agents.ts';
 import { agentNameFor } from '../../src/hermes/names.ts';
+import type { Project } from '../../src/core/types.ts';
 import { renderAssistant } from '../../src/web/views/assistant.ts';
+import type { ChatListView } from '../../src/web/views/chats.ts';
 import { fakeModel, fakeReviews, world } from '../assistant/helpers.ts';
 import { CHAT, MODEL_LIMITS, fakeHost, fakeTime, hermesConfig } from './helpers.ts';
 import type { FakeHost } from './helpers.ts';
@@ -19,6 +21,9 @@ function directory(host: FakeHost) {
 }
 
 const creations = (host: FakeHost) => host.managerCalls().filter((c) => c.method !== 'GET');
+
+/** The assistant page of a project before any chat: the page of a new chat. */
+const noChats = (project: Project): ChatListView => ({ base: `/projects/${project.id}/assistant`, chats: [], current: null, search: '', more: false, all: false, answering: new Set() });
 
 describe('agent readiness for one project', () => {
   it('does not call a reachable gateway a ready agent when the manager is down and the agent does not exist', async () => {
@@ -70,14 +75,14 @@ describe('agent readiness for one project', () => {
     const assistant = createAssistantService({ store: w.store, model: fakeModel(), agents: directory(host), reviews: fakeReviews(w.store), mode: 'live' });
     const status = await assistant.status(w.alice.id, w.project.id);
     expect(status).toMatchObject({ available: false, backend: 'agent', gateway: true, agent: 'unavailable' });
-    const page = renderAssistant({ mode: 'live', user: null, csrfToken: 'token' }, { project: w.project, status, changes: { baseRun: null, headRun: null, lines: [] }, messages: [], notes: [] });
+    const page = renderAssistant({ mode: 'live', user: null, csrfToken: 'token' }, { project: w.project, status, changes: { baseRun: null, headRun: null, lines: [] }, chats: noChats(w.project), messages: [], notes: [] });
     expect(page).not.toContain('Your own agent for this project is available');
     expect(page).toContain('your agent for this project is not ready');
 
     host.managerUp = true;
     const pending = await assistant.status(w.alice.id, w.project.id);
     expect(pending).toMatchObject({ available: true, agent: 'pending' });
-    const pendingPage = renderAssistant({ mode: 'live', user: null, csrfToken: 'token' }, { project: w.project, status: pending, changes: { baseRun: null, headRun: null, lines: [] }, messages: [], notes: [] });
+    const pendingPage = renderAssistant({ mode: 'live', user: null, csrfToken: 'token' }, { project: w.project, status: pending, changes: { baseRun: null, headRun: null, lines: [] }, chats: noChats(w.project), messages: [], notes: [] });
     expect(pendingPage).toContain('will be set up when you ask your first question');
     expect(host.homes.size).toBe(0);
   });

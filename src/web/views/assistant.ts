@@ -5,6 +5,8 @@ import type { SafeHtml } from '../html.ts';
 import { formatTime } from '../labels.ts';
 import { csrfField, layout, notice } from '../layout.ts';
 import type { PageContext } from '../layout.ts';
+import { NEWEST_MESSAGE_ID, askAction, chatHead, chatLayout, newChatIntro } from './chats.ts';
+import type { ChatListView } from './chats.ts';
 
 export interface AssistantView {
   project: Project;
@@ -20,9 +22,20 @@ export interface AssistantView {
     gateway?: boolean;
   };
   changes: ChangeSummary;
+  /** The user's chats with this project's assistant, and the one that is open (none: a new chat). */
+  chats: ChatListView;
+  /** The open chat's messages, oldest first. */
   messages: AssistantMessage[];
   notes: ProjectNote[];
+  /** A question that was not accepted, with the reason. */
+  refused?: { reason: string; question: string } | null;
+  /** Something else that was asked of a chat and not done (a title, a delete), as a sentence. */
+  problem?: string | null;
 }
+
+/** What a new chat offers to ask at a tap. */
+export const ASSISTANT_STARTERS = ['What changed since my last run?', 'Which findings are still open?', 'What was fixed?'];
+const ASKING = 'Waiting for the answer… this can take a minute';
 
 export const SOURCE_LABELS: Record<AssistantMessage['source'], string> = {
   records: 'From the records',
@@ -79,33 +92,42 @@ function statusLine(view: AssistantView): string {
 }
 
 export function renderAssistant(ctx: PageContext, view: AssistantView): string {
-  const { project } = view;
+  const { project, messages } = view;
+  const { base, current: chat } = view.chats;
+  const refused = view.refused ?? null;
+  const conversation =
+    messages.length === 0
+      ? html`<p class="muted">No questions yet.</p>`
+      : html`<ol class="conversation">${messages.map(
+          (m, i) => html`<li class="conversation__message conversation__message--${m.source}"${i === messages.length - 1 ? html` id="${NEWEST_MESSAGE_ID}"` : ''}>
+            <p class="conversation__meta"><strong>${SOURCE_LABELS[m.source]}</strong> <span class="muted">${formatTime(m.createdAt)}</span></p>
+            <div class="prewrap">${linkCitations(m.content, m.citations)}</div>
+          </li>`,
+        )}</ol>`;
   return layout(ctx, {
     section: 'projects',
-    title: `Assistant: ${project.repoFullName}`,
+    title: chat ? `${chat.title} - Assistant: ${project.repoFullName}` : `Assistant: ${project.repoFullName}`,
+    // The newline after <textarea> is dropped by the browser, so one the person typed first is kept.
     body: html`<h1>Assistant for ${project.repoFullName}</h1>
+      ${refused ? notice('error', `Your question was not sent. ${refused.reason}${refused.reason.endsWith('.') ? '' : '.'}`) : ''}
+      ${view.problem ? notice('error', view.problem) : ''}
       ${notice('info', statusLine(view))}
       <p class="muted">This assistant is about this project only. To ask about all of your projects together, open the <a href="/agent">Personal agent</a> page.</p>
+      ${chatLayout(
+        view.chats,
+        html`${chat ? html`${chatHead(ctx, base, chat, messages.length)}${conversation}` : newChatIntro(ctx, base, { heading: 'New chat about this project', starters: ASSISTANT_STARTERS, waiting: ASKING })}
+          <form method="post" action="${askAction(base, chat)}" class="stack-form" data-waiting="${ASKING}">
+            ${csrfField(ctx)}
+            <label class="field">Question <textarea name="question" rows="3" maxlength="2000" required>
+${refused?.question ?? ''}</textarea></label>
+            <button type="submit" class="button button--primary">Ask</button>
+          </form>`,
+      )}
       <section class="card">
         <h2>What changed since the last run</h2>
         ${view.changes.lines.length
           ? html`<ul class="plain-list">${view.changes.lines.map((l) => html`<li class="prewrap">${linkCitations(l.text, l.citations)}</li>`)}</ul>`
           : html`<p class="muted">Nothing to compare yet.</p>`}
-      </section>
-      <section class="card">
-        <h2>Conversation</h2>
-        ${view.messages.length === 0 ? html`<p class="muted">No questions yet.</p>` : ''}
-        ${view.messages.map(
-          (m) => html`<div class="message message--${m.role}">
-            <p class="message__meta"><strong>${SOURCE_LABELS[m.source]}</strong> <span class="muted">${formatTime(m.createdAt)}</span></p>
-            <div class="prewrap">${linkCitations(m.content, m.citations)}</div>
-          </div>`,
-        )}
-        <form method="post" action="/projects/${project.id}/assistant/ask" class="stack-form" data-waiting="Waiting for the answer… this can take a minute">
-          ${csrfField(ctx)}
-          <label class="field">Question <textarea name="question" rows="3" maxlength="2000" required></textarea></label>
-          <button type="submit" class="button button--primary">Ask</button>
-        </form>
       </section>
       <section class="card">
         <h2>Notes</h2>

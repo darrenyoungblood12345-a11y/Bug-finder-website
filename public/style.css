@@ -236,6 +236,95 @@ h1, h2, h3, h4, h5 { line-height: 1.25; margin: 0 0 0.5rem; }
 .citation__project { font-size: 0.875em; font-weight: 600; }
 .agent-projects__item { overflow-wrap: anywhere; }
 
+/*
+ * Chats: the past chats in a column beside the open one. On a narrow screen the column goes
+ * above the chat, and its search and list fold behind the "Past chats" button, which is the
+ * label of the checkbox before them.
+ */
+
+.chat {
+  display: grid;
+  grid-template-columns: 16rem minmax(0, 1fr);
+  gap: var(--space);
+  align-items: start;
+  margin-bottom: var(--space);
+}
+
+.chat__rail {
+  position: sticky;
+  top: var(--space);
+  max-height: calc(100vh - 2 * var(--space));
+  overflow-y: auto;
+  padding: 0.75rem;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+}
+.chat__main { min-width: 0; margin-bottom: 0; }
+.chat__rail-top { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.75rem; }
+/* Two classes, so that the button rule further down does not show the label on a wide screen. */
+.chat__toggle, .chat__rail .chat__toggle-label { display: none; }
+.chat__search { display: flex; gap: 0.5rem; margin-bottom: 0.5rem; }
+
+.chat__search input,
+.field input[type="text"] {
+  font: inherit;
+  padding: 0.3rem 0.5rem;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background: var(--color-surface);
+  color: var(--color-text);
+}
+.chat__search input { flex: 1; min-width: 0; }
+.field input[type="text"] { display: block; width: 100%; margin-top: 0.25rem; }
+.chat__found { margin: 0 0 0.5rem; font-size: 0.875rem; }
+.chat-list { list-style: none; padding: 0; margin: 0; }
+
+.chat-list__item {
+  display: block;
+  padding: 0.45rem 0.6rem;
+  margin-bottom: 0.25rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  color: var(--color-text);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+.chat-list__item:hover { background: var(--color-bg); }
+.chat-list__item--current { background: var(--color-active-bg); border-color: var(--color-link); }
+.chat-list__title { display: block; font-weight: 600; }
+.chat-list__meta { display: block; font-size: 0.8125rem; color: var(--color-muted); }
+
+.chat__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 1rem;
+  padding-bottom: 0.5rem;
+  margin-bottom: var(--space);
+  border-bottom: 1px solid var(--color-border);
+}
+.chat__title { margin: 0 auto 0 0; min-width: 0; overflow-wrap: anywhere; }
+.chat__action summary { cursor: pointer; color: var(--color-link); font-size: 0.875rem; }
+.chat__action[open] { flex-basis: 100%; }
+.chat__action form { margin-top: 0.5rem; }
+.chat__action .field { flex: 1 1 14rem; margin-bottom: 0; }
+.chat__empty { padding: 2rem 0; text-align: center; }
+.chat__starters { display: flex; flex-wrap: wrap; justify-content: center; gap: 0.5rem; }
+
+@media (max-width: 48rem) {
+  .chat { grid-template-columns: minmax(0, 1fr); }
+  .chat__rail { position: static; max-height: none; }
+  .chat__rail-top { margin-bottom: 0; }
+  .chat__rail .chat__toggle-label { display: inline-block; }
+  /* Out of sight, but still reached with the keyboard. */
+  .chat__toggle { display: block; position: absolute; width: 1px; height: 1px; opacity: 0; }
+  .chat__toggle:focus-visible + .chat__rail-top .chat__toggle-label { outline: 2px solid var(--color-link); outline-offset: 2px; }
+  .chat__toggle:checked + .chat__rail-top .chat__toggle-label { background: var(--color-active-bg); }
+  .chat__past { display: none; margin-top: 0.75rem; }
+  .chat__toggle:checked ~ .chat__past { display: block; }
+}
+
 /* Export: the whole report in one box */
 
 .export__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; }
