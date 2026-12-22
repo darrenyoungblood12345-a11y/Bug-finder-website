@@ -232,8 +232,8 @@ when output was truncated or a field was no longer tested. Old results and findi
 are not automatically repaired, and old evidence can affect later projections. For disposable
 demo data, configure a fresh `DATA_DIR` and rerun reviews; do not rely on old version 1 reports
 as evidence of fixes. This does not delete old data. Update the website and worker together:
-an older worker refuses version 2 jobs. Before upgrading, allow in-flight version 1 jobs to
-finish or plan to rerun them, since the updated website may reject all results in such a job.
+an older worker refuses version 2 jobs. Results of version 1 jobs that finish after the website
+was updated are still stored, under version 1 and with its limits.
 
 Supported stack for the assertions: `node-server-js@1`, a `server.js` at the repository root
 with no dependencies to install. Anything else is reported as unsupported.

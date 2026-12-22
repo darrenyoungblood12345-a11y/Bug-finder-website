@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { CONTRACT_VERSION, checkRefKey } from '../lab/contract.ts';
 import type { CheckRef, JobAcceptedV1, JobRequestV1, JobStatusV1, LabErrorCode } from '../lab/contract.ts';
-import { CHECK_CATALOG } from '../checks/catalog.ts';
+import { CHECK_CATALOG, findCatalogEntry } from '../checks/catalog.ts';
 import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
 import {
@@ -462,9 +462,10 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     if (status.state === 'complete' && (status.results ?? []).map((r) => checkRefKey(r.check)).join(',') !== want) {
       return 'its results do not match the requested checks';
     }
-    // Only an assertion can pass or fail: a result must be of the kind the catalog gives its check.
+    // Only an assertion can pass or fail: a result must be of the kind the catalog gives its check,
+    // in the version this run asked for. That version may since have been replaced for new reviews.
     for (const result of status.results ?? []) {
-      const entry = CHECK_CATALOG.find((candidate) => checkRefKey(candidate.ref) === checkRefKey(result.check));
+      const entry = findCatalogEntry(result.check);
       if (!entry || entry.kind !== result.kind) return 'a result is not of the kind its check has in the catalog';
     }
     return null;
