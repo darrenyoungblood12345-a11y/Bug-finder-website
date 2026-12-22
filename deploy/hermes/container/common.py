@@ -20,13 +20,13 @@ TEMPLATE = Path("/opt/bugfinder/template")
 MARKER = ".bug-finder-agent"
 AGENT_NAME = re.compile(r"^(bfp?)-[0-9a-f]{24}$")
 MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$")
+# What this container shows the agent door when it asks the model something.
+MODEL_TOKEN = re.compile(r"^bfu-[0-9a-f]{24}\.[0-9a-f]{64}$")
 MEMORY_FILES = ("MEMORY.md", "USER.md")
 # The agent door, by the name it has on this container's private network. It is the only
 # address a container can reach, and it adds the model server's key itself.
 DOOR_MODEL_URL = "http://door:8081/v1"
 GATEWAY_PORT = 8642
-# Settings of the shared listener: they belong to the container, never to one agent's home.
-LISTENER_KEYS = re.compile(r"^\s*(?:export\s+)?API_SERVER_(?:ENABLED|KEY|PORT|HOST|CORS_ORIGINS|MODEL_NAME)\s*=")
 # The only tool an agent gets is its own memory. `no_mcp` keeps MCP servers out as well.
 TOOLSETS = {"api_server": ["memory", "no_mcp"]}
 
@@ -54,12 +54,16 @@ def model_settings():
         raise SetupError("settings", "AGENT_MODEL_CONTEXT_TOKENS is not a number") from None
     if window < 4096:
         raise SetupError("settings", "AGENT_MODEL_CONTEXT_TOKENS is too small")
+    token = os.environ.get("AGENT_MODEL_TOKEN", "")
+    if not MODEL_TOKEN.match(token):
+        raise SetupError("settings", "AGENT_MODEL_TOKEN is missing or not a token")
     return {
         "provider": "custom",
         "default": name,
         "base_url": DOOR_MODEL_URL,
-        # Not a key: the door replaces it with the real one on the way out.
-        "api_key": "held-by-the-agent-door",
+        # Not the model server's key: it opens the door's model port for this container, and
+        # the door puts the real key in its place on the way out.
+        "api_key": token,
         "context_length": window,
     }
 
@@ -108,18 +112,12 @@ def is_set_up(agent_dir):
 
 
 def clean_env(agent_dir):
-    """An agent's home holds no listener settings and no key: the container has one of each."""
-    env = Path(agent_dir) / ".env"
+    """An agent's home holds no settings file of its own: the listener and its key belong to
+    the container, and nothing else is set per agent."""
     try:
-        current = env.read_text(encoding="utf-8")
+        (Path(agent_dir) / ".env").unlink()
     except FileNotFoundError:
-        return
-    kept = [line for line in current.split("\n") if not LISTENER_KEYS.match(line)]
-    while kept and not kept[-1].strip():
-        kept.pop()
-    wanted = "\n".join(kept) + "\n"
-    if wanted != current:
-        write_private(env, wanted)
+        pass
 
 
 def install_agent_files(agent_dir, kind):

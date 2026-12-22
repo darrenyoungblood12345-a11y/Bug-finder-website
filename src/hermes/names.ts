@@ -1,4 +1,5 @@
 import { createHash, createHmac } from 'node:crypto';
+import { modelTokenFor } from './door.ts';
 
 /**
  * Names of the Hermes agents the site uses. Hermes accepts `[a-z0-9][a-z0-9_-]{0,63}`; the
@@ -78,4 +79,13 @@ export function containerKeyFor(secret: string, container: string): string {
 /** The key to the agent door's own routes (who used which container, and when). Only the agent manager uses it. */
 export function doorControlKeyFor(secret: string): string {
   return createHmac('sha256', secret).update('bug-finder-door-control:v1', 'utf8').digest('hex');
+}
+
+/**
+ * What one user's container shows the agent door when it asks the model something. The agent
+ * manager gives it to the container at its start; the door can make the same and compares.
+ * It opens the door's model port and nothing else.
+ */
+export function containerModelTokenFor(secret: string, container: string): string {
+  return modelTokenFor(doorControlKeyFor(secret), container);
 }

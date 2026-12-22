@@ -4,13 +4,13 @@ import { orAborted } from '../core/abort.ts';
 import { InferenceUnavailableError } from '../core/errors.ts';
 import type { Logger } from '../compose.ts';
 import type { AgentClient, AgentDirectory, AgentReadiness, AgentRun, ModelChatRequest, ModelChatResponse } from '../core/ports.ts';
-import { AgentHttpError, AgentRunAbandonedError, agentPath, createHermesAgentClient } from './client.ts';
+import { AgentHttpError, AgentRunAbandonedError, SHORT_ANSWER_BYTES, agentPath, createHermesAgentClient, readJson } from './client.ts';
 import type { AgentRunJournal, HermesAgentClient, HermesClientDeps } from './client.ts';
 import { createAgentLine } from './line.ts';
 import type { Place } from './line.ts';
-import { DOOR_ROUTES } from './door.ts';
+import { DOOR_KEY_HEADER, DOOR_ROUTES } from './door.ts';
 import { MANAGER_ROUTES } from './manager.ts';
-import { agentKeyFor, agentKindOf, agentNameFor, containerKeyFor, isUserContainerName, personalAgentNameFor, userContainerNameFor } from './names.ts';
+import { agentKeyFor, agentKindOf, agentNameFor, containerKeyFor, doorControlKeyFor, isUserContainerName, personalAgentNameFor, userContainerNameFor } from './names.ts';
 
 const ensureReplySchema = z.object({ name: z.string(), created: z.boolean() });
 const healthSchema = z.object({ ok: z.boolean() });
@@ -108,6 +108,10 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
   const stopping = new AbortController();
   const siteStopping = () => new InferenceUnavailableError('The site is stopping');
 
+  /** What the agent door asks of the website before it passes anything to a user's container. */
+  const doorKey = containers && hermes.agentKeySecret ? doorControlKeyFor(hermes.agentKeySecret) : null;
+  const doorHeaders = (where: Address): Record<string, string> => (where.container !== null && doorKey !== null ? { [DOOR_KEY_HEADER]: doorKey } : {});
+
   function keyFor(where: Address): string {
     if (where.container !== null) return containerKeyFor(hermes.agentKeySecret as string, where.container);
     return hermes.agentKeySecret ? agentKeyFor(hermes.agentKeySecret, where.name) : (hermes.apiKey as string);
@@ -139,7 +143,7 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
       }
       let created: boolean;
       try {
-        const parsed = ensureReplySchema.parse(await response.json());
+        const parsed = ensureReplySchema.parse(await readJson(response, SHORT_ANSWER_BYTES));
         if (parsed.name !== name) throw new Error('name');
         created = parsed.created;
       } catch {
@@ -159,7 +163,7 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
   function gatewayGet(where: Address, path: string, signal: AbortSignal = AbortSignal.timeout(checkTimeoutMs)): Promise<Response> {
     return doFetch(`${gatewayOf(where)}${agentPath(where.name, path)}`, {
       method: 'GET',
-      headers: { accept: 'application/json', authorization: `Bearer ${keyFor(where)}` },
+      headers: { ...doorHeaders(where), accept: 'application/json', authorization: `Bearer ${keyFor(where)}` },
       signal,
       redirect: 'error',
     });
@@ -205,7 +209,7 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
     }
     let enabled: string[];
     try {
-      enabled = toolsetsSchema.parse(await response.json()).data.filter((t) => t.enabled).map((t) => t.name);
+      enabled = toolsetsSchema.parse(await readJson(response, SHORT_ANSWER_BYTES)).data.filter((t) => t.enabled).map((t) => t.name);
     } catch {
       throw new InferenceUnavailableError("The agent's tools could not be checked");
     }
@@ -223,6 +227,7 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
         agentName: where.name,
         recordAs: recordedAs(where),
         apiKey: keyFor(where),
+        headers: doorHeaders(where),
         contextTokens: options.model.contextTokens,
         maxOutputTokens: options.model.maxOutputTokens,
         timeoutMs: options.model.timeoutMs,
@@ -249,7 +254,7 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
         await discard(response);
         return false;
       }
-      return healthSchema.safeParse(await response.json()).data?.ok === true;
+      return healthSchema.safeParse(await readJson(response, SHORT_ANSWER_BYTES)).data?.ok === true;
     } catch {
       return false;
     }
@@ -280,7 +285,7 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
           await discard(response);
           return response.status === 404 ? 'missing' : 'refused';
         }
-        const parsed = toolsetsSchema.safeParse(await response.json());
+        const parsed = toolsetsSchema.safeParse(await readJson(response, SHORT_ANSWER_BYTES));
         return parsed.success && parsed.data.data.every((t) => !t.enabled || t.name === ALLOWED_TOOLSET) ? 'memory-only' : 'refused';
       } catch {
         return 'refused';
@@ -329,7 +334,7 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
           await discard(response);
           return null;
         }
-        return setUpSchema.safeParse(await response.json()).data?.set_up ?? null;
+        return setUpSchema.safeParse(await readJson(response, SHORT_ANSWER_BYTES)).data?.set_up ?? null;
       } catch {
         return null;
       }

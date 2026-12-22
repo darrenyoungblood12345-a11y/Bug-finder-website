@@ -3,8 +3,9 @@
 The settings are written anew on every start, from the image and the container's environment,
 for the default home and for every agent that is set up. So a change of the model, or of the
 standing instructions in a new image, reaches existing agents the next time their container
-starts, and nothing an agent wrote into its own settings outlives a restart. Memory is never
-touched here.
+starts, and the settings files are the image's again after every restart. Memory is never
+touched here. The rest of Hermes' home is the user's own storage and is kept as it is: this
+is not a way to clean a container that was taken over (remove its storage for that).
 """
 import os
 import sys
@@ -33,7 +34,11 @@ def main():
             kind = agent_kind(agent_dir.name)
             if kind is not None and is_set_up(agent_dir):
                 install_agent_files(agent_dir, kind)
-    env = {name: value for name, value in os.environ.items() if name != "API_SERVER_KEY"}
+    # Hermes reads the key from the file above. Neither secret stays in the environment, and
+    # nothing Hermes starts is loaded from the user's storage (see the Dockerfile).
+    env = {name: value for name, value in os.environ.items() if name not in ("API_SERVER_KEY", "AGENT_MODEL_TOKEN")}
+    env.update({"HOME": "/tmp", "PYTHONNOUSERSITE": "1"})
+    os.chdir("/tmp")
     os.execvpe("hermes", ["hermes", "gateway", "run"], env)
 
 

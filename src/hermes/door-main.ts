@@ -3,6 +3,8 @@
  * (src/hermes/containers.ts) from the image in deploy/hermes/door:
  *   node door-main.ts
  */
+import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import { createDoor } from './door.ts';
 
@@ -17,19 +19,50 @@ function port(name: string, fallback: number): number {
   return value;
 }
 
-/**
- * The door's address on the network it was started on. The agent manager starts it on one
- * network and attaches the users' networks afterwards, so at this moment there is exactly one.
- */
-function frontAddress(): string {
-  const found: string[] = [];
-  for (const addresses of Object.values(os.networkInterfaces())) {
-    for (const address of addresses ?? []) {
-      if (!address.internal && address.family === 'IPv4') found.push(address.address);
+/** This container's IPv4 addresses, with the networks they are on. */
+function addresses(): Array<{ name: string; address: string; cidr: string }> {
+  const found: Array<{ name: string; address: string; cidr: string }> = [];
+  for (const [name, list] of Object.entries(os.networkInterfaces())) {
+    for (const one of list ?? []) {
+      if (!one.internal && one.family === 'IPv4' && one.cidr) found.push({ name, address: one.address, cidr: one.cidr });
     }
   }
-  if (found.length !== 1) throw new Error(`the door must start on exactly one network, found ${found.length} addresses`);
-  return found[0] as string;
+  return found;
+}
+
+/**
+ * The door's address on the network it was started on: the one the way out goes through. The
+ * users' networks have no way out, so it is the same one after Docker has restarted the door
+ * with all of them attached.
+ */
+function frontAddress(): string {
+  const all = addresses();
+  if (all.length === 1) return (all[0] as { address: string }).address;
+  let routes = '';
+  try {
+    routes = fs.readFileSync('/proc/net/route', 'utf8');
+  } catch {
+    // Not Linux: there is nothing to tell the networks apart by.
+  }
+  for (const line of routes.split('\n').slice(1)) {
+    const [name, destination] = line.split('\t');
+    const found = destination === '00000000' ? all.find((one) => one.name === name) : undefined;
+    if (found) return found.address;
+  }
+  throw new Error(`the network the door was started on cannot be told from the others (${all.length} addresses, no way out through any)`);
+}
+
+/** True for an address on one of the users' networks: any network the door is on but the one it was started on. */
+function onUserNetwork(front: string): (address: string) => boolean {
+  return (address) => {
+    if (!net.isIPv4(address)) return false;
+    const users = new net.BlockList();
+    for (const one of addresses()) {
+      const [network, prefix] = one.cidr.split('/');
+      if (one.address !== front && network && prefix) users.addSubnet(network, Number(prefix), 'ipv4');
+    }
+    return users.check(address, 'ipv4');
+  };
 }
 
 function main(): void {
@@ -38,7 +71,7 @@ function main(): void {
   if (modelBaseUrl === null) throw new Error('DOOR_MODEL_BASE_URL is required');
   if (controlKey === null) throw new Error('DOOR_CONTROL_KEY is required');
   const front = setting('DOOR_FRONT_ADDRESS') ?? frontAddress();
-  const door = createDoor({ modelBaseUrl, modelApiKey: setting('DOOR_MODEL_API_KEY'), controlKey, frontAddress: front });
+  const door = createDoor({ modelBaseUrl, modelApiKey: setting('DOOR_MODEL_API_KEY'), controlKey, frontAddress: front, agentAddressAllowed: onUserNetwork(front) });
   const inboundPort = port('DOOR_INBOUND_PORT', 8080);
   const modelPort = port('DOOR_MODEL_PORT', 8081);
   door.inbound.listen(inboundPort, front, () => console.log(`[door] inbound on ${front}:${inboundPort}`));
@@ -57,6 +90,9 @@ function main(): void {
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
 }
+
+// One request that goes wrong in a way nobody foresaw must not take the door from everyone.
+process.on('uncaughtException', (error) => console.error(`[door] unexpected error: ${error instanceof Error ? error.message : String(error)}`));
 
 try {
   main();

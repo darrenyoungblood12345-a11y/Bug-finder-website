@@ -3,7 +3,9 @@ import { InferenceUnavailableError } from '../../src/core/errors.ts';
 import { openStore } from '../../src/db/index.ts';
 import { CANARY_AGENT, createHermesAgents } from '../../src/hermes/agents.ts';
 import type { HermesAgentsOptions } from '../../src/hermes/agents.ts';
-import { agentKeyFor, agentNameFor, containerKeyFor, personalAgentNameFor, userContainerNameFor } from '../../src/hermes/names.ts';
+import { RUN_ANSWER_BYTES, SHORT_ANSWER_BYTES, readJson } from '../../src/hermes/client.ts';
+import { DOOR_KEY_HEADER } from '../../src/hermes/door.ts';
+import { agentKeyFor, agentNameFor, containerKeyFor, doorControlKeyFor, personalAgentNameFor, userContainerNameFor } from '../../src/hermes/names.ts';
 import { CHAT, GATEWAY, KEY_SECRET, MANAGER, MANAGER_SECRET, MODEL_LIMITS, SHARED_KEY, fakeHost, fakeTime, hermesConfig, json } from './helpers.ts';
 import type { Call, FakeHost, RunEnd } from './helpers.ts';
 
@@ -79,6 +81,8 @@ function containerHost(): ContainerHost {
         const match = /^\/u\/(bfu-[0-9a-f]{24})(\/.*)$/.exec(call.path);
         if (!match) return json({ error: { code: 'not_found' } }, 404);
         const [, container, rest] = match as unknown as [string, string, string];
+        // The door passes nothing on without its own key, whatever else the request carries.
+        if (headers.get(DOOR_KEY_HEADER) !== doorControlKeyFor(KEY_SECRET)) return json({ error: { code: 'unauthorized' } }, 401);
         if (!host.running.has(container)) return json({ error: { code: 'container_unreachable' } }, 503);
         return host.gateway(container).fetch(`${GATEWAY}${rest}${new URL(url).search}`, init);
       }
@@ -188,6 +192,48 @@ describe('agents in one container per user: asking', () => {
 
     expect((await (await agents.clientFor('usr_alice', 'prj_shop')).chat(CHAT)).content).toBe(`answer from ${ALICE_SHOP}`);
     expect(host.managerCalls()).toEqual(Array(2).fill(`PUT /v1/users/${ALICE}/agents/${ALICE_SHOP}`));
+  });
+
+  it('does not ask again when the door says the container failed after it got the question', async () => {
+    const host = containerHost();
+    const { agents } = site(host);
+    host.afterEnsure = (container) => {
+      const inner = host.gateway(container);
+      const real = inner.fetch;
+      inner.fetch = (async (input: string | URL | Request, init: RequestInit = {}) => {
+        // 502: the run may have started. A second one would have two runs write to one agent.
+        if ((init.method ?? 'GET') === 'POST' && String(input).endsWith('/v1/runs')) return json({ error: { code: 'answer_failed' } }, 502);
+        return real(input, init);
+      }) as typeof fetch;
+    };
+
+    await expect((await agents.clientFor('usr_alice', 'prj_shop')).chat(CHAT)).rejects.toBeInstanceOf(InferenceUnavailableError);
+    expect(host.managerCalls()).toEqual([`PUT /v1/users/${ALICE}/agents/${ALICE_SHOP}`]);
+  });
+
+  it('gives up on an answer from a container that does not end, long before it could fill the memory', async () => {
+    const host = containerHost();
+    const { agents } = site(host);
+    let sent = 0;
+    host.afterEnsure = (container) => {
+      const inner = host.gateway(container);
+      const real = inner.fetch;
+      inner.fetch = (async (input: string | URL | Request, init: RequestInit = {}) => {
+        if (!String(input).endsWith('/v1/toolsets')) return real(input, init);
+        // A container that was taken over answers the question about its tools without end.
+        const endless = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            sent += 65_536;
+            controller.enqueue(new Uint8Array(65_536).fill(0x20));
+          },
+        });
+        return new Response(endless, { status: 200, headers: { 'content-type': 'application/json' } });
+      }) as typeof fetch;
+    };
+
+    await expect((await agents.clientFor('usr_alice', 'prj_shop')).chat(CHAT)).rejects.toBeInstanceOf(InferenceUnavailableError);
+    expect(sent).toBeLessThan(SHORT_ANSWER_BYTES + 1024 * 1024);
+    expect(host.gateway(ALICE).runStarts()).toHaveLength(0);
   });
 
   it('gives up after that one more try', async () => {
@@ -350,5 +396,43 @@ describe('agents in one container per user: runs left over from an earlier proce
     expect(store.listAgentRuns()).toEqual([]);
     expect(profiles.calls).toEqual([]);
     store.close();
+  });
+});
+
+describe('reading an answer of the agent host', () => {
+  it('reads JSON up to the size it is given', async () => {
+    expect(await readJson(json({ a: 1 }), 64)).toEqual({ a: 1 });
+    await expect(readJson(json({ a: 'x'.repeat(100) }), 64)).rejects.toThrow(/too large/);
+    await expect(readJson(new Response('not json'), 64)).rejects.toThrow();
+    await expect(readJson(new Response(null, { status: 200 }), 64)).rejects.toThrow();
+  });
+
+  it('refuses an answer that says it is too large without reading it', async () => {
+    let read = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        read = true;
+        controller.close();
+      },
+    });
+    await expect(readJson(new Response(body, { headers: { 'content-length': String(RUN_ANSWER_BYTES + 1) } }), RUN_ANSWER_BYTES)).rejects.toThrow(/too large/);
+    expect(read).toBe(false);
+  });
+
+  it('stops reading an answer that goes on past the size', async () => {
+    let sent = 0;
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        sent += 1024;
+        controller.enqueue(new Uint8Array(1024).fill(0x20));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    await expect(readJson(new Response(body), 16 * 1024)).rejects.toThrow(/too large/);
+    expect(sent).toBeLessThan(64 * 1024);
+    expect(cancelled).toBe(true);
   });
 });

@@ -1,5 +1,5 @@
 import type { DockerRun } from '../../src/hermes/containers.ts';
-import { DOOR_ROUTES } from '../../src/hermes/door.ts';
+import { DOOR_KEY_HEADER, DOOR_ROUTES } from '../../src/hermes/door.ts';
 
 type Result = { code: number; stdout: string; stderr: string };
 const ok = (stdout = ''): Result => ({ code: 0, stdout: stdout === '' ? '' : `${stdout}\n`, stderr: '' });
@@ -25,7 +25,8 @@ export interface FakeDocker {
   /** Everything every command was given: arguments, environment and standard input. */
   calls: Array<{ args: string[]; env: Record<string, string>; input: string | undefined }>;
   containers: Map<string, FakeContainer>;
-  networks: Map<string, { internal: boolean; labels: Record<string, string> }>;
+  /** `hostOnIt`: this machine has an address on the network, as Docker gives it unless told otherwise. */
+  networks: Map<string, { internal: boolean; hostOnIt: boolean; labels: Record<string, string> }>;
   volumes: Map<string, { device: string; labels: Record<string, string> }>;
   images: Set<string>;
   /** Profiles in each user's storage, which outlives the container. */
@@ -41,6 +42,8 @@ export interface FakeDocker {
   doorCounts: boolean;
   /** What `docker info` says about limits. */
   limits: string;
+  /** False imitates a Docker that takes the options that keep this machine off a network and does nothing with them. */
+  keepsHostOff: boolean;
   /** What ensure_agent.py prints, when a test wants something else than the usual. */
   ensureScript: ((container: string, agent: string) => Result) | null;
   /** The door's clock, and when it last saw each container asked. */
@@ -89,6 +92,7 @@ export function fakeDocker(doorPort: number, clock: () => number): FakeDocker {
     gatewaysAnswer: true,
     doorCounts: true,
     limits: 'true true true',
+    keepsHostOff: true,
     ensureScript: null,
     doorNow: clock,
     asked: new Map(),
@@ -139,10 +143,16 @@ export function fakeDocker(doorPort: number, clock: () => number): FakeDocker {
 
       if (command === 'network') {
         if (sub === 'ls') return ok(matching(world.networks, args).join('\n'));
-        if (sub === 'inspect') return world.networks.has(last) ? ok(last) : fail(`Error response from daemon: network ${last} not found`);
+        if (sub === 'inspect') {
+          const network = world.networks.get(last);
+          if (!network) return fail(`Error response from daemon: network ${last} not found`);
+          if (!(valueOf(args, '--format') ?? '').includes('.Internal')) return ok(last);
+          return ok(`${network.internal} ${network.labels['bugfinder.instance'] ?? ''} ${network.hostOnIt ? '172.30.0.1' : ''}`);
+        }
         if (sub === 'create') {
           if (world.networks.has(last)) return fail(`network with name ${last} already exists`);
-          world.networks.set(last, { internal: args.includes('--internal'), labels: labelsOf(args) });
+          const asksHostOff = args.includes('com.docker.network.bridge.gateway_mode_ipv4=isolated') && args.includes('com.docker.network.bridge.inhibit_ipv4=true');
+          world.networks.set(last, { internal: args.includes('--internal'), hostOnIt: !(asksHostOff && world.keepsHostOff), labels: labelsOf(args) });
           return ok('net-id');
         }
         if (sub === 'connect') {
@@ -184,13 +194,16 @@ export function fakeDocker(doorPort: number, clock: () => number): FakeDocker {
         const agent = rest.at(-1) as string;
         const profiles = world.profiles.get(container.name) ?? new Set<string>();
         world.profiles.set(container.name, profiles);
-        if (rest[2]?.endsWith('/ensure_agent.py')) {
+        const script = rest.find((arg) => arg.endsWith('.py')) ?? '';
+        // Scripts run with a time limit inside the container, and without the user's own Python packages.
+        if (rest.slice(1, 6).join(' ') !== 'timeout --signal=KILL 60 python -I') return fail('fake docker: a script must run under timeout and python -I', 64);
+        if (script.endsWith('/ensure_agent.py')) {
           if (world.ensureScript) return world.ensureScript(container.name, agent);
           const created = !profiles.has(agent);
           profiles.add(agent);
           return ok(JSON.stringify({ created }));
         }
-        if (rest[2]?.endsWith('/import_memory.py')) {
+        if (script.endsWith('/import_memory.py')) {
           const key = `${container.name}/${agent}`;
           if (world.memory.has(key)) return { code: 3, stdout: `${JSON.stringify({ error: 'has_memory' })}\n`, stderr: '' };
           const files = JSON.parse(options.input ?? '{}') as Record<string, string>;
@@ -217,6 +230,8 @@ export function fakeDocker(doorPort: number, clock: () => number): FakeDocker {
       }
       const match = /^\/u\/(bfu-[0-9a-f]{24})\/health$/.exec(url.pathname);
       if (match) {
+        const doorKey = [...world.containers.values()].find((c) => c.labels['bugfinder.role'] === 'door')?.env.DOOR_CONTROL_KEY;
+        if (new Headers(init.headers).get(DOOR_KEY_HEADER) !== doorKey) return json({ error: { code: 'unauthorized' } }, 401);
         const container = world.containers.get(match[1] as string);
         const door = [...world.containers.values()].find((c) => c.labels['bugfinder.role'] === 'door');
         const reachable = container?.running && [...container.networks].some((network) => door?.networks.has(network));

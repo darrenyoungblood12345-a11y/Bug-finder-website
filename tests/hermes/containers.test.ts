@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ContainerError, createContainerProvisioner } from '../../src/hermes/containers.ts';
 import type { ContainerSettings } from '../../src/hermes/containers.ts';
-import { agentNameFor, containerKeyFor, doorControlKeyFor, personalAgentNameFor, userContainerNameFor } from '../../src/hermes/names.ts';
+import { agentNameFor, containerKeyFor, containerModelTokenFor, doorControlKeyFor, personalAgentNameFor, userContainerNameFor } from '../../src/hermes/names.ts';
 import { fakeDocker } from './fake-docker.ts';
 
 const KEY_SECRET = 'k'.repeat(48);
@@ -86,7 +86,7 @@ describe('container manager: the agent door', () => {
     }
     expect(args).not.toContain('--privileged');
     expect(args).not.toContain('docker.sock');
-    expect(docker.networks.get('bftest-door')).toEqual({ internal: false, labels: { 'bugfinder.role': 'door-net', 'bugfinder.instance': 'bftest' } });
+    expect(docker.networks.get('bftest-door')).toEqual({ internal: false, hostOnIt: true, labels: { 'bugfinder.role': 'door-net', 'bugfinder.instance': 'bftest' } });
     expect(log.some((line) => line.includes('agent door started'))).toBe(true);
   });
 
@@ -96,12 +96,12 @@ describe('container manager: the agent door', () => {
     await containers.ensure(ALICE, ALICE_OWN);
     await containers.importMemory(ALICE, ALICE_SHOP, { 'MEMORY.md': 'remembered' });
 
-    const secrets = [KEY_SECRET, MODEL_KEY, doorControlKeyFor(KEY_SECRET), containerKeyFor(KEY_SECRET, ALICE)];
+    const secrets = [KEY_SECRET, MODEL_KEY, doorControlKeyFor(KEY_SECRET), containerKeyFor(KEY_SECRET, ALICE), containerModelTokenFor(KEY_SECRET, ALICE)];
     for (const command of docker.commands) for (const secret of secrets) expect(command).not.toContain(secret);
 
     // They travel in the command's environment, and each only to the container that needs it.
     expect(docker.containers.get('bftest-door')?.env).toEqual({ DOOR_MODEL_BASE_URL: 'http://models.internal:8000/v1', DOOR_MODEL_API_KEY: MODEL_KEY, DOOR_CONTROL_KEY: doorControlKeyFor(KEY_SECRET) });
-    expect(docker.containers.get(ALICE)?.env).toEqual({ API_SERVER_KEY: containerKeyFor(KEY_SECRET, ALICE) });
+    expect(docker.containers.get(ALICE)?.env).toEqual({ API_SERVER_KEY: containerKeyFor(KEY_SECRET, ALICE), AGENT_MODEL_TOKEN: containerModelTokenFor(KEY_SECRET, ALICE) });
     for (const call of docker.calls) {
       const name = call.args[0] === 'run' ? call.args[call.args.indexOf('--name') + 1] : null;
       if (name === null) expect(call.env).toEqual({});
@@ -197,6 +197,7 @@ describe('container manager: one container per user', () => {
       `--network ${ALICE}-net`,
       `--volume ${ALICE}:/data`,
       '--env API_SERVER_KEY ',
+      '--env AGENT_MODEL_TOKEN ',
       '--env AGENT_MODEL_NAME=test-model',
       '--env AGENT_MODEL_CONTEXT_TOKENS=32000',
     ]) {
@@ -206,7 +207,8 @@ describe('container manager: one container per user', () => {
     // One mount, and it is the user's own storage.
     expect(container?.args.filter((arg) => arg === '--volume' || arg === '-v' || arg === '--mount')).toEqual(['--volume']);
 
-    expect(docker.networks.get(`${ALICE}-net`)).toEqual({ internal: true, labels: { 'bugfinder.role': 'agent-net', 'bugfinder.instance': 'bftest' } });
+    // No way out of its network, and this machine is not on it either.
+    expect(docker.networks.get(`${ALICE}-net`)).toEqual({ internal: true, hostOnIt: false, labels: { 'bugfinder.role': 'agent-net', 'bugfinder.instance': 'bftest' } });
     expect([...(container?.networks ?? [])]).toEqual([`${ALICE}-net`]);
     expect(docker.containers.get('bftest-door')?.networks.has(`${ALICE}-net`)).toBe(true);
     expect(docker.commands).toContain(`network connect --alias door ${ALICE}-net bftest-door`);
@@ -240,7 +242,7 @@ describe('container manager: one container per user', () => {
 
     expect(docker.commands.filter((c) => c.startsWith('run ') && c.includes(`--name ${ALICE}`))).toHaveLength(1);
     expect([...(docker.profiles.get(ALICE) ?? [])].sort()).toEqual([ALICE_SHOP, ALICE_OWN].sort());
-    expect(docker.commands).toContain(`exec ${ALICE} python /opt/bugfinder/bin/ensure_agent.py ${ALICE_SHOP}`);
+    expect(docker.commands).toContain(`exec ${ALICE} timeout --signal=KILL 60 python -I /opt/bugfinder/bin/ensure_agent.py ${ALICE_SHOP}`);
   });
 
   it('refuses a name that is not a user container or not an agent, before Docker hears of it', async () => {
@@ -335,19 +337,20 @@ describe('container manager: one container per user', () => {
     expect(containers.isSetUp(ALICE, ALICE_OWN)).toBe(false);
   });
 
-  it('changes containers one at a time, even when asked for many at once', async () => {
+  it('starts and stops containers one at a time, even when asked for many at once', async () => {
     const { docker, build } = setup({ maxRunning: 5 });
     let inside = 0;
     let most = 0;
     const real = docker.run;
     docker.run = async (args, options) => {
-      inside += 1;
-      most = Math.max(most, inside);
+      // What happens inside one container may overlap with another's; what changes containers may not.
+      const changes = !['exec', 'logs'].includes(args[0] as string);
+      if (changes) most = Math.max(most, (inside += 1));
       await new Promise((resolve) => setTimeout(resolve, 1));
       try {
         return await real(args, options);
       } finally {
-        inside -= 1;
+        if (changes) inside -= 1;
       }
     };
     const containers = build();
@@ -355,6 +358,79 @@ describe('container manager: one container per user', () => {
     await Promise.all([containers.ensure(ALICE, ALICE_OWN), containers.ensure(BOB, BOB_OWN), containers.ensure(ALICE, ALICE_SHOP), containers.ensure(CAROL, CAROL_OWN)]);
     expect(most).toBe(1);
     expect(containers.running()).toEqual([ALICE, BOB, CAROL].sort());
+    expect(docker.commands.filter((c) => c.startsWith('run ') && c.includes(`--name ${ALICE} `))).toHaveLength(1);
+  });
+
+  it('lets one user\'s container hang without holding up another user', async () => {
+    const { docker, containers } = setup({ maxRunning: 3 });
+    await containers.start();
+    let release: () => void = () => undefined;
+    let hangs = 1;
+    const real = docker.run;
+    docker.run = async (args, options) => {
+      if (args[0] === 'exec' && args[1] === BOB && args.includes('/opt/bugfinder/bin/ensure_agent.py') && hangs-- > 0) await new Promise<void>((resolve) => (release = resolve));
+      return real(args, options);
+    };
+
+    const bob = containers.ensure(BOB, BOB_OWN);
+    expect(await containers.ensure(ALICE, ALICE_OWN)).toEqual({ created: true });
+    expect(await containers.ensure(CAROL, CAROL_OWN)).toEqual({ created: true });
+    // Bob's own next request waits for his first.
+    let second = 'waiting';
+    void containers.ensure(BOB, agentNameFor('usr_bob', 'prj_x')).then(() => (second = 'done'));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(second).toBe('waiting');
+
+    release();
+    expect(await bob).toEqual({ created: true });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(second).toBe('done');
+  });
+
+  it('treats a command that was killed for taking too long as failed', async () => {
+    const { docker, containers } = setup();
+    await containers.start();
+    docker.ensureScript = () => ({ code: 124, stdout: '', stderr: '' });
+    expect(await code(containers.ensure(ALICE, ALICE_OWN))).toBe('create_failed');
+    expect(containers.isSetUp(ALICE, ALICE_OWN)).toBe(false);
+  });
+
+  it('uses no network that this machine is on, or that it did not make itself', async () => {
+    const { docker, containers, log } = setup();
+    await containers.start();
+    // A Docker that knows nothing of the options makes an ordinary internal network.
+    docker.keepsHostOff = false;
+    expect(await code(containers.ensure(ALICE, ALICE_OWN))).toBe('start_failed');
+    expect(docker.containers.has(ALICE)).toBe(false);
+    expect(log.some((line) => line.includes('is not private to its container'))).toBe(true);
+
+    docker.keepsHostOff = true;
+    docker.networks.clear();
+    docker.networks.set('bftest-door', { internal: false, hostOnIt: true, labels: {} });
+    // Somebody made a network under Bob's name, open to the world.
+    docker.networks.set(`${BOB}-net`, { internal: false, hostOnIt: true, labels: {} });
+    expect(await code(containers.ensure(BOB, BOB_OWN))).toBe('start_failed');
+    expect(docker.containers.has(BOB)).toBe(false);
+    docker.networks.set(`${CAROL}-net`, { internal: true, hostOnIt: false, labels: { 'bugfinder.instance': 'someone-else' } });
+    expect(await code(containers.ensure(CAROL, CAROL_OWN))).toBe('start_failed');
+  });
+
+  it('starts the door again when it has gone, and clears what was behind it', async () => {
+    const { docker, containers, log } = setup();
+    await containers.start();
+    await containers.ensure(ALICE, ALICE_OWN);
+    const doorBefore = docker.containers.get('bftest-door');
+    docker.containers.get('bftest-door')!.running = false; // it crashed
+
+    expect(await containers.ensure(BOB, BOB_OWN)).toEqual({ created: true });
+
+    expect(docker.containers.get('bftest-door')).not.toBe(doorBefore);
+    expect(docker.containers.get('bftest-door')?.running).toBe(true);
+    expect(containers.running()).toEqual([BOB]);
+    expect(docker.containers.has(ALICE)).toBe(false);
+    expect(log.some((line) => line.includes('the agent door does not answer: starting it again'))).toBe(true);
+    // Alice's next question starts hers again, with what she had.
+    expect(await containers.ensure(ALICE, ALICE_OWN)).toEqual({ created: false });
   });
 });
 
@@ -375,6 +451,27 @@ describe('container manager: only a few run at the same time', () => {
     expect(docker.containers.has(BOB)).toBe(false);
     expect(docker.volumes.has(BOB)).toBe(true);
     expect(log.some((line) => line.includes(`container ${BOB} stopped to make room`))).toBe(true);
+  });
+
+  it('never stops a container that a request is being served with', async () => {
+    const { docker, containers, time } = setup({ maxRunning: 1, idleMs: 60_000 });
+    await containers.start();
+    let release: () => void = () => undefined;
+    const real = docker.run;
+    docker.run = async (args, options) => {
+      if (args[0] === 'exec' && args[1] === ALICE && args.includes('/opt/bugfinder/bin/ensure_agent.py')) await new Promise<void>((resolve) => (release = resolve));
+      return real(args, options);
+    };
+    const alice = containers.ensure(ALICE, ALICE_OWN);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    time.t += 3_600_000; // by the clock alone it would long be idle
+
+    await containers.sweep();
+    expect(await code(containers.ensure(BOB, BOB_OWN))).toBe('at_capacity');
+    expect(docker.containers.get(ALICE)?.running).toBe(true);
+
+    release();
+    expect(await alice).toEqual({ created: true });
   });
 
   it('turns the newcomer away while every running container was asked something a moment ago', async () => {
@@ -520,7 +617,7 @@ describe('container manager: bringing memory along', () => {
 
     expect(docker.memory.get(`${ALICE}/${ALICE_SHOP}`)).toEqual(files);
     const call = docker.calls.find((c) => c.args.join(' ').includes('import_memory.py'));
-    expect(call?.args).toEqual(['exec', '--interactive', ALICE, 'python', '/opt/bugfinder/bin/import_memory.py', ALICE_SHOP]);
+    expect(call?.args).toEqual(['exec', '--interactive', ALICE, 'timeout', '--signal=KILL', '60', 'python', '-I', '/opt/bugfinder/bin/import_memory.py', ALICE_SHOP]);
     expect(JSON.parse(call?.input ?? '')).toEqual(files);
     for (const command of docker.commands) expect(command).not.toContain('cookies');
     expect(containers.isSetUp(ALICE, ALICE_SHOP)).toBe(true);

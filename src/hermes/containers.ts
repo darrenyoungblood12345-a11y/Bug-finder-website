@@ -22,8 +22,8 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DOOR_ROUTES } from './door.ts';
-import { agentKindOf, containerKeyFor, doorControlKeyFor, isUserContainerName } from './names.ts';
+import { DOOR_KEY_HEADER, DOOR_ROUTES } from './door.ts';
+import { agentKindOf, containerKeyFor, containerModelTokenFor, doorControlKeyFor, isUserContainerName } from './names.ts';
 
 const ROLE_LABEL = 'bugfinder.role';
 /** Everything one manager starts carries its instance, so two installs on one machine leave each other's alone. */
@@ -38,6 +38,11 @@ const SWEEP_EVERY_MS = 30_000;
 const HEALTH_CACHE_MS = 10_000;
 const DOCKER_TIMEOUT_MS = 60_000;
 const DOOR_TIMEOUT_MS = 5000;
+/** What a Docker command that was killed for taking too long ends with here. */
+const TIMED_OUT = 124;
+/** Longest setting an agent up, or importing its memory, may take inside a container (seconds), and for the command around it. */
+const SCRIPT_SECONDS = 60;
+const SCRIPT_TIMEOUT_MS = (SCRIPT_SECONDS + 15) * 1000;
 
 export type DockerRun = (args: string[], options: { timeoutMs: number; input?: string; env?: Record<string, string> }) => Promise<{ code: number; stdout: string; stderr: string }>;
 
@@ -51,8 +56,11 @@ export function defaultDockerRun(bin: string, source: NodeJS.ProcessEnv = proces
     new Promise((resolve) => {
       // A secret for a container is never an argument, where every account on the machine
       // could read it: it is put in the command's environment and named by `-e NAME` alone.
-      const child = execFile(bin, args, { env: { ...base, ...options.env }, timeout: options.timeoutMs, maxBuffer: 4 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
-        const code = error ? (typeof (error as { code?: unknown }).code === 'number' ? (error as { code: number }).code : 1) : 0;
+      // A command that takes too long is killed outright: the Docker command would catch a
+      // polite signal and end as if it had succeeded.
+      const child = execFile(bin, args, { env: { ...base, ...options.env }, timeout: options.timeoutMs, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
+        const failed = error as (Error & { code?: unknown; killed?: boolean; signal?: unknown }) | null;
+        const code = failed === null ? 0 : failed.killed || failed.signal ? TIMED_OUT : typeof failed.code === 'number' ? failed.code : 1;
         resolve({ code, stdout: String(stdout), stderr: String(stderr) });
       });
       child.stdin?.on('error', () => undefined);
@@ -136,9 +144,12 @@ export interface ContainerProvisioner {
 interface Running {
   /** When the manager last started it or was asked for it. */
   usedAt: number;
+  /** How many requests are being served with it right now. It is not stopped while there are any. */
+  busy: number;
 }
 
-const firstLine = (text: string) => text.trim().split('\n')[0]?.slice(0, 300) ?? '';
+/** One line of what a command or a container said, for the log: what a container says is not trusted to be a line. */
+const firstLine = (text: string) => (text.trim().split('\n')[0] ?? '').replace(/[^\x20-\x7e]/g, '?').slice(0, 300);
 
 export function createContainerProvisioner(options: ContainerProvisionerOptions): ContainerProvisioner {
   const { settings, run } = options;
@@ -165,6 +176,18 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
   function inTurn<T>(work: () => T | Promise<T>): Promise<T> {
     const next = queue.then(work, work);
     queue = next.catch(() => undefined);
+    return next;
+  }
+
+  /** One container's own work (waiting for it to start, setting an agent up in it) in order, without holding up other users. */
+  const turns = new Map<string, Promise<unknown>>();
+  function inContainerTurn<T>(container: string, work: () => Promise<T>): Promise<T> {
+    const next = (turns.get(container) ?? Promise.resolve()).then(work, work);
+    const settled = next.catch(() => undefined);
+    turns.set(container, settled);
+    void settled.then(() => {
+      if (turns.get(container) === settled) turns.delete(container);
+    });
     return next;
   }
 
@@ -224,7 +247,7 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
   async function doorGet(route: string, key?: string): Promise<Response> {
     return doFetch(`${doorUrl}${route}`, {
       method: 'GET',
-      headers: { accept: 'application/json', ...(key ? { authorization: `Bearer ${key}` } : {}) },
+      headers: { accept: 'application/json', [DOOR_KEY_HEADER]: controlKey, ...(key ? { authorization: `Bearer ${key}` } : {}) },
       signal: AbortSignal.timeout(DOOR_TIMEOUT_MS),
       redirect: 'error',
     });
@@ -294,8 +317,14 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
       const state = await docker(['ps', '--filter', `label=${ROLE_LABEL}=agent`, '--filter', `label=${mine}`, '--format', '{{.Names}}']);
       const up = new Set(state.stdout.split('\n').map((line) => line.trim()));
       for (const name of agents) {
-        if (up.has(name)) running.set(name, { usedAt: now() });
+        if (up.has(name)) running.set(name, { usedAt: now(), busy: 0 });
         else await tearDown(name);
+      }
+      // A network whose container is gone altogether is of no use, and one more place to watch.
+      for (const network of await listed('network', 'agent-net')) {
+        if (running.has(network.replace(/-net$/, ''))) continue;
+        await docker(['network', 'disconnect', '--force', network, DOOR_CONTAINER]);
+        await docker(['network', 'rm', network]);
       }
       if (running.size > 0) log?.info(`took over ${running.size} running user container(s)`);
       return;
@@ -368,21 +397,45 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     }
   }
 
-  async function startContainer(container: string): Promise<void> {
+  /**
+   * The private network of one user's container: no way out of it, and no address of this
+   * machine on it. Without the second, the machine itself would be one hop away from the
+   * container, with everything that listens on it.
+   */
+  async function ensureNetwork(container: string): Promise<void> {
+    const network = networkOf(container);
+    const format = `{{.Internal}} {{index .Labels "${INSTANCE_LABEL}"}} {{range .IPAM.Config}}{{.Gateway}}{{end}}`;
+    let seen = await docker(['network', 'inspect', '--format', format, network]);
+    if (seen.code !== 0) {
+      await must(
+        ['network', 'create', '--internal', '--opt', 'com.docker.network.bridge.gateway_mode_ipv4=isolated', '--opt', 'com.docker.network.bridge.inhibit_ipv4=true', '--label', `${ROLE_LABEL}=agent-net`, '--label', mine, network],
+        'start_failed',
+        `Creating the private network of ${container}`,
+      );
+      seen = await docker(['network', 'inspect', '--format', format, network]);
+    }
+    const [internal, instance, gateway] = seen.stdout.trim().split(/\s+/);
+    // An older Docker takes the options and does nothing with them. So what was made is looked
+    // at, and a network that is not what it must be is not used.
+    if (seen.code !== 0 || internal !== 'true' || instance !== settings.instance || /^\d+\.\d+\.\d+\.\d+/.test(gateway ?? '')) {
+      log?.warn(`the network ${network} is not private to its container (it must be internal, made by this manager, and without an address of this machine on it; that needs Docker 28 or later). Remove it with "docker network rm ${network}" once that is so.`);
+      throw new ContainerError('start_failed', 'The private network of the container is not private.');
+    }
+  }
+
+  /** Starts a user's container. It counts as running from here on; whether it answers is found out afterwards. */
+  async function launch(container: string): Promise<void> {
     const network = networkOf(container);
     // Whatever an earlier attempt left behind under these names is cleared first.
     await docker(['rm', '--force', container]);
     await ensureVolume(container);
-    if ((await docker(['network', 'inspect', '--format', '{{.Name}}', network])).code !== 0) {
-      // Internal: no route out of it, and none into it but from its members.
-      await must(['network', 'create', '--internal', '--label', `${ROLE_LABEL}=agent-net`, '--label', mine, network], 'start_failed', `Creating the private network of ${container}`);
-    }
-    const joined = await docker(['network', 'connect', '--alias', 'door', network, DOOR_CONTAINER]);
-    if (joined.code !== 0 && !/already exists/i.test(joined.stderr)) {
-      log?.warn(`connecting the agent door to ${network} failed: ${firstLine(joined.stderr)}`);
-      throw new ContainerError('door_unavailable', 'The agent door could not be connected.');
-    }
     try {
+      await ensureNetwork(container);
+      const joined = await docker(['network', 'connect', '--alias', 'door', network, DOOR_CONTAINER]);
+      if (joined.code !== 0 && !/already exists/i.test(joined.stderr)) {
+        log?.warn(`connecting the agent door to ${network} failed: ${firstLine(joined.stderr)}`);
+        throw new ContainerError('door_unavailable', 'The agent door could not be connected.');
+      }
       await must(
         [
           'run', '--detach', '--name', container,
@@ -395,36 +448,41 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
           '--user', CONTAINER_USER,
           '--volume', `${container}:/data`,
           '--env', 'API_SERVER_KEY',
+          '--env', 'AGENT_MODEL_TOKEN',
           '--env', `AGENT_MODEL_NAME=${settings.modelName}`,
           '--env', `AGENT_MODEL_CONTEXT_TOKENS=${settings.contextTokens}`,
           settings.agentImage,
         ],
         'start_failed',
         `Starting the container ${container}`,
-        { env: { API_SERVER_KEY: containerKeyFor(settings.keySecret, container) } },
+        { env: { API_SERVER_KEY: containerKeyFor(settings.keySecret, container), AGENT_MODEL_TOKEN: containerModelTokenFor(settings.keySecret, container) } },
       );
-      const deadline = now() + settings.startTimeoutMs;
-      while (!(await gatewayAnswers(container))) {
-        if (now() >= deadline) {
-          const logs = await docker(['logs', '--tail', '5', container]);
-          log?.warn(`container ${container} did not answer within ${settings.startTimeoutMs} ms: ${firstLine(logs.stderr || logs.stdout)}`);
-          throw new ContainerError('start_failed', 'The container did not answer after it was started.');
-        }
-        await sleep(250);
-      }
-      const used = await docker(['exec', container, 'du', '-sk', '/data']);
-      const kilobytes = Number(/^(\d+)\s/.exec(used.stdout)?.[1]);
-      if (used.code !== 0 || !Number.isFinite(kilobytes)) throw new ContainerError('start_failed', 'The storage of the container could not be measured.');
-      if (kilobytes > settings.storageCapMb * 1024) {
-        log?.warn(`container ${container} holds ${Math.round(kilobytes / 1024)} MB, over the cap of ${settings.storageCapMb} MB. It is not started until its storage is cleared (or AGENT_STORAGE_CAP_MB is raised).`);
-        throw new ContainerError('storage_full', 'The storage of this user is over its cap.');
-      }
     } catch (error) {
       await tearDown(container);
       throw error;
     }
-    running.set(container, { usedAt: now() });
+    running.set(container, { usedAt: now(), busy: 0 });
     log?.info(`container ${container} started (${running.size} of ${settings.maxRunning} running)`);
+  }
+
+  /** Waits for a container that was just started to answer, and checks that its storage is within the cap. */
+  async function untilReady(container: string): Promise<void> {
+    const deadline = now() + settings.startTimeoutMs;
+    while (!(await gatewayAnswers(container))) {
+      if (now() >= deadline) {
+        const logs = await docker(['logs', '--tail', '5', container]);
+        log?.warn(`container ${container} did not answer within ${settings.startTimeoutMs} ms: ${firstLine(logs.stderr || logs.stdout)}`);
+        throw new ContainerError('start_failed', 'The container did not answer after it was started.');
+      }
+      await sleep(250);
+    }
+    const used = await docker(['exec', container, 'du', '-sk', '/data']);
+    const kilobytes = Number(/^(\d+)\s/.exec(used.stdout)?.[1]);
+    if (used.code !== 0 || !Number.isFinite(kilobytes)) throw new ContainerError('start_failed', 'The storage of the container could not be measured.');
+    if (kilobytes > settings.storageCapMb * 1024) {
+      log?.warn(`container ${container} holds ${Math.round(kilobytes / 1024)} MB, over the cap of ${settings.storageCapMb} MB. It is not started until its storage is cleared (or AGENT_STORAGE_CAP_MB is raised).`);
+      throw new ContainerError('storage_full', 'The storage of this user is over its cap.');
+    }
   }
 
   /** When each running container was last used, by the door's count or the manager's own, whichever is later. */
@@ -440,20 +498,28 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
   async function makeRoom(): Promise<void> {
     if (running.size < settings.maxRunning) return;
     const used = await lastUsed();
-    const oldest = used === null ? undefined : [...used].sort((a, b) => a[1] - b[1])[0];
+    // One that a request is being served with right now is never the one to go.
+    const oldest = used === null ? undefined : [...used].filter(([name]) => (running.get(name)?.busy ?? 0) === 0).sort((a, b) => a[1] - b[1])[0];
     // Without the door's count nobody can tell an idle container from one that is answering.
     if (oldest === undefined || now() - oldest[1] < evictGraceMs) throw new ContainerError('at_capacity', 'Every container that may run is in use.');
     log?.info(`container ${oldest[0]} stopped to make room`);
     await tearDown(oldest[0]);
   }
 
-  async function ensureRunning(container: string): Promise<void> {
+  /** Makes sure the container is started. True when it was started just now. Changes containers, so it runs in the one turn. */
+  async function ensureStarted(container: string): Promise<boolean> {
+    // Without the door no container can be reached or counted. A door that has gone is
+    // started again, which also clears what was behind it.
+    if (!(await doorAnswers())) {
+      log?.warn('the agent door does not answer: starting it again');
+      await startDoor();
+    }
     const state = running.get(container);
     if (state) {
       const seen = await docker(['inspect', '--format', '{{.State.Running}}', container]);
       if (seen.code === 0 && seen.stdout.trim() === 'true') {
         state.usedAt = now();
-        return;
+        return false;
       }
       // It ended by itself (out of memory, a crash, stopped by hand).
       log?.warn(`container ${container} was found stopped and is started again`);
@@ -461,7 +527,8 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     }
     requireStorage();
     await makeRoom();
-    await startContainer(container);
+    await launch(container);
+    return true;
   }
 
   function scriptAnswer(stdout: string): { created?: unknown; written?: unknown; error?: unknown } {
@@ -477,9 +544,16 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     if (!isUserContainerName(container) || agentKindOf(agent) === null) throw new ContainerError('invalid_name', 'Not the name of a user container and an agent.');
   }
 
-  async function ensureNow(container: string, agent: string): Promise<{ created: boolean }> {
-    await ensureRunning(container);
-    const result = await docker(['exec', container, 'python', `${SCRIPTS}/ensure_agent.py`, agent], { timeoutMs: 150_000 });
+  /**
+   * One of the image's scripts, run in a container. `-I` keeps Python from loading anything
+   * out of the user's storage, and `timeout` ends the script inside the container when it
+   * takes too long: ending the Docker command alone would leave it running there.
+   */
+  const script = (container: string, name: string, agent: string, input?: string) =>
+    docker(['exec', ...(input === undefined ? [] : ['--interactive']), container, 'timeout', '--signal=KILL', String(SCRIPT_SECONDS), 'python', '-I', `${SCRIPTS}/${name}`, agent], { timeoutMs: SCRIPT_TIMEOUT_MS, input });
+
+  async function setUp(container: string, agent: string): Promise<{ created: boolean }> {
+    const result = await script(container, 'ensure_agent.py', agent);
     const answer = scriptAnswer(result.stdout);
     if (result.code !== 0 || typeof answer.created !== 'boolean') {
       log?.warn(`agent ${agent} in ${container}: setup ended with code ${result.code}: ${firstLine(result.stderr)}`);
@@ -490,12 +564,45 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     return { created: answer.created };
   }
 
+  /**
+   * Does something with a user's container, started for it when it does not run. Containers
+   * are started and stopped one at a time, for all users. What happens in one container
+   * (waiting for it to answer, the scripts in it) is in order for that container only: a
+   * container that hangs holds up its own user and nobody else.
+   */
+  function withContainer<T>(container: string, work: () => Promise<T>): Promise<T> {
+    return inContainerTurn(container, async () => {
+      const fresh = await inTurn(async () => {
+        const started = await ensureStarted(container);
+        (running.get(container) as Running).busy += 1;
+        return started;
+      });
+      try {
+        if (fresh) {
+          try {
+            await untilReady(container);
+          } catch (error) {
+            await inTurn(() => tearDown(container));
+            throw error;
+          }
+        }
+        return await work();
+      } finally {
+        const state = running.get(container);
+        if (state) {
+          state.busy -= 1;
+          state.usedAt = now();
+        }
+      }
+    });
+  }
+
   async function sweepNow(): Promise<void> {
     if (running.size === 0) return;
     const used = await lastUsed();
     if (used === null) return;
     for (const [name, at] of used) {
-      if (now() - at < settings.idleMs) continue;
+      if (now() - at < settings.idleMs || (running.get(name)?.busy ?? 0) > 0) continue;
       log?.info(`container ${name} stopped after ${Math.round((now() - at) / 1000)} s without a question`);
       await tearDown(name);
     }
@@ -536,7 +643,7 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
       } catch (error) {
         return Promise.reject(error);
       }
-      return inTurn(() => ensureNow(container, agent));
+      return withContainer(container, () => setUp(container, agent));
     },
 
     isSetUp: (container, agent) => isUserContainerName(container) && agentKindOf(agent) !== null && readIndex(container).includes(agent),
@@ -556,9 +663,9 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
       } catch (error) {
         return Promise.reject(error);
       }
-      return inTurn(async () => {
-        await ensureNow(container, agent);
-        const result = await docker(['exec', '--interactive', container, 'python', `${SCRIPTS}/import_memory.py`, agent], { input: JSON.stringify(files) });
+      return withContainer(container, async () => {
+        await setUp(container, agent);
+        const result = await script(container, 'import_memory.py', agent, JSON.stringify(files));
         const answer = scriptAnswer(result.stdout);
         if (result.code !== 0 || !Array.isArray(answer.written)) {
           if (answer.error === 'has_memory') throw new ContainerError('has_memory', 'The agent already has memory in its container.');
@@ -574,6 +681,7 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     async stop() {
       if (timer !== null) clearInterval(timer);
       timer = null;
+      await Promise.all([...turns.values()]);
       await queue;
     },
   };

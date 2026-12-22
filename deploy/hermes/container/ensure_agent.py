@@ -7,6 +7,7 @@ was there. The agent manager runs it with a name it has checked; it is checked a
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 
@@ -24,12 +25,19 @@ def ensure(name):
         return False
     # Refused before anything is created: the other kind's instructions never stand in.
     instructions_for(kind)
-    if not agent_dir.exists():
-        done = subprocess.run(["hermes", "profile", "create", name, "--no-alias", "--no-skills"], capture_output=True, text=True, timeout=120, check=False)
-        if done.returncode != 0 or not agent_dir.is_dir():
-            raise SetupError("create_failed", f"profile create ended with code {done.returncode}: {done.stderr.strip()[-300:]}")
-    # Reached for a new home, and for one a creation that was cut short left behind. Such a home
-    # has never been used, so it is brought to a known state, and only then marked ready.
+    # A folder without the marker is what a creation that was cut short left behind. It was
+    # never used and holds nothing to keep, so it is made anew, not finished.
+    if agent_dir.is_symlink():
+        agent_dir.unlink()
+    elif agent_dir.exists():
+        shutil.rmtree(agent_dir)
+    try:
+        done = subprocess.run(["hermes", "profile", "create", name, "--no-alias", "--no-skills"], capture_output=True, text=True, timeout=45, check=False)
+    except subprocess.TimeoutExpired:
+        raise SetupError("create_failed", "profile create took too long") from None
+    if done.returncode != 0 or not agent_dir.is_dir() or agent_dir.is_symlink():
+        raise SetupError("create_failed", f"profile create ended with code {done.returncode}: {done.stderr.strip()[-300:]}")
+    # The new home is brought to a known state, and only then marked ready.
     install_agent_files(agent_dir, kind)
     for file in MEMORY_FILES:
         try:

@@ -20,10 +20,14 @@ RUN groupadd --gid 10001 agent \
 COPY container/common.py container/entrypoint.py container/ensure_agent.py container/import_memory.py /opt/bugfinder/bin/
 COPY SOUL.md SOUL.personal.md /opt/bugfinder/template/
 
+# Nothing that runs here is loaded from the user's storage: Python does not look for packages
+# in a home directory, and the home and working directory are the scratch space in memory,
+# which is empty at every start. Only Hermes' own home is on the storage.
 ENV HERMES_HOME=/data/hermes \
-    HOME=/data \
+    HOME=/tmp \
+    PYTHONNOUSERSITE=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 USER 10001:10001
-WORKDIR /data
-ENTRYPOINT ["python", "/opt/bugfinder/bin/entrypoint.py"]
+WORKDIR /tmp
+ENTRYPOINT ["python", "-I", "/opt/bugfinder/bin/entrypoint.py"]
