@@ -212,6 +212,7 @@ export function renderRun(ctx: PageContext, view: RunView): string {
     title: `Run on ${run.commitSha.slice(0, 7)}`,
     refreshSeconds: active ? 3 : undefined,
     body: html`<h1>Review of ${project.repoFullName}</h1>
+      <p><a class="button" href="/runs/${run.id}/export">Export report</a></p>
       ${view.syncFailed ? notice('warning', 'The latest status could not be fetched from the lab. Showing the stored run.') : ''}
       ${run.labUnreachableSince ? notice('warning', `The lab has been unreachable since ${formatTime(run.labUnreachableSince)}.`) : ''}
       ${failure}
@@ -223,7 +224,7 @@ export function renderRun(ctx: PageContext, view: RunView): string {
         <h2>What this run changed in findings</h2>
         ${events}
       </section>
-      <p class="links"><a href="/projects/${project.id}">Back to the project</a> &middot; <a href="/runs/${run.id}/export">Export report</a>
+      <p class="links"><a href="/projects/${project.id}">Back to the project</a>
         ${view.previousRunId ? html` &middot; <a href="/projects/${project.id}/compare?base=${view.previousRunId}&amp;head=${run.id}">Compare with the previous run</a>` : ''}</p>`,
   });
 }

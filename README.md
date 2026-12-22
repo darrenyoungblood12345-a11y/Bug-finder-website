@@ -254,13 +254,15 @@ report as one block of Markdown to paste into a chat, an issue or a document.
 | `/runs/<id>/export.md` | The same text as a file |
 | `/projects/<id>/export`, `/projects/<id>/export.md` | The same pair for every finding of the project |
 
-- A run export has the commit and state of the review, its model use when that was recorded,
-  every check that was asked for with its outcome, and each bug on its own: severity, state now,
-  whether it is proven by a test or suspected from source, where, expected and observed, all
-  stored evidence, and its history. Then come the findings the review fixed or no longer flags,
-  and what the report does not cover: what each check does not test, files that were not read,
-  and checks without a verdict. A run that failed or is still active can be exported too, and
-  the text says so.
+- A run export has the commit and state of the review and then each bug on its own: severity,
+  state now, whether it is proven by a test or suspected from source, where, expected and
+  observed, all stored evidence, and its history. Events of the same type in a row share one line
+  of the history, with their number and the first and last of them. Then come the findings the
+  review fixed or no longer flags, every check that was asked for with its outcome, the model use
+  the run page shows, and what the report does not cover: what each check does not test, files
+  that were not read, and checks without a verdict. A run that failed or is still active can be
+  exported too, and the text says so. It also says so when the lab could not be reached.
+- Addresses in the text begin with `PUBLIC_BASE_URL`, so they work outside the site.
 - A project export has every finding, open ones first, with the evidence of the review that last
   saw it, and the limits of the latest finished review.
 - The excerpts are the stored evidence, which was redacted before it was stored (see the limits
