@@ -201,6 +201,18 @@ function sessionConfirmed(probe: InputProbeResult): boolean {
   return turnedAway(probe.control) && wrongPasswordAnswered(probe.wrongPassword) && turnedAway(probe.wrongPassword.post);
 }
 
+/**
+ * What was not found, for `total` entries of which the text of `short` was not looked for: only
+ * the markers of those were. `nor`: something else that was not found either; `where`: the output.
+ */
+function notFoundSentence(total: number, short: number, nor: string, where: string): string {
+  if (short === 0) return `Neither their markers nor their text${nor ? `, nor ${nor},` : ''} were found in ${where}.`;
+  return (
+    `Neither their markers nor the text of ${total - short} of them${nor ? `, nor ${nor},` : ''} were found in ${where}; ` +
+    `the text of the other ${short} was not looked for (too short, or mostly symbols).`
+  );
+}
+
 function plural(count: number, one: string, many: string = `${one}s`): string {
   return `${count} ${count === 1 ? one : many}`;
 }
@@ -518,7 +530,9 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
       if (!violated && (!input.outputComplete || !own.some(isSearched))) continue;
       const short = own.filter((w) => !isSearched(w)).length;
       const name = clipText(`${declared.label} \u203a ${field}`, 120);
-      const evidence: EvidenceV1[] = own.slice(0, 4).map((w) => ({
+      // Every entry (at most six, one per model), so that what is said of the stored result can count
+      // those whose text was not looked for. The contract takes ten, one of them for the log lines.
+      const evidence: EvidenceV1[] = own.slice(0, 9).map((w) => ({
         type: 'note',
         summary: clipText(`Written by ${w.model} as ${w.userType.title}`, 500),
         data: {
@@ -529,7 +543,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
           text: w.text,
           // Null: not evaluated.
           in_logs: found.has(w.marker) ? true : input.outputComplete && !signInProblem && !textOnly.has(w.marker) && processed(answerTo(w)) ? false : null,
-          // False: the text was too short to look for, so only the markers were.
+          // False: the text was too short, or mostly symbols, so only the markers were looked for.
           text_searched: isSearched(w),
         },
         redactions: [],
@@ -537,15 +551,14 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
       if (violated) evidence.push(logEvidence(leaked.flatMap(markersOf), 'a test marker', ['test markers', ...(password ? ['synthetic password'] : [])]));
       observations.push({
         key: clipText(`input:${declared.path}:${field}`, 120),
-        title: `Input "${name}": ${violated ? 'test marker found' : 'test entries not found'} in the app output`,
+        title: `Input "${name}": ${violated ? 'test marker found' : short > 0 ? 'test markers not found' : 'test entries not found'} in the app output`,
         status: violated ? 'violated' : 'satisfied',
         severity: 'medium',
         expected: INPUT_EXPECTED,
         observed: clipText(
           violated
             ? `The markers of ${leaked.length} of ${own.length} test entries submitted in this field were found in the captured app output.`
-            : `${own.length} generated test entries were submitted in this field. Neither their markers nor their text were found in the ${input.output.length} characters of captured output.` +
-              `${short > 0 ? ` The text of ${short} of them was too short to look for, so only the markers of ${short === 1 ? 'that one' : 'those'} were.` : ''} ${ABSENCE_NOTE}`,
+            : `${own.length} generated test entries were submitted in this field. ${notFoundSentence(own.length, short, '', `the ${input.output.length} characters of captured output`)} ${ABSENCE_NOTE}`,
           1000,
         ),
         location: { type: 'scenario', scenario: SCENARIO_DECLARED_INPUT, step: clipText(`POST ${declared.path} field ${field}`, 100) },
@@ -600,7 +613,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
   } else {
     summary =
       `The lab submitted ${writings.length} test entries written by ${plural(models.length, 'local model')} for ${plural(fieldCount, 'declared field')}. ` +
-      `Neither their markers nor their text${checkPassword ? ', nor the sign-in password,' : ''} were found in the captured app output. ${ABSENCE_NOTE}`;
+      `${notFoundSentence(writings.length, writings.filter((w) => !isSearched(w)).length, checkPassword ? 'the sign-in password' : '', 'the captured app output')} ${ABSENCE_NOTE}`;
   }
 
   return {
