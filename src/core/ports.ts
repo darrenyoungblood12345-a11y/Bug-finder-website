@@ -262,6 +262,15 @@ export interface Store {
   }): PersonalAgentMessage;
   /** Oldest first; with a limit, the newest `limit` messages, still oldest first. Scoped by user. */
   listPersonalAgentMessages(userId: string, options?: { limit?: number }): PersonalAgentMessage[];
+
+  // ---- runs on the agent host (src/hermes/client.ts) ------------------------------------
+  /** Records that a run of this agent is about to be started. Returns the id of the record. */
+  beginAgentRun(agentName: string): string;
+  setAgentRunId(id: string, runId: string): void;
+  /** Removes the record: the run is over and cleaned up. Safe to call twice. */
+  endAgentRun(id: string): void;
+  /** Oldest first. */
+  listAgentRuns(): AgentRun[];
 }
 
 // =======================================================================================
@@ -407,6 +416,26 @@ export interface ModelClient {
   estimateTokens(text: string): number;
 }
 
+/** The chat client of one agent. Questions wait in line, on the whole site and per agent. */
+export interface AgentClient extends ModelClient {
+  /**
+   * Resolves when this agent may be asked, so that the prompt is built then and not held while
+   * the question waits. The turn is for a `chat` called right afterwards, without waiting for
+   * anything else first; otherwise it is given back, and `chat` waits in line itself. Throws
+   * AgentBusyError when the line is full, or after `longestMs` (by default the directory's own limit).
+   */
+  waitForTurn?(longestMs?: number): Promise<void>;
+}
+
+/** A run on the agent host that is not known to be over and cleaned up. */
+export interface AgentRun {
+  id: string;
+  agentName: string;
+  /** Hermes's name for the run and its session. Null until Hermes has said it. */
+  runId: string | null;
+  startedAt: string;
+}
+
 /**
  * One personal agent per (user, project), each with its own home on the agent host
  * (src/hermes). The website only ever names an agent from ids it has already authorized;
@@ -421,7 +450,7 @@ export interface AgentDirectory {
    * when it does not exist yet. Throws InferenceUnavailableError when the agent cannot be
    * reached or created. The caller must already have checked that the project is the user's.
    */
-  clientFor(userId: string, projectId: string): Promise<ModelClient>;
+  clientFor(userId: string, projectId: string): Promise<AgentClient>;
   /**
    * Whether this user's agent for this project can answer, told apart from whether the agent
    * host's gateway is reachable. Never creates anything and never throws. `agent` is "ready"
@@ -435,9 +464,14 @@ export interface AgentDirectory {
    * when it does not exist yet. Throws InferenceUnavailableError when the agent cannot be
    * reached or created.
    */
-  personalClientFor(userId: string): Promise<ModelClient>;
+  personalClientFor(userId: string): Promise<AgentClient>;
   /** As `readiness`, for the user's personal agent. Never creates anything and never throws. */
   personalReadiness?(userId: string): Promise<AgentReadiness>;
+  /**
+   * For when the site stops: turns every waiting and later question away, gives up on the one
+   * being answered, and resolves when its run is stopped and cleaned up. The caller bounds the wait.
+   */
+  stop?(): Promise<void>;
 }
 
 export interface AgentReadiness {
@@ -658,6 +692,11 @@ export interface PersonalAgentService {
   waiting(userId: string): PersonalAgentWaiting[];
   /** Resolves when no question is being answered or waiting. Never rejects. */
   idle(): Promise<void>;
+  /**
+   * For when the site stops: every question without an answer, and any asked later, is answered
+   * from the records at once, with the reason. Resolves when those answers are stored.
+   */
+  stop(): Promise<void>;
   /** The conversation as it is shown: oldest first, each question followed by its own answers. */
   history(userId: string): PersonalAgentMessage[];
   /** The projects whose records the agent is given, in the order the projects page lists them. */

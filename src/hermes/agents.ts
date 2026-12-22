@@ -1,10 +1,13 @@
 import { z } from 'zod';
 import type { HermesConfig, ModelConfig } from '../config.ts';
-import { AgentBusyError, InferenceUnavailableError } from '../core/errors.ts';
+import { orAborted } from '../core/abort.ts';
+import { InferenceUnavailableError } from '../core/errors.ts';
 import type { Logger } from '../compose.ts';
-import type { AgentDirectory, AgentReadiness, ModelChatRequest, ModelChatResponse, ModelClient } from '../core/ports.ts';
+import type { AgentClient, AgentDirectory, AgentReadiness, AgentRun, ModelChatRequest, ModelChatResponse } from '../core/ports.ts';
 import { AgentHttpError, AgentRunAbandonedError, agentPath, createHermesAgentClient } from './client.ts';
-import type { HermesAgentClient, HermesClientDeps } from './client.ts';
+import type { AgentRunJournal, HermesAgentClient, HermesClientDeps } from './client.ts';
+import { createAgentLine } from './line.ts';
+import type { Place } from './line.ts';
 import { MANAGER_ROUTES } from './manager.ts';
 import { agentKeyFor, agentKindOf, agentNameFor, personalAgentNameFor } from './names.ts';
 
@@ -16,10 +19,13 @@ const toolsetsSchema = z.object({ data: z.array(z.object({ name: z.string(), ena
 const NEW_AGENT_ATTEMPTS = 4;
 const NEW_AGENT_WAIT_MS = 1500;
 /**
- * Questions one agent may hold at a time: the one being answered and those waiting behind it.
- * More than this is not a queue any more but a pile-up, and the question is turned away as busy.
+ * Questions that may be in line at a time, counting the one being answered: for one agent, of
+ * one user over all of their agents, and of everybody. More than this is not a queue any more
+ * but a pile-up, and the question is turned away as busy.
  */
 export const MAX_IN_LINE_PER_AGENT = 10;
+export const MAX_IN_LINE_PER_USER = 15;
+export const MAX_IN_LINE_ON_SITE = 40;
 /** The only toolset an agent may have. */
 const ALLOWED_TOOLSET = 'memory';
 /**
@@ -35,6 +41,10 @@ export interface HermesAgentsOptions {
   model: Pick<ModelConfig, 'contextTokens' | 'maxOutputTokens' | 'timeoutMs'>;
   fetch?: typeof fetch;
   logger?: Logger;
+  /** Where runs are recorded until they are over, so that a restart can clean up what it left behind. */
+  runs?: AgentRunJournal & { listAgentRuns(): AgentRun[] };
+  /** Longest a question waits for its turn before it is turned away as busy. By default as long as an answer may take. */
+  waitMs?: number;
   /** Test hooks: the wait between attempts on a new agent, and the client's own timing. */
   sleep?: (ms: number) => Promise<void>;
   client?: Pick<HermesClientDeps, 'sleep' | 'now' | 'settleMs'>;
@@ -62,53 +72,13 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
   /** Agents this process has seen the manager confirm. */
   const ensured = new Set<string>();
   const inFlight = new Map<string, Promise<boolean>>();
-  /** One conversation turn at a time per agent, so an agent's home has a single writer. */
-  const lines = new Map<string, { tail: Promise<void>; count: number }>();
-
-  /**
-   * One question at a time on the whole site, whichever agent it is for: every agent is served
-   * by the same model, so a second question beside the first only slows both. Questions wait
-   * here in the order they came. Only the run itself is in this line: an agent's own line also
-   * waits for the clean-up after an answer, which is no reason to keep other agents waiting.
-   */
-  let siteTail: Promise<void> = Promise.resolve();
-  function oneOnTheSite<T>(work: () => Promise<T>): Promise<T> {
-    const result = siteTail.then(work);
-    // A run that was given up on still occupies the model until Hermes has stopped it.
-    siteTail = result.then(
-      () => undefined,
-      (error: unknown) => (error instanceof AgentRunAbandonedError ? error.settled : undefined),
-    ).then(() => undefined, () => undefined);
-    return result;
-  }
+  const line = createAgentLine({ agent: MAX_IN_LINE_PER_AGENT, user: MAX_IN_LINE_PER_USER, site: MAX_IN_LINE_ON_SITE });
+  const waitMs = options.waitMs ?? options.model.timeoutMs;
+  /** Aborted once, when the site stops: the run in progress is then given up on and stopped. */
+  const stopping = new AbortController();
+  const siteStopping = () => new InferenceUnavailableError('The site is stopping');
 
   const keyFor = (name: string) => (hermes.agentKeySecret ? agentKeyFor(hermes.agentKeySecret, name) : (hermes.apiKey as string));
-
-  /**
-   * `cleanup` resolves once the work's background tasks are done. The line waits for it: a
-   * session delete still writes to the agent's home after the answer has been returned, and
-   * the next question must not run beside it. The user who asked is not kept waiting by this;
-   * only a next question to the same agent is.
-   */
-  function oneAtATime<T>(name: string, work: () => Promise<T>, cleanup: () => Promise<void>): Promise<T> {
-    const line = lines.get(name) ?? { tail: Promise.resolve(), count: 0 };
-    if (line.count >= MAX_IN_LINE_PER_AGENT) return Promise.reject(new AgentBusyError());
-    lines.set(name, line);
-    line.count += 1;
-    const result = line.tail.then(work);
-    // The line moves on when the turn is over. For a turn that was given up on, that is not
-    // when the caller got its error but when Hermes has stopped working on it.
-    const over = result.then(
-      () => cleanup(),
-      (error: unknown) => (error instanceof AgentRunAbandonedError ? error.settled : cleanup()),
-    ).catch(() => undefined);
-    line.tail = over;
-    void over.then(() => {
-      line.count -= 1;
-      if (line.count === 0 && lines.get(name) === line) lines.delete(name);
-    });
-    return result;
-  }
 
   /** Asks the manager to make sure the agent's home exists. Resolves to true when it was created just now. */
   async function ensure(name: string): Promise<boolean> {
@@ -120,7 +90,7 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
         response = await doFetch(`${hermes.managerUrl}${MANAGER_ROUTES.agent(name)}`, {
           method: 'PUT',
           headers: { accept: 'application/json', authorization: `Bearer ${hermes.managerSecret}` },
-          signal: AbortSignal.timeout(hermes.managerTimeoutMs),
+          signal: AbortSignal.any([AbortSignal.timeout(hermes.managerTimeoutMs), stopping.signal]),
           redirect: 'error',
         });
       } catch {
@@ -213,7 +183,7 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
         maxOutputTokens: options.model.maxOutputTokens,
         timeoutMs: options.model.timeoutMs,
       },
-      { fetch: doFetch, logger: options.logger, ...options.client },
+      { fetch: doFetch, logger: options.logger, runs: options.runs, ...options.client },
     );
   }
 
@@ -293,11 +263,11 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
   }
 
   /** The chat client of one agent, with every check, the line and the retries around it. */
-  async function clientFor(name: string): Promise<ModelClient> {
+  async function clientFor(name: string, userId: string): Promise<AgentClient> {
     if (!configured) throw new InferenceUnavailableError('No agent host is configured');
     const inner = gatewayClient(name);
 
-    async function chat(request: ModelChatRequest): Promise<ModelChatResponse> {
+    async function ask(request: ModelChatRequest): Promise<ModelChatResponse> {
       await requireSeparation();
       let fresh = ensured.has(name) ? false : await ensure(name);
       for (let attempt = 1; ; attempt++) {
@@ -323,12 +293,53 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
       }
     }
 
+    /** The turn `waitForTurn` got, until `chat` uses it. */
+    let kept: Place | null = null;
+
     return {
       describe: inner.describe,
       available: inner.available,
       estimateTokens: inner.estimateTokens,
-      chat: (request) => oneAtATime(name, () => oneOnTheSite(() => chat(request)), () => inner.cleanupDone()),
+
+      async waitForTurn(longest = waitMs) {
+        const place = await line.enter(name, userId, longest);
+        kept = place;
+        // The caller goes on before this runs. If it then did not ask after all (the prompt was
+        // too large, or building it failed), the turn is given back, so it can never be lost.
+        setImmediate(() => {
+          if (kept !== place) return;
+          kept = null;
+          place.free(Promise.resolve(), Promise.resolve());
+        });
+      },
+
+      async chat(request) {
+        const mine = kept;
+        kept = null;
+        const place = mine ?? (await line.enter(name, userId, waitMs));
+        const signal = request.signal ? AbortSignal.any([request.signal, stopping.signal]) : stopping.signal;
+        const result = ask({ ...request, signal });
+        // The turn is over for the site when the run is. For a run that was given up on, that is
+        // not when the caller got its error but when Hermes has stopped working on it. The
+        // agent's own next question also waits for the session delete, which writes to its home;
+        // the person who asked is not kept waiting by that.
+        const runOver = result.then(
+          () => undefined,
+          (error: unknown) => (error instanceof AgentRunAbandonedError ? error.settled : undefined),
+        );
+        place.free(runOver, runOver.then(() => inner.cleanupDone()));
+        return orAborted(result, stopping.signal, siteStopping);
+      },
     };
+  }
+
+  // Runs an earlier process of the site left behind (it was killed, or did not have the time to
+  // clean up). Their agents are not asked anything before that is made up for.
+  if (configured && options.runs) {
+    for (const run of options.runs.listAgentRuns()) {
+      options.logger?.warn(`hermes: agent ${run.agentName}: a run was left over when the site last stopped; cleaning it up`);
+      line.hold(run.agentName, gatewayClient(run.agentName).cleanUpAfterRestart(run));
+    }
   }
 
   return {
@@ -340,10 +351,16 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
     },
 
     readiness: (userId, projectId) => readiness(agentNameFor(userId, projectId)),
-    clientFor: (userId, projectId) => clientFor(agentNameFor(userId, projectId)),
+    clientFor: (userId, projectId) => clientFor(agentNameFor(userId, projectId), userId),
 
     personalReadiness: (userId) => readiness(personalAgentNameFor(userId)),
-    personalClientFor: (userId) => clientFor(personalAgentNameFor(userId)),
+    personalClientFor: (userId) => clientFor(personalAgentNameFor(userId), userId),
+
+    async stop() {
+      line.close(siteStopping);
+      stopping.abort();
+      await line.idle();
+    },
   };
 }
 
