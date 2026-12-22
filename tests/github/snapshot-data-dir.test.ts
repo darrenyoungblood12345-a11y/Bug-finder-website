@@ -1,6 +1,8 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { composeServices, silentLogger } from '../../src/compose.ts';
 import type { RepoRef } from '../../src/core/ports.ts';
 import { createRealGitHubProvider } from '../../src/github/real.ts';
@@ -126,5 +128,124 @@ describe('SNAPSHOT_SHARED_GROUP never opens the data directory to the group', ()
     const snapshotDir = path.join(dataDir, 'snapshots');
     expect(await snapshotWith({ dataDir, snapshotDir }, { shared: false })).toMatchObject({ snapshotId: expect.any(String) });
     expect([dataDir, snapshotDir].map(mode)).toEqual([0o700, 0o700]);
+  });
+});
+
+/** Giving a directory to another account takes root; an ordinary user cannot set that up. */
+const isRoot = process.getuid?.() === 0;
+const OTHER_ACCOUNT = 12002;
+
+describe('SNAPSHOT_SHARED_GROUP while another account changes directories', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  /**
+   * Puts a link to the data directory in the place of `dir` at the worst moment: right before or
+   * right after the website first opens it (or changes its mode by name).
+   */
+  function swapOnUse(dir: string, dataDir: string, moment: 'before' | 'after'): () => boolean {
+    let swapped = false;
+    const swap = () => {
+      if (swapped) return;
+      swapped = true;
+      fs.renameSync(dir, `${dir}.away`);
+      fs.symlinkSync(dataDir, dir);
+    };
+    for (const name of ['open', 'chmod'] as const) {
+      const original = fsPromises[name] as (...args: unknown[]) => Promise<unknown>;
+      vi.spyOn(fsPromises, name).mockImplementation((async (...args: unknown[]) => {
+        if (args[0] !== dir) return original(...args);
+        // A change by name has no "after": the check is already behind it.
+        if (moment === 'before' || name === 'chmod') swap();
+        const result = await original(...args);
+        swap();
+        return result;
+      }) as never);
+    }
+    return () => swapped;
+  }
+
+  for (const moment of ['before', 'after'] as const) {
+    for (const [what, snapshots, swappedDir, exists] of [
+      ['an existing snapshot directory', 'snapshots', 'snapshots', true],
+      ['a snapshot directory just created', 'snapshots', 'snapshots', false],
+      ['a parent just created', 'shared/snapshots', 'shared', false],
+    ] as const) {
+      it(`leaves the data directory private when ${what} becomes a link to it ${moment} it is opened`, async () => {
+        const root = tempDir('bf-data');
+        const dataDir = path.join(root, 'data');
+        const snapshotDir = path.join(root, snapshots);
+        if (exists) fs.mkdirSync(snapshotDir, { mode: 0o700 });
+        let swapped = () => false;
+        const result = await snapshotWith({ dataDir, snapshotDir }, { beforeSnapshot: () => (swapped = swapOnUse(path.join(root, swappedDir), dataDir, moment)) });
+        expect(swapped()).toBe(true);
+        expect(mode(dataDir)).toBe(0o700);
+        expect(result).toMatchObject({ name: 'ConfigError', message: expect.stringContaining('is a link or not a directory') });
+        expect(fs.readdirSync(dataDir).filter((name) => !name.startsWith('app.db'))).toEqual([]);
+      });
+    }
+  }
+
+  it('refuses a snapshot directory that is a link, wherever it leads', async () => {
+    const root = tempDir('bf-data');
+    fs.mkdirSync(path.join(root, 'real'), { mode: 0o700 });
+    fs.symlinkSync('real', path.join(root, 'snapshots'));
+    expect(await snapshotWith({ dataDir: path.join(root, 'data'), snapshotDir: path.join(root, 'snapshots') })).toMatchObject({ name: 'ConfigError' });
+    expect(mode(path.join(root, 'real'))).toBe(0o700);
+  });
+
+  it('refuses when the parent of the snapshot directory becomes writable by others', async () => {
+    const parent = path.join(tempDir('bf-data'), 'parent');
+    const snapshotDir = path.join(parent, 'snapshots');
+    fs.mkdirSync(snapshotDir, { recursive: true, mode: 0o700 });
+    const result = await snapshotWith({ dataDir: path.join(tempDir('bf-data'), 'data'), snapshotDir }, { beforeSnapshot: () => fs.chmodSync(parent, 0o770) });
+    expect(result).toMatchObject({ name: 'ConfigError', message: expect.stringContaining(`${parent} is writable by its group`) });
+    expect(mode(snapshotDir)).toBe(0o700);
+  });
+
+  it.skipIf(!isRoot)('refuses when the snapshot directory or its parent belongs to another account (needs root)', async () => {
+    for (const owned of ['parent', 'parent/snapshots']) {
+      const root = tempDir('bf-data');
+      const snapshotDir = path.join(root, 'parent', 'snapshots');
+      fs.mkdirSync(snapshotDir, { recursive: true, mode: 0o700 });
+      const result = await snapshotWith({ dataDir: path.join(root, 'data'), snapshotDir }, { beforeSnapshot: () => fs.chownSync(path.join(root, owned), OTHER_ACCOUNT, OTHER_ACCOUNT) });
+      expect(result).toMatchObject({ name: 'ConfigError', message: expect.stringContaining(`${path.join(root, owned)} belongs to another account`) });
+      expect(mode(snapshotDir)).toBe(0o700);
+    }
+  });
+
+  it('refuses when the data directory, or the one that holds the database file, stops being private', async () => {
+    for (const opened of ['data', 'db']) {
+      const root = tempDir('bf-data');
+      const snapshotDir = path.join(root, 'snapshots');
+      for (const name of ['data', 'db']) fs.mkdirSync(path.join(root, name), { mode: 0o700 });
+      const result = await snapshotWith(
+        { dataDir: path.join(root, 'data'), databasePath: path.join(root, 'db', 'app.db'), snapshotDir },
+        { beforeSnapshot: () => fs.chmodSync(path.join(root, opened), 0o750) },
+      );
+      expect(result).toMatchObject({ name: 'ConfigError', message: expect.stringMatching(new RegExp(`${opened}, which holds the website's data, has mode 750.*chmod 700`)) });
+      expect(fs.existsSync(snapshotDir)).toBe(false);
+      expect(mode(path.join(root, opened))).toBe(0o750);
+    }
+  });
+
+  it('still prepares snapshots in a directory made by the install line of the README', async () => {
+    const root = tempDir('bf-data');
+    fs.chmodSync(root, 0o755);
+    const snapshotDir = path.join(root, 'srv', 'snapshots');
+    execFileSync('install', ['-d', '-m', '2750', snapshotDir]);
+    expect(await snapshotWith({ dataDir: path.join(root, 'data'), snapshotDir })).toMatchObject({ snapshotId: expect.any(String) });
+    expect(mode(snapshotDir)).toBe(0o2750);
+  });
+
+  it('still prepares two snapshots at once when the directories do not exist yet', async () => {
+    const root = tempDir('bf-data');
+    const { store, clock } = memoryStore();
+    const snapshotDir = path.join(root, 'shared', 'deep', 'snapshots');
+    const config = { ...testConfig({ snapshotDir }), dataDir: path.join(root, 'data'), snapshotSharedGroup: true };
+    const user = store.upsertGitHubUser({ githubUserId: 7, login: 'example-dev', displayName: 'E' });
+    createTokenVault({ config, store, clock }).save(user.id, TOKENS);
+    const provider = createRealGitHubProvider({ config, store, clock, fetch: answer() });
+    await Promise.all([1, 2, 3].map(() => provider.prepareSnapshot(user.id, REPO, SHA1)));
+    expect(['shared', 'shared/deep', 'shared/deep/snapshots'].map((dir) => mode(path.join(root, dir)))).toEqual([0o2750, 0o2750, 0o2750]);
   });
 });

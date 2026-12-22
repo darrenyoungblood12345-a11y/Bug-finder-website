@@ -1,8 +1,9 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
-import { assertShareableWithGroup, githubIssuer } from '../config.ts';
+import { assertHolderProtected, assertOpenedDirShareable, assertShareableWithGroup, assertSharedSnapshotSetup, githubIssuer, notOwnDirectoryError } from '../config.ts';
 import type { AppConfig } from '../config.ts';
 import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
@@ -82,48 +83,79 @@ export function snapshotModes(config: AppConfig): { dir: number; file: number } 
 }
 
 /**
- * Makes sure the snapshot directory exists, with the mode the hand-off needs. mkdir ignores the
- * setgid bit and applies the umask, so what is created here gets its mode set explicitly, parents
- * included: the worker has to pass through them. An existing directory is left as the operator set
- * it up, except that a shared hand-off adds the group bits it cannot work without (a directory made
- * before the setting was turned on is 0700). Only the owner may do that, so a directory of
- * another account is left alone.
- *
- * No directory is opened to the group when that would expose the website's own data. The
- * configuration is checked for that at start-up too, but paths can change while the website runs.
+ * Makes sure the snapshot directory exists, with the mode the hand-off needs. A private one is
+ * created 0700 and an existing one is left as the operator set it up.
  */
 async function ensureSnapshotDir(config: AppConfig): Promise<void> {
   const target = path.resolve(config.snapshotDir);
+  if (config.snapshotSharedGroup === true) return ensureSharedSnapshotDir(target, config);
   const mode = snapshotModes(config).dir;
-  const shared = config.snapshotSharedGroup === true;
-  if (shared) {
-    assertShareableWithGroup(target, config);
-    // Missing parents are created for the group to pass through, so the same goes for them.
-    for (let parent = path.dirname(target); parent !== path.dirname(parent) && !(await exists(parent)); parent = path.dirname(parent)) {
-      assertShareableWithGroup(parent, config);
-    }
+  const created = await fs.mkdir(target, { recursive: true, mode });
+  if (created === undefined) return;
+  // mkdir applies the umask, so what was created here gets its mode set explicitly.
+  const first = path.resolve(created);
+  for (let current = target; ; current = path.dirname(current)) {
+    await fs.chmod(current, mode);
+    if (current === first || current === path.dirname(current)) break;
   }
-  // Created private; the group gets access only by the checked chmod below.
-  const created = await fs.mkdir(target, { recursive: true, mode: 0o700 });
-  if (created !== undefined) {
-    const first = path.resolve(created);
-    for (let current = target; ; current = path.dirname(current)) {
-      if (shared) assertShareableWithGroup(current, config);
-      await fs.chmod(current, mode);
-      if (current === first || current === path.dirname(current)) break;
-    }
-    return;
-  }
-  if (!shared) return;
-  const stat = await fs.stat(target);
-  const wanted = (stat.mode & 0o7777) | 0o2050;
-  if (wanted === (stat.mode & 0o7777) || stat.uid !== process.getuid?.()) return;
-  assertShareableWithGroup(target, config);
-  await fs.chmod(target, wanted);
 }
 
+/**
+ * The shared hand-off: directories created here, missing parents included, are opened to the group
+ * (the worker has to pass through them), and an existing snapshot directory gets the group bits it
+ * cannot work without (one made before the setting was turned on is 0700).
+ *
+ * None of this may ever open the website's own data. The configuration is checked at start-up too,
+ * but directories can change while the website runs.
+ */
+async function ensureSharedSnapshotDir(target: string, config: AppConfig): Promise<void> {
+  assertSharedSnapshotSetup(config);
+  const missing: string[] = [];
+  for (let current = target; current !== path.dirname(current) && !(await exists(current)); current = path.dirname(current)) {
+    if (current !== target) assertShareableWithGroup(current, config);
+    missing.unshift(current);
+  }
+  for (const dir of missing) {
+    assertHolderProtected(path.dirname(dir));
+    // Created private; the group gets access only through the checked handle.
+    const created = await fs.mkdir(dir, { mode: 0o700 }).then(
+      () => true,
+      (err: NodeJS.ErrnoException) => {
+        if (err.code === 'EEXIST') return false; // another snapshot was being prepared at the same time
+        throw err;
+      },
+    );
+    if (created) await openToGroup(dir, config, () => snapshotModes(config).dir);
+  }
+  await openToGroup(target, config, (mode) => mode | 0o2050);
+}
+
+/**
+ * Changes the mode of a directory for the group. The directory is opened once, without following a
+ * link, and both the checks and the change act on that open directory: a path could lead to the
+ * data directory by the time a chmod by name reaches it.
+ */
+async function openToGroup(dir: string, config: AppConfig, wanted: (mode: number) => number): Promise<void> {
+  const handle = await fs.open(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW).catch((err: NodeJS.ErrnoException) => {
+    throw err.code === 'ELOOP' || err.code === 'ENOTDIR' ? notOwnDirectoryError(dir, 'link') : err;
+  });
+  try {
+    const opened = await handle.stat({ bigint: true });
+    if (Number(opened.uid) !== process.getuid?.()) throw notOwnDirectoryError(dir, 'owner');
+    assertOpenedDirShareable(opened, config);
+    const mode = Number(opened.mode) & 0o7777;
+    if (wanted(mode) !== mode) await handle.chmod(wanted(mode));
+    // The archive is written by name next: not if the name leads elsewhere by now.
+    const named = await fs.lstat(dir, { bigint: true });
+    if (named.dev !== opened.dev || named.ino !== opened.ino) throw notOwnDirectoryError(dir, 'link');
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Whether a name is taken, also by a link that leads nowhere. */
 async function exists(target: string): Promise<boolean> {
-  return fs.stat(target).then(() => true, () => false);
+  return fs.lstat(target).then(() => true, () => false);
 }
 
 /** A walk cut short by its bounds cannot tell "not there" from "not reached". */

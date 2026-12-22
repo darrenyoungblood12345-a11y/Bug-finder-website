@@ -21,7 +21,8 @@ export interface AppConfig {
    * SNAPSHOT_SHARED_GROUP: when true, snapshots are group-readable (directory 2750, archives 0640)
    * so a worker running under another account in the directory's group can read them. Off (or
    * absent): directory 0700, archives 0600, for a worker under the website's own account.
-   * Needs a snapshot directory that does not overlap the data directory.
+   * Needs a snapshot directory that does not overlap the data directory, in a place other accounts
+   * cannot change, and a data directory that is private (0700).
    */
   snapshotSharedGroup?: boolean;
   /** Signs the short-lived sign-in state cookie. */
@@ -270,6 +271,15 @@ function isOrContains(outer: string, inner: string): boolean {
   }
 }
 
+type DataPlaces = Pick<AppConfig, 'dataDir' | 'databasePath'>;
+
+function overlapError(): ConfigError {
+  return new ConfigError(
+    'SNAPSHOT_SHARED_GROUP=true would open the website\'s database to the group, because SNAPSHOT_DIR and DATA_DIR overlap: ' +
+      'set SNAPSHOT_DIR to a directory of its own that is outside DATA_DIR and does not contain it',
+  );
+}
+
 /**
  * Refuses to give a group access to `dir` when that would open the website's own data. The
  * database (sessions, encrypted GitHub tokens, every user's reports) is protected only by the mode
@@ -277,18 +287,103 @@ function isOrContains(outer: string, inner: string): boolean {
  * it or the database file, and must not lie inside it, where the group could only get by opening
  * the data directory too.
  */
-export function assertShareableWithGroup(dir: string, config: Pick<AppConfig, 'dataDir' | 'databasePath'>): void {
+export function assertShareableWithGroup(dir: string, config: DataPlaces): void {
   const target = realTarget(dir);
   const dataDir = realTarget(config.dataDir);
   const exposed =
     isOrContains(target, dataDir) ||
     isOrContains(dataDir, target) ||
     (config.databasePath !== ':memory:' && isOrContains(target, realTarget(config.databasePath)));
-  if (!exposed) return;
+  if (exposed) throw overlapError();
+}
+
+/**
+ * The same refusal for a directory that is already open, by its device and inode: a path can lead
+ * somewhere else by the time it is used, an open directory cannot.
+ */
+export function assertOpenedDirShareable(opened: { dev: bigint; ino: bigint }, config: DataPlaces): void {
+  const identity = `${opened.dev}:${opened.ino}`;
+  const places = [config.dataDir, ...(config.databasePath === ':memory:' ? [] : [config.databasePath])];
+  for (const place of places) {
+    for (let current = realTarget(place); ; current = path.dirname(current)) {
+      if (fileIdentity(current) === identity) throw overlapError();
+      if (current === path.dirname(current)) break;
+    }
+  }
+}
+
+/** What is at a path, or null when nothing is there (yet). Anything else that hides it is an error, not "nothing". */
+function inspect(target: string, stat: (target: string) => fs.Stats): fs.Stats | null {
+  try {
+    return stat(target);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'ELOOP') return null;
+    throw new ConfigError(`SNAPSHOT_SHARED_GROUP=true needs to check the permissions of ${target}, and the website cannot (${code ?? 'unknown error'})`);
+  }
+}
+
+/**
+ * Comparing paths cannot see every way to the data directory: a bind mount hides where it really
+ * lies, which may be inside the snapshot directory. So its own mode has to keep the group out,
+ * wherever it is. The website refuses instead of changing the mode, because an operator may have
+ * opened the directory on purpose (for a backup, say) and should learn why that has to change.
+ */
+function assertDataPrivate(config: DataPlaces): void {
+  const dirs = new Set([realTarget(config.dataDir)]);
+  if (config.databasePath !== ':memory:') dirs.add(path.dirname(realTarget(config.databasePath)));
+  for (const dir of dirs) {
+    const stat = inspect(dir, fs.statSync);
+    if (stat === null || (stat.mode & 0o077) === 0) continue; // the website creates a missing one as 0700
+    throw new ConfigError(
+      `SNAPSHOT_SHARED_GROUP=true needs a private data directory, but ${dir}, which holds the website's data, has mode ${(stat.mode & 0o777).toString(8).padStart(3, '0')}: ` +
+        'make it private to the website\'s account (chmod 700)',
+    );
+  }
+}
+
+/**
+ * Whoever may rename entries in the directory that holds the snapshot directory can put something
+ * else in its place at any moment. Only the website's account and root may be able to do that.
+ * With the sticky bit, writing there is not enough to rename an entry of another account.
+ */
+export function assertHolderProtected(holder: string): void {
+  const stat = inspect(holder, fs.statSync);
+  if (stat === null) return;
+  const foreign = stat.uid !== 0 && stat.uid !== process.getuid?.();
+  if (!foreign && ((stat.mode & 0o022) === 0 || (stat.mode & 0o1000) !== 0)) return;
   throw new ConfigError(
-    'SNAPSHOT_SHARED_GROUP=true would open the website\'s database to the group, because SNAPSHOT_DIR and DATA_DIR overlap: ' +
-      'set SNAPSHOT_DIR to a directory of its own that is outside DATA_DIR and does not contain it',
+    `SNAPSHOT_SHARED_GROUP=true needs SNAPSHOT_DIR in a directory that only the website's account or root can change, but ${holder} ` +
+      `${foreign ? 'belongs to another account' : 'is writable by its group or by everyone'}, which could replace the snapshot directory: ` +
+      'make it owned by root or the website\'s account and not writable by others (chmod go-w), or move SNAPSHOT_DIR',
   );
+}
+
+/** Why a directory that should be opened to the group is not one the website may open. */
+export function notOwnDirectoryError(dir: string, reason: 'link' | 'owner'): ConfigError {
+  return new ConfigError(
+    reason === 'link'
+      ? `SNAPSHOT_SHARED_GROUP=true needs a real directory, but ${dir} is a link or not a directory: set SNAPSHOT_DIR to the directory itself`
+      : `SNAPSHOT_SHARED_GROUP=true needs a snapshot directory owned by the website's account, but ${dir} belongs to another account: change its owner (chown), or set SNAPSHOT_DIR to another directory`,
+  );
+}
+
+/**
+ * Everything a snapshot directory shared with a group needs. Checked at start-up, so that the
+ * operator hears about it at once, and again before each snapshot, because directories can change
+ * while the website runs.
+ */
+export function assertSharedSnapshotSetup(config: DataPlaces & Pick<AppConfig, 'snapshotDir'>): void {
+  const target = path.resolve(config.snapshotDir);
+  assertShareableWithGroup(target, config);
+  assertDataPrivate(config);
+  let holder = path.dirname(target);
+  while (holder !== path.dirname(holder) && inspect(holder, fs.statSync) === null) holder = path.dirname(holder);
+  assertHolderProtected(holder);
+  const existing = inspect(target, fs.lstatSync);
+  if (existing === null) return;
+  if (!existing.isDirectory()) throw notOwnDirectoryError(target, 'link');
+  if (existing.uid !== process.getuid?.()) throw notOwnDirectoryError(target, 'owner');
 }
 
 /** The secret between the website and the lab worker. One rule for both, so neither accepts a value the other refuses. */
@@ -395,7 +490,7 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
   const snapshotDir = path.resolve(str(env, 'SNAPSHOT_DIR') ?? path.join(dataDir, 'snapshots'));
   const snapshotSharedGroup = flag(env, 'SNAPSHOT_SHARED_GROUP');
   // Fixture mode writes no snapshots, so there the setting changes nothing.
-  if (live && snapshotSharedGroup) assertShareableWithGroup(snapshotDir, { dataDir, databasePath });
+  if (live && snapshotSharedGroup) assertSharedSnapshotSetup({ snapshotDir, dataDir, databasePath });
 
   return {
     mode,
