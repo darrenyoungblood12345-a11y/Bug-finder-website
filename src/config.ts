@@ -212,6 +212,12 @@ export function isSecureEndpoint(address: string): boolean {
   return url.protocol === 'https:' || (url.protocol === 'http:' && isLoopbackHost(url.hostname));
 }
 
+/** The GitHub instance accounts and repositories come from, in one spelling: the API address without a trailing slash. */
+export function githubIssuer(apiBaseUrl: string): string {
+  const url = new URL(apiBaseUrl);
+  return `${url.origin}${url.pathname.replace(/\/+$/, '')}`;
+}
+
 /**
  * A GitHub endpoint. The OAuth client secret, refresh tokens and user tokens go to these
  * addresses, so plain http is refused unless it stays on this machine.

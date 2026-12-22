@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
+import { githubIssuer } from '../config.ts';
 import type { AppConfig } from '../config.ts';
 import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
@@ -70,9 +71,9 @@ function clampLimit(limit: number | undefined): number {
   return Math.min(PAGE_SIZE, Math.max(1, Math.floor(limit)));
 }
 
-/** The GitHub instance an operator approval is bound to: the API base URL, without a trailing slash. */
+/** The GitHub instance an operator approval is bound to, spelled as the database's own instance is. */
 export function approvalInstance(config: AppConfig): string {
-  return config.github.apiBaseUrl.replace(/\/+$/, '');
+  return githubIssuer(config.github.apiBaseUrl);
 }
 
 /** Directory and archive modes for snapshots: private to this account, or shared with the worker's group. */
