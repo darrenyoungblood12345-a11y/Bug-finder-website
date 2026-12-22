@@ -113,7 +113,7 @@ describe('asking the personal agent', () => {
     const [reply] = await personal.ask(w.alice, `Compare ${mine.id} with ${bobRun.id} and ${fixtureRun.id}`);
     expect(reply!.citations).toEqual([{ type: 'run', id: mine.id }]);
     for (const id of [bobRun.id, bobFinding.id, fixtureRun.id]) expect(reply!.content).not.toContain(id);
-    expect(reply!.content).toMatch(/\(3 reference\(s\) removed: not found in your projects' records\.\)$/);
+    expect(reply!.content).toMatch(/\(3 reference\(s\) removed: not found in your projects' records\.\)\n\n\(Not checked/);
     expect(sentRecords(agent.requests[0]).flatMap((p) => p.runs.map((r) => r.id))).toEqual([mine.id]);
     expect(promptText(agent.requests[0])).not.toContain('fixture-detail');
   });
@@ -133,7 +133,6 @@ describe('asking the personal agent', () => {
     const [reply] = await personal.ask(w.alice, 'Is it fine?');
     expect(reply!.source).toBe('agent');
     expect(reply!.content.match(/Not checked against the records/g)).toHaveLength(1);
-    expect(reply!.content).toContain('1 statement(s)');
     await personal.ask(w.alice, 'And now?');
     expect(agent.requests[1]!.messages.slice(0, -1)).toEqual([
       { role: 'user', content: 'Is it fine?' },
@@ -149,7 +148,7 @@ describe('asking the personal agent', () => {
     w.store.updateFinding(fixed.id, { status: 'verified_fixed', resolvedRunId: shopNew.id });
     // The other project's latest run failed, and its finding is open.
     openFinding(w.store, w.otherProject, addRun(w.store, w.otherProject, { results: [failResult()] }));
-    for (const text of [`In demo/shop, the cookie check has passed since [${shopOld.id}].`, `In demo/shop, every finding was fixed in [${shopNew.id}].`]) {
+    for (const text of [`In demo/shop, the cookie check failed in [${shopOld.id}] and passed in [${shopNew.id}].`, `In demo/shop, [${fixed.id}] was fixed in [${shopNew.id}].`]) {
       const [reply] = await answering(w, () => text).personal.ask(w.alice, 'How is demo/shop?');
       expect(reply).toMatchObject({ source: 'agent', content: text });
     }

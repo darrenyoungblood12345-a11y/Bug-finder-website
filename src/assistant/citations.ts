@@ -4,6 +4,7 @@ import type { Citation, RunReport } from '../core/types.ts';
 import {
   ABOUT_SOMETHING_ELSE,
   ADVICE,
+  BESIDE_CONTRADICTED,
   BAD_MARK,
   BY_DOING,
   CLAIM_OR_LABEL,
@@ -24,10 +25,11 @@ import {
   STANDS_ALONE,
   TROUBLED_TOKEN,
   WELL_TOKEN,
-  isNeutral,
+  NEUTRAL_WORDS,
   neutralInTitle,
-  pointsOnly,
 } from './claim-words.ts';
+import { createVerifier } from './verified.ts';
+import type { Verified } from './verified.ts';
 
 /** A run or finding id standing on its own: not glued to other word characters on either side. */
 const ID_SOURCE = String.raw`(?<![A-Za-z0-9_])(?:run|fnd)_[0-9a-z]{8,40}(?![A-Za-z0-9_])`;
@@ -191,26 +193,17 @@ const ELIDED_END = /\b(?:too|as well|likewise)\W*$/i;
 const ELIDED_START = /^\W*(?:(?:and|but)\s+)?(?:so|as|nor|neither)\s+(?:did|does|do|was|were|is|are|has|have|had)\b/i;
 /** Sentences, and lines (list items, headers) on their own. Whitespace is collapsed before this is used. */
 const SENTENCE_BREAK = /(?<=[.!?][*_"')\]]{0,3}) |\n/;
-/** What is left of "Also [fnd_...]" or "And in [run_...]" without its id: it carries on what was said before. */
-const ONLY_JOINS = /^(?:[^a-z]|\b(?:also|and|or|again|then|in|for|with|to|of|the|both|a|by|run|finding|this|that|these)\b)*$/i;
+/** A blank line, a rule, or the line under a table's header: nothing is said in it. */
+const NO_WORDS = /^[\s|:*_#>-]*$/;
 const QUESTION = /\?[*_"')\]]{0,3}\s*$/;
-/** A question that asks whether something is so, and so states nothing. "When was it fixed?" does say it was. */
-const ASKS_WHETHER = /^[\s\-*_\u2022"'(#]*(?:(?:so|and|but|or|then)\b,?\s+)?(?:is|are|was|were|do|does|did|has|have|had|can|could|should|would|will)\b/i;
-const PRESUMES = /\b(?:that|know|you|because|since|now|why|how)\b/i;
-/** A line that says what the lines after it are: "Fixed in [run_...]:", "## Fixed", "**Fixed**". */
-const LEADS = /[:?][*_\s]*$|^\s*#|^\s*\*\*.*\*\*\s*$/;
 /** The address of a repository, whose name the personal agent's reader has replaced. */
 const NAMED_ADDRESS = /https?:\/\/[\w.-]+\/x{2,}(?![\w/])/g;
-/** "The same check ran in [run_...]". */
-const SAME_CHECK = /\bsame (?=checks?\b)/g;
 /** Everything a statement may hold besides words. A mark such as a tick says something, so it is not here. */
 const PLAIN_MARKS = /^[\s\w.,;:!?'"()[\]{}<>/|*`#&\-\u2013\u2014\u2022\u201c\u201d\u2018\u2026\ufe0f]*$/;
 /** Claims read from loose words. Without any record cited they are left alone. */
 const SOFT_CLAIMS: ReadonlySet<Claim> = new Set<Claim>(['good', 'bad', 'secure', 'flagged', 'opened', 'last_seen']);
 /** "Ran", "completed": shown by the run itself. */
 const RAN = new Set(['ran', 'completed', 'finished']);
-/** The shortest recorded sentence a reply can be said to repeat. */
-const MIN_REPEATED = 12;
 /**
  * Where a sentence can split into clauses that state outcomes of different things. ";" and the
  * contrast words always split after a clause that states an outcome; ",", "and" and a dash only
@@ -229,6 +222,10 @@ const COMPARED_BEFORE = /\bunlike\b[^,;.[\]]*[[(`*]*$|\b(?:compared (?:with|to)|
 const UNLIKE_BEFORE = /\bunlike\b[^,;.[\]]*[[(`*]*$/i;
 /** "(see also [run_...])" */
 const SEE_BEFORE = /\bsee\s+(?:(?:also|the|run|finding)\s+)*[[(`*]*$/i;
+/** "From [run] to [run]", "from [run] on": the claim covers both ends, and all that lies between. */
+const RANGE_AFTER = /^[^\w]*(?:to|until|till|through|up to|on|onwards?)\b/i;
+/** The words of a range, beside which its claim is still certain: "passed in every run from". */
+const RANGE_WORDS = new Set(['from', 'to', 'until', 'till', 'through', 'every', 'each', 'all']);
 const FROM_BEFORE = /\bfrom\s+(?:(?:the|run|commit|review|earlier|previous|older|first|last)\s+)*[[(`*]*$/i;
 /** "Between [run] and [run]": what happened in between is true of neither. */
 const BETWEEN = /\bbetween\b[^,;]*x{8,}\W+and\b/;
@@ -287,8 +284,7 @@ export interface Statement {
   to: number;
   claims: StatedClaim[];
   /**
-   * It belongs to a sentence that cites a record, and says something that was not read as a claim
-   * and does not only point at the record.
+   * It belongs to a reply that cites a record, and was not positively checked (verified.ts).
    */
   unread: boolean;
   /** Ids of the checks the clause names. */
@@ -303,7 +299,13 @@ type Verdict = 'supports' | 'contradicts' | 'unknown';
 interface Cited {
   id: string;
   at: number;
+  /**
+   * `compared` and `since` records are not held against the claim here, because they cannot
+   * contradict it. A clause that cites one is never shown as checked: verified.ts does not read it.
+   */
   role: 'about' | 'compared' | 'since';
+  /** One end of a range of runs. */
+  range?: boolean;
   /** Cited after "unlike": the claim says that it does not hold there. */
   unlike?: boolean;
 }
@@ -347,20 +349,26 @@ function citedIn(text: string): Cited[] {
     const before = text.slice(Math.max(0, m.index - 80), m.index);
     out.push({ id: m[0], at: m.index, role: COMPARED_BEFORE.test(before) ? 'compared' : SINCE_BEFORE.test(before) ? 'since' : 'about', unlike: UNLIKE_BEFORE.test(before) });
   }
-  // "[fnd_...] from [run_...]", "from [run_...] to [run_...]", "(see also [run_...])": where
-  // something comes from, or more to read. Cited alone, it is what the statement is about.
+  for (const [i, x] of out.entries()) {
+    const after = x.at + x.id.length;
+    x.range = x.id.startsWith('run_') && FROM_BEFORE.test(text.slice(Math.max(0, x.at - 40), x.at)) && RANGE_AFTER.test(text.slice(after, after + 20));
+    if (x.range && out[i + 1]) out[i + 1]!.role = 'about';
+  }
+  // "[fnd_...] from [run_...]", "(see also [run_...])": where something comes from, or more to
+  // read, which cannot contradict the claim. Cited alone, it is what the statement is about.
   const aside = out.filter((x) => {
     const before = text.slice(Math.max(0, x.at - 40), x.at);
-    return x.role === 'about' && (SEE_BEFORE.test(before) || (x.id.startsWith('run_') && FROM_BEFORE.test(before)));
+    return x.role === 'about' && (SEE_BEFORE.test(before) || (x.id.startsWith('run_') && !x.range && FROM_BEFORE.test(before)));
   });
   if (out.some((x) => x.role === 'about' && !aside.includes(x))) for (const x of aside) x.role = 'compared';
   return out;
 }
 
 /** Splits a sentence into clauses (see CLAUSE_SPLIT), each with its place in it. Linear: each piece is tested once. */
-function clausesOf(sentence: string): Array<{ text: string; at: number }> {
+function clausesOf(sentence: string): Array<{ text: string; at: number; joinedBy: string }> {
   const parts = sentence.split(CLAUSE_SPLIT);
-  const clauses: Array<{ text: string; at: number }> = [];
+  const clauses: Array<{ text: string; at: number; joinedBy: string }> = [];
+  let joinedBy = '';
   let current = parts[0] ?? '';
   let at = 0;
   let end = current.length;
@@ -373,7 +381,8 @@ function clausesOf(sentence: string): Array<{ text: string; at: number }> {
     const pieceClaims = MAY_CLAIM.test(plainWords(piece));
     const split = piece.trim() !== '' && (currentClaims ? !SOFT_SPLIT.test(delimiter) || pieceClaims || ownStatement(piece) : pieceClaims && PREDICATE.test(current));
     if (split) {
-      clauses.push({ text: current, at });
+      clauses.push({ text: current, at, joinedBy });
+      joinedBy = delimiter;
       current = piece;
       at = end + delimiter.length;
       currentClaims = pieceClaims;
@@ -383,7 +392,7 @@ function clausesOf(sentence: string): Array<{ text: string; at: number }> {
     }
     end += delimiter.length + piece.length;
   }
-  clauses.push({ text: current, at });
+  clauses.push({ text: current, at, joinedBy });
   return clauses;
 }
 
@@ -392,17 +401,26 @@ function clausesOf(sentence: string): Array<{ text: string; at: number }> {
  * no longer flagged, still open), and their simple negations ("did not pass", "is not open
  * anymore", "no longer fails"), against the records it cites, among those sent with the question.
  *
- * A claim is shown as checked only when every cited record it is about supports it. It is
- * contradicted when any of them shows otherwise, and unverified in every other case: nothing
- * cited settles it, it cannot be told which record it is about, or a negation or condition
- * beside it cannot be read.
+ * Two readers share the work. This one looks for contradictions: loosely worded statements that
+ * a cited record shows to be wrong. The one in verified.ts looks for the opposite, and strictly:
+ * clauses it can read whole and that every record they cite supports. What neither can decide is
+ * unverified. So a statement this reader finds supported is still unverified when verified.ts
+ * does not read it, and no word list here decides what is shown without the note.
  *
+ * In a reply that cites a record, every sentence must be verified, whether it cites one itself
+ * or not: pointers, questions, headings and bare citations are not, and each counts as
+ * unverified. "The app is bulletproof. See [run]." would otherwise pass for checked. In a reply
+ * that cites none, only the statements of an outcome count.
+ *
+ * How contradictions are found:
+
  * - Citations: a clause's own ids; for a clause without any, its sentence's; for a sentence or
  *   list item without any, the ids of the last sentence before it in the same paragraph (or of
  *   the header line ending with ":" just before a list). Carried citations can support a claim
  *   but never contradict it: the sentence may be about something else, so a mismatch only makes
  *   the claim unverified. A run cited after "compared with", "than" or "unlike" is not what the
- *   claim is about; a claim "since" a run is about the newest run sent.
+ *   claim is about; a claim "since" a run is about the newest run sent. "From [run] to [run]"
+ *   claims the outcome for both.
  * - Questions are not claims, but their ids are carried to the answer that follows. A bare
  *   "yes" or "no" states what was asked, by the reply itself or by the user (`question`).
  * - A cited record that was not sent with the question settles nothing: the claim is then
@@ -421,18 +439,12 @@ function clausesOf(sentence: string): Array<{ text: string; at: number }> {
  *   findings the clause cites; else those of the clause before. With none, a run whose checks
  *   all had one outcome supports that outcome; a run with mixed outcomes settles nothing,
  *   unless the clause speaks of every check ("both passed"), which it then contradicts.
- * - Every clause of a sentence that cites a record is either read in full or marked `unread`,
- *   which counts as unverified. Read in full means: each of its words is a claim, a name or
- *   title from the records, or a word that states nothing (claim-words.ts). A clause without a
- *   claim is `unread` unless it only points at a record ("see [run]"), repeats what a cited
- *   run recorded, or asks whether something is so. The word lists can thus leave out any
- *   phrasing without letting it through unmarked.
  * - A contradiction must be certain. Where a clause has several claims and several records and
  *   it cannot be told which belongs to which, or where it speaks of another time, of advice or
  *   of a count, the claim is unverified at most.
  *
  * Linear in the length of the text; past MAX_CHECKED_CHARS the rest counts as one unverified
- * statement if it may state an outcome.
+ * statement if the reply cites a record or the rest may state an outcome.
  */
 export function checkOutcomeClaims(text: string, supplied: SuppliedRecords, question = ''): ClaimCheck {
   const result: ClaimCheck = { contradicted: 0, unverified: 0 };
@@ -441,15 +453,15 @@ export function checkOutcomeClaims(text: string, supplied: SuppliedRecords, ques
     const unverified = s.claims.filter((c) => c.result === 'unverified').length;
     result.contradicted += contradicted;
     // A statement that is partly unread is one unchecked statement, however much of it is unread.
-    result.unverified += unverified === 0 && s.unread ? 1 : unverified;
+    result.unverified += unverified === 0 && s.unread && contradicted === 0 ? 1 : unverified;
   }
   return result;
 }
 
 /**
  * The reading behind `checkOutcomeClaims`, clause by clause: what each one claims, what was
- * decided and on which records. Clauses that claim nothing are listed too; a question only when
- * it states something about a record it cites ("when was [fnd_...] fixed?").
+ * decided and on which records. Clauses that claim nothing are listed too, and the questions of a
+ * reply that cites a record.
  */
 export function readStatements(text: string, supplied: SuppliedRecords, question = ''): Statement[] {
   const runs = new Map(supplied.reports.map((r) => [r.run.id, r]));
@@ -479,33 +491,27 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
 
   const titleWords = new Set<string>();
   for (const name of names) for (const w of wordsOf(name)) if (neutralInTitle(w)) titleWords.add(w);
-  const findingTitles = supplied.findings.flatMap((f) => {
-    const title = f.title?.toLowerCase() ?? '';
-    if (title.length < 4) return [];
-    // Beside its finding's id, at the end of the clause: "[fnd_...]: Session cookie lacks HttpOnly".
-    return [{ title, named: new RegExp(`(x{8,}[\\])*]*(?: ?[:(\u2013\u2014-] ?| ))["*]*${escapeRegExp(title)}["*]*(?=\\)?[.,;]?\\s*$)`) }];
-  });
-  const withoutEnds = (t: string) => t.toLowerCase().replace(/^\W*(?:(?:because|since|as|and|so)\s+)?|\W+$/g, '');
-
-  /** Whether the clause is, word for word, a sentence that a check of each of these runs recorded as its summary or reason. */
-  const repeatsRecord = (clause: string, cited: Cited[]): boolean => {
-    const said = withoutEnds(clause);
-    const ofRuns = cited.map((x) => x.id).filter((id) => id.startsWith('run_'));
-    return said.length >= MIN_REPEATED && ofRuns.length > 0 && ofRuns.every((id) => runs.get(id)?.checks.some((c) => [c.summary, c.reason ?? ''].some((t) => collapseSpace(t).split(SENTENCE_BREAK).some((whole) => withoutEnds(whole) === said))));
-  };
+  const verifier = createVerifier(supplied.reports, supplied.findings);
   const allCompleted = (cited: Cited[]) => cited.some((x) => runs.has(x.id)) && cited.every((x) => !x.id.startsWith('run_') || runs.get(x.id)?.run.state === 'complete');
 
   /** Check ids the clause names: by exact title or id, else by distinctive words. */
   const namedChecks = (lower: string, said: Set<string>): Set<string> => {
+    // Titles are taken out first, so that the words of one do not name another check. A clause with
+    // a title and another check's name speaks of both: neither is the subject of the other's claim.
     const exact = [...checkIds].filter((id) => lower.includes(id.toLowerCase()) || lower.includes(catalogTitle(id).toLowerCase()));
-    if (exact.length > 0) return new Set(exact);
-    return new Set([...checkIds].filter((id) => wordsOf(`${id} ${catalogTitle(id)}`).some((w) => !COMMON_WORDS.has(w) && said.has(stem(w)))));
+    if (exact.length === 0) return new Set([...checkIds].filter((id) => wordsOf(`${id} ${catalogTitle(id)}`).some((w) => !COMMON_WORDS.has(w) && said.has(stem(w)))));
+    let others = lower;
+    for (const id of exact) others = others.replaceAll(id.toLowerCase(), ' ').replaceAll(catalogTitle(id).toLowerCase(), ' ');
+    const left = new Set(wordsOf(others).map(stem));
+    return new Set([...exact, ...[...checkIds].filter((id) => /\bchecks?\b/.test(others) && wordsOf(`${id} ${catalogTitle(id)}`).some((w) => !COMMON_WORDS.has(w) && left.has(stem(w))))]);
   };
 
   const runOutcome = (report: RunReport, c: ClaimAt, subject: Set<string> | null): Verdict => {
     let group = report.checks;
     if (subject && subject.size > 0) {
       group = report.checks.filter((check) => subject.has(check.checkId));
+      // Only an assertion passes or fails: "the cookie check failed" is not about the source review.
+      if (c.claim === 'pass' || c.claim === 'fail') group = group.filter((check) => check.kind === 'assertion');
       if (group.length === 0) return 'unknown';
     }
     if (c.claim === 'nothing_flagged') {
@@ -726,24 +732,19 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
     // What is left once claims, names and ids are taken out: words that state nothing, or words not known.
     const rest = plainWords(masked.join('')).replace(LIST_ITEM, ' ').replace(FLAG_NAME, ' ').replace(NAMED_ADDRESS, ' ').replace(/\bas well\b/g, ' ');
     const left = (rest.match(/[a-z0-9']+/g) ?? []).map((w) => w.replace(/x{3,}/g, '').replace(/^'+|'s?$|'+$/g, '')).filter((w) => !/^x{0,2}$/.test(w));
-    const known = (w: string, neutral: (w: string) => boolean) =>
-      neutral(w) || w === String(ids) || (ids === 1 && w === 'one') || /^(?=.*\d)[0-9a-f]{7,40}$/.test(w) || (RAN.has(w) && allCompleted(cited));
+    const known = (w: string) =>
+      NEUTRAL_WORDS.has(w) || BESIDE_CONTRADICTED.has(w) || titleWords.has(w) || w === String(ids) || (ids === 1 && w === 'one') || /^(?=.*\d)[0-9a-f]{7,40}$/.test(w) || (RAN.has(w) && allCompleted(cited));
     // A ticked box says that something is done.
     const plain = PLAIN_MARKS.test(rest) && !/\[x\]/.test(lower);
-    const understood = plain && left.every((w) => known(w, (x) => isNeutral(x) || titleWords.has(x)));
+    const understood = plain && left.every(known);
+    // "The check started passing from [run] to [run]" is not that it passed in both.
+    if (cited.some((x) => x.range) && !(plain && left.every((w) => known(w) || RANGE_WORDS.has(w)) && claims.every((c) => !['fixed', 'resolved', 'open'].includes(c.claim)))) for (const c of claims) c.doubtful = true;
     // "How the clause says it well, badly or safely" is certain only of a check it names or of a
     // whole run, not of something it mentions in words not known here.
     if (!understood) for (const c of claims) if (loose.has(c)) c.doubtful = true;
     if (BETWEEN.test(lower)) for (const c of claims) if (!['fixed', 'resolved', 'open'].includes(c.claim)) c.doubtful = true;
     if (!understood || claims.length > 1) for (const c of claims) if ((c.claim === 'good' || c.claim === 'bad' || c.claim === 'secure') && (claims.length > 1 || namedChecks(lower, said).size === 0)) c.doubtful = true;
-    // A check's title can be a statement ("Session cookie is HttpOnly"), and so can a finding's,
-    // unless it is quoted or stands beside its id.
-    let bare = lower;
-    for (const { title, named: asName } of findingTitles) if (bare.includes(title)) bare = bare.replaceAll(`"${title}"`, ' ').replace(asName, '$1');
-    // "[fnd_...] is fixed, [fnd_...] is."
-    if (/\b(?:is|are)\W*$/.test(bare)) bare = '?';
-    const pointing = bare !== '?' && !lower.trimStart().startsWith('|') && plain && (bare.replace(LIST_ITEM, ' ').replace(NAMED_ADDRESS, ' ').replace(SAME_CHECK, ' ').match(/[a-z0-9']+/g) ?? []).map((w) => (/^x{2,}(?:'s)?$/.test(w) ? '' : w)).every((w) => w === '' || known(w, pointsOnly));
-    return { claims, unread, cited, said, named: namedChecks(lower, said), every, elided, denied: denied !== null, understood, pointing };
+    return { claims, unread, cited, said, named: namedChecks(lower, said), every, elided, denied: denied !== null };
   };
 
   const judge = (c: ClaimAt, cited: Cited[], carried: boolean, subject: Set<string> | null, said: Set<string>, before: SuppliedFinding[], certain = true): StatedClaim => {
@@ -823,14 +824,15 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
   };
 
   let body = collapseSpace(text);
+  const replyCites = new RegExp(ID_SOURCE).test(body);
   if (body.length > MAX_CHECKED_CHARS) {
     const lastBreak = Math.max(body.lastIndexOf('\n', MAX_CHECKED_CHARS), body.lastIndexOf('. ', MAX_CHECKED_CHARS) + 1);
     const cut = lastBreak > MAX_CHECKED_CHARS / 2 ? lastBreak : MAX_CHECKED_CHARS;
     const beyond = body.slice(cut);
     const rest = MAY_CLAIM.exec(plainWords(beyond)) ?? new RegExp(ID_SOURCE).exec(beyond);
-    if (rest) {
+    if (rest || (replyCites && beyond.trim() !== '')) {
       // Read as no claim in particular: only that something here was not checked.
-      const claims: StatedClaim[] = [{ claim: 'pass', negated: false, every: false, at: rest.index, result: 'unverified', restsOn: [] }];
+      const claims: StatedClaim[] = [{ claim: 'pass', negated: false, every: false, at: rest?.index ?? 0, result: 'unverified', restsOn: [] }];
       statements.push({ from: cut, to: body.length, claims, unread: false, checks: [], cited: [] });
     }
     body = body.slice(0, cut);
@@ -839,11 +841,11 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
   const findingsOf = (cited: Cited[]) => cited.map((x) => findings.get(x.id)).filter((f): f is SuppliedFinding => f !== undefined);
   // The question a bare "yes" or "no" would answer: at first the user's own, then the reply's.
   const askedBy = (sentence: string) => (QUESTION.test(sentence) && !NOT_ABOUT_STATE.test(sentence) ? read(sentence) : null);
-  let asked = askedBy(collapseSpace(question).trim().split(SENTENCE_BREAK).at(-1) ?? '');
+  const userAsked = collapseSpace(question).trim();
+  let asked = askedBy(userAsked.split(SENTENCE_BREAK).at(-1) ?? '');
+  // The same question for the verifier, which reads it only when it is all the user wrote.
+  let verifiable: string | undefined = QUESTION.test(userAsked) && !SENTENCE_BREAK.test(userAsked) ? userAsked : undefined;
   let carryIntoList: Cited[] = [];
-  // Whether what came just before gives a bare "[fnd_...]" a meaning: "Which one is fixed? [fnd_...]".
-  // Or, for a citation that is a sentence by itself, "The app is well built. [run_...]".
-  let meant: boolean | 'to a list' | 'to a bare id' = asked !== null && asked.claims.length > 0 ? true : MAY_CLAIM.test(question);
   let nextParagraph = 0;
   for (const paragraph of body.split('\n\n')) {
     let nextSentence = nextParagraph;
@@ -856,18 +858,16 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
     for (const sentence of paragraph.split(SENTENCE_BREAK)) {
       const sentenceAt = nextSentence;
       nextSentence += sentence.length + 1; // SENTENCE_BREAK is always one character
-      if (!sentence.trim()) continue;
+      if (NO_WORDS.test(sentence)) continue;
       last = sentence;
       const own = citedIn(sentence).filter((x) => x.role !== 'compared');
       const previous = context;
       if (own.length > 0) context = own;
       if (QUESTION.test(sentence)) {
         asked = askedBy(sentence);
-        meant = true;
-        // A question is not a claim, unless it takes one for granted.
-        if (own.length > 0 && !(ASKS_WHETHER.test(sentence) && !PRESUMES.test(sentence)) && !read(sentence).pointing) {
-          statements.push({ from: sentenceAt, to: sentenceAt + sentence.length, claims: [], unread: true, checks: [], cited: own.map((x) => x.id) });
-        }
+        verifiable = undefined;
+        // It is not a claim, but it can take one for granted ("When was [fnd_...] fixed?").
+        if (replyCites) statements.push({ from: sentenceAt, to: sentenceAt + sentence.length, claims: [], unread: true, checks: [], cited: own.map((x) => x.id) });
         continue;
       }
       let answering = asked;
@@ -875,6 +875,9 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
       let subjectBefore: Set<string> | null = null;
       let findingsBefore = findingsOf(previous);
       const clauses = clausesOf(sentence).map((c) => ({ ...c, facts: read(c.text) }));
+      const verified = verifier.sentence(clauses, verifiable);
+      const wasAsked = verifiable;
+      verifiable = undefined;
       const citing = citedIn(sentence);
       const cites = citing.length > 0;
       const several = (ids: Cited[]) => new Set(ids.filter((x) => x.role !== 'compared').map((x) => x.id)).size > 1;
@@ -882,14 +885,8 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
       // "X failed and Y passed ([run_...], [run_...])": one list of records for several clauses.
       const sharesIds = clauses.some((c) => c.facts.claims.length > 0 && c.facts.cited.length === 0);
       const cameBack = CAME_BACK.test(sentence);
-      const hadMeaning: boolean | 'to a list' | 'to a bare id' = meant;
-      const item = LIST_ITEM.test(sentence);
-      // A plain sentence with its own citation is complete, except that a list can continue it.
-      const bareId = (text: string) => ONLY_JOINS.test(text.replace(new RegExp(ID_SOURCE, 'g'), ''));
-      const given = hadMeaning === true || (hadMeaning === 'to a list' && item) || (hadMeaning !== false && bareId(sentence));
-      if (claiming === 0) meant = LEADS.test(sentence) ? !clauses.every((c) => c.facts.pointing) : item ? hadMeaning : !cites && !clauses.every((c) => c.facts.pointing) ? 'to a bare id' : false;
-      else meant = !cites || LEADS.test(sentence) ? true : item ? hadMeaning || 'to a bare id' : 'to a list';
-      for (const { text: clause, at, facts } of clauses) {
+      for (const [i, { text: clause, at, facts }] of clauses.entries()) {
+        const shown = verified[i] ?? null;
         const ownFindings = findingsOf(facts.cited.filter((x) => x.role !== 'compared'));
         let subject: Set<string> | null = facts.named.size > 0 ? facts.named : null;
         if (!subject && ownFindings.some((f) => f.check)) subject = new Set(ownFindings.flatMap((f) => (f.check ? [f.check] : [])));
@@ -904,12 +901,14 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
           const fromNext = restOn.length === 0;
           if (fromNext) restOn = citedIn(body.slice(nextSentence, nextSentence + MAX_NEXT_SENTENCE).trimStart().split(SENTENCE_BREAK)[0]!);
           const plain = about.claims.length === 1 && !about.claims[0]!.negated && !about.unread && !facts.unread;
+          const shownBy = i === 0 && wasAsked !== undefined && clauses.length === 1 && new RegExp(`^\\W*${yesNo[1]!}\\W*$`, 'i').test(clause) ? verifier.answer(wasAsked, !no) : null;
           const stated = about.claims.map((c): StatedClaim => {
             const said = { ...c, negated: c.negated !== no, at: 0 };
-            return plain ? judge(said, restOn, fromNext, about.named.size > 0 ? about.named : subject, about.said, findingsBefore) : { ...said, result: 'unverified', restsOn: [] };
+            const judged: StatedClaim = plain ? judge(said, restOn, fromNext, about.named.size > 0 ? about.named : subject, about.said, findingsBefore) : { ...said, result: 'unverified', restsOn: [] };
+            return judged.result === 'contradicted' ? judged : shownBy ? { ...judged, result: 'checked', restsOn: shownBy.restsOn } : { ...judged, result: 'unverified' };
           });
           const from = sentenceAt + at;
-          statements.push({ from, to: from + clause.length, claims: stated, unread: cites && !facts.understood, checks: [...about.named], cited: restOn.filter((x) => x.role !== 'compared').map((x) => x.id) });
+          statements.push({ from, to: from + clause.length, claims: stated, unread: replyCites && !shownBy, checks: [...about.named], cited: restOn.filter((x) => x.role !== 'compared').map((x) => x.id) });
           lastClaims = stated;
           answering = null;
           continue;
@@ -925,11 +924,12 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
         // Which claim is about which record must be clear before a record can contradict one.
         const oneToOne = cited === facts.cited ? (claims.length === 1 && !(sharesIds && several(cited))) || !several(cited) : claiming === 1 || !several(cited);
         const relative = ownFindings.length > 1 && /\b(?:which|that|who)\b/i.test(clause);
+        const owners = claims.length > 1 && cited === facts.cited ? nearestClaims(claims, cited) : null;
         const stated = claims.map((c): StatedClaim => {
           if (facts.unread) return { ...c, result: 'unverified', restsOn: [] };
           // Within a clause with several claims, an id of the clause belongs to the nearest one;
           // a claim nearest to none is read against them all.
-          const mine = claims.length > 1 && cited === facts.cited ? cited.filter((x) => nearest(claims, x.at) === c) : cited;
+          const mine = owners ? cited.filter((_, n) => owners[n] === c) : cited;
           const result = judge(c, mine.length > 0 ? mine : cited, carried, subject, facts.said, findingsBefore, oneToOne && !relative && !(cameBack && (c.claim === 'fixed' || c.claim === 'resolved')));
           // "[run_...] passed, unlike [run_...]" also says that the other one did not.
           const others = facts.cited.filter((x) => x.unlike).map((x): Cited => ({ ...x, role: 'about' }));
@@ -937,11 +937,9 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
           return result.result === 'checked' && !otherwise ? { ...result, result: 'unverified' } : result;
         });
         const from = sentenceAt + at;
-        // A clause without a claim, in a sentence that cites a record, may only point at it.
-        const pointsAt = facts.pointing && !(claiming === 0 ? given : bareId(clause));
-        const unread = cites && (claims.length > 0 ? !facts.understood : !pointsAt && !repeatsRecord(clause, citing));
-        statements.push({ from, to: from + clause.length, claims: stated, unread, checks: [...facts.named], cited: cited.filter((x) => x.role !== 'compared').map((x) => x.id) });
-        subjectBefore = subject;
+        statements.push({ from, to: from + clause.length, claims: shown ? asVerified(stated, shown) : stated, unread: replyCites && !shown, checks: [...facts.named], cited: cited.filter((x) => x.role !== 'compared').map((x) => x.id) });
+        // A check only mentioned, in a clause that claims nothing of it, is not what the next claim is about.
+        if (claims.length > 0) subjectBefore = subject;
         if (ownFindings.length > 0) findingsBefore = ownFindings;
       }
     }
@@ -950,18 +948,26 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
   return statements;
 }
 
-function nearest(claims: ClaimAt[], at: number): ClaimAt {
-  let best = claims[0]!;
-  for (const c of claims) if (Math.abs(c.at - at) < Math.abs(best.at - at)) best = c;
-  return best;
+/** For each cited record, the claim nearest to it. Both lists are in the order of the text. */
+function nearestClaims(claims: ClaimAt[], cited: Cited[]): ClaimAt[] {
+  let i = 0;
+  return cited.map(({ at }) => {
+    while (i + 1 < claims.length && Math.abs(claims[i + 1]!.at - at) < Math.abs(claims[i]!.at - at)) i += 1;
+    return claims[i]!;
+  });
+}
+
+/** The claims of a verified clause. One that was read as contradicted all the same stays so. */
+function asVerified(claims: StatedClaim[], { claim, restsOn }: Verified): StatedClaim[] {
+  if (claims.length === 0) return [{ claim: claim === 'fail' || claim === 'not_pass' ? 'fail' : 'pass', negated: false, every: false, at: 0, result: 'checked', restsOn }];
+  return claims.map((c) => (c.result === 'contradicted' ? c : { ...c, result: 'checked', restsOn }));
 }
 
 /** The note markUnverified adds, so it can be left out where the reply is reused. */
-const NOTE_START = 'Not checked against the records: ';
-const NOTE_END = ' statement(s) that cite no record sent with this question, or that say something this check could not settle from the records they cite.';
+const NOTE = '(Not checked against the records: this reply says things this check could not confirm from records it cites. Open any record it links to see what that record shows.)';
 /** The note in its present words, and as earlier replies were stored with it. */
 const UNVERIFIED_NOTE = new RegExp(
-  String.raw`\n*\(${escapeRegExp(NOTE_START)}\d+(?:${escapeRegExp(NOTE_END)}| statement\(s\) about a verdict or a resolution cite no record sent with this question\.)\)$`,
+  String.raw`\n*(?:${escapeRegExp(NOTE)}|\(Not checked against the records: \d+ statement\(s\) (?:that cite no record sent with this question, or that say something this check could not settle from the records they cite|about a verdict or a resolution cite no record sent with this question)\.\))$`,
 );
 
 /** The reply as the model or agent wrote it, without the note markUnverified added for the reader. */
@@ -989,9 +995,8 @@ export function withoutCopiedNotes(content: string): string {
  */
 export function markUnverified(checked: { content: string; citations: Citation[] }, unverified: number): { content: string; citations: Citation[] } {
   if (unverified === 0) return checked;
-  const note = `(${NOTE_START}${unverified}${NOTE_END})`;
-  const body = clip(checked.content, MAX_REPLY_CHARS - note.length - 2);
-  const content = body ? `${body}\n\n${note}` : note;
+  const body = clip(checked.content, MAX_REPLY_CHARS - NOTE.length - 2);
+  const content = body ? `${body}\n\n${NOTE}` : NOTE;
   const kept = new Set(idsIn(content));
   return { content, citations: checked.citations.filter((c) => kept.has(c.id)) };
 }

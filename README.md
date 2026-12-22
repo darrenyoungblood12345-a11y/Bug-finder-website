@@ -211,8 +211,8 @@ change a result.
   checks stated results against the cited records. It cannot reliably read which project a
   sentence is about, so repository names never support or contradict a statement. They only add
   doubt: a statement that names a project (or follows the mention of one) and rests on another
-  project's record is kept with the "not checked" note. A project named only after the statement
-  is not seen, so compare the project in the sentence with the one on the link.
+  project's record is kept with the "not checked" note. So is every reply that cites a record and
+  holds a sentence the records were not found to support, in the assistant and here alike.
 - In fixture mode, and in live mode without an agent host, the page says that no personal agent
   answers, and answers come straight from the records. The bare local model never answers here.
 - Questions wait in line. A question shows in the conversation as soon as it is asked, marked
@@ -556,10 +556,10 @@ Every value in `.env.example` is a placeholder.
 
 ## Known limits
 
-- The personal agent's answers are checked record by record, not project by project. A sentence
-  that states one project's result and names a different project only afterwards ("Every check
-  passed in [run]. Next is demo/shop.") is stored without the "not checked" note. The link shows
-  the record's real project. Some true sentences that name two projects get a needless note.
+- The assistant and the personal agent show an answer that cites records without the "not checked"
+  note only when every sentence of it was read and is supported by the records it cites. Only
+  short, plain statements can be read ("The cookie check failed in [run]."), so many true
+  answers get the note too.
 - An input-logging finding omitted from both compared runs may also be omitted from their
   comparison when its discovery and an earlier run share a timestamp. It remains visible
   in the project's findings; the comparison does not assume an order it cannot establish.

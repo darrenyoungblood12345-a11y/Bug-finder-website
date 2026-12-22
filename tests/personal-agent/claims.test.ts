@@ -8,9 +8,9 @@ import { answering, liveWorld } from './helpers.ts';
 
 type Outcome = 'checked' | 'noted' | 'contradicted';
 
-/** How many statements the "not checked" note of a stored reply counts. */
+/** How often a stored reply carries the "not checked" note: once at most. */
 function counted(content: string): number {
-  return Number(/Not checked against the records: (\d+) statement/.exec(content)?.[1] ?? 0);
+  return content.split('(Not checked against the records: ').length - 1;
 }
 
 /** How the service stores a reply: as checked, with the "not checked" note, or not at all. */
@@ -83,19 +83,27 @@ describe('names only add doubt', () => {
   });
 
   it.each([
-    'In demo/shop, the cookie check failed in {S}. In demo/blog, it passed in {B}.',
+    'In demo/shop, the cookie check failed in {S}. In demo/blog, the cookie check passed in {B}.',
     'demo/shop failed in {S}, while demo/blog passed in {B}.',
     'In demo/blog, {BF} was fixed in {B}. In demo/shop, {SF} is still open.',
-    'demo/shop and demo/blog both failed the cookie check, in {S} and {BO}.',
-    '**demo/shop**\n- the cookie check failed in {S}\n\n**demo/blog**\n- the cookie check passed in {B}',
-    '| demo/shop | failed | {S} |\n| demo/blog | passed | {B} |',
-    'demo/blog ran {B}. It passed.',
-    'In demo/blog, the cookie check has passed since {BO}.',
     'Every check passed in {B}.',
     'Every check passed in {B}.\n\ndemo/shop failed in {S}.',
   ])('%s is stored as checked', async (text) => {
     const { w, fill } = twoProjects();
     expect(await stored(w, fill(text))).toBe('checked');
+  });
+
+  it.each([
+    // True, but not all of it is a claim that the records it cites can be held against.
+    'In demo/shop, the cookie check failed in {S}. In demo/blog, it passed in {B}.',
+    'demo/shop and demo/blog both failed the cookie check, in {S} and {BO}.',
+    '**demo/shop**\n- the cookie check failed in {S}\n\n**demo/blog**\n- the cookie check passed in {B}',
+    '| demo/shop | failed | {S} |\n| demo/blog | passed | {B} |',
+    'demo/blog ran {B}. It passed.',
+    'In demo/blog, the cookie check has passed since {BO}.',
+  ])('%s is true and kept with the note', async (text) => {
+    const { w, fill } = twoProjects();
+    expect(await stored(w, fill(text))).toBe('noted');
   });
 
   it.each([
@@ -139,12 +147,11 @@ describe('the nearest name before a statement', () => {
     ['| Repository | Run |\n| demo/shop | latest |\n\nEvery check passed in {B}.', 'noted'],
     ['How is demo/shop? Every check passed in {B}.', 'noted'],
     ['In demo/shop, the cookie check failed in {S}, and every check passed in {B}.', 'noted'],
-    // Only the nearest one counts.
-    ['Here are demo/shop and demo/blog. Every check passed in {B}.', 'checked'],
+    // A sentence that claims nothing is noted, whichever project it names.
+    ['Here are demo/shop and demo/blog. Every check passed in {B}.', 'noted'],
     ['Here are demo/blog and demo/shop. Every check passed in {B}.', 'noted'],
-    // A name inside the statement goes before any earlier one, and a later one is not looked at.
-    ['About demo/shop. In demo/blog, every check passed in {B}.', 'checked'],
-    ['Every check passed in {B}. Next is demo/shop.', 'checked'],
+    ['About demo/shop. In demo/blog, every check passed in {B}.', 'noted'],
+    ['Every check passed in {B}. Next is demo/shop.', 'noted'],
   ])('%s is %s', async (text, expected) => {
     const { w, fill } = twoProjects();
     expect(await stored(w, fill(text))).toBe(expected);
@@ -174,15 +181,15 @@ describe('the same again', () => {
   });
 
   it.each([
-    // It cites a record of the project it names, names none, says nothing again, or nothing was claimed before.
+    // Also when it says nothing again: no sentence of a reply that cites a record is exempt.
     'demo/blog passed in {B}. The same check ran for demo/shop in {S}.',
     'demo/blog passed in {B}. The same goes for demo/blog.',
     'demo/blog passed in {B}. The same input was used.',
     'demo/blog passed in {B}. Next is demo/shop.',
     'The same checks run for demo/shop. In demo/blog, every check passed in {B}.',
-  ])('%s is stored as checked', async (text) => {
+  ])('%s is stored with the note', async (text) => {
     const { w, fill } = twoProjects();
-    expect(await stored(w, fill(text))).toBe('checked');
+    expect(await stored(w, fill(text))).toBe('noted');
   });
 });
 
@@ -197,12 +204,12 @@ describe('the words of a repository name', () => {
       expect(await stored(w, `The cookie check failed for ${said} [${run.id}].`)).toBe('checked');
       expect(await stored(w, `${said} failed the cookie check in [${run.id}].`)).toBe('checked');
       expect(await stored(w, `In ${said}, the cookie check passed in [${run.id}].`)).toBe('contradicted');
-      expect(await stored(w, `The latest run of ${said} is [${run.id}].`)).toBe('checked');
+      expect(await stored(w, `The latest run of ${said} is [${run.id}].`)).toBe('noted');
     }
     // By its short name alone, a true statement is kept and a false one is never shown as checked.
     expect(await stored(w, `In ${name}, the cookie check failed in [${run.id}].`)).not.toBe('contradicted');
     expect(await stored(w, `In ${name}, the cookie check passed in [${run.id}].`)).not.toBe('checked');
-    expect(await stored(w, `The latest run of ${name} is [${run.id}].`)).not.toBe('contradicted');
+    expect(await stored(w, `The latest run of ${name} is [${run.id}].`)).toBe('noted');
   });
 
   it.each([
@@ -224,12 +231,12 @@ describe('the words of a repository name', () => {
     expect(await stored(w, `${texts[0]} [${run.id}]. This was resolved in [${run.id}].`)).toBe('contradicted');
   });
 
-  it('counts a sentence that splits differently with and without the word once per claim', async () => {
+  it('notes a sentence that splits differently with and without the word, once', async () => {
     const w = liveWorld();
     addProject(w, 'demo/while');
     const run = addRun(w.store, w.project, { results: [failResult()] });
     const [answer] = await answering(w, () => `The cookie check failed while the input check failed in [${run.id}].`).personal.ask(w.alice, 'How are things?');
-    expect(counted(answer!.content)).toBe(2);
+    expect(counted(answer!.content)).toBe(1);
   });
 });
 
@@ -372,7 +379,7 @@ describe('a name that is also a claim word', () => {
   it.each([
     ['passed', 'The run of passed passed in {B}.'],
     ['fixed', 'fixed failed in {S}.'],
-  ])('does not add to the count of unchecked statements (acme/%s)', async (name, text) => {
+  ])('leaves the statement with one note (acme/%s)', async (name, text) => {
     const { w, fill } = acme(name);
     const [answer] = await answering(w, () => fill(text)).personal.ask(w.alice, 'How are things?');
     expect(answer!.source).toBe('agent');
@@ -407,7 +414,14 @@ describe('statements the reader cannot read', () => {
     ['demo/shop is bulletproof {S}.', 'noted'],
     ['{SF} of demo/shop has vanished.', 'noted'],
     ['{SF} was patched.', 'contradicted'],
-    ['See {S} for demo/shop.', 'checked'],
+    ['See {S} for demo/shop.', 'noted'],
+    ['demo/shop is bulletproof. See {S}.', 'noted'],
+    ['The cookie check passed from {BO} to {B}.', 'contradicted'],
+    ['{BF} was fixed in {B} and then started again.', 'noted'],
+    // A record of a project that is not the one named, beside one that is.
+    ['In demo/shop, the cookie check failed in {S} and {BO}.', 'noted'],
+    ['In demo/shop, the cookie check failed in {S}. demo/shop is bulletproof.', 'noted'],
+    ['demo/shop {S}.', 'noted'],
   ])('%s is %s', async (text, expected) => {
     const { w, fill } = twoProjects();
     expect(await stored(w, fill(text))).toBe(expected);

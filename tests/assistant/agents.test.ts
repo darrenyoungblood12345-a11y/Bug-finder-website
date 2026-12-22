@@ -63,7 +63,7 @@ describe('assistant with personal agents', () => {
     client.reply = () => 'Everything passed.';
     const [uncited] = await assistant.ask(w.alice, w.project.id, 'How did it go?');
     expect(uncited!.source).toBe('agent');
-    expect(uncited!.content).toContain('Not checked against the records: 1 statement(s)');
+    expect(uncited!.content).toContain('Not checked against the records: ');
   });
 
   it('keeps users apart, and keeps the projects of one user apart', async () => {
