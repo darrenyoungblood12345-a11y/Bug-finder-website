@@ -425,6 +425,19 @@ Every request carries `Authorization: Bearer <shared secret>`.
    from the database. The worker's account must also be able to pass through every directory
    above `SNAPSHOT_DIR`.
 
+   With the setting on, the website also checks these permissions, at start-up in live mode and
+   before each snapshot. It refuses with a message that names the directory, and does not
+   repair what it finds:
+
+   - `DATA_DIR`, and the directory that holds the database file if that is another one, must be
+     closed to the group and to everyone else (`chmod 700 <DATA_DIR>`). The website creates it
+     that way but does not tighten one that already exists.
+   - `SNAPSHOT_DIR` must be a directory, not a link to one, and belong to the website's account.
+   - The directory that holds `SNAPSHOT_DIR` must belong to root or the website's account, and
+     must not be writable by its group or by everyone unless it has the sticky bit. An account
+     that can rename entries there, such as the worker's, could replace the snapshot directory.
+     The same goes for the directory in which missing parents are created.
+
    If the website's own account made `SNAPSHOT_DIR` before the setting was turned on, the
    website opens it to the directory's group with the next snapshot; that group must be the
    shared one, so run the `install` line for an existing directory too. Archives written before
