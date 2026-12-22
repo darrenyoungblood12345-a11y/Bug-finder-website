@@ -20,7 +20,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import Fastify from 'fastify';
 import type { FastifyInstance, FastifyReply } from 'fastify';
-import { agentKeyFor, agentKindOf, isAgentName } from './names.ts';
+import { ContainerError } from './containers.ts';
+import type { ContainerProvisioner } from './containers.ts';
+import { agentKeyFor, agentKindOf, isAgentName, isUserContainerName } from './names.ts';
 import type { AgentKind } from './names.ts';
 
 export const MANAGER_ROUTES = {
@@ -28,6 +30,8 @@ export const MANAGER_ROUTES = {
   /** Whether a personal agent could be created. Apart from `health`, which is about project agents. */
   personalHealth: '/v1/health/personal',
   agent: (name: string) => `/v1/agents/${encodeURIComponent(name)}`,
+  /** With one container per user: the agent `name` in the container of one user. */
+  userAgent: (container: string, name: string) => `/v1/users/${encodeURIComponent(container)}/agents/${encodeURIComponent(name)}`,
 } as const;
 
 /** Written into an agent's home once it is fully set up. */
@@ -313,10 +317,22 @@ function sendError(reply: FastifyReply, status: number, code: string, message: s
   return reply.code(status).type('application/json').send({ error: { code, message } });
 }
 
-export function createManagerServer(options: { provisioner: AgentProvisioner; sharedSecret: string; logger?: boolean; onError?: (message: string) => void }): FastifyInstance {
+/** Why a container could not serve, as an HTTP status. What is the caller's doing is a 4xx; the rest means "not now". */
+function containerStatus(code: ContainerError['code']): number {
+  return code === 'invalid_name' ? 400 : 503;
+}
+
+/**
+ * The manager serves agents in one of two ways, never both: as profiles under its own account
+ * (`provisioner`), or in one container per user (`containers`). A request for the other way
+ * is refused, so a website and a manager that disagree about the way never half work.
+ */
+export function createManagerServer(options: { provisioner?: AgentProvisioner; containers?: ContainerProvisioner; sharedSecret: string; logger?: boolean; onError?: (message: string) => void }): FastifyInstance {
   if (typeof options.sharedSecret !== 'string' || options.sharedSecret.length < MIN_SECRET_LENGTH) {
     throw new Error(`the agent manager secret must be at least ${MIN_SECRET_LENGTH} characters`);
   }
+  if ((options.provisioner === undefined) === (options.containers === undefined)) throw new Error('the agent manager serves profiles or containers: give exactly one');
+  const { provisioner, containers } = options;
   const expected = digest(`Bearer ${options.sharedSecret}`);
   const authorized = (header: unknown) => timingSafeEqual(digest(typeof header === 'string' ? header : ''), expected);
 
@@ -340,15 +356,52 @@ export function createManagerServer(options: { provisioner: AgentProvisioner; sh
     return sendError(reply, status, status === 500 ? 'internal' : 'invalid_request', status === 500 ? 'Internal error.' : 'The request could not be read.');
   });
 
-  app.get(MANAGER_ROUTES.health, async () => ({ ok: options.provisioner.templatePresent(), template_present: options.provisioner.templatePresent() }));
+  const wrongWay = (reply: FastifyReply) => sendError(reply, 409, 'wrong_isolation', 'The agent manager keeps agents apart in another way than this request expects (AGENT_ISOLATION).');
 
-  app.get(MANAGER_ROUTES.personalHealth, async () => ({ ok: options.provisioner.templatePresent('personal') }));
+  if (containers) {
+    const health = async () => {
+      const { ok, problem } = await containers.health();
+      if (!ok && problem) options.onError?.(`not ready: ${problem}`);
+      return { ok, isolation: 'containers' };
+    };
+    app.get(MANAGER_ROUTES.health, health);
+    app.get(MANAGER_ROUTES.personalHealth, health);
+    app.put('/v1/agents/:name', async (_request, reply) => wrongWay(reply));
+
+    app.get<{ Params: { container: string; name: string } }>('/v1/users/:container/agents/:name', async (request, reply) => {
+      const { container, name } = request.params;
+      if (!isUserContainerName(container) || !isAgentName(name)) return sendError(reply, 400, 'invalid_name', 'Not the name of a user container and an agent.');
+      return { name, container, set_up: containers.isSetUp(container, name) };
+    });
+
+    app.put<{ Params: { container: string; name: string } }>('/v1/users/:container/agents/:name', async (request, reply) => {
+      const { container, name } = request.params;
+      if (!isUserContainerName(container) || !isAgentName(name)) return sendError(reply, 400, 'invalid_name', 'Not the name of a user container and an agent.');
+      try {
+        const result = await containers.ensure(container, name);
+        return reply.code(result.created ? 201 : 200).send({ name, container, created: result.created });
+      } catch (err) {
+        if (err instanceof ContainerError) return sendError(reply, containerStatus(err.code), err.code, err.message);
+        options.onError?.(`agent ${name} in ${container}: could not be set up: ${err instanceof Error ? err.message : String(err)}`);
+        return sendError(reply, 500, 'internal', 'Internal error.');
+      }
+    });
+    return app;
+  }
+
+  const profiles = provisioner as AgentProvisioner;
+  app.put('/v1/users/:container/agents/:name', async (_request, reply) => wrongWay(reply));
+  app.get('/v1/users/:container/agents/:name', async (_request, reply) => wrongWay(reply));
+
+  app.get(MANAGER_ROUTES.health, async () => ({ ok: profiles.templatePresent(), template_present: profiles.templatePresent() }));
+
+  app.get(MANAGER_ROUTES.personalHealth, async () => ({ ok: profiles.templatePresent('personal') }));
 
   app.put<{ Params: { name: string } }>('/v1/agents/:name', async (request, reply) => {
     const { name } = request.params;
     if (!isAgentName(name)) return sendError(reply, 400, 'invalid_name', 'Not an agent name.');
     try {
-      const result = await options.provisioner.ensure(name);
+      const result = await profiles.ensure(name);
       return reply.code(result.created ? 201 : 200).send({ name, created: result.created });
     } catch (err) {
       if (err instanceof AgentProvisionError) return sendError(reply, err.code === 'invalid_name' ? 400 : 503, err.code, err.message);

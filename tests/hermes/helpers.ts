@@ -7,7 +7,7 @@ export const MANAGER_SECRET = 'example-manager-secret-not-real-0000000000';
 export const KEY_SECRET = 'example-agent-key-secret-not-real-00000000';
 
 export function hermesConfig(overrides: Partial<HermesConfig> = {}): HermesConfig {
-  return { baseUrl: GATEWAY, apiKey: SHARED_KEY, agentKeySecret: null, managerUrl: MANAGER, managerSecret: MANAGER_SECRET, managerTimeoutMs: 5000, ...overrides };
+  return { isolation: 'profiles', baseUrl: GATEWAY, apiKey: SHARED_KEY, agentKeySecret: null, managerUrl: MANAGER, managerSecret: MANAGER_SECRET, managerTimeoutMs: 5000, ...overrides };
 }
 
 export const MODEL_LIMITS = { contextTokens: 1_048_576, maxOutputTokens: 4096, timeoutMs: 5000 };

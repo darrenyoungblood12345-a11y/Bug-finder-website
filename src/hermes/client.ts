@@ -54,6 +54,11 @@ export interface HermesEndpoint {
   /** Gateway origin, without a trailing slash and without /v1. */
   baseUrl: string;
   agentName: string;
+  /**
+   * What a run is recorded under until it is over, when the agent's name alone would not find
+   * the agent again (with one container per user, the container is part of where it is).
+   */
+  recordAs?: string;
   apiKey: string;
   contextTokens: number;
   /** Null means no limit. Only used to size prompts; Hermes sets its own limits on the reply. */
@@ -260,7 +265,7 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
     if (request.signal?.aborted) throw new InferenceUnavailableError('The request to the agent was cancelled');
     const deadline = now() + endpoint.timeoutMs;
     // Not started at all when it cannot be recorded: nobody could clean up after it.
-    const recordId = deps.runs?.beginAgentRun(endpoint.agentName) ?? '';
+    const recordId = deps.runs?.beginAgentRun(endpoint.recordAs ?? endpoint.agentName) ?? '';
     const over = () => record((runs) => runs.endAgentRun(recordId));
 
     let response: Response;
