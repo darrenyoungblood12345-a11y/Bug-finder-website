@@ -100,7 +100,24 @@ describe('model client: usage is read leniently', () => {
 
   it('still reads well-formed usage', async () => {
     const client = createModelClient(config(), { fetch: (async () => reply({ prompt_tokens: 12, completion_tokens: 3, total_tokens: 15 })) as typeof fetch });
-    expect((await client.chat(request)).usage).toEqual({ promptTokens: 12, completionTokens: 3 });
+    expect((await client.chat(request)).usage).toEqual({ promptTokens: 12, completionTokens: 3, totalTokens: 15 });
+  });
+
+  const read = async (usage: unknown) => (await createModelClient(config(), { fetch: (async () => reply(usage)) as typeof fetch }).chat(request)).usage;
+
+  it('reads cached and reasoning tokens when the server sends them', async () => {
+    expect(
+      await read({ prompt_tokens: 100, completion_tokens: 30, total_tokens: 130, prompt_tokens_details: { cached_tokens: 0 }, completion_tokens_details: { reasoning_tokens: 12, other: 'x' } }),
+    ).toEqual({ promptTokens: 100, completionTokens: 30, totalTokens: 130, cachedPromptTokens: 0, reasoningTokens: 12 });
+  });
+
+  it('leaves out a further count that is missing, malformed or contradicts the two main ones', async () => {
+    const main = { promptTokens: 100, completionTokens: 30 };
+    const sent = { prompt_tokens: 100, completion_tokens: 30 };
+    expect(await read(sent)).toStrictEqual(main);
+    expect(await read({ ...sent, total_tokens: '130', prompt_tokens_details: null, completion_tokens_details: 'none' })).toStrictEqual(main);
+    expect(await read({ ...sent, total_tokens: 129, prompt_tokens_details: { cached_tokens: 101 }, completion_tokens_details: { reasoning_tokens: 31 } })).toStrictEqual(main);
+    expect(await read({ ...sent, prompt_tokens_details: { cached_tokens: -1 }, completion_tokens_details: { reasoning_tokens: 1.5 } })).toStrictEqual(main);
   });
 
   it('reports usage as null when it is absent', async () => {
