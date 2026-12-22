@@ -17,6 +17,7 @@ import { createFixtureExecutor } from '../../src/lab/executors/fixture.ts';
 import { createMemoryJobStore } from '../../src/lab/job-store.ts';
 import { createTrafficWriters } from '../../src/lab/traffic.ts';
 import { createWorkerServer } from '../../src/lab/worker-server.ts';
+import { formatShare } from '../../src/web/labels.ts';
 import { renderRun } from '../../src/web/views/run.ts';
 import { SECRET, deferred, quietLogger, waitFor } from '../lab-core/helpers.ts';
 import { C1 as SHOP_SHA, COOKIE, cookieResult, scriptedLab, service, token, world } from '../reviews/helpers.ts';
@@ -94,7 +95,7 @@ describe('model usage from the model server to the run page', () => {
     await waitFor(() => model.asked() === 1, 10_000);
 
     const live = modelBlock((await client.get(`/runs/${runId}`)).body);
-    expect(live).toMatch(/^main-model Right now Waiting for the model's reply since \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC\. Prompt: about \d+ tokens, \d% of the context window \(estimate\)\. Answered calls 0 /);
+    expect(live).toMatch(/^main-model Right now Waiting for the model's reply since \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC\. Prompt: about \d+ tokens, \d% of the configured context window \(estimate\)\. Answered calls 0 /);
     expect(live).toContain('No reply from this model yet, so there are no token counts.');
     expect(live).not.toContain('Input tokens');
     const running = (await client.get(`/api/v1/runs/${runId}`)).json<RunReport>().run;
@@ -105,7 +106,7 @@ describe('model usage from the model server to the run page', () => {
     const done = (await client.get(`/runs/${runId}`)).body;
     expect(done).toContain('Finished');
     const block = modelBlock(done);
-    expect(block).toContain('main-model Answered calls 4 Context window 1,200 of 10,000 tokens, 12% (largest prompt) Input tokens 4,800, of which 4,000 reported as cached Output tokens 200 Total tokens 5,000');
+    expect(block).toContain('main-model Answered calls 4 Configured context window 1,200 of 10,000 tokens, 12% (largest prompt) Input tokens 4,800, of which 4,000 reported as cached Output tokens 200 Total tokens 5,000');
     expect(block).toContain('second-model Answered calls 4 Not counted 4 of 4 answered calls: the model server sent no token counts with those replies.');
     expect(block).not.toMatch(/estimate|Waiting|Right now|reasoning/);
 
@@ -218,6 +219,45 @@ describe('model usage stored with a run', () => {
   });
 });
 
+describe('a stored value that is not a list of usage entries', () => {
+  const good: ModelUsage = { model: 'm', contextTokens: null, calls: 1, callsWithoutUsage: 0, inputTokens: 1, outputTokens: 1, totalTokens: 2, cachedInputTokens: null, reasoningTokens: null, largestPromptTokens: 1, inFlight: null };
+
+  it('reads as not reported and breaks no page', async () => {
+    const site = makeWorld();
+    const client = await signIn(site.app);
+    const projectId = await addProject(client, NOTES.id);
+    const runId = await startReview(client, projectId, NOTES.commits[0]!.sha, ['cookie-flags-source@1']);
+    await site.services.labEngine!.idle();
+    await client.get(`/runs/${runId}`);
+    const raw = new Database(site.services.config.databasePath);
+    const store = (value: string) => raw.prepare('UPDATE runs SET model_usage = ? WHERE id = ?').run(value, runId);
+    const bad = ['not json', '', '{}', '"x"', '5', '[1]', '[null]', '[{}]', '[{"model":"m"}]', JSON.stringify([good, { ...good, calls: -1 }]), JSON.stringify([{ ...good, inFlight: {} }]), JSON.stringify([{ ...good, totalTokens: '2' }])];
+    try {
+      for (const value of bad) {
+        store(value);
+        for (const url of [`/runs/${runId}`, `/runs/${runId}/export`, `/projects/${projectId}`, '/projects']) expect((await client.get(url)).status, `${url} with ${value}`).toBe(200);
+        expect((await client.get(`/api/v1/runs/${runId}`)).json<RunReport>().run.modelUsage, value).toBeNull();
+      }
+      store(JSON.stringify([good]));
+      expect((await client.get(`/api/v1/runs/${runId}`)).json<RunReport>().run.modelUsage).toEqual([good]);
+    } finally {
+      raw.close();
+    }
+  }, 20_000);
+});
+
+describe('a share of the context window', () => {
+  it('is exact, rounded down, and full only when it is full', () => {
+    const shares: Array<[number, number, string]> = [
+      [29, 100, '29%'], [57, 100, '57%'], [58, 100, '58%'], [2_900, 10_000, '29%'], [37_120, 128_000, '29%'], [299, 1000, '29%'],
+      [0, 1000, '0%'], [1, 1000, 'less than 1%'], [999, 1000, '99%'], [1000, 1000, '100%'], [1001, 1000, 'over 100%'], [5000, 1000, 'over 100%'],
+      [Number.MAX_SAFE_INTEGER - 1, Number.MAX_SAFE_INTEGER, '99%'], [0, 0, '0%'], [5, 0, 'over 100%'],
+    ];
+    for (const [part, whole, shown] of shares) expect(formatShare(part, whole), `${part} of ${whole}`).toBe(shown);
+    for (let n = 1; n < 100; n++) expect(formatShare(n, 100)).toBe(`${n}%`);
+  });
+});
+
 function page(report: RunReport, syncFailed = false): string {
   return renderRun({ mode: 'fixture', user: null, csrfToken: null }, { report, syncFailed, events: [], previousRunId: null });
 }
@@ -234,8 +274,8 @@ describe('the Model block', () => {
 
   it('shows sums next to an open call, each named for what it is', () => {
     const text = block({ modelUsage: [usage] });
-    expect(text).toContain('Prompt: about 3,000 tokens, less than 1% of the context window (estimate).');
-    expect(text).toContain('Context window 445,120 of 1,048,576 tokens, 42% (largest prompt so far)');
+    expect(text).toContain('Prompt: about 3,000 tokens, less than 1% of the configured context window (estimate).');
+    expect(text).toContain('Configured context window 445,120 of 1,048,576 tokens, 42% (largest prompt so far)');
     expect(text).toContain('Output tokens 2,100, of which 900 reported as reasoning');
     expect(text).toContain('Not counted 1 of 3 answered calls: the model server sent no token counts with that reply.');
   });
@@ -258,6 +298,21 @@ describe('the Model block', () => {
     const silent = block({ state: 'complete', modelUsage: [{ ...usage, calls: 0, callsWithoutUsage: 0, inFlight: null }] });
     expect(silent).toContain('This model was asked but gave no answer, so there are no token counts.');
     expect(silent).not.toContain('Input tokens');
+  });
+
+  it('says where the counts and the size of the window come from', () => {
+    const text = block({ modelUsage: [usage] });
+    expect(text).not.toContain("the model server's own");
+    expect(text).toContain('When a reply gives no total, its input plus its output is used.');
+    expect(text).toContain('The context window is the size the lab is configured with, not something the model reported.');
+  });
+
+  it('adds up several models in one line, without the numbers nobody reported', () => {
+    expect(block({ modelUsage: [usage] })).not.toContain('together');
+    const silent = { ...usage, model: 'silent', calls: 4, callsWithoutUsage: 4, inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+    expect(block({ modelUsage: [usage, { ...usage, model: 'b' }, silent] })).toContain(
+      'All 3 models together (sum of the lines above): 10 answered calls, 890,340 input tokens, 4,200 output tokens, 894,540 in total. The token sums cover only the 4 of 10 calls that came with token counts.',
+    );
   });
 
   it('says why there is nothing to show, by state', () => {
