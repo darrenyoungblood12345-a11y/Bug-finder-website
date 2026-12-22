@@ -69,12 +69,12 @@ describe('per-agent key rotation', () => {
     fs.writeFileSync(path.join(h.profiles, 'someone-else', '.env'), 'X=1\n');
 
     const rotated = h.provisioner(ROTATED);
-    expect(await rotated.reconcileAll()).toEqual({ checked: 2, updated: 2 });
+    expect(await rotated.reconcileAll()).toEqual({ checked: 2, updated: 2, failed: 0 });
     expect(h.env(NAME)).toContain(`API_SERVER_KEY=${agentKeyFor(ROTATED, NAME)}`);
     expect(h.env(OTHER)).toContain(`API_SERVER_KEY=${agentKeyFor(ROTATED, OTHER)}`);
     expect(h.memory(OTHER)).toBe('kept\n');
     expect(fs.readFileSync(path.join(h.profiles, 'someone-else', '.env'), 'utf8')).toBe('X=1\n');
-    expect(await rotated.reconcileAll()).toEqual({ checked: 2, updated: 0 });
+    expect(await rotated.reconcileAll()).toEqual({ checked: 2, updated: 0, failed: 0 });
   });
 
   it('removes a per-agent key from existing homes when the gateway key is shared again', async () => {

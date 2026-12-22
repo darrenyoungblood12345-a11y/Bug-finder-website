@@ -53,6 +53,7 @@ function install(world: World): Fake {
     },
     waiting: (userId) => fake.queued.get(userId) ?? [],
     idle: async () => undefined,
+    stop: async () => undefined,
     history: (userId) => fake.conversations.get(userId) ?? [],
     projects: (userId) => fake.listed.get(userId) ?? [],
   };

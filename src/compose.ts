@@ -56,9 +56,19 @@ export interface Services {
   labEngine: LabEngine | null;
   /** Starts polling the lab for active runs. Safe to call once. */
   startPolling(): void;
-  /** Stops polling, stops the in-process lab and closes the database. */
+  /**
+   * Takes no more questions to an agent or the model, gives up on those in progress (each gets its
+   * answer from the records) and stops the run on the agent host. Resolves when that is done, at
+   * the latest after AGENT_STOP_LIMIT_MS; what was not cleaned up by then is at the next start.
+   * Safe to call twice.
+   */
+  stopAnswering(): Promise<void>;
+  /** Stops polling, answering and the in-process lab, and closes the database. */
   close(): Promise<void>;
 }
+
+/** Longest a stopping site waits for the agent host to confirm that a run was stopped and cleaned up. */
+export const AGENT_STOP_LIMIT_MS = 15_000;
 
 /** Replace real parts with fakes. Used by tests. */
 export interface ServiceOverrides {
@@ -115,10 +125,48 @@ export function composeServices(config: AppConfig, overrides: ServiceOverrides =
     overrides.agents !== undefined
       ? overrides.agents
       : config.mode === 'live' && config.hermes.baseUrl
-        ? createHermesAgents({ hermes: config.hermes, model: config.model, fetch: overrides.fetch, logger })
+        ? createHermesAgents({ hermes: config.hermes, model: config.model, fetch: overrides.fetch, logger, runs: store })
         : null;
-  const assistant = createAssistantService({ store, model, agents, reviews, mode: config.mode, clock });
-  const personalAgent = createPersonalAgentService({ store, agents, reviews, mode: config.mode, clock, logger });
+  /** Aborted when the site stops, so that a question to the bare model does not hold that up. */
+  const stopped = new AbortController();
+  const stoppableModel: ModelClient = {
+    describe: () => model.describe(),
+    available: () => model.available(),
+    estimateTokens: (text) => model.estimateTokens(text),
+    chat: (request) => model.chat({ ...request, signal: request.signal ? AbortSignal.any([request.signal, stopped.signal]) : stopped.signal }),
+  };
+  const projectAssistant = createAssistantService({ store, model: stoppableModel, agents, reviews, mode: config.mode, clock });
+  /** Questions to the project assistant that are being answered, whether or not their request is still open. */
+  const asks = new Set<Promise<unknown>>();
+  const assistant: AssistantService = {
+    ...projectAssistant,
+    ask(user, projectId, question) {
+      const answers = projectAssistant.ask(user, projectId, question);
+      asks.add(answers);
+      const over = () => asks.delete(answers);
+      answers.then(over, over);
+      return answers;
+    },
+  };
+  const personalAgent = createPersonalAgentService({ store, agents, reviews, mode: config.mode, clock, logger, waitMs: config.model.timeoutMs });
+
+  let answersStopped: Promise<void> | null = null;
+  function stopAnswering(): Promise<void> {
+    if (!answersStopped) {
+      stopped.abort();
+      // The personal agent goes first, so that its questions say the site was restarted.
+      const done = Promise.all([personalAgent.stop(), agents?.stop?.(), Promise.allSettled([...asks])]);
+      let limit: NodeJS.Timeout | undefined;
+      const late = new Promise<void>((resolve) => {
+        limit = setTimeout(() => {
+          logger.warn('The agent host did not confirm in time that its run was stopped; the next start cleans up');
+          resolve();
+        }, AGENT_STOP_LIMIT_MS);
+      });
+      answersStopped = Promise.race([done.then(() => undefined), late]).finally(() => clearTimeout(limit));
+    }
+    return answersStopped;
+  }
 
   let timer: NodeJS.Timeout | null = null;
   let ticking = false;
@@ -148,7 +196,9 @@ export function composeServices(config: AppConfig, overrides: ServiceOverrides =
       }, config.lab.pollIntervalMs);
       timer.unref();
     },
+    stopAnswering,
     async close() {
+      await stopAnswering();
       if (timer) clearInterval(timer);
       timer = null;
       if (labEngine) await labEngine.stop();

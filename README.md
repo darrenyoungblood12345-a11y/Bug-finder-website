@@ -202,12 +202,16 @@ change a result.
   project agents and personal agents alike, in the order the questions came. The page fetches
   the conversation again every few seconds while a question waits (`public/waiting.js`, the
   site's only script; without it a "Check now" link does the same). The line is kept in the
-  website's memory: after a restart, a question without an answer is shown as not answered.
+  website's memory. When the site is stopped normally, questions without an answer are answered
+  from the records and say that the site was restarted; after a crash they are shown as not
+  answered. Neither is asked again by itself.
 - When the agent gives no reply, the conversation shows an outage notice and then an answer from
   the records. This is the case when the agent cannot be reached or set up, does not pass the
   checks made before a question, or when its run fails, times out or ends without an answer.
 - A user with ten questions unanswered gets the next one answered from the records, with the
-  reason and no outage notice: nothing is down, the line is full.
+  reason and no outage notice: nothing is down, the line is full. The same happens when 40
+  questions are unanswered on the whole site, and to a question that has waited for its turn for
+  as long as an answer may take (`MODEL_TIMEOUT_MS`, 10 minutes by default).
 - When a reply came back but cannot be shown (it was empty, cut off, or contradicted by the
   records it cited), or the question was too large to send, there is no outage notice. The
   answer comes from the records and begins with the reason.
@@ -520,7 +524,7 @@ Every value in `.env.example` is a placeholder.
 - Hermes agents: agent homes are never cleaned up, and a change to the template does not reach
   existing agents. Project agents have only been run with a stand-in model, and personal agents
   have answered only a first few questions on a real Hermes. The lines that questions wait in
-  are kept in the website's memory and are lost when it restarts. More in
+  are kept in the website's memory: a restart ends them, and the questions must be asked again. More in
   [deploy/hermes/README.md](deploy/hermes/README.md).
 
 ## Layout

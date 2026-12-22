@@ -1,6 +1,7 @@
 import { z } from 'zod';
+import { orAborted } from '../core/abort.ts';
 import { InferenceUnavailableError } from '../core/errors.ts';
-import type { ModelChatRequest, ModelChatResponse, ModelClient } from '../core/ports.ts';
+import type { AgentRun, ModelChatRequest, ModelChatResponse, ModelClient, Store } from '../core/ports.ts';
 import { estimateTokens } from '../model/client.ts';
 import { replyReserveTokens } from '../model/limits.ts';
 
@@ -98,12 +99,19 @@ export class AgentRunAbandonedError extends InferenceUnavailableError {
   }
 }
 
+/**
+ * Keeps track of runs outside this process. A run is recorded before Hermes is asked to start
+ * it, and removed once it has ended and its session is gone (or was given up, with a warning).
+ */
+export type AgentRunJournal = Pick<Store, 'beginAgentRun' | 'setAgentRunId' | 'endAgentRun'>;
+
 export interface HermesClientDeps {
   fetch?: typeof fetch;
   /** Test hooks. */
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
   settleMs?: number;
+  runs?: AgentRunJournal;
   logger?: { warn(msg: string): void };
 }
 
@@ -113,6 +121,11 @@ export interface HermesAgentClient extends ModelClient {
    * background has been confirmed or given up (with its warning logged).
    */
   cleanupDone(): Promise<void>;
+  /**
+   * Stops a run that an earlier process of the site left behind and removes its session. The
+   * question is not asked again. Resolves, and never rejects, when that is done or given up.
+   */
+  cleanUpAfterRestart(run: AgentRun): Promise<void>;
 }
 
 export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesClientDeps = {}): HermesAgentClient {
@@ -173,14 +186,23 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
     );
   }
 
+  /** Changes the record of a run that has started. Failing to must not keep the run from being followed and stopped. */
+  function record(change: (runs: AgentRunJournal) => void): void {
+    try {
+      if (deps.runs) change(deps.runs);
+    } catch (error) {
+      deps.logger?.warn(`hermes: agent ${endpoint.agentName}: the record of a run could not be updated: ${error instanceof Error ? error.message : 'unknown error'}`);
+    }
+  }
+
   const cleanups = new Set<Promise<void>>();
 
   /**
    * Removes the run's session in the background, so the user's answer (or the records answer
    * after a failed run) is not held up by the delete and its retries. Never rejects.
    */
-  function forgetLater(runId: string): void {
-    const cleanup = forget(runId).catch(() => undefined);
+  function forgetLater(runId: string, over: () => void): void {
+    const cleanup = forget(runId).then(over).catch(() => undefined);
     cleanups.add(cleanup);
     void cleanup.then(() => cleanups.delete(cleanup));
   }
@@ -208,6 +230,23 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
     await forget(runId);
   }
 
+  async function cleanUpAfterRestart(run: AgentRun): Promise<void> {
+    try {
+      if (run.runId !== null) {
+        await settle(run.runId);
+      } else {
+        // The site stopped before Hermes said what the run is called, if it started one at all.
+        // It cannot be stopped or watched, so it is given the time any stopped run gets.
+        const left = Date.parse(run.startedAt) + settleMs - now();
+        if (left > 0) await sleep(Math.min(left, settleMs));
+        deps.logger?.warn(`hermes: agent ${endpoint.agentName}: the site stopped while it was starting a run. If the run started, its session could not be removed (see deploy/hermes/README.md)`);
+      }
+    } catch {
+      // Only a logger that throws gets here: there is nothing more to do for this run.
+    }
+    record((runs) => runs.endAgentRun(run.id));
+  }
+
   async function chat(request: ModelChatRequest): Promise<ModelChatResponse> {
     const body = {
       model: endpoint.agentName,
@@ -220,6 +259,9 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
     }
     if (request.signal?.aborted) throw new InferenceUnavailableError('The request to the agent was cancelled');
     const deadline = now() + endpoint.timeoutMs;
+    // Not started at all when it cannot be recorded: nobody could clean up after it.
+    const recordId = deps.runs?.beginAgentRun(endpoint.agentName) ?? '';
+    const over = () => record((runs) => runs.endAgentRun(recordId));
 
     let response: Response;
     try {
@@ -232,9 +274,11 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
         redirect: 'error',
       });
     } catch {
+      over();
       throw new InferenceUnavailableError('The agent could not be reached');
     }
     if (!response.ok) {
+      over();
       await discard(response);
       throw new AgentHttpError(response.status);
     }
@@ -243,17 +287,20 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
       runId = startedSchema.parse(await response.json()).run_id;
     } catch {
       // Without a run id the run can be neither followed nor stopped.
+      over();
       throw new InferenceUnavailableError("The agent's reply could not be read");
     }
 
-    const abandon = (message: string) => new AgentRunAbandonedError(message, settle(runId).catch(() => undefined));
+    record((runs) => runs.setAgentRunId(recordId, runId));
+
+    const abandon = (message: string) => new AgentRunAbandonedError(message, settle(runId).then(over).catch(() => undefined));
     let wait = POLL_FIRST_MS;
     let failedPolls = 0;
     for (;;) {
       const status = await readStatus(runId);
       if (status === 'gone') {
         // The run is gone, but its session (with the records sent) may still be stored.
-        forgetLater(runId);
+        forgetLater(runId, over);
         throw new InferenceUnavailableError('The agent host lost track of the answer (it may have restarted)');
       }
       if (status === null) {
@@ -262,7 +309,7 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
       } else {
         failedPolls = 0;
         if (status.status === 'completed') {
-          forgetLater(runId);
+          forgetLater(runId, over);
           const content = status.output ?? '';
           if (!content.trim()) throw new InferenceUnavailableError('The agent returned an empty answer');
           // Hermes puts this notice first when the model said nothing, and after a blank line when
@@ -271,7 +318,7 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
           return { content, model: endpoint.agentName, usage: null };
         }
         if (status.status === 'failed' || status.status === 'cancelled') {
-          forgetLater(runId);
+          forgetLater(runId, over);
           // The run's own error text is not passed on: it can quote the model server's reply.
           throw new InferenceUnavailableError('The agent could not finish an answer (its model may be unavailable)');
         }
@@ -281,7 +328,9 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
       }
       if (request.signal?.aborted) throw abandon('The request to the agent was cancelled');
       if (now() >= deadline) throw abandon('The agent did not answer in time');
-      await sleep(Math.min(wait, Math.max(1, deadline - now())));
+      const pause = sleep(Math.min(wait, Math.max(1, deadline - now())));
+      // A cancelled request is not slept through; the status is read once more, then it is given up.
+      await (request.signal ? orAborted(pause, request.signal, () => new Error('cancelled')).catch(() => undefined) : pause);
       wait = Math.min(wait * 2, POLL_MAX_MS);
     }
   }
@@ -311,6 +360,7 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
     async cleanupDone() {
       while (cleanups.size > 0) await Promise.all([...cleanups]);
     },
+    cleanUpAfterRestart,
   };
 }
 

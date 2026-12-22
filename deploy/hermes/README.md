@@ -137,7 +137,7 @@ be created; `GET /v1/health` is about project agents only.
   session: `hermes: agent <name>: session <id> could not be confirmed deleted (...)`. Look for
   that line, and remove such a session once the gateway is back, for example with
   `curl -X DELETE -H "Authorization: Bearer <key>" http://127.0.0.1:8642/p/<name>/api/sessions/<id>`
-  (the key the website uses for that agent). Nothing retries it later on its own.
+  (the key the website uses for that agent). After that warning nothing retries it on its own.
   Protect and back up the Hermes home like the website's database. Nothing
   removes an agent's home when its project or its user goes away; remove it by hand with
   `hermes profile delete <name>` while the gateway is stopped.
@@ -152,9 +152,11 @@ be created; `GET /v1/health` is about project agents only.
   toolsets, do not show up. The shipped template gives memory only and turns MCP servers off
   (`no_mcp`); keep it that way, because the check will not catch every change to it.
 - **One writer, with exceptions.** The one-at-a-time rule is kept by the website process, so
-  it holds for a single website process. It does not cover a run that Hermes accepted but
-  whose acknowledgement never reached the website, a run that Hermes fails to stop within
-  two minutes, or runs left over when the website restarts. In those cases a run may still
+  it holds for a single website process. When the website stops, it stops the run in progress;
+  if it was killed, or the agent host did not confirm the stop within 15 seconds, the next start
+  stops that run and deletes its session before the same agent is asked anything else. The rule
+  does not cover a run that Hermes accepted but whose acknowledgement never reached the website,
+  or a run that Hermes fails to stop within two minutes. In those cases a run may still
   finish on the agent host, and could save a memory note, while the next question starts.
 - **Logs.** Hermes writes the first 80 characters of every prompt to `logs/agent.log` in the
   agent's home and in the default home. With the project assistant's prompts that is a fixed

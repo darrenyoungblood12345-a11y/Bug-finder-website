@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import Database from 'better-sqlite3';
@@ -5,7 +6,7 @@ import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
 import { NotFoundError, ValidationError } from '../core/errors.ts';
 import { newId } from '../core/ids.ts';
-import type { FindingPatch, ItemObservation, NewFinding, NewFindingEvent, NewProject, NewRun, RunPatch, Store, StoredCommitRelation } from '../core/ports.ts';
+import type { AgentRun, FindingPatch, ItemObservation, NewFinding, NewFindingEvent, NewProject, NewRun, RunPatch, Store, StoredCommitRelation } from '../core/ports.ts';
 import type {
   CheckResultWithObservations,
   CommitRelation,
@@ -332,6 +333,10 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       `INSERT INTO project_notes (id, user_id, project_id, body, author, created_at)
        VALUES (@id, @userId, @projectId, @body, @author, @createdAt)`,
     ),
+    insertAgentRun: db.prepare('INSERT INTO agent_runs (id, agent_name, run_id, started_at) VALUES (?, ?, NULL, ?)'),
+    setAgentRunId: db.prepare('UPDATE agent_runs SET run_id = ? WHERE id = ?'),
+    deleteAgentRun: db.prepare('DELETE FROM agent_runs WHERE id = ?'),
+    listAgentRuns: db.prepare('SELECT id, agent_name AS agentName, run_id AS runId, started_at AS startedAt FROM agent_runs ORDER BY started_at, rowid'),
     noteById: db.prepare('SELECT * FROM project_notes WHERE id = ?'),
     listNotes: db.prepare(
       `SELECT n.* FROM project_notes n JOIN projects p ON p.id = n.project_id AND p.user_id = n.user_id
@@ -950,6 +955,22 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       const requested = options?.limit;
       const limit = requested === undefined || !Number.isFinite(requested) ? -1 : Math.max(0, Math.floor(requested));
       return (q.listPersonalMessages.all(userId, limit) as PersonalAgentMessageRow[]).map(toPersonalAgentMessage);
+    },
+
+    // ---- runs on the agent host ---------------------------------------------------------
+    beginAgentRun(agentName) {
+      const id = randomUUID();
+      q.insertAgentRun.run(id, agentName, now());
+      return id;
+    },
+    setAgentRunId(id, runId) {
+      q.setAgentRunId.run(runId, id);
+    },
+    endAgentRun(id) {
+      q.deleteAgentRun.run(id);
+    },
+    listAgentRuns() {
+      return q.listAgentRuns.all() as AgentRun[];
     },
   };
 

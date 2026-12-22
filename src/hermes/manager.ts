@@ -85,8 +85,11 @@ export interface AgentProvisioner {
    * configuration, leaving its memory alone.
    */
   ensure(name: string): Promise<{ created: boolean }>;
-  /** Brings the key settings of every home that is set up in line with the current configuration (run at start). */
-  reconcileAll(): Promise<{ checked: number; updated: number }>;
+  /**
+   * Brings the key settings of every home that is set up in line with the current configuration (run at start).
+   * `failed` counts homes that could not be: each is logged, and its files are as they were.
+   */
+  reconcileAll(): Promise<{ checked: number; updated: number; failed: number }>;
 }
 
 /** The only variables the `hermes` command gets: none of the manager's own secrets. */
@@ -141,8 +144,10 @@ export function createAgentProvisioner(options: ProvisionerOptions): AgentProvis
     let current: string | null = null;
     try {
       current = fs.readFileSync(file, 'utf8');
-    } catch {
-      // no .env yet
+    } catch (error) {
+      // Only a file that is not there may be written anew. One that is there and cannot be read
+      // holds settings that would be lost.
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
     const kept = (current ?? '').split('\n').filter((line) => !LISTENER_ENV_KEYS.test(line));
     while (kept.length > 0 && kept[kept.length - 1]?.trim() === '') kept.pop();
@@ -160,6 +165,14 @@ export function createAgentProvisioner(options: ProvisionerOptions): AgentProvis
       throw error;
     }
     return true;
+  }
+
+  /**
+   * Whether the home carries the marker of a finished setup. Throws when that cannot be told: a
+   * home taken for unfinished gets its memory cleared.
+   */
+  function isSetUp(agentDir: string): boolean {
+    return fs.statSync(path.join(agentDir, AGENT_MARKER_FILE), { throwIfNoEntry: false }) !== undefined;
   }
 
   /**
@@ -222,7 +235,7 @@ export function createAgentProvisioner(options: ProvisionerOptions): AgentProvis
 
   async function ensureNow(name: string, kind: AgentKind): Promise<{ created: boolean }> {
     const agentDir = path.join(profilesDir, name);
-    if (fs.existsSync(path.join(agentDir, AGENT_MARKER_FILE))) {
+    if (isSetUp(agentDir)) {
       reconcile(name, agentDir);
       return { created: false };
     }
@@ -255,26 +268,30 @@ export function createAgentProvisioner(options: ProvisionerOptions): AgentProvis
     return next;
   }
 
-  function reconcileAllNow(): { checked: number; updated: number } {
+  function reconcileAllNow(): { checked: number; updated: number; failed: number } {
     let checked = 0;
     let updated = 0;
+    let failed = 0;
     let entries: string[] = [];
     try {
       entries = fs.readdirSync(profilesDir);
-    } catch {
-      return { checked, updated };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') options.logger?.warn(`the agent homes could not be listed, so none was checked: ${err instanceof Error ? err.message : String(err)}`);
+      return { checked, updated, failed };
     }
     for (const name of entries) {
       const agentDir = path.join(profilesDir, name);
-      if (!isAgentName(name) || !fs.existsSync(path.join(agentDir, AGENT_MARKER_FILE))) continue;
-      checked += 1;
+      if (!isAgentName(name)) continue;
       try {
+        if (!isSetUp(agentDir)) continue;
+        checked += 1;
         if (reconcile(name, agentDir)) updated += 1;
       } catch (err) {
+        failed += 1;
         options.logger?.warn(`agent ${name}: key settings could not be brought up to date: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
-    return { checked, updated };
+    return { checked, updated, failed };
   }
 
   return {

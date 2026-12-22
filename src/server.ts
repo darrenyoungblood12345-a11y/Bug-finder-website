@@ -4,6 +4,9 @@ import { ConfigError, loadAppConfig } from './config.ts';
 import type { AppConfig } from './config.ts';
 import { buildApp } from './web/app.ts';
 
+/** Longest a stopping site waits for the requests in progress before it cuts them off. */
+const REQUESTS_LIMIT_MS = 30_000;
+
 async function main(): Promise<void> {
   let config: AppConfig;
   let services: Services;
@@ -35,8 +38,18 @@ async function main(): Promise<void> {
     if (stopping) return;
     stopping = true;
     services.logger.info(`Received ${signal}, shutting down`);
-    app
-      .close()
+    // No new requests from here on. Questions are given up on at once and not after the requests
+    // in progress: one of those may be waiting for an answer that takes minutes.
+    const requestsDone = app.close();
+    services.stopAnswering().catch(() => undefined); // told by services.close() below
+    // A browser keeps its connection open after the last answer, for longer than a stop may take.
+    const hangUp = setInterval(() => app.server.closeIdleConnections(), 200);
+    const limit = setTimeout(() => app.server.closeAllConnections(), REQUESTS_LIMIT_MS);
+    requestsDone
+      .finally(() => {
+        clearInterval(hangUp);
+        clearTimeout(limit);
+      })
       .then(() => services.close())
       .then(
         () => process.exit(0),

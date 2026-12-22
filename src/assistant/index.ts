@@ -15,8 +15,8 @@ const HISTORY_SCAN = 50;
 
 export const FIXTURE_PREFIX = 'Fixture mode has no model, so this answer comes straight from the records.';
 export const OUTAGE_TEXT = "The local model is unavailable, so I can't answer in my own words right now. Reports and findings are unaffected.";
-/** Not an outage: questions wait in line for the agent, and this one found the line full. */
-export const AGENT_BUSY_TEXT = 'Your agent for this project has too many questions waiting, so it was not asked this one. Wait for some of the answers, then ask again. This answer comes straight from the records.';
+/** Not an outage: questions wait in line for the agent, and this one found the line full or waited too long in it. */
+export const AGENT_BUSY_TEXT = 'Your agent for this project was not asked this question, because too many earlier questions are waiting or they are taking too long. Ask again in a while. This answer comes straight from the records.';
 export const AGENT_OUTAGE_TEXT = "Your agent for this project is unavailable, so I can't answer in my own words right now. Reports and findings are unaffected.";
 export const EMPTY_REPLY_TEXT = 'The local model returned an empty answer, so this answer comes straight from the records.';
 export const AGENT_EMPTY_REPLY_TEXT = 'Your agent for this project returned an empty answer, so this answer comes straight from the records.';
@@ -198,9 +198,13 @@ export function createAssistantService(deps: {
     let chatModel = model;
     if (agents) {
       try {
-        chatModel = await agents.clientFor(user.id, projectId);
+        const agent = await agents.clientFor(user.id, projectId);
+        // The prompt is built, right below, only once it can be sent. Nothing may be awaited in between.
+        await agent.waitForTurn?.();
+        chatModel = agent;
       } catch (error) {
         if (!(error instanceof InferenceUnavailableError)) throw error;
+        if (error instanceof AgentBusyError) return [recordsInstead(AGENT_BUSY_TEXT)];
         return outageAnswer();
       }
     }
