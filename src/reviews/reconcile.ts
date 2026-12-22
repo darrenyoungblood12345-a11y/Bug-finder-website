@@ -1,13 +1,14 @@
 import { NON_VERDICT_OUTCOMES, checkRefKey } from '../lab/contract.ts';
 import { catalogTitle, CHECK_INPUT_NOT_LOGGED } from '../checks/catalog.ts';
 import type { Store } from '../core/ports.ts';
-import type { CheckResultWithObservations, CommitRelation, EvidenceRecord, Finding, FindingEventType, FindingKind, FindingStatus, Run } from '../core/types.ts';
+import type { CheckResultWithObservations, CommitRelation, EvidenceRecord, Finding, FindingEvent, FindingEventType, FindingKind, FindingStatus, Run } from '../core/types.ts';
 import { blockerFor, evidenceReader, isProblemObservation, observationPath, problemCommits, project, relationLookup, speaksForItem } from './ledger.ts';
 import type { EvidenceReader, Projection, Sample } from './ledger.ts';
 import { clause, outcomeWords, shortSha } from './text.ts';
 
 const OBSERVED_EVENTS: ReadonlySet<FindingEventType> = new Set<FindingEventType>(['opened', 'observed_again', 'reopened']);
-const RESOLVED_EVENTS: ReadonlySet<FindingEventType> = new Set<FindingEventType>(['verified_fixed', 'no_longer_flagged']);
+/** The events that say a run resolved the finding. */
+export const RESOLVED_EVENTS: ReadonlySet<FindingEventType> = new Set<FindingEventType>(['verified_fixed', 'no_longer_flagged']);
 
 /**
  * Every distinct commit on which the finding was observed since it was last resolved (or
@@ -271,8 +272,8 @@ function reconcileVerdict(store: Store, run: Run, result: CheckResultWithObserva
 }
 
 /** The run the finding's history says resolves it now; null when it was never resolved, or reopened since. */
-function resolverInHistory(store: Store, userId: string, findingId: string): string | null {
-  const last = (store.getFinding(userId, findingId)?.events ?? []).findLast((e) => RESOLVED_EVENTS.has(e.type) || e.type === 'reopened');
+export function resolverInHistory(events: FindingEvent[]): string | null {
+  const last = events.findLast((e) => RESOLVED_EVENTS.has(e.type) || e.type === 'reopened');
   return last && last.type !== 'reopened' ? last.runId : null;
 }
 
@@ -283,7 +284,7 @@ function resolverInHistory(store: Store, userId: string, findingId: string): str
  * a finding whose run was once moved without an event gets the missing event.
  */
 function recordResolver(store: Store, userId: string, finding: Finding, title: string, by: Sample, projection: Projection): void {
-  const recorded = finding.status === 'open' ? null : resolverInHistory(store, userId, finding.id);
+  const recorded = finding.status === 'open' ? null : resolverInHistory(store.getFinding(userId, finding.id)?.events ?? []);
   if (finding.status !== 'open' && finding.resolvedRunId === by.run.id && recorded === by.run.id) return;
   const replaced = recorded !== by.run.id ? recorded : null;
   store.updateFinding(finding.id, { status: RESOLVED_STATUS[finding.kind], resolvedRunId: by.run.id });

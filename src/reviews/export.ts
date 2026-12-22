@@ -40,6 +40,8 @@ import {
   formatTime,
   shortSha,
 } from '../web/labels.ts';
+import { dispositionOf } from './disposition.ts';
+import type { Disposition } from './disposition.ts';
 import { hasVerdict, isProblemObservation, speaksForItem } from './ledger.ts';
 import { code, fenced, inline } from './markdown.ts';
 import { countedCalls, modelTotalsLine, modelUsageNotes, noAnswerLine, noModelUsageLine } from './model-use.ts';
@@ -53,7 +55,7 @@ export type RunRef = Pick<Run, 'id' | 'commitSha' | 'commitSummary' | 'createdAt
 
 export interface RunExport {
   report: RunReport;
-  /** The findings this run reported a problem for, or has an event on. */
+  /** The findings this run reported a problem for, has an event on, or is named by as the run that settled them. */
   findings: FindingWithEvents[];
   /** Runs named by those findings, by id. */
   runs: ReadonlyMap<string, RunRef>;
@@ -91,7 +93,7 @@ export function collectRunExport(store: Store, userId: string, runId: string, ex
     const touched = new Set(store.listFindingEventsForRun(userId, runId).map((e) => e.findingId));
     const reported = new Set(problemsOf(report).map(({ result, observation }) => itemKey(result.checkId, observation.key)));
     const all = store.listFindings(userId, report.project.id);
-    const own = all.filter((f) => touched.has(f.id) || reported.has(itemKey(f.checkId, f.key)));
+    const own = all.filter((f) => touched.has(f.id) || f.resolvedRunId === runId || reported.has(itemKey(f.checkId, f.key)));
     const findings = own.map((f) => store.getFinding(userId, f.id)).filter((f) => f !== null);
     const runs = new Map<string, RunRef>([[report.run.id, report.run]]);
     addRuns(store, userId, findings, runs);
@@ -312,7 +314,7 @@ function sortBugs(bugs: Bug[]): Bug[] {
   );
 }
 
-function stateText({ record }: Bug, runs: ReadonlyMap<string, RunRef>): string {
+function stateText(record: FindingWithEvents | null, runs: ReadonlyMap<string, RunRef>): string {
   if (!record) return 'Not recorded: this observation has no finding in the records';
   const { status, resolvedRunId } = record.finding;
   return `${FINDING_STATUS_LABELS[status]}${status !== 'open' && resolvedRunId ? `, by ${runText(resolvedRunId, runs)}` : ''}`;
@@ -385,7 +387,7 @@ function bugSection(bug: Bug, index: number, runs: ReadonlyMap<string, RunRef>, 
   const { observation: o, record } = bug;
   const facts = [
     fact('Severity', bug.severity),
-    fact('State now', stateText(bug, runs)),
+    fact('State now', stateText(record, runs)),
     fact('Found by', `${inline(findCatalogEntry(bug.check)?.title ?? catalogTitle(bug.check.id))} (${code(bug.check.version ? checkRefKey(bug.check) : bug.check.id)})`),
     fact('Kind', `${FINDING_KIND_LABELS[bug.kind]}. ${KIND_MEANING[bug.kind]}`),
   ];
@@ -487,17 +489,53 @@ function labFacts(run: Run, site: ExportSite): string[] {
   return site.syncFailed ? [fact('Lab', 'could not be asked for the latest status when this was exported. This report shows the stored state, and the lab may have newer results')] : [];
 }
 
-const RESOLVING = new Set<FindingEvent['type']>(['verified_fixed', 'no_longer_flagged']);
-const NOT_SETTLED = new Set<FindingEvent['type']>(['not_evaluated', 'passed_same_commit', 'passed_unrelated_commit']);
+/** What this run means for one finding now (see disposition.ts). */
+type Standing = Disposition & { record: FindingWithEvents };
 
-/** The findings this run has an event of these types on, each with its last such event. */
-function findingsWith(data: RunExport, types: ReadonlySet<FindingEvent['type']>): Array<{ record: FindingWithEvents; event: FindingEvent }> {
+/** Every finding of the export with its one disposition for this run, by title. Counts and lists all start here. */
+function standingsOf(data: RunExport): Standing[] {
   return data.findings
     .flatMap((record) => {
-      const event = record.events.findLast((e) => e.runId === data.report.run.id && types.has(e.type));
-      return event ? [{ record, event }] : [];
+      const disposition = dispositionOf(record, data.report.run.id);
+      return disposition ? [{ record, ...disposition }] : [];
     })
     .sort((a, b) => compareText(a.record.finding.title, b.record.finding.title) || compareText(a.record.finding.id, b.record.finding.id));
+}
+
+function findingRef({ finding }: FindingWithEvents, site: ExportSite): string {
+  return `Finding ${code(finding.id)}, ${pageAt(site, `/findings/${finding.id}`)}`;
+}
+
+/** A finding this run settles by what the records say now. What it recorded before that is only named, with its date. */
+function settledLine({ record, event, earlier }: Extract<Standing, { kind: 'settled' }>, site: ExportSite): string {
+  const { finding } = record;
+  const parts = [
+    event
+      ? `${FINDING_EVENT_LABELS[event.type]}. ${sentence(inline(event.detail))}`
+      : `${FINDING_STATUS_LABELS[finding.status]}. The records name this review as the one that settled it, but not when.`,
+    ...(earlier.length ? [`Recorded for this review before that: ${earlier.map((e) => `${formatTime(e.createdAt)}, ${FINDING_EVENT_LABELS[e.type]}`).join('; ')}.`] : []),
+    findingRef(record, site),
+  ];
+  return `- **${inline(finding.title)}** (${finding.severity}): ${parts.join(' ')}`;
+}
+
+/** A finding this run settled once: a later run opened it again, or an earlier created one took over as the run that settled it. */
+function settledBeforeLine({ record, event }: Extract<Standing, { kind: 'settled_before' }>, runs: ReadonlyMap<string, RunRef>, site: ExportSite): string {
+  const { finding } = record;
+  const since =
+    finding.status === 'open'
+      ? 'Since then the finding was opened again, and it is open now.'
+      : finding.resolvedRunId
+        ? `The records now name ${runText(finding.resolvedRunId, runs)} as the run that settled it.`
+        : `State now: ${FINDING_STATUS_LABELS[finding.status]}.`;
+  return `- **${inline(finding.title)}** (${finding.severity}), recorded ${formatTime(event.createdAt)}: ${FINDING_EVENT_LABELS[event.type]}. ${sentence(inline(event.detail))} ${since} ${findingRef(record, site)}`;
+}
+
+/** The event says that the finding stays open. That was so when it was recorded, so a finding settled since then gets its date and state now. */
+function notSettledLine({ record, event }: Extract<Standing, { kind: 'not_settled' }>, runs: ReadonlyMap<string, RunRef>): string {
+  const { finding } = record;
+  const since = finding.status !== 'open' ? ` Recorded ${formatTime(event.createdAt)}. State now: ${stateText(record, runs)}.` : '';
+  return `- **${inline(finding.title)}** (${code(finding.id)}): ${FINDING_EVENT_LABELS[event.type]}. ${inline(event.detail)}${since}`;
 }
 
 function bugsOf(data: RunExport): Bug[] {
@@ -538,8 +576,10 @@ export function runExportMarkdown(data: RunExport, site: ExportSite): string {
   const { run, project } = report;
   const rows = checkRows(report);
   const bugs = bugsOf(data);
-  const resolved = findingsWith(data, RESOLVING);
-  const unsettled = findingsWith(data, NOT_SETTLED);
+  const standings = standingsOf(data);
+  const settled = standings.filter((s) => s.kind === 'settled');
+  const settledBefore = standings.filter((s) => s.kind === 'settled_before');
+  const unsettled = standings.filter((s) => s.kind === 'not_settled');
   const verdicts = rows.filter(({ result }) => result && hasVerdict(result)).length;
 
   const header = [
@@ -556,12 +596,13 @@ export function runExportMarkdown(data: RunExport, site: ExportSite): string {
     fact('Exported', `${formatTime(data.exportedAt)}. "State now" below means at this time.`),
   ];
 
-  const resolvedAs = (type: FindingEvent['type']) => resolved.filter(({ event }) => event.type === type).length;
+  const settledAs = (status: FindingStatus) => settled.filter(({ record }) => record.finding.status === status).length;
+  const notCounted = settledBefore.length ? `. Not counted: ${plural(settledBefore.length, 'finding')} it settled at first, which ${settledBefore.length === 1 ? 'is' : 'are'} open again or settled by another review now` : '';
   const openNow = bugs.filter((b) => b.record?.finding.status === 'open').length;
   const summary = [
     fact('Bugs found by this review', `${bugs.length}${isActive(run) ? ' so far' : ''}${bySeverity(bugs.map((b) => b.severity))}${bugs.length > 0 ? `, ${openNow} of them open now` : ''}`),
     ...countLines(bugs),
-    fact('Earlier findings settled by this review', `${resolvedAs('verified_fixed')} verified fixed, ${resolvedAs('no_longer_flagged')} no longer flagged`),
+    fact('Earlier findings settled by this review', `${settledAs('verified_fixed')} verified fixed, ${settledAs('no_longer_flagged')} no longer flagged${notCounted}`),
     fact(isActive(run) ? 'Checks without a verdict so far' : 'Checks that gave no verdict', `${rows.length - verdicts} of ${rows.length}`),
   ];
 
@@ -571,16 +612,7 @@ export function runExportMarkdown(data: RunExport, site: ExportSite): string {
       ? 'None, but no check gave a verdict, so this review says nothing about whether the commit has bugs.'
       : 'None by the checks that gave a verdict. That is not proof that there are none.';
 
-  const settledLines = resolved.map(({ record: { finding }, event }) => {
-    // A later run can reopen a finding, and an earlier created one can take over as the run that resolved it.
-    const since =
-      finding.status === 'open'
-        ? ' Since then the finding was opened again, and it is open now.'
-        : finding.resolvedRunId && finding.resolvedRunId !== run.id
-          ? ` The records now name ${runText(finding.resolvedRunId, runs)} as the run that settled it.`
-          : '';
-    return `- **${inline(finding.title)}** (${finding.severity}): ${FINDING_EVENT_LABELS[event.type]}. ${sentence(inline(event.detail))}${since} Finding ${code(finding.id)}, ${pageAt(site, `/findings/${finding.id}`)}`;
-  });
+  const noneSettled = isActive(run) ? 'None so far: findings are updated when the run finishes.' : settledBefore.length ? 'None now.' : 'None.';
 
   const limits = [
     ...limitLines(report),
@@ -598,21 +630,15 @@ export function runExportMarkdown(data: RunExport, site: ExportSite): string {
     '## Bugs found',
     ...(bugs.length ? bugs.map((bug, i) => bugSection(bug, i, runs, 'this review', site)) : [noBugs]),
     '## Fixed or no longer flagged in this review',
-    settledLines.length ? settledLines.join('\n') : isActive(run) ? 'None so far: findings are updated when the run finishes.' : 'None.',
+    settled.length ? settled.map((s) => settledLine(s, site)).join('\n') : noneSettled,
+    ...(settledBefore.length ? ['Settled by this review at first, but not by what the records say now:', settledBefore.map((s) => settledBeforeLine(s, runs, site)).join('\n')] : []),
     '## Checks',
     ...rows.map((row, i) => checkSection(row, i, run)),
     '## Model use',
     modelUsageLines(run).join('\n'),
     '## What this report does not cover',
     limits.join('\n'),
-    ...(unsettled.length
-      ? [
-          'Earlier findings this review was asked about but did not settle:',
-          unsettled
-            .map(({ record: { finding }, event }) => `- **${inline(finding.title)}** (${code(finding.id)}): ${FINDING_EVENT_LABELS[event.type]}. ${inline(event.detail)}`)
-            .join('\n'),
-        ]
-      : []),
+    ...(unsettled.length ? ['Earlier findings this review was asked about but did not settle:', unsettled.map((s) => notSettledLine(s, runs)).join('\n')] : []),
   ]);
 }
 

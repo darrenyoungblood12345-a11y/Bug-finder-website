@@ -491,3 +491,116 @@ describe('the export of a project', () => {
     expect(text).toContain('No review of this project has finished with results');
   });
 });
+
+describe('one statement per finding, by what the records say now', () => {
+  const FIXES = '## Fixed or no longer flagged in this review';
+  const NOT_SETTLED = 'Earlier findings this review was asked about but did not settle:';
+  const SETTLED_BEFORE = 'Settled by this review at first, but not by what the records say now:';
+  const section = (text: string, from: string) => (text.includes(from) ? text.slice(text.indexOf(from) + from.length).split(/\n## /)[0]!.trim() : null);
+  const settledCount = (text: string) => /\*\*Earlier findings settled by this review:\*\* (.*)/.exec(text)![1];
+
+  /** A pass on C2 whose relation to the failure on C1 is not known when it is recorded, and is learned by a later review. */
+  async function settledLate(ctx: Ctx, status: 'pass' | 'nothing_flagged' = 'pass') {
+    const clean = { ...sourceResult('nothing_flagged'), coverage: { complete: true, unreviewed_paths: [], indeterminate: false } };
+    const [bad, good] = status === 'pass' ? [cookieResult('fail'), cookieResult('pass')] : [sourceResult('flagged'), clean];
+    await review(ctx, C1, [bad]);
+    ctx.w.github.failCompare = true;
+    const late = await review(ctx, C2, [good]);
+    const before = textOf(ctx, late);
+    ctx.w.github.failCompare = false;
+    await review(ctx, C2, [good]);
+    return { late, before, after: textOf(ctx, late) };
+  }
+
+  it.each([
+    ['pass', '1 verified fixed, 0 no longer flagged', 'Verified fixed.'],
+    ['nothing_flagged', '0 verified fixed, 1 no longer flagged', 'No longer flagged.'],
+  ] as const)('a %s first recorded as not counting, and later proven to count, is only listed as settled', async (status, count, label) => {
+    const ctx = setup();
+    const { late, before, after } = await settledLate(ctx, status);
+    const [finding] = ctx.w.store.listFindings(ctx.w.alex.id, ctx.w.shop.id);
+    expect(finding!.resolvedRunId).toBe(late.id);
+    expect(ctx.w.store.listFindingEventsForRun(ctx.w.alex.id, late.id).map((e) => e.type)).toEqual(['passed_unrelated_commit', finding!.status]);
+
+    expect(settledCount(before)).toBe('0 verified fixed, 0 no longer flagged');
+    expect(section(before, FIXES)).toBe('None.');
+    expect(section(before, NOT_SETTLED)).toContain(finding!.id);
+
+    expect(after).not.toContain(NOT_SETTLED);
+    expect(after).not.toContain('stays open');
+    expect(settledCount(after)).toBe(count);
+    expect(section(after, FIXES)).toContain(`: ${label}`);
+    // What was recorded first is history, with its date.
+    expect(section(after, FIXES)).toContain('Recorded for this review before that: 2026-12-19 12:01:00 UTC, Check passed on a commit that is not newer (not counted as a fix).');
+  });
+
+  it('a fix that was withdrawn is not counted, and is dated history with the state now', async () => {
+    const ctx = setup();
+    await review(ctx, C1, [cookieResult('fail')]);
+    const fixed = await review(ctx, C2, [cookieResult('pass')]);
+    expect(settledCount(textOf(ctx, fixed))).toBe('1 verified fixed, 0 no longer flagged');
+    await review(ctx, C3, [cookieResult('fail')]);
+    const text = textOf(ctx, fixed);
+    expect(settledCount(text)).toBe('0 verified fixed, 0 no longer flagged. Not counted: 1 finding it settled at first, which is open again or settled by another review now');
+    expect(section(text, FIXES)!.split('\n\n').slice(0, 2)).toEqual(['None now.', SETTLED_BEFORE]);
+    expect(section(text, SETTLED_BEFORE)).toMatch(/^- \*\*Session cookie sid is HttpOnly\*\* \(high\), recorded 2026-12-19 12:01:00 UTC: Verified fixed\. .* Since then the finding was opened again, and it is open now\./);
+    expect(text).not.toContain(NOT_SETTLED);
+  });
+
+  it('a fix the records now credit to an earlier created review is counted there, once', async () => {
+    const ctx = setup();
+    await review(ctx, C1, [cookieResult('fail')]);
+    ctx.lab.nextScript = { kind: 'status', state: 'queued' };
+    const slow = (await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C2, checks: [COOKIE], requestToken: token() })).run;
+    ctx.w.clock.advance(60_000);
+    const quick = await review(ctx, C3, [cookieResult('pass')]);
+    expect(settledCount(textOf(ctx, quick))).toBe('1 verified fixed, 0 no longer flagged');
+    ctx.lab.script.set(slow.labJobId!, { kind: 'complete', results: [cookieResult('pass')] });
+    await ctx.reviews.syncRun(ctx.w.alex.id, slow.id);
+
+    expect(settledCount(textOf(ctx, ctx.w.store.getRunUnscoped(slow.id)!))).toBe('1 verified fixed, 0 no longer flagged');
+    const text = textOf(ctx, quick);
+    expect(settledCount(text)).toMatch(/^0 verified fixed, 0 no longer flagged\. Not counted: 1 finding/);
+    expect(section(text, SETTLED_BEFORE)).toContain(`The records now name run \`${slow.id}\``);
+  });
+
+  it('settled, opened again and settled once more by the same review: one line, as settled', async () => {
+    const ctx = setup();
+    await review(ctx, C1, [cookieResult('fail')]);
+    const fixed = await review(ctx, C3, [cookieResult('pass')]);
+    ctx.w.github.failCompare = true;
+    await review(ctx, C2, [cookieResult('fail')]);
+    expect(section(textOf(ctx, fixed), FIXES)).toMatch(/^None now\./);
+    ctx.w.github.failCompare = false;
+    await review(ctx, C3, [cookieResult('pass')]);
+    expect(ctx.w.store.listFindingEventsForRun(ctx.w.alex.id, fixed.id).map((e) => e.type)).toEqual(['verified_fixed', 'verified_fixed']);
+    const text = textOf(ctx, fixed);
+    expect(settledCount(text)).toBe('1 verified fixed, 0 no longer flagged');
+    expect(section(text, FIXES)!.split('\n')).toHaveLength(1);
+    expect(section(text, FIXES)).toContain('Recorded for this review before that: 2026-12-19 12:01:00 UTC, Verified fixed.');
+  });
+
+  it('a finding this review did not settle says so with its state now once another review settled it', async () => {
+    const ctx = setup();
+    await review(ctx, C1, [cookieResult('fail')]);
+    const skipped = await review(ctx, C1, [cookieResult('skipped')]);
+    expect(section(textOf(ctx, skipped), NOT_SETTLED)).not.toContain('State now');
+    const fixed = await review(ctx, C2, [cookieResult('pass')]);
+    const text = textOf(ctx, skipped);
+    expect(settledCount(text)).toBe('0 verified fixed, 0 no longer flagged');
+    expect(section(text, NOT_SETTLED)).toMatch(new RegExp(`Recorded 2026-12-19 12:01:00 UTC\\. State now: Verified fixed, by run \`${fixed.id}\``));
+  });
+
+  it('follows the finding where older records moved it to this review without an event', async () => {
+    const ctx = setup();
+    await review(ctx, C1, [cookieResult('fail')]);
+    ctx.w.github.failCompare = true;
+    const run = await review(ctx, C2, [cookieResult('pass')]);
+    const [finding] = ctx.w.store.listFindings(ctx.w.alex.id, ctx.w.shop.id);
+    ctx.w.store.updateFinding(finding!.id, { status: 'verified_fixed', resolvedRunId: run.id });
+    const text = textOf(ctx, run);
+    expect(settledCount(text)).toBe('1 verified fixed, 0 no longer flagged');
+    expect(section(text, FIXES)).toContain('Verified fixed. The records name this review as the one that settled it, but not when.');
+    expect(text).not.toContain(NOT_SETTLED);
+  });
+});

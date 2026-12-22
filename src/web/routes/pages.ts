@@ -435,11 +435,8 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
     }
     const report = store.getRunReport(user.id, runId);
     if (!report || report.run.mode !== services.config.mode) throw new NotFoundError();
-    const titles = new Map<string, string>();
-    const events = store.listFindingEventsForRun(user.id, runId).map((event) => {
-      if (!titles.has(event.findingId)) titles.set(event.findingId, store.getFinding(user.id, event.findingId)?.finding.title ?? 'Finding');
-      return { event, findingTitle: titles.get(event.findingId) as string };
-    });
+    const changed = new Set(store.listFindingEventsForRun(user.id, runId).map((event) => event.findingId));
+    const events = [...changed].map((id) => store.getFinding(user.id, id)).filter((record) => record !== null);
     const previousRunId = store.getPreviousRun(user.id, runId)?.id ?? null;
     return sendHtml(reply, renderRun(pageContext(services, request), { report, syncFailed, events, previousRunId }));
   });
