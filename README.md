@@ -15,7 +15,7 @@ The styling in `public/style.css` is a deliberate placeholder.
 
 | | |
 |---|---|
-| Works today, tested here | Fixture mode end to end: sign-in, projects, reviews, findings, comparison, assistant and personal agent answers from records, report export, model and token display, JSON API. 2,284 automated tests. The demo path below was also clicked through in headless Chrome. |
+| Works today, tested here | Fixture mode end to end: sign-in, projects, reviews, findings, comparison, assistant and personal agent answers from records, separate chats in both, report export, model and token display, JSON API. 2,348 automated tests. The demo path below was also clicked through in headless Chrome. |
 | Built and unit tested, not yet run for real | Live mode: GitHub App sign-in and snapshots (tested against a fake GitHub), the HTTP lab worker (tested over real local HTTP), the Docker executor (tested with a fake `docker` command; no Docker daemon was available), the local model client and model source review (tested against a local fake server). The input-logging check runs the real demo apps in tests, but with stand-in writers instead of local models. |
 | Built and unit tested, with only a first few questions asked of a real Hermes and model | The Personal agent section: one personal agent per user, a Hermes agent about all of their projects. The section also works without an agent, with answers from the records. |
 | Built, and run against a real Hermes with a stand-in model | Project agents, behind the per-project assistant: one Hermes agent per user and project, each with its own home and memory. Twelve more tests drive a real Hermes Agent 0.19.0 gateway (run them with `REAL_HERMES_BIN`); a thirteenth, for a personal agent, is written but has not been run. Not yet run against a real model. See [deploy/hermes](deploy/hermes/README.md). |
@@ -64,7 +64,7 @@ for the input-logging check (see the last step of the demo path). Every page car
 "Fixture mode" banner, and fixture records are kept in their own database file.
 
 ```sh
-npm test             # 2,284 tests, about a minute
+npm test             # 2,348 tests, about a minute
 npm run typecheck
 ```
 
@@ -91,7 +91,8 @@ npm run typecheck
    stored records and cites run and finding ids.
 8. Open "Personal agent" in the header and ask "What changed?". The answer comes from the
    stored records of every project you added and cites run and finding ids. The page says that
-   fixture mode has no personal agent.
+   fixture mode has no personal agent. Press "+ New chat" and ask something else: the two
+   questions are now two chats in the list on the left, each with its own conversation.
 9. Sign out and sign in as Blake. Alex's project, runs and findings answer 404, exactly like
    ids that do not exist, and Blake's "Personal agent" page shows none of Alex's conversation.
 
@@ -202,7 +203,8 @@ change a result.
 | Where | On each project (`/projects/<id>/assistant`) | "Personal agent" in the header (`/agent`) |
 | About | That project only | All of the user's projects in the site's current mode |
 | Who answers in live mode | The user's project agent, else the local model, else the records | The user's personal agent, else the records |
-| Memory and conversation | Kept per user and project | Kept per user, across their projects |
+| Memory | Kept per user and project | Kept per user, across their projects |
+| Conversation | Separate chats per user and project | Separate chats per user |
 
 - The personal agent is a separate Hermes agent with its own home and memory. It does not share
   either with the user's project agents or with any other user.
@@ -216,6 +218,15 @@ change a result.
   doubt: a statement that names a project (or follows the mention of one) and rests on another
   project's record is kept with the "not checked" note. So is every reply that cites a record and
   holds a sentence the records were not found to support, in the assistant and here alike.
+- Both places keep separate chats. The past chats are listed beside the open one, newest
+  first, each with its title, the time of its last message and its number of messages. "+ New
+  chat" starts an empty one, which is stored with its first question and named after it. A chat
+  can be renamed, deleted with its messages, and found again with the search box, which looks
+  in titles and in message text. A question is sent with the earlier exchanges of its own chat
+  only. The agent, its memory and the line of questions stay one per user (or per user and
+  project), so a new chat is a fresh conversation, not a fresh agent. Conversations from before
+  chats existed are kept as one chat called "Earlier conversation". On a narrow screen the list
+  folds behind a "Past chats" button.
 - In fixture mode, and in live mode without an agent host, the page says that no personal agent
   answers, and answers come straight from the records. The bare local model never answers here.
 - Questions wait in line. A question shows in the conversation as soon as it is asked, marked
@@ -637,7 +648,8 @@ src/lab/         job contract, engine, worker server, checks, executors
 src/reviews/     starting reviews, findings lifecycle, comparison
 src/assistant/   record-based answers, prompts, citations
 src/model/       local model client
-src/personal-agent/  the personal agent section: one conversation per user, all projects
+src/personal-agent/  the personal agent section: one agent per user, all projects
+src/chats/       separate chats: titles, which chat a question joins
 src/hermes/      Hermes agents: naming, Hermes client, agent manager
 deploy/hermes/   template and set-up notes for the agent host
 src/web/         pages, JSON API
