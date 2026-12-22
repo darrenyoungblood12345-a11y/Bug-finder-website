@@ -684,6 +684,26 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
       { timeoutMs: READ_TIMEOUT_MS },
     );
 
+  /**
+   * Whether the user has storage here. False only when Docker said that there is no such volume
+   * and there is no folder either: that is a user who has nothing yet. Anything else that does
+   * not fit together throws, because what the user holds is then not known.
+   */
+  async function hasStorage(container: string): Promise<boolean> {
+    requireStorage();
+    const home = path.join(homesDir, container);
+    const volume = await docker(['volume', 'inspect', '--format', '{{index .Options "device"}}', container]);
+    const noVolume = volume.code !== 0 && /no such volume/i.test(volume.stderr);
+    if (volume.code !== 0 && !noVolume) {
+      log?.warn(`the storage volume of ${container} could not be looked up for the stats page (code ${volume.code}): ${firstLine(volume.stderr)}`);
+      throw new ContainerError('docker_unavailable', 'Docker did not say whether this user has storage.');
+    }
+    if (noVolume && fs.lstatSync(home, { throwIfNoEntry: false }) === undefined) return false;
+    if (!noVolume && volume.stdout.trim() === home && fs.statSync(home, { throwIfNoEntry: false })?.isDirectory() === true) return true;
+    log?.warn(`the storage folder and the storage volume of ${container} do not match, so nothing was read for the stats page`);
+    throw new ContainerError('read_failed', 'The storage of this user could not be read.');
+  }
+
   /** One that lacks something is kept for a short while only, so that the rest is soon tried again. */
   const isWhole = (read: HostStatsRead) => read.complete && read.agents !== null;
 
@@ -703,13 +723,8 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
       if (live) {
         result = await readInside(container, agents);
       } else {
-        requireStorage();
         // A user who never asked anything has no storage yet, and nothing is made for a read.
-        const home = path.join(homesDir, container);
-        const volume = await docker(['volume', 'inspect', '--format', '{{index .Options "device"}}', container]);
-        if (fs.statSync(home, { throwIfNoEntry: false })?.isDirectory() !== true || volume.code !== 0 || volume.stdout.trim() !== home) {
-          return { read: emptyStats(agents), measuredAt: now(), capMb: settings.storageCapMb };
-        }
+        if (!(await hasStorage(container))) return { read: emptyStats(agents), measuredAt: now(), capMb: settings.storageCapMb };
         result = await oneBeside(() => readBeside(container, agents));
       }
       const read = result.code === 0 ? parseScriptStats(result.stdout, agents) : null;

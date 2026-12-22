@@ -180,6 +180,53 @@ describe('container manager: reading for the stats page', () => {
     expect(docker.commands.filter((c) => c.startsWith('run ') && c.includes(BOB))).toEqual([]);
   });
 
+  it('says a user has nothing yet only when Docker said so and there is no folder either', async () => {
+    const { docker, containers, reads, dataDir, log } = setup({ idleMs: 1000 });
+    await containers.start();
+    const home = (container: string) => path.join(dataDir, 'homes', container);
+    const madeBefore = [...docker.volumes.keys()];
+
+    // Docker does not answer: whether this user has storage is not known, with or without a folder.
+    docker.up = false;
+    expect(await code(containers.readStats(BOB, [BOB_OWN]))).toBe('docker_unavailable');
+    fs.mkdirSync(home(ALICE));
+    expect(await code(containers.readStats(ALICE, [ALICE_OWN]))).toBe('docker_unavailable');
+    expect(log.at(-1)).toBe(`WARN the storage volume of ${ALICE} could not be looked up for the stats page (code 1): Cannot connect to the Docker daemon`);
+    docker.up = true;
+
+    // A folder without its volume, a volume that is another folder, and a volume whose folder is gone.
+    expect(await code(containers.readStats(ALICE, [ALICE_OWN]))).toBe('read_failed');
+    docker.volumes.set(ALICE, { device: '/elsewhere/homes/a', labels: {} });
+    expect(await code(containers.readStats(ALICE, [ALICE_OWN]))).toBe('read_failed');
+    docker.volumes.set(ALICE, { device: home(ALICE), labels: {} });
+    fs.rmdirSync(home(ALICE));
+    expect(await code(containers.readStats(ALICE, [ALICE_OWN]))).toBe('read_failed');
+    expect(log.filter((line) => line.includes('do not match'))).toEqual(Array(3).fill(`WARN the storage folder and the storage volume of ${ALICE} do not match, so nothing was read for the stats page`));
+
+    // Neither: a new user. Nothing was made or read for any of it.
+    docker.volumes.delete(ALICE);
+    expect((await containers.readStats(ALICE, [ALICE_OWN])).read).toMatchObject({ usedKb: 0, complete: true });
+    expect(reads).toEqual([]);
+    expect([...docker.volumes.keys()]).toEqual(madeBefore);
+    expect(fs.readdirSync(path.join(dataDir, 'homes'))).toEqual([]);
+  });
+
+  it('keeps showing an earlier read of a stopped container, with the time it is from, while Docker is away', async () => {
+    const { docker, containers, stored, time } = setup({ idleMs: 1000 });
+    await containers.start();
+    await containers.ensure(ALICE, ALICE_OWN);
+    stored.set(ALICE, { usedKb: 300, memory: {} });
+    time.t += 5000;
+    await containers.sweep();
+    const measuredAt = time.t;
+    await containers.readStats(ALICE, [ALICE_OWN]);
+    docker.up = false;
+    time.t += 60_000;
+    expect(await containers.readStats(ALICE, [ALICE_OWN])).toMatchObject({ read: { usedKb: 300 }, measuredAt });
+    time.t += 15 * 60_000;
+    expect(await code(containers.readStats(ALICE, [ALICE_OWN]))).toBe('docker_unavailable');
+  });
+
   it('refuses names that are not a user container and its agents, before any command', async () => {
     const { docker, containers } = setup();
     await containers.start();

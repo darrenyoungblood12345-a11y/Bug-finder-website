@@ -344,6 +344,10 @@ The size and the memory are read apart, and one can be missing while the other i
 that is not known to be all of it (a folder that could not be read, for example) travels under a
 name of its own and is shown as "at least", without the bar against the limit; the manager logs
 why. A memory file that is there and cannot be read makes the memory unavailable, not empty.
+A user is shown as having nothing yet only when Docker says that there is no such volume and
+there is no folder either. When Docker does not answer, or when the volume and the folder do not
+fit together (right after `AGENT_DATA_DIR` was moved, until the user's next question), the two
+cards say that they cannot be shown.
 
 **Build the agent image again** after updating. An image from before the Stats page has no
 `read_stats.py`, and the two cards then say that the agent host is not answering (the manager
