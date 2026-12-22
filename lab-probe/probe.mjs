@@ -166,21 +166,37 @@ export async function runSignInProbe({ baseUrl, username, password, startupTimeo
     return { reachable: true, signIn: null, error: `sign-in request failed: ${describeError(err)}` };
   }
   if (!accepted(signIn.status) || jar.size === 0) return { reachable: true, signIn, error: null };
-  const session = await checkSession(base, signIn.status, location, jar, requestTimeoutMs, signal);
-  return { reachable: true, signIn, session, error: null };
+  const session = await checkSession(base, '/login', signIn.status, location, jar, requestTimeoutMs, signal);
+  return { reachable: true, signIn, ...(session ? { session } : {}), error: null };
+}
+
+/** A path without the slashes at its end, so "/login/" and "/login" are the same page. */
+function withoutEndSlashes(pathname) {
+  let end = pathname.length;
+  while (end > 1 && pathname[end - 1] === '/') end--;
+  return pathname.slice(0, end);
 }
 
 /**
- * The page a sign-in leads to: the same-origin redirect target, or the root. Only the path and
- * query are used; another origin is never requested.
+ * The page a sign-in leads to: its redirect target, or the root when it did not redirect. The
+ * URL returned is the very object that was checked, so what is requested with the cookies is
+ * what was allowed: putting it together again from its parts can name another host (a path that
+ * starts with "//"). Null when nothing may be concluded from a follow-up: a redirect to another
+ * origin, which must never get the cookies, or back to the sign-in page, which is how a refused
+ * sign-in answers.
  */
-function followUpTarget(base, status, location) {
+function followUpTarget(base, signInPath, status, location) {
   if (status >= 300 && status <= 399 && location) {
+    let url = null;
     try {
-      const url = new URL(location, base);
-      if (url.origin === base.origin) return { target: 'redirect', url: new URL(`${url.pathname}${url.search}`, base) };
+      url = new URL(location, base);
     } catch {
       // An unusable Location: fall back to the root.
+    }
+    if (url) {
+      if (url.origin !== base.origin || url.protocol !== base.protocol) return null;
+      if (withoutEndSlashes(url.pathname) === withoutEndSlashes(signInPath)) return null;
+      return { target: 'redirect', url };
     }
   }
   return { target: 'root', url: new URL('/', base) };
@@ -201,10 +217,13 @@ async function statusOf(url, cookie, requestTimeoutMs, signal) {
  * Whether the cookies the sign-in set are what makes the app treat the next request as signed
  * in: the page the sign-in led to is requested once with them and once without. Only the two
  * status codes are reported. A sign-in that failed (a redirect back to the form with a flash
- * cookie) answers the same both ways, so its cookies are never judged as a session.
+ * cookie) answers the same both ways, so its cookies are never judged as a session. Undefined,
+ * with nothing requested, when there is no page to ask (see followUpTarget).
  */
-async function checkSession(base, status, location, jar, requestTimeoutMs, signal) {
-  const { target, url } = followUpTarget(base, status, location);
+async function checkSession(base, signInPath, status, location, jar, requestTimeoutMs, signal) {
+  const followUp = followUpTarget(base, signInPath, status, location);
+  if (!followUp) return undefined;
+  const { target, url } = followUp;
   const withCookies = await statusOf(url, cookieHeader(jar), requestTimeoutMs, signal);
   const withoutCookies = await statusOf(url, null, requestTimeoutMs, signal);
   return { target, withCookies, withoutCookies };
@@ -365,7 +384,7 @@ export async function runInputProbe({ baseUrl, username, password, signIn, submi
       const cookieNames = [...jar.keys()].filter((name) => COOKIE_NAME.test(name)).slice(0, MAX_COOKIE_NAMES);
       signedIn = { status: answer.status, cookieCount: jar.size, cookieNames };
     } catch (err) {
-      return { reachable: true, signIn: null, submissions: [], error: `sign-in request failed: ${describeError(err)}` };
+      return { reachable: true, signIn: null, signInSentAt, submissions: [], error: `sign-in request failed: ${describeError(err)}` };
     }
     // Without a session cookie the posts would only reach the app as a stranger: none is made.
     if (!accepted(signedIn.status) || jar.size === 0) return { reachable: true, signIn: signedIn, signInSentAt, submissions: [], error: null };
@@ -373,7 +392,7 @@ export async function runInputProbe({ baseUrl, username, password, signIn, submi
     // and without them, as the sign-in probe does; and the first declared route, posted once
     // without them (with a fixed value and no marker), which an app with a working sign-in
     // turns away.
-    session = await checkSession(base, signedIn.status, answer.location, jar, requestTimeoutMs, signal);
+    session = await checkSession(base, signIn.path, signedIn.status, answer.location, jar, requestTimeoutMs, signal);
     const first = submissions[0];
     const controlFields = Object.fromEntries(Object.keys(first.fields).map((name) => [name, CONTROL_VALUE]));
     try {

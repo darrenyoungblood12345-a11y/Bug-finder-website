@@ -21,7 +21,7 @@ export interface ProbeSignIn {
 }
 
 /**
- * The page the sign-in led to (its same-origin redirect target, else the root), requested once
+ * The page the sign-in led to (its redirect target, else the root), requested once
  * with the cookies the sign-in set and once without. Status 0 means no response.
  */
 export interface ProbeSession {
@@ -33,7 +33,10 @@ export interface ProbeSession {
 export interface ProbeResult {
   reachable: boolean;
   signIn: ProbeSignIn | null;
-  /** Present only when the sign-in answered 2xx/3xx and set at least one cookie with a value. */
+  /**
+   * Present only when the sign-in answered 2xx/3xx, set at least one cookie with a value, and did
+   * not redirect to another origin or back to the sign-in page.
+   */
   session?: ProbeSession;
   error: string | null;
 }
@@ -68,7 +71,10 @@ export interface InputProbeResult {
   signIn: { status: number; cookieCount: number; cookieNames?: string[] } | null;
   /** When the sign-in request was sent (milliseconds since the epoch), when one was. */
   signInSentAt?: number;
-  /** After a sign-in that answered 2xx/3xx and set a cookie: the page it led to, with and without the cookies. */
+  /**
+   * After a sign-in that answered 2xx/3xx and set a cookie: the page it led to, with and without the
+   * cookies. Absent when it redirected to another origin or back to the sign-in page.
+   */
   session?: ProbeSession;
   /**
    * After the same sign-in: the first declared route posted once without the cookies, with a

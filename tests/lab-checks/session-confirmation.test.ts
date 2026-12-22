@@ -109,8 +109,28 @@ describe('runSignInProbe follow-up request', () => {
     });
     const result = await probe(baseUrl);
     expect(result.signIn?.status).toBe(302);
-    expect(result.session).toEqual({ target: 'redirect', withCookies: 200, withoutCookies: 200 });
+    // Sent back to the sign-in page: the sign-in was refused, so there is nothing to ask.
+    expect(result.session).toBeUndefined();
     expect(verdict(result).outcome).toBe('error');
+  });
+
+  it.each(['/login', '/login/', '/login?failed=1'])('a refused sign-in back to %s is no session, even when that page wants its cookie', async (location) => {
+    const baseUrl = await serve((req, res) => {
+      if (req.method === 'POST' && req.url === '/login') {
+        res.writeHead(302, { Location: location, 'Set-Cookie': 'form=anonymous; Path=/; HttpOnly' });
+      } else if (req.url === '/') {
+        res.writeHead(200);
+      } else {
+        // The form needs its own cookie, and sends a visitor without one away to get it.
+        res.writeHead(req.headers.cookie ? 200 : 302, { Location: '/start' });
+      }
+      res.end();
+    });
+    const result = await probe(baseUrl);
+    expect(result.session).toBeUndefined();
+    const checked = verdict(result);
+    expect(checked.outcome).toBe('error');
+    expect(checked.observations).toEqual([]);
   });
 
   it('a sign-in whose cookie the next page needs -> confirmed, and the verdict stands', async () => {
@@ -138,12 +158,40 @@ describe('runSignInProbe follow-up request', () => {
     expect(checked.observations[0]?.observed).toContain('The session was confirmed');
   });
 
-  it('never follows a redirect to another origin: the root page is checked instead', async () => {
+  it('sends the cookies to the page it checked, never to a host named by a path that starts with "//"', async () => {
+    const elsewhere: Array<string | undefined> = [];
+    const other = createServer((req, res) => {
+      elsewhere.push(req.headers.cookie);
+      res.writeHead(req.headers.cookie ? 200 : 401);
+      res.end();
+    });
+    await new Promise<void>((resolve) => other.listen(0, '127.0.0.1', resolve));
+    try {
+      const otherHost = `127.0.0.1:${(other.address() as AddressInfo).port}`;
+      const here: string[] = [];
+      const baseUrl = await serve((req, res) => {
+        here.push(`${req.method} ${req.url} ${req.headers.cookie ?? '-'}`);
+        if (req.method === 'POST') {
+          res.writeHead(302, { Location: `http://${req.headers.host}//${otherHost}/account?x=1`, 'Set-Cookie': 'sid=abc123; Path=/; HttpOnly' });
+        } else res.writeHead(200);
+        res.end();
+      });
+      const result = await probe(baseUrl);
+      expect(elsewhere).toEqual([]);
+      expect(here.slice(-2)).toEqual([`GET //${otherHost}/account?x=1 sid=abc123`, `GET //${otherHost}/account?x=1 -`]);
+      expect(verdict(result).outcome).toBe('error');
+    } finally {
+      other.closeAllConnections();
+      await new Promise<void>((resolve) => other.close(() => resolve()));
+    }
+  });
+
+  it.each(['http://example.invalid/account', '//example.invalid/account'])('a redirect to another origin (%s) gets no request and no session verdict', async (location) => {
     const paths: string[] = [];
     const baseUrl = await serve((req, res) => {
-      paths.push(`${req.method} ${req.url}`);
+      paths.push(`${req.method} ${req.url} ${req.headers.cookie ?? '-'}`);
       if (req.method === 'POST' && req.url === '/login') {
-        res.writeHead(302, { Location: 'http://example.invalid/account', 'Set-Cookie': 'sid=abc123; Path=/; HttpOnly' });
+        res.writeHead(302, { Location: location, 'Set-Cookie': 'sid=abc123; Path=/; HttpOnly' });
         res.end();
         return;
       }
@@ -151,8 +199,10 @@ describe('runSignInProbe follow-up request', () => {
       res.end();
     });
     const result = await probe(baseUrl);
-    expect(result.session).toEqual({ target: 'root', withCookies: 200, withoutCookies: 401 });
-    expect(paths.filter((p) => p.startsWith('GET')).every((p) => p === 'GET /')).toBe(true);
+    expect(result.session).toBeUndefined();
+    // The one GET is the wait for the app to start; the cookies were sent nowhere.
+    expect(paths).toEqual(['GET / -', 'POST /login -']);
+    expect(verdict(result).outcome).toBe('error');
   });
 
   it('makes no follow-up when the sign-in set no cookie or was refused', async () => {
