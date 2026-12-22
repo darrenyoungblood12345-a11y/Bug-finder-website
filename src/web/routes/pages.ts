@@ -75,7 +75,8 @@ export function reviewErrorMessage(err: unknown): { status: number; text: string
   if (err instanceof AccessRevokedError) return { status: 409, text: 'Access to this repository was revoked, so the review was not started. Recheck access once the GitHub App can read the repository again.' };
   if (err instanceof RepoNotApprovedError) return { status: 403, text: "This repository is not on the operator's approved list, so the review was not started." };
   if (err instanceof LabUnavailableError) return { status: 503, text: 'The lab is offline, so the review was not started and nothing was recorded. Reports stay readable.' };
-  if (err instanceof LabRejectedError) return { status: 502, text: `The lab refused this review (${err.labCode}). Nothing was recorded.` };
+  // A review somebody opened before the refusal is kept as incomplete, so this does not say that nothing was recorded.
+  if (err instanceof LabRejectedError) return { status: 502, text: `The lab refused this review (${err.labCode}), so it did not run.` };
   if (err instanceof GitHubAuthRequiredError) return { status: 401, text: 'Your GitHub sign-in has expired. Sign in with GitHub again to start a review.' };
   if (err instanceof GitHubAccessInconclusiveError) return { status: 502, text: `The review was not started and nothing was recorded. ${err.message}` };
   if (err instanceof AppError && err.code === GITHUB_UNAVAILABLE) return { status: 502, text: 'GitHub could not be reached, so the review was not started and nothing was recorded. Try again shortly.' };

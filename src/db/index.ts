@@ -199,7 +199,7 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     ),
     runLabRequest: db.prepare('SELECT lab_request FROM runs WHERE id = ?'),
     deleteUnsubmittedRun: db.prepare(
-      `DELETE FROM runs WHERE id = ? AND lab_job_id IS NULL AND state = 'queued' AND reconciled = 0
+      `DELETE FROM runs WHERE id = ? AND lab_job_id IS NULL AND lab_unreachable_since IS NULL AND state = 'queued' AND reconciled = 0
          AND NOT EXISTS (SELECT 1 FROM check_results c WHERE c.run_id = runs.id)
          AND NOT EXISTS (SELECT 1 FROM finding_events e WHERE e.run_id = runs.id)`,
     ),

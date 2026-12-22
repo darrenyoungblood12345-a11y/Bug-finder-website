@@ -68,6 +68,12 @@ describe('runs keep their exact job request', () => {
     expect(store.deleteUnsubmittedRun(linked.id)).toBe(false);
     expect(store.getRunUnscoped(linked.id)).not.toBeNull();
 
+    // Another process has sent it too and does not know whether the lab took it.
+    const waiting = store.createRun(newRunInput(project));
+    store.updateRun(waiting.id, { labUnreachableSince: '2026-12-19T12:00:00.000Z' });
+    expect(store.deleteUnsubmittedRun(waiting.id)).toBe(false);
+    expect(store.getRunUnscoped(waiting.id)).not.toBeNull();
+
     expect(store.deleteUnsubmittedRun(run.id)).toBe(true);
     expect(store.getRunUnscoped(run.id)).toBeNull();
   });

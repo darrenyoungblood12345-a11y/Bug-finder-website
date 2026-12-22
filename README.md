@@ -448,7 +448,9 @@ Every request carries `Authorization: Bearer <shared secret>`.
   id the lab answers with. If that answer is lost (a timeout, a restart), the next sync sends
   the same job again with the same key and links the job the lab already has. Only a refusal
   fails such a run (`lab_refused`); a linked job the lab no longer knows fails as
-  `lab_lost_job`.
+  `lab_lost_job`. A refusal speaks only for the attempt it answers: when two website
+  processes overlap (an update, for example) and the other one linked the job, or is waiting to
+  hear about its own attempt, the run is kept and followed.
 
 ## Live mode
 
