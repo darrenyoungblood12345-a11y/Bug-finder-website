@@ -304,6 +304,36 @@ describe('lab engine: executor outcomes', () => {
   });
 });
 
+describe('lab engine: a repeated submission after the worker changed what it offers', () => {
+  async function upgraded(change: (executor: JobExecutor) => void) {
+    const jobs = createMemoryJobStore();
+    const request = makeRequest({ checks: [CHECK_A] });
+    const before = engineWith(fakeExecutor(), { jobs });
+    before.start();
+    const accepted = before.submit(request);
+    await before.idle();
+    await before.stop();
+    const executor = fakeExecutor();
+    change(executor);
+    const after = engineWith(executor, { jobs });
+    after.start();
+    return { after, executor, request, accepted };
+  }
+
+  it.each<[string, (executor: JobExecutor) => void, string]>([
+    ['check version', (executor) => { executor.supportedChecks = () => [{ ...CHECK_A, version: '2' }]; }, 'check_not_allowed'],
+    ['mode', (executor) => { Object.assign(executor, { modes: ['live'] }); }, 'mode_not_supported'],
+  ])('returns the job it holds although it no longer offers the %s, and still refuses new ones', async (_what, change, code) => {
+    const { after, executor, request, accepted } = await upgraded(change);
+    expect(after.submit(request)).toMatchObject({ job_id: accepted.job_id, state: 'complete', duplicate: true });
+    expect(validStatus(after, accepted.job_id).results).toHaveLength(1);
+    expect(refusal(() => after.submit({ ...request, source: { ...request.source, commit_sha: 'c'.repeat(40) } })).code).toBe('idempotency_conflict');
+    expect(refusal(() => after.submit(makeRequest({ checks: [CHECK_A] }))).code).toBe(code);
+    await after.idle();
+    expect((executor as ReturnType<typeof fakeExecutor>).calls).toEqual([]);
+  });
+});
+
 describe('lab engine: restart recovery with the file store', () => {
   function fileEngine(dir: string, executor: JobExecutor, maxAttempts = 2) {
     return engineWith(executor, { jobs: createFileJobStore(dir, { logger: quietLogger }), maxAttempts });
