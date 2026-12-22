@@ -15,10 +15,11 @@ The styling in `public/style.css` is a deliberate placeholder.
 
 | | |
 |---|---|
-| Works today, tested here | Fixture mode end to end: sign-in, projects, reviews, findings, comparison, assistant and personal agent answers from records, separate chats in both, report export, model and token display, JSON API. 2,348 automated tests. The demo path below was also clicked through in headless Chrome. |
+| Works today, tested here | Fixture mode end to end: sign-in, projects, reviews, findings, comparison, assistant and personal agent answers from records, separate chats in both, report export, model and token display, JSON API. 2,455 automated tests. The demo path below was also clicked through in headless Chrome. |
 | Built and unit tested, not yet run for real | Live mode: GitHub App sign-in and snapshots (tested against a fake GitHub), the HTTP lab worker (tested over real local HTTP), the Docker executor (tested with a fake `docker` command; no Docker daemon was available), the local model client and model source review (tested against a local fake server). The input-logging check runs the real demo apps in tests, but with stand-in writers instead of local models. |
 | Built and unit tested, with only a first few questions asked of a real Hermes and model | The Personal agent section: one personal agent per user, a Hermes agent about all of their projects. The section also works without an agent, with answers from the records. |
 | Built, and run against a real Hermes with a stand-in model | Project agents, behind the per-project assistant: one Hermes agent per user and project, each with its own home and memory. Twelve more tests drive a real Hermes Agent 0.19.0 gateway (run them with `REAL_HERMES_BIN`); a thirteenth, for a personal agent, is written but has not been run. Not yet run against a real model. See [deploy/hermes](deploy/hermes/README.md). |
+| Built, and run with real Docker and a real Hermes with a stand-in model | One container per user for the Hermes agents (`AGENT_ISOLATION=containers`, off by default): each user's agents in a container of their own with its own storage, key and private network, behind an agent door that is the only way in and the only way out to the model. Twelve tests drive real containers (run them with `REAL_AGENT_IMAGE` and `REAL_DOOR_IMAGE`), including a look from inside one user's container for a way to another's, to the machine or around the door. Needs Docker 28 or later. Not yet run under rootless Docker or with a real model. See [deploy/hermes](deploy/hermes/README.md#one-container-per-user). |
 | Not built | Deployment scripts, a reverse proxy or TLS setup, clean-up of old snapshots, any check beyond the four listed below. |
 
 ## Requirements
@@ -64,7 +65,7 @@ for the input-logging check (see the last step of the demo path). Every page car
 "Fixture mode" banner, and fixture records are kept in their own database file.
 
 ```sh
-npm test             # 2,348 tests, about a minute
+npm test             # 2,455 tests, about a minute
 npm run typecheck
 ```
 
@@ -469,7 +470,8 @@ Every request carries `Authorization: Bearer <shared secret>`.
 
 6. Optional: Hermes agents (project agents and personal agents). Follow
    [deploy/hermes/README.md](deploy/hermes/README.md) on the agent host, then set the
-   `HERMES_` and `AGENT_MANAGER_` variables on the website.
+   `HERMES_` and `AGENT_MANAGER_` variables on the website. Before people you do not know
+   can sign in, use the set-up with one container per user that is described there.
 
 The npm scripts only read `.env` from the checkout they run in, and start without it when it
 is missing. To run the entry points directly, or from a service manager, name the file:
@@ -543,7 +545,7 @@ Every value in `.env.example` is a placeholder.
 | `MODEL_TIMEOUT_MS` | both | Longest one request to the model may take, and the only limit on it: a reply that is slow to start is waited for until then. Default 600,000 (10 minutes) |
 | `HERMES_BASE_URL` | website | Address of the Hermes gateway, without `/v1`. Setting it turns project agents and personal agents on (live mode only) |
 | `HERMES_API_KEY` | website | The gateway's `API_SERVER_KEY` |
-| `HERMES_AGENT_KEY_SECRET` | website, agent manager | Instead of `HERMES_API_KEY`, for Hermes versions with one key per agent. At least 32 characters. Not yet run for real |
+| `HERMES_AGENT_KEY_SECRET` | website, agent manager | Instead of `HERMES_API_KEY`. Required with `AGENT_ISOLATION=containers`, where every user's container gets a key derived from it. With profiles it is for Hermes versions with one key per agent, which has not been run for real. At least 32 characters |
 | `AGENT_MANAGER_URL` | website | Base URL of the agent manager. Required with `HERMES_BASE_URL` |
 | `AGENT_MANAGER_SECRET` | website, agent manager | At least 32 characters |
 | `AGENT_MANAGER_TIMEOUT_MS` | website | How long creating an agent may take. Default 150,000 |
@@ -551,6 +553,13 @@ Every value in `.env.example` is a placeholder.
 | `HERMES_BIN`, `HERMES_HOME` | agent manager | The `hermes` command and the Hermes home the gateway runs from |
 | `HERMES_TEMPLATE_PROFILE` | agent manager | Profile every agent is copied from. Default `bugfinder-template` |
 | `HERMES_CREATE_TIMEOUT_MS` | agent manager | Time limit for creating one agent home |
+| `AGENT_ISOLATION` | website, agent manager | How users' agents are kept apart: `profiles` (default: Hermes profiles under one account) or `containers` (one Docker container per user). The same value on both. See [deploy/hermes](deploy/hermes/README.md#one-container-per-user) |
+| `AGENT_DATA_DIR` | agent manager | With containers: the folder every user's agent storage is under. Required, must exist, never created by the manager |
+| `AGENT_STORAGE_CAP_MB` | agent manager | With containers: most storage one user's agents may hold, checked when their container starts. Default 3,072 |
+| `AGENT_IDLE_MS`, `AGENT_MAX_RUNNING` | agent manager | With containers: a container nobody asked anything for this long is stopped (default 600,000), and how many may run at once (default 3) |
+| `AGENT_MEMORY_MB`, `AGENT_CPUS`, `AGENT_PIDS_LIMIT` | agent manager | With containers: limits of one user's container. Defaults 400, 1, 256 |
+| `AGENT_IMAGE`, `AGENT_DOOR_IMAGE`, `DOCKER_BIN` | agent manager | With containers: the two images and the Docker command. Defaults `bugfinder-agent:0.19.0`, `bugfinder-door:1`, `docker` |
+| `AGENT_DOOR_PORT`, `AGENT_START_TIMEOUT_MS` | agent manager | With containers: loopback port the agent door is published on (default 8643; the website's `HERMES_BASE_URL` points there), and how long a container may take to start (default 60,000) |
 
 "Both" means the website and the lab worker.
 

@@ -1,4 +1,5 @@
 import { createHash, createHmac } from 'node:crypto';
+import { doorAccessKeyFor as accessKeyFromControlKey, modelTokenFor } from './door.ts';
 
 /**
  * Names of the Hermes agents the site uses. Hermes accepts `[a-z0-9][a-z0-9_-]{0,63}`; the
@@ -47,4 +48,52 @@ export function personalAgentNameFor(userId: string): string {
  */
 export function agentKeyFor(secret: string, agentName: string): string {
   return createHmac('sha256', secret).update(`bug-finder-agent-key:v1:${agentName}`, 'utf8').digest('hex');
+}
+
+/**
+ * With AGENT_ISOLATION=containers, every user has one container on the agent host that holds
+ * all of that user's agents and nobody else's. Its name is `bfu-` + 24 hex, derived from the
+ * user's id: stable for as long as the user exists, different for every other user, never an
+ * agent's name, and it does not reveal the id on the agent host.
+ */
+export const USER_CONTAINER_PATTERN = /^bfu-[0-9a-f]{24}$/;
+
+export function isUserContainerName(value: unknown): value is string {
+  return typeof value === 'string' && USER_CONTAINER_PATTERN.test(value);
+}
+
+export function userContainerNameFor(userId: string): string {
+  const digest = createHash('sha256').update(`bug-finder-user-container:v1:${userId}`, 'utf8').digest('hex');
+  return `bfu-${digest.slice(0, 24)}`;
+}
+
+/**
+ * The API key of one user's container. The website (to call the user's agents) and the agent
+ * manager (to start the container with it) derive it from the same secret, so no key is stored
+ * or sent between them, and a key that leaks opens one user's container only.
+ */
+export function containerKeyFor(secret: string, container: string): string {
+  return createHmac('sha256', secret).update(`bug-finder-container-key:v1:${container}`, 'utf8').digest('hex');
+}
+
+/** The key to the agent door's own routes (who used which container, and when). Only the agent manager uses it. */
+export function doorControlKeyFor(secret: string): string {
+  return createHmac('sha256', secret).update('bug-finder-door-control:v1', 'utf8').digest('hex');
+}
+
+/**
+ * What one user's container shows the agent door when it asks the model something. The agent
+ * manager gives it to the container at its start; the door can make the same and compares.
+ * It opens the door's model port and nothing else.
+ */
+export function containerModelTokenFor(secret: string, container: string): string {
+  return modelTokenFor(doorControlKeyFor(secret), container);
+}
+
+/**
+ * What the website and the agent manager show the agent door to be let through to a user's
+ * container. It is not the door's control key and does not lead to it.
+ */
+export function doorAccessKeyFor(secret: string): string {
+  return accessKeyFromControlKey(doorControlKeyFor(secret));
 }

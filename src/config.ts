@@ -76,12 +76,27 @@ export interface TrafficConfig {
  * user and project is a Hermes agent with its own home; otherwise the assistant talks to the
  * model directly.
  */
+/**
+ * How the agent host keeps one user's agents away from another's:
+ *  - `profiles`: every agent is a Hermes profile under one account, behind one gateway.
+ *    Hermes does not treat profiles as a wall between users; fit for people who trust each other.
+ *  - `containers`: every user has a container of their own, reached through the agent door.
+ */
+export type AgentIsolation = 'profiles' | 'containers';
+
 export interface HermesConfig {
-  /** Origin of the Hermes gateway's API server, without /v1. Null means "no agents". */
+  isolation: AgentIsolation;
+  /**
+   * Origin of the Hermes gateway's API server, without /v1; with `containers`, the address
+   * the agent door is published on. Null means "no agents".
+   */
   baseUrl: string | null;
   /** The gateway's API key, for Hermes versions where one key covers every agent. */
   apiKey: string | null;
-  /** For Hermes versions with one key per agent: the secret those keys are derived from. */
+  /**
+   * For Hermes versions with one key per agent: the secret those keys are derived from.
+   * With `containers`: the secret every user container's key is derived from (required).
+   */
   agentKeySecret: string | null;
   /** Base URL and shared secret of the agent manager (src/hermes/manager-main.ts). */
   managerUrl: string | null;
@@ -93,11 +108,40 @@ export interface AgentManagerConfig {
   host: string;
   port: number;
   sharedSecret: string;
+  isolation: AgentIsolation;
   hermesBin: string;
   hermesHome: string;
   templateProfile: string;
   agentKeySecret: string | null;
   createTimeoutMs: number;
+  /** Set exactly when `isolation` is `containers`. */
+  containers: AgentContainersConfig | null;
+}
+
+/** What the agent manager needs to run one container per user (src/hermes/containers.ts). */
+export interface AgentContainersConfig {
+  dockerBin: string;
+  /** Names this install's door and labels what it starts. */
+  instance: string;
+  /** Where every user's storage is kept, one folder per user. */
+  dataDir: string;
+  agentImage: string;
+  doorImage: string;
+  /** Port on the loopback address the agent door is published on: the website's HERMES_BASE_URL. */
+  doorPort: number;
+  /** The model server the door passes model requests to, and the key it adds to them. */
+  modelBaseUrl: string;
+  modelApiKey: string | null;
+  modelName: string;
+  contextTokens: number;
+  keySecret: string;
+  idleMs: number;
+  maxRunning: number;
+  storageCapMb: number;
+  memoryMb: number;
+  cpus: number;
+  pidsLimit: number;
+  startTimeoutMs: number;
 }
 
 export interface ModelConfig {
@@ -546,14 +590,23 @@ function plainHttpUrl(env: Env, key: string): string | null {
 /** Settings that only mean something together with HERMES_BASE_URL. */
 const AGENT_SETTINGS = ['HERMES_API_KEY', 'HERMES_AGENT_KEY_SECRET', 'AGENT_MANAGER_URL', 'AGENT_MANAGER_SECRET'];
 
+/** Today's way is the default, so that new code changes nothing until an operator asks for containers. */
+function agentIsolation(env: Env): AgentIsolation {
+  const value = str(env, 'AGENT_ISOLATION') ?? 'profiles';
+  if (value !== 'profiles' && value !== 'containers') throw new ConfigError('AGENT_ISOLATION must be "profiles" or "containers"');
+  return value;
+}
+
 function loadHermesConfig(env: Env, live: boolean): HermesConfig {
-  const none: HermesConfig = { baseUrl: null, apiKey: null, agentKeySecret: null, managerUrl: null, managerSecret: null, managerTimeoutMs: 150_000 };
+  const none: HermesConfig = { isolation: 'profiles', baseUrl: null, apiKey: null, agentKeySecret: null, managerUrl: null, managerSecret: null, managerTimeoutMs: 150_000 };
   if (!live) return none;
+  const isolation = agentIsolation(env);
   const baseUrl = plainHttpUrl(env, 'HERMES_BASE_URL');
   if (baseUrl === null) {
     // Half a set-up must not quietly become "no agents, use the bare model".
     const stray = AGENT_SETTINGS.filter((key) => str(env, key) !== null);
     if (stray.length > 0) throw new ConfigError(`${stray.join(', ')} ${stray.length === 1 ? 'is' : 'are'} set but HERMES_BASE_URL is not: set it, or remove ${stray.length === 1 ? 'that setting' : 'those settings'}`);
+    if (isolation === 'containers') throw new ConfigError('AGENT_ISOLATION is "containers" but HERMES_BASE_URL is not set: set it to the address of the agent door, or remove AGENT_ISOLATION');
     return none;
   }
   if (/\/v1$/.test(baseUrl)) throw new ConfigError('HERMES_BASE_URL is the gateway address without /v1');
@@ -562,9 +615,12 @@ function loadHermesConfig(env: Env, live: boolean): HermesConfig {
   if (apiKey === null && keySecret === null) throw new ConfigError('HERMES_API_KEY or HERMES_AGENT_KEY_SECRET is required when HERMES_BASE_URL is set');
   if (apiKey !== null && keySecret !== null) throw new ConfigError('Set HERMES_API_KEY or HERMES_AGENT_KEY_SECRET, not both');
   if (apiKey !== null && apiKey.length < 16) throw new ConfigError('HERMES_API_KEY must be at least 16 characters');
+  // One key for every container would undo what the containers are for.
+  if (isolation === 'containers' && keySecret === null) throw new ConfigError('AGENT_ISOLATION is "containers": set HERMES_AGENT_KEY_SECRET (and not HERMES_API_KEY), the same value as on the agent manager');
   const managerSecret = required(env, 'AGENT_MANAGER_SECRET', 'when HERMES_BASE_URL is set');
   if (managerSecret.length < 32) throw new ConfigError('AGENT_MANAGER_SECRET must be at least 32 characters');
   return {
+    isolation,
     baseUrl,
     apiKey,
     agentKeySecret: keySecret,
@@ -583,15 +639,62 @@ export function loadAgentManagerConfig(env: Env = process.env): AgentManagerConf
   if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(templateProfile)) throw new ConfigError('HERMES_TEMPLATE_PROFILE must be a Hermes profile name');
   // "default" is Hermes' own home, with its full set of tools: never a template for agents.
   if (templateProfile === 'default' || /^bfp?-/.test(templateProfile)) throw new ConfigError('HERMES_TEMPLATE_PROFILE must name a profile made for this purpose, not "default" or an agent');
+  const isolation = agentIsolation(env);
+  const keySecret = agentKeySecret(env);
   return {
     host: str(env, 'AGENT_MANAGER_HOST') ?? '127.0.0.1',
     port: int(env, 'AGENT_MANAGER_PORT', 3200, 1, 65535),
     sharedSecret,
+    isolation,
     hermesBin: str(env, 'HERMES_BIN') ?? 'hermes',
     hermesHome: path.resolve(home),
     templateProfile,
-    agentKeySecret: agentKeySecret(env),
+    agentKeySecret: keySecret,
     createTimeoutMs: int(env, 'HERMES_CREATE_TIMEOUT_MS', 120_000, 1000, 600_000),
+    containers: isolation === 'containers' ? loadAgentContainersConfig(env, keySecret) : null,
+  };
+}
+
+const DOCKER_IMAGE = /^[a-z0-9][a-z0-9._\/-]{0,199}(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?$/;
+
+function loadAgentContainersConfig(env: Env, keySecret: string | null): AgentContainersConfig {
+  const why = 'when AGENT_ISOLATION is "containers"';
+  if (keySecret === null) throw new ConfigError(`HERMES_AGENT_KEY_SECRET is required ${why}: every container's key is derived from it`);
+  const model = loadModelConfig(env);
+  // The door passes model requests on by itself, so the manager must know where to and as what.
+  if (model.baseUrl === null) throw new ConfigError(`MODEL_BASE_URL is required ${why}: the agent door passes model requests there`);
+  const modelUrl = new URL(model.baseUrl);
+  if (modelUrl.username || modelUrl.password || modelUrl.search || modelUrl.hash) throw new ConfigError('MODEL_BASE_URL must not contain credentials, a query or a fragment');
+  // Inside the door's container, "this machine" is the container itself.
+  if (['localhost', '127.0.0.1', '[::1]'].includes(modelUrl.hostname)) throw new ConfigError(`MODEL_BASE_URL points at this machine's loopback address, which the agent door cannot reach from its container: use an address of the model server that other machines can reach`);
+  if (model.name === null) throw new ConfigError(`MODEL_NAME is required ${why}: every agent is set up to ask for it`);
+  if (!TRAFFIC_MODEL_NAME.test(model.name)) throw new ConfigError('MODEL_NAME is not a model name');
+  const image = (key: string, fallback: string) => {
+    const value = str(env, key) ?? fallback;
+    if (!DOCKER_IMAGE.test(value)) throw new ConfigError(`${key} must be the name of a Docker image`);
+    return value;
+  };
+  const cpus = Number(str(env, 'AGENT_CPUS') ?? '1');
+  if (!Number.isFinite(cpus) || cpus < 0.1 || cpus > 64) throw new ConfigError('AGENT_CPUS must be a number between 0.1 and 64');
+  return {
+    dockerBin: str(env, 'DOCKER_BIN') ?? 'docker',
+    instance: 'bugfinder',
+    dataDir: path.resolve(required(env, 'AGENT_DATA_DIR', why)),
+    agentImage: image('AGENT_IMAGE', 'bugfinder-agent:0.19.0'),
+    doorImage: image('AGENT_DOOR_IMAGE', 'bugfinder-door:1'),
+    doorPort: int(env, 'AGENT_DOOR_PORT', 8643, 1, 65535),
+    modelBaseUrl: model.baseUrl,
+    modelApiKey: model.apiKey,
+    modelName: model.name,
+    contextTokens: model.contextTokens,
+    keySecret,
+    idleMs: int(env, 'AGENT_IDLE_MS', 600_000, 30_000, 86_400_000),
+    maxRunning: int(env, 'AGENT_MAX_RUNNING', 3, 1, 100),
+    storageCapMb: int(env, 'AGENT_STORAGE_CAP_MB', 3072, 16, 1_048_576),
+    memoryMb: int(env, 'AGENT_MEMORY_MB', 400, 128, 65_536),
+    cpus,
+    pidsLimit: int(env, 'AGENT_PIDS_LIMIT', 256, 32, 4096),
+    startTimeoutMs: int(env, 'AGENT_START_TIMEOUT_MS', 60_000, 5000, 600_000),
   };
 }
 

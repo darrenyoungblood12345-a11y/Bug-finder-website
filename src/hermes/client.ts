@@ -54,7 +54,14 @@ export interface HermesEndpoint {
   /** Gateway origin, without a trailing slash and without /v1. */
   baseUrl: string;
   agentName: string;
+  /**
+   * What a run is recorded under until it is over, when the agent's name alone would not find
+   * the agent again (with one container per user, the container is part of where it is).
+   */
+  recordAs?: string;
   apiKey: string;
+  /** Sent with every request besides the key: what the agent door in front of the gateway asks for. */
+  headers?: Record<string, string>;
   contextTokens: number;
   /** Null means no limit. Only used to size prompts; Hermes sets its own limits on the reply. */
   maxOutputTokens: number | null;
@@ -134,7 +141,7 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
   const now = deps.now ?? Date.now;
   const settleMs = deps.settleMs ?? HERMES_SETTLE_MS;
   const url = (path: string) => `${endpoint.baseUrl}${agentPath(endpoint.agentName, path)}`;
-  const headers = { accept: 'application/json', authorization: `Bearer ${endpoint.apiKey}` };
+  const headers = { ...endpoint.headers, accept: 'application/json', authorization: `Bearer ${endpoint.apiKey}` };
 
   /** One short request about a run. The prompt is never in it. Redirects are never followed. */
   function control(method: 'GET' | 'POST' | 'DELETE', path: string): Promise<Response> {
@@ -153,7 +160,7 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
         await discard(response);
         return null;
       }
-      const parsed = statusSchema.safeParse(await response.json());
+      const parsed = statusSchema.safeParse(await readJson(response, RUN_ANSWER_BYTES));
       return parsed.success ? parsed.data : null;
     } catch {
       return null;
@@ -260,7 +267,7 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
     if (request.signal?.aborted) throw new InferenceUnavailableError('The request to the agent was cancelled');
     const deadline = now() + endpoint.timeoutMs;
     // Not started at all when it cannot be recorded: nobody could clean up after it.
-    const recordId = deps.runs?.beginAgentRun(endpoint.agentName) ?? '';
+    const recordId = deps.runs?.beginAgentRun(endpoint.recordAs ?? endpoint.agentName) ?? '';
     const over = () => record((runs) => runs.endAgentRun(recordId));
 
     let response: Response;
@@ -284,7 +291,7 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
     }
     let runId: string;
     try {
-      runId = startedSchema.parse(await response.json()).run_id;
+      runId = startedSchema.parse(await readJson(response, SHORT_ANSWER_BYTES)).run_id;
     } catch {
       // Without a run id the run can be neither followed nor stopped.
       over();
@@ -370,4 +377,38 @@ async function discard(response: Response): Promise<void> {
   } catch {
     // nothing to release
   }
+}
+
+/** Most that a short answer of the agent host may be: a name, a status, a list of tools. */
+export const SHORT_ANSWER_BYTES = 1024 * 1024;
+/** Most that the status of a run may be. It carries the agent's whole answer, which is text. */
+export const RUN_ANSWER_BYTES = 16 * 1024 * 1024;
+
+/**
+ * Reads a JSON answer of the agent host, up to a size. Whatever answers there is not trusted
+ * with this process's memory: with one container per user it may be a container that was
+ * taken over, and an answer without end would otherwise be read until the site is out of
+ * memory. Throws when the answer is larger, or is not JSON.
+ */
+export async function readJson(response: Response, maxBytes: number): Promise<unknown> {
+  const declared = Number(response.headers.get('content-length') ?? '0');
+  if (declared > maxBytes) {
+    await discard(response);
+    throw new Error('the answer is too large');
+  }
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error('the answer is empty');
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      throw new Error('the answer is too large');
+    }
+    chunks.push(value);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
