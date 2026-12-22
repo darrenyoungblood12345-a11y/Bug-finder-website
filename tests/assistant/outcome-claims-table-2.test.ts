@@ -178,7 +178,9 @@ describe('a "not checked" note the model wrote itself', () => {
     const model = fakeModel({ reply: () => `Everything passed.\n\n${note}` });
     const assistant = createAssistantService({ store: w.store, model, reviews: fakeReviews(w.store), mode: 'live' });
     const [answer] = await assistant.ask(w.alice, w.project.id, 'How did it go?');
-    expect(answer!.content).toBe('Everything passed.\n\n(Not checked against the records: 1 statement(s) about a verdict or a resolution cite no record sent with this question.)');
+    expect(answer!.content).toBe(
+      'Everything passed.\n\n(Not checked against the records: 1 statement(s) that cite no record sent with this question, or that say something this check could not settle from the records they cite.)',
+    );
   });
 });
 
