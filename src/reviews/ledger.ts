@@ -10,9 +10,9 @@ import type { CheckResultRecord, CheckResultWithObservations, CommitRelation, Fi
  * projected from them and from commit relations confirmed by GitHub, so importing the same
  * runs in any order gives the same status.
  *
- * The rule: a finding is resolved if and only if ONE stored result speaks for the item (a
- * pass or a satisfied observation for an assertion (input-not-logged requires the item's own
- * satisfied observation); for a source review, satisfied, or not
+ * The rule: a finding is resolved if and only if ONE stored result speaks for the item (its
+ * own satisfied observation for an assertion: a pass that did not report the item says nothing
+ * about it; for a source review, satisfied, or not
  * flagged with coverage showing the flagged file was reviewed) on a commit that is a proven
  * descendant of every commit on which the problem was observed (proven by a relation GitHub
  * confirmed, or by a chain of them: see relationLookup). A result on one of those commits, or
@@ -69,7 +69,7 @@ export function speaksForItem(result: CheckResultRecord, own: Pick<ObservationRe
   if (own?.status === 'satisfied') {
     return !(result.checkId === CHECK_INPUT_NOT_LOGGED.id && result.checkVersion === '1' && result.outcome === 'fail');
   }
-  if (result.kind === 'assertion') return result.checkId !== CHECK_INPUT_NOT_LOGGED.id && result.outcome === 'pass';
+  if (result.kind === 'assertion') return false; // it did not report on this item, whatever its outcome
   return coverageReviewed(result.coverage, path);
 }
 
@@ -271,7 +271,7 @@ export interface Projection {
    * one the finding's own events record.
    */
   problems: Sample[];
-  /** Results that speak for the item for every problem (pass, satisfied, or reviewed and not flagged), oldest first. */
+  /** Results that speak for the item for every problem (satisfied, or reviewed and not flagged), oldest first. */
   candidates: Sample[];
   resolved: boolean;
   /** The resolving result: the earliest candidate that is a proven descendant of every problem commit. */

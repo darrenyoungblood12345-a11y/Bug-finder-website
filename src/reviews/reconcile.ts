@@ -71,7 +71,7 @@ export function reconcileCompletedRun(store: Store, run: Run): void {
   const reader = evidenceReader(store, run.projectId, run);
   const relation = relationLookup(store, run.projectId);
   const projectionOf = projector(reader, relation);
-  const done = new Set<string>();
+  const settled = new Map<string, string>();
 
   for (const result of report.checks) {
     // A result for a check this run never asked for is never evidence of anything.
@@ -91,11 +91,10 @@ export function reconcileCompletedRun(store: Store, run: Run): void {
     } else {
       reconcileVerdict(store, run, result, title, short, projectionOf, relation);
     }
-    if (!done.has(result.checkId)) {
-      done.add(result.checkId);
-      settleProjections(store, run.projectId, result.checkId, title, projectionOf);
-    }
+    settled.set(result.checkId, title);
   }
+  // Only once every result has opened its findings: one of them may already have its fix stored.
+  for (const [checkId, title] of settled) settleProjections(store, run, checkId, title, projectionOf);
 }
 
 const RESOLVED_STATUS: Record<FindingKind, Exclude<FindingStatus, 'open'>> = {
@@ -153,23 +152,27 @@ function reconcileVerdict(store: Store, run: Run, result: CheckResultWithObserva
       });
       continue;
     }
-    const seen = { lastSeenRunId: run.id, lastSeenCommitSha: run.commitSha, title: observation.title, severity: observation.severity };
+    const { projection } = projectionOf(result.checkId, existing.key);
+    // The latest created run that observed the problem is the last one that saw it: a run
+    // imported late never moves "last seen" (or the title and severity) back to older evidence.
+    const isLatest = projection.problems.at(-1)?.run.id === run.id;
+    const seen = isLatest ? { lastSeenRunId: run.id, lastSeenCommitSha: run.commitSha, title: observation.title, severity: observation.severity } : {};
     const base = { findingId: existing.id, projectId: run.projectId, runId: run.id, observationId: observation.id };
     if (existing.status === 'open') {
       store.updateFinding(existing.id, seen);
       store.addFindingEvent({ ...base, type: 'observed_again', detail: `"${observation.title}" ${word} again on commit ${short}.` });
       continue;
     }
-    const { projection } = projectionOf(result.checkId, existing.key);
     if (projection.resolver) {
       // An older commit the resolving run descends from: history, not a regression.
       const by = projection.resolver;
-      store.updateFinding(existing.id, { ...seen, status: RESOLVED_STATUS[existing.kind], resolvedRunId: by.run.id });
+      store.updateFinding(existing.id, seen);
       store.addFindingEvent({
         ...base,
         type: 'observed_again',
         detail: `"${observation.title}" ${word} on commit ${short}, but commit ${shortSha(by.run.commitSha)}, where the check "${title}" ${existing.kind === 'failed_assertion' ? (mixedInput(by.result) ? 'reported this item satisfied' : 'passed') : 'did not flag it'}, descends from it and from every other commit where it ${word}, so the finding stays ${resolvedWords(existing.kind)}.`,
       });
+      recordResolver(store, run.userId, existing, title, by, projection);
     } else {
       store.updateFinding(existing.id, { ...seen, status: 'open', resolvedRunId: null });
       store.addFindingEvent({
@@ -185,7 +188,8 @@ function reconcileVerdict(store: Store, run: Run, result: CheckResultWithObserva
     const own = result.observations.find((o) => o.key === finding.key) ?? null;
     const satisfied = own?.status === 'satisfied' ? own : null;
     if (finding.kind === 'failed_assertion' && !speaksForItem(result, own, null)) {
-      if (result.checkId === CHECK_INPUT_NOT_LOGGED.id) {
+      // A pass can be read as a fix, so the history says why it is not one for this item.
+      if (result.checkId === CHECK_INPUT_NOT_LOGGED.id || result.outcome === 'pass') {
         store.addFindingEvent({
           findingId: finding.id, projectId: run.projectId, runId: run.id, observationId: null,
           type: 'not_evaluated',
@@ -201,8 +205,7 @@ function reconcileVerdict(store: Store, run: Run, result: CheckResultWithObserva
     const head = samples.find((s) => s.result.id === result.id) ?? { run, result, observation: own ? { ...own, path: observationPath(own) } : null };
     const base = { findingId: finding.id, projectId: run.projectId, runId: run.id, observationId: satisfied?.id ?? null };
     if (projection.resolver?.run.id === run.id) {
-      store.updateFinding(finding.id, { status: RESOLVED_STATUS[finding.kind], resolvedRunId: run.id });
-      store.addFindingEvent({ ...base, type: RESOLVED_STATUS[finding.kind], detail: resolvedDetail(finding.kind, title, projection.resolver, projection) });
+      recordResolver(store, run.userId, finding, title, projection.resolver, projection);
       continue;
     }
     if (projection.resolved) continue; // resolved by an earlier run; recorded by settleProjections
@@ -236,40 +239,49 @@ function reconcileVerdict(store: Store, run: Run, result: CheckResultWithObserva
   }
 }
 
+/** The run the finding's history says resolves it now; null when it was never resolved, or reopened since. */
+function resolverInHistory(store: Store, userId: string, findingId: string): string | null {
+  const last = (store.getFinding(userId, findingId)?.events ?? []).findLast((e) => RESOLVED_EVENTS.has(e.type) || e.type === 'reopened');
+  return last && last.type !== 'reopened' ? last.runId : null;
+}
+
+/**
+ * The only place that sets a finding's resolving run. The status, the run and the event that
+ * names it are written together (inside the caller's transaction), so the latest resolving
+ * event always names the run the finding points at. Does nothing when both already say so;
+ * a finding whose run was once moved without an event gets the missing event.
+ */
+function recordResolver(store: Store, userId: string, finding: Finding, title: string, by: Sample, projection: Projection): void {
+  const recorded = finding.status === 'open' ? null : resolverInHistory(store, userId, finding.id);
+  if (finding.status !== 'open' && finding.resolvedRunId === by.run.id && recorded === by.run.id) return;
+  const replaced = recorded !== by.run.id ? recorded : null;
+  store.updateFinding(finding.id, { status: RESOLVED_STATUS[finding.kind], resolvedRunId: by.run.id });
+  store.addFindingEvent({
+    findingId: finding.id,
+    projectId: finding.projectId,
+    runId: by.run.id,
+    observationId: by.observation?.status === 'satisfied' ? by.observation.id : null,
+    type: RESOLVED_STATUS[finding.kind],
+    detail:
+      resolvedDetail(finding.kind, title, by, projection) +
+      (replaced ? ` This is the earliest created run that qualifies, so it replaces run ${replaced} as the run that resolves this finding.` : ''),
+  });
+}
+
 /**
  * Brings each finding of the check in line with its projection, for changes this run did
  * not record itself: a pass imported before the failure it settles, or a relation that was
  * unknown when the resolving run was reconciled. The event names the run that resolves it.
  * A resolved finding whose earliest qualifying run changed (an earlier-created run arrived
- * later) gets that run as its resolving run, with an event that says so, so the latest
- * resolving event always names the run the finding points at; its status is unchanged.
+ * later) gets that run as its resolving run; its status is unchanged.
  * A resolved finding the rule does not resolve (resolved under an older rule) is left alone;
  * only a new observation of the problem reopens a finding.
  */
-function settleProjections(store: Store, projectId: string, checkId: string, title: string, projectionOf: Projector): void {
-  for (const finding of store.listFindingsForProject(projectId)) {
+function settleProjections(store: Store, run: Run, checkId: string, title: string, projectionOf: Projector): void {
+  for (const finding of store.listFindingsForProject(run.projectId)) {
     if (finding.checkId !== checkId) continue;
     const { projection } = projectionOf(checkId, finding.key);
-    const by = projection.resolver;
-    if (!by) continue;
-    if (finding.status !== 'open' && finding.resolvedRunId === by.run.id) continue;
-    if (finding.status !== 'open' && finding.resolvedRunId === null) {
-      store.updateFinding(finding.id, { resolvedRunId: by.run.id }); // no resolving run was recorded: nothing is replaced
-      continue;
-    }
-    const moved = finding.status !== 'open' ? finding.resolvedRunId : null;
-    const satisfied = by.observation?.status === 'satisfied' ? by.observation : null;
-    store.updateFinding(finding.id, { status: RESOLVED_STATUS[finding.kind], resolvedRunId: by.run.id });
-    store.addFindingEvent({
-      findingId: finding.id,
-      projectId,
-      runId: by.run.id,
-      observationId: satisfied?.id ?? null,
-      type: RESOLVED_STATUS[finding.kind],
-      detail:
-        resolvedDetail(finding.kind, title, by, projection) +
-        (moved ? ` This is the earliest created run that qualifies, so it replaces run ${moved} as the run that resolves this finding.` : ''),
-    });
+    if (projection.resolver) recordResolver(store, run.userId, finding, title, projection.resolver, projection);
   }
 }
 
