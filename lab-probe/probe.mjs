@@ -3,6 +3,7 @@
 // It reports facts about the sign-in response. Cookie values never leave this module.
 // With `--inputs <plan.json>` it signs in as the repository declared and posts the lab's
 // submissions instead, reporting status codes only.
+import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
 const MAX_COOKIES = 20;
@@ -148,12 +149,13 @@ export async function runSignInProbe({ baseUrl, username, password, startupTimeo
   let signIn;
   let jar;
   let location;
+  const fieldsWith = (secret) => ({ username: String(username ?? ''), password: secret });
   try {
     const response = await fetch(new URL('/login', base), {
       method: 'POST',
       redirect: 'manual',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ username: String(username ?? ''), password: String(password ?? '') }).toString(),
+      body: new URLSearchParams(fieldsWith(String(password ?? ''))).toString(),
       signal: requestSignal(requestTimeoutMs, signal),
     });
     const headers = response.headers.getSetCookie();
@@ -166,8 +168,12 @@ export async function runSignInProbe({ baseUrl, username, password, startupTimeo
     return { reachable: true, signIn: null, error: `sign-in request failed: ${describeError(err)}` };
   }
   if (!accepted(signIn.status) || jar.size === 0) return { reachable: true, signIn, error: null };
-  const session = await checkSession(base, '/login', signIn.status, location, jar, requestTimeoutMs, signal);
-  return { reachable: true, signIn, ...(session ? { session } : {}), error: null };
+  const followUp = followUpTarget(base, '/login', signIn.status, location);
+  if (!followUp) return { reachable: true, signIn, error: null };
+  const session = await checkSession(followUp, jar, requestTimeoutMs, signal);
+  // Last, so that an app that locks an account after a wrong password cannot spoil the real sign-in.
+  const wrong = await tryWrongPassword({ base, signInPath: '/login', fields: fieldsWith(wrongPasswordFor(password)), jar, followUp, session, requestTimeoutMs, signal });
+  return { reachable: true, signIn, session, wrongPassword: wrong.report, error: null };
 }
 
 /** A path without the slashes at its end, so "/login/" and "/login" are the same page. */
@@ -216,17 +222,63 @@ async function statusOf(url, cookie, requestTimeoutMs, signal) {
 /**
  * Whether the cookies the sign-in set are what makes the app treat the next request as signed
  * in: the page the sign-in led to is requested once with them and once without. Only the two
- * status codes are reported. A sign-in that failed (a redirect back to the form with a flash
- * cookie) answers the same both ways, so its cookies are never judged as a session. Undefined,
- * with nothing requested, when there is no page to ask (see followUpTarget).
+ * status codes are reported. That alone does not tell a session from the flash cookie of a
+ * refused sign-in, which can open an error page: see tryWrongPassword.
  */
-async function checkSession(base, signInPath, status, location, jar, requestTimeoutMs, signal) {
-  const followUp = followUpTarget(base, signInPath, status, location);
-  if (!followUp) return undefined;
-  const { target, url } = followUp;
+async function checkSession({ target, url }, jar, requestTimeoutMs, signal) {
   const withCookies = await statusOf(url, cookieHeader(jar), requestTimeoutMs, signal);
   const withoutCookies = await statusOf(url, null, requestTimeoutMs, signal);
   return { target, withCookies, withoutCookies };
+}
+
+/**
+ * A password that is certainly not `password`: as long as it, and different from its first
+ * character on even when an app ignores case. Of the same length, so neither contains the other
+ * and the real one is never "found" in output that holds this one. The rest comes from a hash, so
+ * it does not give the real one away.
+ */
+export function wrongPasswordFor(password) {
+  const real = String(password ?? '');
+  if (real === '') return 'wrong-password';
+  let rest = '';
+  for (let i = 0; rest.length < real.length; i++) rest += createHash('sha256').update(`${i}:${real}`).digest('hex');
+  return (real[0].toLowerCase() === 'w' ? 'x' : 'w') + rest.slice(0, real.length - 1);
+}
+
+function sameNames(a, b) {
+  return a.size === b.size && [...a.keys()].every((name) => b.has(name));
+}
+
+/**
+ * The control for a sign-in: signs in once more, from a clean start and with a wrong password,
+ * and asks for the same page with the cookies of that attempt. If they open it too, the first
+ * answer showed a refused sign-in, or an app that takes any password, and no session. When the
+ * attempt is itself redirected to another page of the app, that page is asked for as well: an
+ * app may send every refused sign-in to a page of its own (`/failed/1`, `/failed/2`).
+ *
+ * Reports status codes and whether the attempt set cookies of the same names; the lab decides.
+ * Stops at the first request that gets no answer. `jar` in the answer is for the caller only.
+ */
+async function tryWrongPassword({ base, signInPath, fields, jar, followUp, session, requestTimeoutMs, signal }) {
+  const wrongJar = new Map();
+  let answer;
+  try {
+    answer = await postForm(base, signInPath, fields, wrongJar, requestTimeoutMs, signal);
+  } catch {
+    return { jar: wrongJar, report: { status: 0 } };
+  }
+  const report = { status: answer.status, sameCookies: sameNames(jar, wrongJar) };
+  const cookies = wrongJar.size > 0 ? cookieHeader(wrongJar) : null;
+  if (!followUp || !session) return { jar: wrongJar, report };
+  // Without cookies this is the request that was already made.
+  report.page = cookies ? await statusOf(followUp.url, cookies, requestTimeoutMs, signal) : session.withoutCookies;
+  if (report.page === 0 || !cookies) return { jar: wrongJar, report };
+  const own = followUpTarget(base, signInPath, answer.status, answer.location);
+  if (own?.target === 'redirect' && own.url.href !== followUp.url.href) {
+    const { withCookies, withoutCookies } = await checkSession(own, wrongJar, requestTimeoutMs, signal);
+    report.ownPage = { withCookies, withoutCookies };
+  }
+  return { jar: wrongJar, report };
 }
 
 const MAX_ROUTE = 64;
@@ -331,6 +383,18 @@ function redirectsTo(base, signInPath, status, location) {
 }
 
 const CONTROL_VALUE = 'lab control request';
+
+/** Posts the declared route once with a fixed value and no marker, with the cookies in `jar` or none. */
+async function controlPost(base, signInPath, submission, jar, requestTimeoutMs, signal) {
+  const fields = Object.fromEntries(Object.keys(submission.fields).map((name) => [name, CONTROL_VALUE]));
+  try {
+    const answered = await postForm(base, submission.path, fields, jar, requestTimeoutMs, signal);
+    return { status: answered.status, toSignIn: redirectsTo(base, signInPath, answered.status, answered.location) };
+  } catch {
+    return { status: 0, toSignIn: false };
+  }
+}
+
 /** Cookie names the input probe reports: plain token names only, and only a few. */
 const COOKIE_NAME = /^[A-Za-z0-9_.-]{2,64}$/;
 const MAX_COOKIE_NAMES = 8;
@@ -341,8 +405,9 @@ function accepted(status) {
 
 /**
  * Signs in as declared (when the app has a sign-in), confirms the session, then posts every
- * submission as a form with the session cookies the app set. Reports status codes and whether a
- * response redirected to the sign-in only: no cookie, body or value text.
+ * submission as a form with the session cookies the app set, and last signs in with a wrong
+ * password as a control. Reports status codes and whether a response redirected to the sign-in
+ * only: no cookie, body or value text.
  *
  * @param {{ baseUrl: string, username: string, password: string,
  *   signIn: { path: string, usernameField: string, passwordField: string } | null,
@@ -369,8 +434,12 @@ export async function runInputProbe({ baseUrl, username, password, signIn, submi
 
   const jar = new Map();
   let signedIn = null;
+  /** The cookies as the sign-in set them: later answers may add to the jar. */
+  let signInCookies;
   let session;
   let control;
+  let followUp = null;
+  const fieldsWith = (secret) => ({ [signIn.usernameField]: String(username ?? ''), [signIn.passwordField]: secret });
   // When the password was first sent: output before it came from the app's own start-up.
   let signInSentAt;
   if (signIn) {
@@ -378,11 +447,11 @@ export async function runInputProbe({ baseUrl, username, password, signIn, submi
     signInSentAt = Date.now();
     onSignIn?.();
     try {
-      const fields = { [signIn.usernameField]: String(username ?? ''), [signIn.passwordField]: String(password ?? '') };
-      answer = await postForm(base, signIn.path, fields, jar, requestTimeoutMs, signal);
+      answer = await postForm(base, signIn.path, fieldsWith(String(password ?? '')), jar, requestTimeoutMs, signal);
       // Names only, never values: the lab uses them to remove `name=value` from stored log lines.
       const cookieNames = [...jar.keys()].filter((name) => COOKIE_NAME.test(name)).slice(0, MAX_COOKIE_NAMES);
       signedIn = { status: answer.status, cookieCount: jar.size, cookieNames };
+      signInCookies = new Map(jar);
     } catch (err) {
       return { reachable: true, signIn: null, signInSentAt, submissions: [], error: `sign-in request failed: ${describeError(err)}` };
     }
@@ -392,15 +461,9 @@ export async function runInputProbe({ baseUrl, username, password, signIn, submi
     // and without them, as the sign-in probe does; and the first declared route, posted once
     // without them (with a fixed value and no marker), which an app with a working sign-in
     // turns away.
-    session = await checkSession(base, signIn.path, signedIn.status, answer.location, jar, requestTimeoutMs, signal);
-    const first = submissions[0];
-    const controlFields = Object.fromEntries(Object.keys(first.fields).map((name) => [name, CONTROL_VALUE]));
-    try {
-      const answered = await postForm(base, first.path, controlFields, null, requestTimeoutMs, signal);
-      control = { status: answered.status, toSignIn: redirectsTo(base, signIn.path, answered.status, answered.location) };
-    } catch {
-      control = { status: 0, toSignIn: false };
-    }
+    followUp = followUpTarget(base, signIn.path, signedIn.status, answer.location);
+    if (followUp) session = await checkSession(followUp, jar, requestTimeoutMs, signal);
+    control = await controlPost(base, signIn.path, submissions[0], null, requestTimeoutMs, signal);
   }
 
   const results = [];
@@ -415,10 +478,20 @@ export async function runInputProbe({ baseUrl, username, password, signIn, submi
       error ??= `a submission to ${submission.path} failed: ${describeError(err)}`;
     }
   }
+  // The control for the sign-in comes after everything the session is needed for: an app may lock
+  // the account, or end its sessions, after a wrong password.
+  let wrongPassword;
+  if (signIn) {
+    const wrong = await tryWrongPassword({ base, signInPath: signIn.path, fields: fieldsWith(wrongPasswordFor(password)), jar: signInCookies, followUp, session, requestTimeoutMs, signal });
+    wrongPassword = wrong.report;
+    // The declared route as the refused attempt sees it. Without cookies that is the post of a stranger, already made.
+    if (wrongPassword.status !== 0) wrongPassword.post = wrong.jar.size > 0 ? await controlPost(base, signIn.path, submissions[0], wrong.jar, requestTimeoutMs, signal) : control;
+  }
   const result = { reachable: true, signIn: signedIn };
   if (signInSentAt !== undefined) result.signInSentAt = signInSentAt;
   if (session) result.session = session;
   if (control) result.control = control;
+  if (wrongPassword) result.wrongPassword = wrongPassword;
   return { ...result, submissions: results, error: error && clip(error, MAX_ERROR) };
 }
 

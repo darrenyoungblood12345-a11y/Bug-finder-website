@@ -1,12 +1,12 @@
 import { z } from 'zod';
 import { CHECK_INPUT_NOT_LOGGED, SCENARIO_DECLARED_INPUT } from '../../checks/catalog.ts';
 import type { CheckResultV1, EvidenceV1, ObservationV1 } from '../contract.ts';
-import type { InputProbeResult } from '../../../lab-probe/probe.mjs';
+import { wrongPasswordFor, type InputProbeResult } from '../../../lab-probe/probe.mjs';
 import { DEFAULT_TRAFFIC_DEADLINE_MS, submissionsFrom, writeTraffic, type Submission, type TrafficWriter, type Writing } from '../traffic.ts';
 import { redactClipped, redactText } from '../redact.ts';
 import { clipTail, clipText, elapsedMs, noVerdictResult, plainText } from './common.ts';
 import { readInputManifest, type DeclaredSignIn, type InputManifest } from './input-manifest.ts';
-import { sessionEstablished } from './session-cookie.ts';
+import { sessionEstablished, wrongPasswordAnswered, wrongPasswordSchema } from './session-cookie.ts';
 import { detectStack } from './stack.ts';
 
 export type { InputProbeResult } from '../../../lab-probe/probe.mjs';
@@ -24,6 +24,7 @@ export const inputProbeResultSchema = z.strictObject({
     .nullable(),
   session: z.strictObject({ target: z.enum(['redirect', 'root']), withCookies: httpStatus, withoutCookies: httpStatus }).optional(),
   control: z.strictObject({ status: httpStatus, toSignIn: z.boolean() }).optional(),
+  wrongPassword: wrongPasswordSchema,
   submissions: z.array(z.strictObject({ status: httpStatus, toSignIn: z.boolean().optional() })).max(100),
   error: z.string().max(1000).nullable(),
   invalidPlan: z.literal(true).optional(),
@@ -160,22 +161,25 @@ function processed(answer: ProbeAnswer): boolean {
 }
 
 /**
- * Whether the sign-in's cookies carry a session: the page it led to accepts them and turns a
- * request without them away (as the session-cookie check confirms a session), or the first
- * declared route, posted without them, is turned away: a redirect to the sign-in, a client
- * error other than "too many requests" (401 and 403, and also the 400, 404, 405 or 422 some
- * apps answer a stranger with), or a redirect where the same post with the cookies got a
- * success status. The cookies made the difference in each case. The second way only counts
- * together with the posts made with the cookies being processed, which the caller requires.
+ * Whether the sign-in's cookies carry a session: the page it led to accepts them and turns away a
+ * request without them or with those of a wrong password (as the session-cookie check confirms a
+ * session), or the first declared route turns both of those away: with a redirect to the sign-in,
+ * a client error other than "too many requests" (401 and 403, and also the 400, 404, 405 or 422
+ * some apps answer a stranger with), or a redirect where the same post with the cookies got a
+ * success status. The cookies of the right password made the difference in each case. The second
+ * way only counts together with the posts made with the cookies being processed, which the caller
+ * requires.
  */
 function sessionConfirmed(probe: InputProbeResult): boolean {
-  if (sessionEstablished(probe.session)) return true;
-  const control = probe.control;
-  if (control === undefined) return false;
-  if (control.toSignIn) return true;
-  if (control.status >= 400 && control.status < 500 && control.status !== 429) return true;
+  if (sessionEstablished(probe.session, probe.wrongPassword)) return true;
   const withCookies = probe.submissions[0];
-  return control.status >= 300 && control.status < 400 && withCookies !== undefined && withCookies.status >= 200 && withCookies.status < 300;
+  const turnedAway = (post: InputProbeResult['control']): boolean => {
+    if (post === undefined) return false;
+    if (post.toSignIn) return true;
+    if (post.status >= 400 && post.status < 500 && post.status !== 429) return true;
+    return post.status >= 300 && post.status < 400 && withCookies !== undefined && withCookies.status >= 200 && withCookies.status < 300;
+  };
+  return turnedAway(probe.control) && wrongPasswordAnswered(probe.wrongPassword) && turnedAway(probe.wrongPassword.post);
 }
 
 function plural(count: number, one: string, many: string = `${one}s`): string {
@@ -269,8 +273,8 @@ function describeSignInProblem(
     return {
       summary: 'The lab could not confirm the declared sign-in, so the check did not run.',
       reason:
-        `The sign-in declared in bugfinder.json (${where}) set a cookie, but nothing showed that it signed the lab in: the page it led to did not tell a request with the cookie from one without it, ` +
-        `and a post to ${first} without the cookie was not turned away (a client error such as HTTP 401 or 403, or a redirect to ${signIn.path}). ` +
+        `The sign-in declared in bugfinder.json (${where}) set a cookie, but nothing showed that it signed the lab in: neither the page it led to nor a post to ${first} ` +
+        `turned away (with a client error such as HTTP 401 or 403, or a redirect to ${signIn.path}) both a request without the cookie and one with the cookies of a sign-in with a wrong password. ` +
         'Without a confirmed session the posts may never have been processed.',
     };
   }
@@ -281,7 +285,8 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
   const { manifest, writings, submissions, probe, password, durationMs } = input;
   const check = CHECK_INPUT_NOT_LOGGED;
   const checkPassword = manifest.signIn !== null && password.length > 0;
-  const passwordPattern = password ? new RegExp(escapeRegExp(password), 'gi') : null;
+  // The control sign-in's wrong password is masked too. It is never looked for: only the real one is a leak.
+  const passwordPattern = password ? new RegExp(`${escapeRegExp(password)}|${escapeRegExp(wrongPasswordFor(password))}`, 'gi') : null;
   const sessionCookieValue = cookieValuePattern(probe.signIn?.cookieNames ?? []);
 
   /** What the redactor removed from the output shown in this result, by kind. */

@@ -30,6 +30,23 @@ export interface ProbeSession {
   withoutCookies: number;
 }
 
+/**
+ * The control for a sign-in: the same sign-in once more, last, with a wrong password. Absent from
+ * a probe that made none; the lab then confirms no session.
+ */
+export interface ProbeWrongPassword {
+  /** What the attempt answered. 0 means no response: nothing after it was asked. */
+  status: number;
+  /** Whether it set cookies of exactly the names the real sign-in set. */
+  sameCookies?: boolean;
+  /** The page of `session`, requested with the cookies of this attempt. */
+  page?: number;
+  /** The page this attempt was itself redirected to, when that is another page of the app. */
+  ownPage?: { withCookies: number; withoutCookies: number };
+  /** Input probe only: the first declared route, posted with the cookies of this attempt (as `control`). */
+  post?: { status: number; toSignIn: boolean };
+}
+
 export interface ProbeResult {
   reachable: boolean;
   signIn: ProbeSignIn | null;
@@ -38,6 +55,8 @@ export interface ProbeResult {
    * not redirect to another origin or back to the sign-in page.
    */
   session?: ProbeSession;
+  /** Present when `session` is, unless the probe is older than this control. */
+  wrongPassword?: ProbeWrongPassword;
   error: string | null;
 }
 
@@ -81,6 +100,8 @@ export interface InputProbeResult {
    * fixed value and no marker. `toSignIn`: answered with a redirect to the declared sign-in path.
    */
   control?: { status: number; toSignIn: boolean };
+  /** After the submissions: the control for the sign-in itself. */
+  wrongPassword?: ProbeWrongPassword;
   /**
    * One entry per submission made, in order. Status 0 means no response. `toSignIn`: answered
    * with a redirect to the declared sign-in path. Empty when the sign-in failed or set no cookie.
@@ -107,6 +128,9 @@ export interface InputProbeOptions {
 export function inputPlanProblem(plan: unknown): string | null;
 
 export function runInputProbe(options: InputProbeOptions): Promise<InputProbeResult>;
+
+/** A password of the same length that is certainly not `password`, even to an app that ignores case. */
+export function wrongPasswordFor(password: string): string;
 
 export function describeSetCookie(header: string): ProbeCookie;
 

@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import { inputPlanProblem, runInputProbe } from '../../lab-probe/probe.mjs';
+import { inputPlanProblem, runInputProbe, wrongPasswordFor } from '../../lab-probe/probe.mjs';
 import { parseInputProbeOutput } from '../../src/lab/checks/input-logging.ts';
 
 const SESSION = 'SessionValue-never-reported-0123456789';
@@ -49,9 +49,13 @@ afterEach(async () => {
   for (const dir of temps.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-/** Signs in on /login, accepts /notes with the session cookie, and answers 404 elsewhere. */
+/** Signs in on /login with the right password, accepts /notes with the session cookie, and answers 404 elsewhere. */
 function notesApp(seen: Seen, res: ServerResponse): void {
   if (seen.url === '/login') {
+    if (!/pass=(synthetic|cli)-pass$/.test(seen.body)) {
+      res.statusCode = 401;
+      return void res.end();
+    }
     res.statusCode = 302;
     res.setHeader('Set-Cookie', [`sid=${SESSION}; Path=/; HttpOnly`, 'theme=dark; Path=/']);
     return void res.end();
@@ -85,6 +89,8 @@ describe('runInputProbe', () => {
       signInSentAt: expect.any(Number),
       session: { target: 'root', withCookies: 200, withoutCookies: 200 },
       control: { status: 401, toSignIn: false },
+      // Refused without a cookie: what a request without one got is what this attempt gets.
+      wrongPassword: { status: 401, sameCookies: false, page: 200, post: { status: 401, toSignIn: false } },
       submissions: [
         { status: 303, toSignIn: false },
         { status: 404, toSignIn: false },
@@ -96,7 +102,11 @@ describe('runInputProbe', () => {
     expect(seen[1]).toMatchObject({ url: '/notes', cookie: null, body: 'title=lab+control+request&body=lab+control+request' });
     expect(seen[2]?.cookie).toBe(`sid=${SESSION}; theme=dark`);
     expect(new URLSearchParams(seen[2]!.body).get('body')).toBe('Café at 12 ref bfm-0123456789abcdef');
+    // Last of all, the sign-in once more with another password and no cookie.
+    expect(seen).toHaveLength(5);
+    expect(seen[4]).toMatchObject({ url: '/login', cookie: null, body: `user=synthetic-user&pass=${wrongPasswordFor('synthetic-pass')}` });
     expect(JSON.stringify(result)).not.toContain(SESSION);
+    expect(JSON.stringify(result)).not.toContain(wrongPasswordFor('synthetic-pass'));
   });
 
   it('makes no submission when the sign-in is refused', async () => {
@@ -162,6 +172,8 @@ describe('runInputProbe', () => {
       signInSentAt: expect.any(Number),
       session: { target: 'root', withCookies: 200, withoutCookies: 200 },
       control: { status: 401, toSignIn: false },
+      // Refused without a cookie: what a request without one got is what this attempt gets.
+      wrongPassword: { status: 401, sameCookies: false, page: 200, post: { status: 401, toSignIn: false } },
       submissions: [{ status: 303, toSignIn: false }],
       error: null,
     });

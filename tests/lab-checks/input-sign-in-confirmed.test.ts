@@ -232,3 +232,64 @@ describe('input-logging: what the app printed counts even when the sign-in faile
     expect(result.observations.map((o) => [o.key, o.status])).toEqual([['input:/notes:title', 'violated']]);
   });
 });
+
+describe('input-logging: the control sign-in with a wrong password', () => {
+  it('a refused sign-in whose flash cookie opens an error page, and lets posts through to nowhere, gives no verdict', async () => {
+    const { result, probe } = await check((req, res) => {
+      if (req.path === '/login') return redirect(res, '/login/failed', 'flash=bad; Path=/; HttpOnly');
+      // With the flash cookie every request is answered politely; a stranger is sent to the sign-in.
+      if (!req.cookie.includes('flash=')) return redirect(res, '/login');
+    });
+    expect(probe.session).toEqual({ target: 'redirect', withCookies: 200, withoutCookies: 302 });
+    expect(probe.wrongPassword).toEqual({ status: 302, sameCookies: true, page: 200, post: { status: 200, toSignIn: false } });
+    expect(result.outcome).toBe('error');
+    expect(result.summary).toBe('The lab could not confirm the declared sign-in, so the check did not run.');
+    expect(result.reason).toContain('one with the cookies of a sign-in with a wrong password');
+  });
+
+  it('comes after the submissions, so an app that ends its sessions after a wrong password is still judged', async () => {
+    let locked = false;
+    const { result } = await check((req, res) => {
+      if (req.path === '/login') {
+        if (correctPassword(req) && !locked) return redirect(res, '/', `sid=${SESSION}; Path=/; HttpOnly`);
+        locked = true;
+        res.statusCode = 401;
+        return;
+      }
+      if (req.method === 'POST') res.statusCode = signedIn(req) && !locked ? 201 : 401;
+    });
+    expect(locked).toBe(true);
+    expect(result.outcome).toBe('pass');
+  });
+
+  it('an app that logs only the refused password is not said to log the sign-in password', async () => {
+    const { result } = await check((req, res, log) => {
+      if (req.path === '/login') {
+        if (correctPassword(req)) return redirect(res, '/', `sid=${SESSION}; Path=/; HttpOnly`);
+        log(`refused password ${req.form.get('password')}`);
+        res.statusCode = 401;
+        return;
+      }
+      if (req.method === 'POST') res.statusCode = signedIn(req) ? 201 : 401;
+    });
+    expect(result.outcome).toBe('pass');
+    expect(result.observations.find((o) => o.key === 'sign-in-password')?.status).toBe('satisfied');
+  });
+
+  it('masks the refused password in lines kept as evidence', async () => {
+    const seen: string[] = [];
+    const { result } = await check((req, res, log) => {
+      if (req.path === '/login') {
+        seen.push(req.form.get('password') ?? '');
+        log(`passwords so far: ${seen.join(' then ')}`);
+        if (correctPassword(req)) return redirect(res, '/', `sid=${SESSION}; Path=/; HttpOnly`);
+        res.statusCode = 401;
+        return;
+      }
+      if (req.method === 'POST') res.statusCode = signedIn(req) ? 201 : 401;
+    });
+    expect(seen).toHaveLength(2);
+    expect(result.outcome).toBe('fail');
+    for (const password of seen) expect(JSON.stringify(result)).not.toContain(password);
+  });
+});
