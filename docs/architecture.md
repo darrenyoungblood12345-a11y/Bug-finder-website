@@ -87,8 +87,9 @@ per-project assistant (`/projects/:projectId/assistant`) and does not change it.
   stated results against the cited records. It cannot reliably read which project a sentence is
   about, so repository names never support or contradict a statement; they only add doubt
   (`src/personal-agent/claims.ts`): a statement that names a project, or follows the mention of
-  one, and rests on another project's record is kept with the "not checked" note. A project
-  named only after the statement is not seen. To make the binding visible either way, each link
+  one, and rests on another project's record is kept with the "not checked" note. So is
+  every reply that cites a record and holds a sentence not positively checked
+  (`src/assistant/verified.ts`). To make the binding visible either way, each link
   names its record's project, looked up in the user's stored records when the page is rendered.
 - **Storage.** The conversation is stored per user in `personal_agent_messages`.
 - **No agent.** In fixture mode, and in live mode without an agent host, answers come straight

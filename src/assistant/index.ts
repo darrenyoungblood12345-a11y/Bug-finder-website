@@ -268,9 +268,8 @@ export function createAssistantService(deps: {
 
     // A statement about a verdict or a resolution must agree with the records it cites, among
     // those sent with this question. One that the cited records contradict means the answer
-    // cannot be shown as resting on them: the records answer is given instead. One that cites
-    // no such record, or says of a cited record something that cannot be read or settled, is
-    // kept, with a plain line saying it was not checked.
+    // cannot be shown as resting on them: the records answer is given instead. Otherwise it
+    // is kept, with a plain line saying it was not checked unless every sentence of it was.
     const checked = checkModelCitations(store, user.id, projectId, reply);
     const claims = checkOutcomeClaims(checked.content, prompt.supplied, text);
     if (claims.contradicted > 0) return [recordsInstead(agents ? AGENT_CONTRADICTED_TEXT : CONTRADICTED_TEXT)];

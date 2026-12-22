@@ -1,14 +1,14 @@
 /**
- * The words the claim reader in citations.ts knows. Two kinds:
+ * The words the claim reader knows. Two kinds:
  *
- * - words that state an outcome or a state ("passed", "is clean", "no issues"), read as claims
- *   and held against the cited records;
- * - words that state nothing by themselves ("the", "run", "in"), which may stand beside a claim
- *   or a citation.
+ * - words that state an outcome or a state ("passed", "is clean", "no issues"). citations.ts reads
+ *   them to find statements that the cited records contradict;
+ * - words that state nothing by themselves (FUNCTION_WORDS), the only ones that may stand beside
+ *   a claim in a statement shown as checked (verified.ts).
  *
  * Neither list has to be complete. A word that is on none of them leaves its statement unread,
- * and an unread statement that cites a record always gets the "not checked" note. A word missing
- * here can therefore cost a true reply a needless note, but never let a false one through.
+ * and a reply that cites a record and holds an unread statement gets the "not checked" note. A
+ * word missing here can therefore cost a true reply a needless note, but never let a false one through.
  */
 
 const BE = String.raw`(?:(?:is|are|was|were)(?:n't)?|(?:it|that|everything|all)'s|looks?|looked|seems?|appears?|remains?|stays?|came back|comes back|came out|all)`;
@@ -96,41 +96,38 @@ export const ELIDED_NOT = /\b(?:is|are|was|were|has|have|did|does|do)(?:\s+not|n
 /** A part of a sentence that says something of its own, so it is read on its own. */
 export const PREDICATE = /\b(?:is|are|was|were|has|have|had|does|lacks?|looks?|seems?|appears?|remains?|became|works?)\b/i;
 
-const words = (text: string): string[] => text.split(/\s+/).filter((w) => w !== '');
+/**
+ * The words that state nothing. A clause shown as checked is made of one claim, names from the
+ * records and these words only, in the orders verified.ts allows. The test for a word here: no
+ * sentence built from it and names alone can say something false about a record. So no word of
+ * change, state, time, order, number or value, and no preposition that can take in records which
+ * are not named ("from", "since", "after", "before"). A word left out costs a needless note.
+ */
+export const FUNCTION_WORDS = {
+  determiners: ['the', 'its', 'your', 'this'],
+  prepositions: ['in', 'for', 'on'],
+  be: ['is', 'are', 'was', 'were'],
+  have: ['has', 'have', 'had'],
+  joins: ['and', 'but', 'while', 'whereas', 'though', 'although'],
+  others: ['a', 'an', 'it', 'of', 'by', 'been', 'did', 'there'],
+  runNouns: ['run', 'runs', 'review', 'reviews', 'commit', 'commits'],
+  findingNouns: ['finding', 'findings'],
+  checkNouns: ['check', 'checks'],
+} as const;
 
-/** Words that only point at a record. A statement made of these alone says nothing about it. */
-const POINTING = new Set(
-  words(`a about above again also an and are as at below between both by check checks commit commits compare compared detail details
-    earlier earliest evidence finding findings first following for from i id ids in information is it its last latest link links my
-    more newest of older oldest on or our previous project record records refer report reports repository result results review reviews run runs
-    second see that the these this those to what which with your here's that's it's how`),
-);
+export const NEUTRAL_WORDS: ReadonlySet<string> = new Set(Object.values(FUNCTION_WORDS).flat());
 
-/** Words that may stand beside a claim without adding one. */
-const NEUTRAL = new Set([
-  ...POINTING,
-  ...words(`actually afterwards already although any app application assertion assertions attribute attributes be became
-    because been before after being bug bugs but code completely confirmed cookie cookies currently did do does during each either
-    entire every everything fact finally find finds flag flagging flags found fully had has have header headers here how however if
-    indeed input into issue issues itself kept keep keeps lab later leaving log logging logs looks may
-    meaning model named namely neither nor now observed once one other output problem problems re remain remains reported
-    same-check saw seen session set setting shown shows since so source started starting status stayed still stopped
-    suspicion suspicions than their them then there therefore they though thus time today too two unlike user verified was were
-    when where whereas whether while who will would yes yet you called says according recorded values value vulnerability vulnerabilities samesite httponly
-    continues continue continued went both all neither did likewise security test tests tested`),
-]);
+/**
+ * Words beside which a claim is still certain enough to be contradicted ("the app is safe [run_...]",
+ * "all checks are green in [run_...]"). They only decide between replacing a reply and noting it:
+ * no statement is shown as checked because of them.
+ */
+export const BESIDE_CONTRADICTED: ReadonlySet<string> = new Set(['all', 'both', 'every', 'each', 'found', 'reported', 'app']);
+
 /** Words that say something of a record even where a title or a check's name contains them. */
-const NEVER_NEUTRAL = new Set(words('is not no without out secure safe clean set stays good open closed lack lacks lacking missing logged'));
+const NEVER_NEUTRAL = new Set('is not no without out secure safe clean set stays good open closed lack lacks lacking missing logged'.split(' '));
 
-export function pointsOnly(word: string): boolean {
-  return POINTING.has(word);
-}
-
-export function isNeutral(word: string): boolean {
-  return NEUTRAL.has(word);
-}
-
-/** Whether a word of a record's title may stand beside a claim. */
+/** Whether a word of a record's title may stand beside a claim that is held against a contradiction. */
 export function neutralInTitle(word: string): boolean {
   return !NEVER_NEUTRAL.has(word) && !new RegExp(`^(?:${CLAIM_WORDS})$`, 'i').test(word);
 }
