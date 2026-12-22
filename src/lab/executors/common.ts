@@ -34,7 +34,47 @@ export function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promi
   });
 }
 
-/** How long an app's output must stay the same before the input-logging check takes it as complete. */
+/**
+ * How the input-logging check knows it has read everything an app had to print. Quiet output
+ * proves nothing: the app may hold entries in memory and print them a minute later. So the
+ * app runs with a small preload, and once the requests are answered the lab asks it to drain:
+ * it stops listening, drops its connections, and is then left to finish whatever it still has
+ * scheduled. A Node process ends by itself when nothing is left to run; the preload marks that
+ * end, and only that end, with DRAINED_EXIT_CODE. Output read to its end after such an exit is
+ * complete. An app that does not get there within DRAIN_WAIT_MS (a repeating timer, a long
+ * batch), crashes, or ends itself with process.exit() may have had more to print, so its
+ * output is not complete.
+ */
+export const DRAIN_SIGNAL = 'SIGUSR2';
+export const DRAINED_EXIT_CODE = 93;
+export const DRAIN_WAIT_MS = 10_000;
+
+/**
+ * `unref` does nothing here because a timer marked that way does not keep the process alive:
+ * a batch waiting on one would be lost without a word. Node's own timers for a server are
+ * cleared when it closes.
+ */
+const DRAIN_PRELOAD = `
+import net from 'node:net';
+const timer = setTimeout(() => {}, 0);
+clearTimeout(timer);
+Object.getPrototypeOf(timer).unref = function () { return this; };
+let draining = false;
+process.on('${DRAIN_SIGNAL}', () => {
+  if (draining) return;
+  draining = true;
+  process.on('beforeExit', () => { process.exitCode = ${DRAINED_EXIT_CODE}; });
+  for (const handle of process._getActiveHandles()) {
+    if (handle instanceof net.Server) handle.close();
+    else if (handle instanceof net.Socket && handle.server) handle.destroy();
+  }
+});
+`;
+
+/** Arguments for `node`, before the app's script, that let the app be drained. */
+export const DRAIN_NODE_ARGS: readonly string[] = ['--import', `data:text/javascript,${encodeURIComponent(DRAIN_PRELOAD)}`];
+
+/** How long an app's output must stay the same before the input-logging check asks the app to finish. */
 export const OUTPUT_QUIET_MS = 500;
 /** The most the input-logging check waits for an app's output to stop growing. */
 export const OUTPUT_WAIT_MAX_MS = 3_000;
@@ -42,8 +82,8 @@ export const OUTPUT_WAIT_MAX_MS = 3_000;
 /**
  * Reads an app's output once it stops growing: first after `quietMs`, then again every
  * `quietMs` until two reads in a row have the same size, `stop` says to, or `maxMs` has passed.
- * Returns the last read. This covers an app that writes its log in batches shortly after a
- * request; output written later than that is not seen.
+ * Returns the last read. This gives the app time to handle the last requests undisturbed; it
+ * does not show that the app has nothing more to print (see DRAIN_SIGNAL).
  */
 export async function readWhenQuiet<T>(
   read: () => Promise<T>,

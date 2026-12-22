@@ -117,6 +117,8 @@ export function stateDocker(answer?: (args: string[], opts: { signal?: AbortSign
       for (const id of args.slice(2)) networks.delete(id);
       return ok();
     }
+    // The app finished by itself after it was asked to.
+    if (cmd === 'wait') return ok('93\n');
     if (cmd === 'ps') return list(containers, args);
     if (cmd === 'rm') {
       for (const id of args.slice(2)) containers.delete(id);

@@ -17,7 +17,7 @@ import { detectStack } from '../checks/stack.ts';
 import { extractSnapshot, readSourceFiles } from '../snapshots.ts';
 import type { SourceReadLimits } from '../snapshots.ts';
 import type { TrafficWriter } from '../traffic.ts';
-import { ALL_LAB_CHECKS, abortError, readWhenQuiet, runChecksInOrder, untilAborted } from './common.ts';
+import { ALL_LAB_CHECKS, DRAINED_EXIT_CODE, DRAIN_NODE_ARGS, DRAIN_SIGNAL, DRAIN_WAIT_MS, abortError, readWhenQuiet, runChecksInOrder, untilAborted } from './common.ts';
 import type { CheckHandler } from './common.ts';
 
 export interface DockerRunResult {
@@ -622,6 +622,21 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     }
   }
 
+  /**
+   * Asks the app to finish and waits for it. True only when it ended with nothing left to run
+   * (see DRAIN_SIGNAL). Otherwise it is stopped, so the read that follows sees all it printed.
+   * Docker reports a container as ended only after its output has reached the log.
+   */
+  async function drainApp(app: string, signal: AbortSignal): Promise<boolean> {
+    const asked = await cli(['kill', '--signal', DRAIN_SIGNAL, app], signal);
+    if (asked.code === 0) {
+      const ended = await cli(['wait', app], signal, DRAIN_WAIT_MS);
+      if (ended.code === 0) return ended.stdout.trim() === String(DRAINED_EXIT_CODE);
+    }
+    await cli(['kill', app], signal);
+    return false;
+  }
+
   async function inputLoggingCheck(check: CheckRef, appDir: string, probeMount: string, signal: AbortSignal): Promise<CheckResultV1> {
     const started = performance.now();
     const planned = await planInputLogging(appDir, trafficWriters, signal, started, options.trafficDeadlineMs);
@@ -668,7 +683,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
           '-e', `LAB_SYNTHETIC_PASSWORD=${password}`,
           '-e', 'NODE_ENV=production',
           docker.runtimeImage,
-          'node', 'server.js',
+          'node', ...DRAIN_NODE_ARGS, 'server.js',
         ],
       );
       if (appRun.code !== 0) return fail('The app container could not be created, so the check did not run.', 'The container runtime refused to start the app container.');
@@ -702,21 +717,31 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
       const readLogs = () => cli(['logs', app], signal);
       let exitCode: number | null = null;
       let logs: DockerRunResult;
+      let drained = false;
       if (!result.reachable) {
         const state = await cli(['inspect', '--format', '{{.State.Status}} {{.State.ExitCode}}', app], signal);
         const match = /^(\w+) (-?\d+)\s*$/.exec(state.stdout.trim());
         if (match && match[1] === 'exited') exitCode = Number(match[2]);
         logs = await readLogs();
       } else {
-        // Output written while handling the last requests can arrive after their responses, from
-        // an app that writes its log in batches too: read once it has stopped growing.
+        // Output written while handling the last requests can arrive after their responses: the
+        // app gets until its output stops growing, then is asked to finish, and is read again.
         logs = await readWhenQuiet(readLogs, (read) => Buffer.byteLength(read.stdout) + Buffer.byteLength(read.stderr), signal, {
           stop: (read) => read.code !== 0 || isCutOff(read),
         });
+        if (logs.code === 0 && !isCutOff(logs)) {
+          const ended = await drainApp(app, signal);
+          const last = await readLogs();
+          // A failed last read leaves the earlier one, which is then not known to be complete.
+          if (last.code === 0 || isCutOff(last)) {
+            logs = last;
+            drained = ended;
+          }
+        }
       }
       const cutOff = isCutOff(logs);
       if (logs.code !== 0 && !cutOff) return fail('The app logs could not be read, so the check has no verdict.', 'Reading the app container output failed.');
-      const outputComplete = logs.code === 0 && !cutOff;
+      const outputComplete = drained && logs.code === 0 && !cutOff;
       const output = `${logs.stdout}\n${logs.stderr}`;
       // Only when the password is in the output: what the app printed before the probe sent it.
       // The probe and the Docker daemon read the same host clock.

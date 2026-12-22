@@ -16,7 +16,7 @@ import { sessionCookieResult } from '../checks/session-cookie.ts';
 import { detectStack } from '../checks/stack.ts';
 import { readSourceFiles } from '../snapshots.ts';
 import type { SourceReadResult } from '../snapshots.ts';
-import { ALL_LAB_CHECKS, abortError, readWhenQuiet, runChecksInOrder } from './common.ts';
+import { ALL_LAB_CHECKS, DRAINED_EXIT_CODE, DRAIN_NODE_ARGS, DRAIN_SIGNAL, DRAIN_WAIT_MS, abortError, readWhenQuiet, runChecksInOrder, untilAborted } from './common.ts';
 import type { CheckHandler } from './common.ts';
 
 export interface FixtureExecutorOptions {
@@ -86,7 +86,23 @@ interface FixtureApp {
   stderrTail(): string;
   /** Everything the app printed: stdout, then stderr, each up to OUTPUT_KEEP. */
   output(): { text: string; complete: boolean };
+  /**
+   * Asks the app to finish and waits for it. True only when it ended with nothing left to run
+   * (see DRAIN_SIGNAL) and its output was read to the end. Otherwise it is stopped.
+   */
+  drain(): Promise<boolean>;
   stop(): Promise<void>;
+}
+
+/** Whether `promise` settles within `ms`. Rejects when the job is stopped. */
+async function endsWithin(promise: Promise<void>, ms: number, signal: AbortSignal): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), ms)));
+  try {
+    return await untilAborted(Promise.race([promise.then(() => true as const), late]), signal);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function startFixtureApp(dir: string, signal: AbortSignal): Promise<FixtureApp> {
@@ -95,7 +111,7 @@ async function startFixtureApp(dir: string, signal: AbortSignal): Promise<Fixtur
   const username = `synthetic-${randomBytes(4).toString('hex')}`;
   const password = randomBytes(18).toString('base64url');
 
-  const child = spawn(process.execPath, ['server.js'], {
+  const child = spawn(process.execPath, [...DRAIN_NODE_ARGS, 'server.js'], {
     cwd: dir,
     env: fixtureAppEnv(port, username, password),
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -126,6 +142,8 @@ async function startFixtureApp(dir: string, signal: AbortSignal): Promise<Fixtur
     child.once('exit', (code) => done(code));
     child.once('error', () => done(null));
   });
+  // Unlike 'exit', 'close' comes once both output streams have been read to their end.
+  const outputEnded = new Promise<void>((resolve) => child.once('close', () => resolve()));
   const onAbort = () => stopWaiting.abort();
   signal.addEventListener('abort', onAbort, { once: true });
   if (signal.aborted) stopWaiting.abort();
@@ -138,6 +156,15 @@ async function startFixtureApp(dir: string, signal: AbortSignal): Promise<Fixtur
     exitCode: () => (exited ? exitCode : null),
     stderrTail: () => stderr,
     output: () => kept.output(),
+    async drain() {
+      child.kill(DRAIN_SIGNAL);
+      const ended = await endsWithin(outputEnded, DRAIN_WAIT_MS, signal);
+      if (ended) return exitCode === DRAINED_EXIT_CODE;
+      if (!exited) child.kill('SIGKILL');
+      // What it had printed can still be in the pipe. A process it started may hold that open.
+      await endsWithin(outputEnded, 1000, signal);
+      return false;
+    },
     async stop() {
       signal.removeEventListener('abort', onAbort);
       if (!exited) child.kill('SIGKILL');
@@ -173,7 +200,8 @@ async function runFixtureApp(dir: string, startupTimeoutMs: number, signal: Abor
   }
 }
 
-async function runFixtureInputs(
+/** Exported for tests, which run it on apps that are not in the manifest. */
+export async function runFixtureInputs(
   dir: string,
   writers: readonly TrafficWriter[],
   startupTimeoutMs: number,
@@ -202,20 +230,24 @@ async function runFixtureInputs(
       },
     });
     if (signal.aborted) throw abortError(signal);
-    // Output written while handling the last requests can arrive after their responses, from an
-    // app that writes its log in batches too: read once it has stopped growing.
-    const output = probe.reachable
-      ? await readWhenQuiet(async () => app.output(), (read) => read.text.length, signal, { stop: (read) => !read.complete })
-      : app.output();
+    // Output written while handling the last requests can arrive after their responses: the app
+    // gets until its output stops growing, then is asked to finish, and is read again.
+    const exitCode = app.exitCode();
+    let drained = false;
+    if (probe.reachable) {
+      const quiet = await readWhenQuiet(async () => app.output(), (read) => read.text.length, signal, { stop: (read) => !read.complete });
+      if (quiet.complete) drained = await app.drain();
+    }
+    const output = app.output();
     return inputLoggingResult({
       ...plan,
       probe,
       output: output.text,
-      outputComplete: output.complete,
+      outputComplete: drained && output.complete,
       startupOutput,
       password: app.password,
       startupTimeoutMs,
-      exitCode: app.exitCode(),
+      exitCode,
       durationMs: elapsedMs(started),
     });
   } finally {

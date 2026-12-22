@@ -503,9 +503,12 @@ Every value in `.env.example` is a placeholder.
   signed-in post gets. A route that always redirects to the sign-in path (a sign-up form, for
   example) counts as not accepted. Without a declared sign-in nothing is confirmed: a post
   that is answered with a success or a redirect counts as processed.
-- The input-logging check reads the output once it has stayed the same for half a second, at
-  most three seconds after the last response. Logs an app writes later than that (a batch
-  flushed every minute, for example) are not seen, and the app passes.
+- The input-logging check passes an app only when the app finished on its own: after the last
+  response the lab makes it stop listening and gives it ten seconds to complete whatever it
+  still has scheduled. An app that has not finished by then (one with a repeating timer or a
+  batch flushed every minute, for example), crashes or calls `process.exit()` might have had
+  more to print, so it gets no verdict unless an entry was already found. Entries an app holds
+  in memory with nothing scheduled to print them are not seen, and the app passes.
 - Hermes agents: agent homes are never cleaned up, and a change to the template does not reach
   existing agents. Project agents have only been run with a stand-in model, and personal agents
   have answered only a first few questions on a real Hermes. The lines that questions wait in

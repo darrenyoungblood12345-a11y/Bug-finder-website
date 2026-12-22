@@ -109,6 +109,7 @@ function fakeDocker(options: FakeOptions = {}) {
       return options.probe ?? ok(`${probeLine(false)}\n`);
     }
     if (cmd === 'inspect') return ok('exited 1\n');
+    if (cmd === 'wait') return ok('93\n');
     if (cmd === 'logs') return { code: 0, stdout: '', stderr: 'Cannot start: could not read config/settings.json (ENOENT)\n' };
     return ok();
   };
