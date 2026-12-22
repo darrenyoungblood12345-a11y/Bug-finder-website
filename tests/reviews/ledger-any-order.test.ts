@@ -153,6 +153,28 @@ describe('the same runs imported in any order end in the same state with a histo
   });
 });
 
+describe('a run that carries two versions of the same check', () => {
+  it('settles a finding opened by the second result with a fix that is already stored', () => {
+    const { store, shop, alex, clock } = world();
+    store.putCommitRelation(shop.id, shaOf('A'), shaOf('B'), 'ahead');
+    const versions = ['1', '2'].map((version) => ({ ...CHECK_INPUT_NOT_LOGGED, version }));
+    const importRun = (commit: string, results: CheckResultV1[]): Run => {
+      clock.advance(1000);
+      const run = store.createRun({
+        projectId: shop.id, userId: alex.id, mode: 'fixture', commitSha: shaOf(commit), commitSummary: 'x', commitCommittedAt: null,
+        checksRequested: results.map((r) => r.check), idempotencyKey: `rv_two_versions_${token()}`, snapshotId: 'e'.repeat(64), commitRelations: {},
+      });
+      store.saveRunResults(run.id, results);
+      reconcileCompletedRun(store, run);
+      return store.updateRun(run.id, { state: 'complete', reconciled: true });
+    };
+    const body = 'input:/notes:body';
+    const fix = importRun('B', [{ ...input('pass', body), check: versions[1]! }]);
+    importRun('A', [{ ...input('pass', 'input:/notes:title'), check: versions[0]! }, { ...input('fail', body), check: versions[1]! }]);
+    expect(store.findFinding(shop.id, CHECK_INPUT_NOT_LOGGED.id, body)).toMatchObject({ status: 'verified_fixed', resolvedRunId: fix.id });
+  });
+});
+
 describe('a late observation that changes the resolving run is recorded against the new one', () => {
   const plan: Plan = {
     check: COOKIE,
