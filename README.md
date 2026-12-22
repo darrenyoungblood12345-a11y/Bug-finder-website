@@ -283,6 +283,11 @@ no form and no other route, so nothing on it can be changed from the site.
   counted, and the page says since when it counts. The table holds numbers only (no question or
   answer text) and stays when a chat is deleted. An answer that came without counts is listed as
   not counted instead of as zero.
+- A review adds the numbers the lab reported for its latest attempt. A review that asked for a
+  check that uses a model but has no numbers (it ran before they were recorded, or on an older
+  lab worker), whose stored numbers cannot be read, or that was interrupted and started again
+  makes the sum of its period, and the "All together" sum, partial. The card then says how many
+  such reviews there are, and shows "not counted" instead of a zero when there is no sum at all.
 - The page reads the personal agent and the first 31 projects' agents, and says so when a user
   has more.
 - A further stat is a new source in `src/stats/` (see `StatSource` in `src/stats/index.ts`), a

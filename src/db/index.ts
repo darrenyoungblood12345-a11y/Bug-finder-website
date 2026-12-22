@@ -7,14 +7,13 @@ import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
 import { NotFoundError, ValidationError } from '../core/errors.ts';
 import { newId } from '../core/ids.ts';
-import type { AgentRun, FindingPatch, ItemObservation, NewFinding, NewFindingEvent, NewProject, NewRun, RunPatch, Store, StoredCommitRelation } from '../core/ports.ts';
+import type { AgentRun, FindingPatch, ItemObservation, NewFinding, NewFindingEvent, NewProject, NewRun, ReviewModelUse, RunPatch, Store, StoredCommitRelation } from '../core/ports.ts';
 import type {
   CheckResultWithObservations,
   CommitRelation,
   EvidenceRecord,
   Finding,
   FindingStatus,
-  ModelUsage,
   ObservationWithEvidence,
   Project,
   Run,
@@ -23,7 +22,7 @@ import type {
   TokenSum,
   User,
 } from '../core/types.ts';
-import type { CheckResultV1, JobRequestV1 } from '../lab/contract.ts';
+import type { CheckRef, CheckResultV1, JobRequestV1 } from '../lab/contract.ts';
 import {
   parseModelUsage,
   toAssistantMessage,
@@ -400,9 +399,10 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     ),
     firstTokenUseAt: db.prepare('SELECT MIN(created_at) AS at FROM token_use WHERE user_id = ? AND mode = ?'),
     listReviewModelUse: db.prepare(
-      `SELECT COALESCE(r.finished_at, r.started_at, r.created_at) AS at, r.model_usage AS usage
+      `SELECT COALESCE(r.finished_at, r.started_at, r.created_at) AS at, r.state, r.attempt, r.checks_requested AS checksRequested,
+              json_extract(r.failure, '$.code') AS failureCode, r.model_usage AS usage
        FROM runs r
-       WHERE r.user_id = ? AND r.mode = ? AND r.model_usage IS NOT NULL
+       WHERE r.user_id = ? AND r.mode = ?
        ORDER BY r.created_at, r.rowid`,
     ),
     noteById: db.prepare('SELECT * FROM project_notes WHERE id = ?'),
@@ -1128,10 +1128,12 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       return (q.firstTokenUseAt.get(userId, mode) as { at: string | null }).at;
     },
     listReviewModelUse(userId, mode) {
-      return (q.listReviewModelUse.all(userId, mode) as Array<{ at: string; usage: string }>).flatMap(({ at, usage }) => {
-        const parsed: ModelUsage[] | null = parseModelUsage(usage);
-        return parsed && parsed.length > 0 ? [{ at, usage: parsed }] : [];
-      });
+      const rows = q.listReviewModelUse.all(userId, mode) as Array<Omit<ReviewModelUse, 'checksRequested' | 'usage'> & { checksRequested: string; usage: string | null }>;
+      return rows.map((row) => ({
+        ...row,
+        checksRequested: JSON.parse(row.checksRequested) as CheckRef[],
+        usage: row.usage === null ? null : (parseModelUsage(row.usage) ?? 'unreadable'),
+      }));
     },
   };
 

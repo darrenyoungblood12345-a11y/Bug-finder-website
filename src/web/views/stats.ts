@@ -1,4 +1,4 @@
-import type { AgentMemoryFile, AgentMemoryStat, StatCard, StatData, StatsPeriodId, StorageStat, TokenUseSource, TokenUseStat } from '../../core/ports.ts';
+import type { AgentMemoryFile, AgentMemoryStat, ReviewGaps, StatCard, StatData, StatsPeriodId, StorageStat, TokenUseSource, TokenUseStat } from '../../core/ports.ts';
 import type { TokenSum } from '../../core/types.ts';
 import { html } from '../html.ts';
 import type { SafeHtml } from '../html.ts';
@@ -23,18 +23,35 @@ const calls = (n: number) => `${formatCount(n)} ${n === 1 ? 'call' : 'calls'}`;
 
 const withoutCounts = (n: number) => (n === 1 ? '1 of these calls came without token counts and is not in the sum' : `${formatCount(n)} of these calls came without token counts and are not in the sum`);
 
-/** One cell: the total, and under it what it is made of. A sum nobody measured is not shown as a zero. */
-function tokenCell(sum: TokenSum): SafeHtml {
-  if (sum.calls === 0) return html`<td><span class="stat__number">0</span><span class="stat__detail">nothing asked</span></td>`;
-  const counted = sum.calls - sum.callsWithoutCounts;
-  if (counted <= 0) return html`<td><span class="stat__number">not counted</span><span class="stat__detail">${calls(sum.calls)} came without token counts</span></td>`;
-  return html`<td><span class="stat__number">${formatCount(sum.totalTokens)}</span><span class="stat__detail">${formatCount(sum.inputTokens)} in, ${formatCount(sum.outputTokens)} out, ${calls(sum.calls)}</span>${
-    sum.callsWithoutCounts > 0 ? html`<span class="stat__detail">${withoutCounts(sum.callsWithoutCounts)}</span>` : ''
-  }</td>`;
+/** The reviews whose tokens are not, or not all, in a sum, as a list of what is missing. */
+function missingReviews({ notReported, unreadable, earlierAttemptsLost }: ReviewGaps): string[] {
+  const reviews = (n: number, one: string, more: string) => (n === 0 ? [] : [`${formatCount(n)} ${n === 1 ? one : more}`]);
+  return [
+    ...reviews(notReported, 'review that could use a model but has no token counts', 'reviews that could use a model but have no token counts'),
+    ...reviews(unreadable, 'review whose stored token counts could not be read', 'reviews whose stored token counts could not be read'),
+    ...reviews(earlierAttemptsLost, 'review used before it was interrupted and started again', 'reviews used before they were interrupted and started again').map((text) => `what ${text}`),
+  ];
+}
+
+/**
+ * One cell: the total, and under it what it is made of. A sum nobody measured is not shown as a
+ * zero, and one that something is missing from says so. `zero` is what a measured zero means.
+ */
+function tokenCell(sum: TokenSum, zero: string, gaps: ReviewGaps | null): SafeHtml {
+  const missing = gaps ? missingReviews(gaps) : [];
+  const cell = (number: string, ...details: string[]) => html`<td><span class="stat__number">${number}</span>${details.map((text) => html`<span class="stat__detail">${text}</span>`)}</td>`;
+  if (sum.calls === 0) return missing.length > 0 ? cell('not counted', ...missing) : cell('0', zero);
+  if (sum.calls <= sum.callsWithoutCounts) return cell('not counted', `${calls(sum.calls)} came without token counts`, ...missing);
+  return cell(
+    formatCount(sum.totalTokens),
+    `${formatCount(sum.inputTokens)} in, ${formatCount(sum.outputTokens)} out, ${calls(sum.calls)}`,
+    ...(sum.callsWithoutCounts > 0 ? [withoutCounts(sum.callsWithoutCounts)] : []),
+    ...(missing.length > 0 ? ['Partial sum. Not in it:', ...missing] : []),
+  );
 }
 
 export const TOKENS_NOTE =
-  'Tokens are counted by the model server and the agent host with each answer, and added up here. An answer of an agent can take several calls of its model: they count as one call here, with all of their tokens. A review counts under the time it finished. A question that got no answer from a model or an agent (an outage, a timeout, an answer from the records) is not counted.';
+  'Tokens are counted by the model server and the agent host with each answer, and added up here. An answer of an agent can take several calls of its model: they count as one call here, with all of their tokens. A review counts under the time it finished, with the last numbers the lab reported for its latest attempt. A question that got no answer from a model or an agent (an outage, a timeout, an answer from the records) is not counted.';
 
 export function answersSinceNote(tokens: TokenUseStat): string {
   return tokens.answersCountedSince
@@ -43,14 +60,17 @@ export function answersSinceNote(tokens: TokenUseStat): string {
 }
 
 function tokensCard(tokens: TokenUseStat): SafeHtml {
+  const nothing: TokenSum = { calls: 0, callsWithoutCounts: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0 };
   const sources = tokens.periods[0]?.rows.map((r) => r.source) ?? [];
-  const cells = (pick: (period: TokenUseStat['periods'][number]) => TokenSum | undefined) => tokens.periods.map((p) => tokenCell(pick(p) ?? { calls: 0, callsWithoutCounts: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0 }));
+  // What a review did not report is missing from its own row and from the total, not from the answers.
+  const row = (source: TokenUseSource) =>
+    tokens.periods.map((p) => tokenCell(p.rows.find((r) => r.source === source) ?? nothing, source === 'reviews' ? 'no answered calls' : 'no answers counted', source === 'reviews' ? p.reviewGaps : null));
   return html`<div class="table-scroll" role="region" aria-label="Token use by period" tabindex="0">
       <table class="table table--stats">
         <thead><tr><th scope="col">Used by</th>${tokens.periods.map((p) => html`<th scope="col">${PERIOD_LABELS[p.id]}</th>`)}</tr></thead>
         <tbody>
-          ${sources.map((source) => html`<tr><th scope="row">${TOKEN_SOURCE_LABELS[source]}</th>${cells((p) => p.rows.find((r) => r.source === source))}</tr>`)}
-          <tr class="table__total"><th scope="row">All together</th>${cells((p) => p.total)}</tr>
+          ${sources.map((source) => html`<tr><th scope="row">${TOKEN_SOURCE_LABELS[source]}</th>${row(source)}</tr>`)}
+          <tr class="table__total"><th scope="row">All together</th>${tokens.periods.map((p) => tokenCell(p.total, 'nothing counted', p.reviewGaps))}</tr>
         </tbody>
       </table>
     </div>
