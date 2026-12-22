@@ -149,6 +149,23 @@ export function formatTime(iso: string | null | undefined): string {
   return iso.replace('T', ' ').replace(/\.\d+Z$/, ' UTC').replace(/Z$/, ' UTC');
 }
 
+/** A whole number with thousands separators: 1,048,576. */
+export function formatCount(n: number): string {
+  return n.toLocaleString('en-US');
+}
+
+/**
+ * A share of two whole numbers as a whole percentage, rounded down: 100% is exactly full, more
+ * than that is "over 100%", and a small share is never rounded to nothing. Counted in whole
+ * numbers, because 29 / 100 * 100 is a little less than 29 as a fraction.
+ */
+export function formatShare(part: number, whole: number): string {
+  if (part <= 0) return '0%';
+  if (part > whole) return 'over 100%';
+  const percent = (BigInt(part) * 100n) / BigInt(whole);
+  return percent === 0n ? 'less than 1%' : `${percent}%`;
+}
+
 export function formatDuration(ms: number): string {
   if (ms < 1000) return `${ms} ms`;
   return `${(ms / 1000).toFixed(1)} s`;

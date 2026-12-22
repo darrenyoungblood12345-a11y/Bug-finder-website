@@ -3,6 +3,7 @@ import type { Finding, Project, Run } from '../../core/types.ts';
 import { catalogTitle } from '../../checks/catalog.ts';
 import { html } from '../html.ts';
 import type { SafeHtml } from '../html.ts';
+import { checkRefKey } from '../../lab/contract.ts';
 import { FINDING_KIND_LABELS, findingStatusBadge, formatTime, runStateBadge, shortSha } from '../labels.ts';
 import { csrfField, layout, notice } from '../layout.ts';
 import type { PageContext } from '../layout.ts';
@@ -20,13 +21,16 @@ export type CommitListState =
 
 export interface ProjectView {
   project: Project;
-  lab: { online: boolean; detail: string | null };
+  /** `checks` holds the `id@version` values the connected lab accepts; null while that is not known. */
+  lab: { online: boolean; detail: string | null; checks: string[] | null };
   /** One page of runs, newest first. */
   runs: Run[];
   /** The cursor this page was opened with, or null for the newest runs. */
   runsBefore: string | null;
   /** Set when older runs exist: the cursor of the next page. */
   nextRunsBefore: string | null;
+  /** The run chosen as comparison base on this or another page of runs, or null. */
+  compareBase: Run | null;
   latestRun: Run | null;
   findings: Finding[];
   commits: CommitListState;
@@ -37,7 +41,7 @@ export interface ProjectView {
   selection?: ReviewSelection | null;
 }
 
-/** `checks` holds `id@version` values; null means the default (every check). */
+/** `checks` holds `id@version` values; null means the default (every check the lab offers). */
 export interface ReviewSelection {
   commitSha: string | null;
   checks: string[] | null;
@@ -67,20 +71,49 @@ function runOption(run: Run, selected: boolean): SafeHtml {
   return html`<option value="${run.id}"${selected ? html` selected` : ''}>${shortSha(run.commitSha)} ${run.commitSummary} (${formatTime(run.createdAt)})</option>`;
 }
 
+/** True when the project has runs that are not on this page. */
+function hasOtherPages(view: ProjectView): boolean {
+  return view.runsBefore !== null || view.nextRunsBefore !== null;
+}
+
+/** A page of the run history, keeping the chosen comparison base. */
+function historyUrl(view: ProjectView, before: string | null, base: Run | null): string {
+  const query = new URLSearchParams();
+  if (before !== null) query.set('runs_before', before);
+  if (base !== null) query.set('compare_base', base.id);
+  const text = query.toString();
+  return `/projects/${view.project.id}${text ? `?${text}` : ''}`;
+}
+
 function runPager(view: ProjectView): SafeHtml {
   const links: SafeHtml[] = [];
-  if (view.runsBefore !== null) links.push(html`<a href="/projects/${view.project.id}">Newest runs</a>`);
-  if (view.nextRunsBefore !== null) links.push(html`<a href="/projects/${view.project.id}?runs_before=${view.nextRunsBefore}">Older runs</a>`);
+  if (view.runsBefore !== null) links.push(html`<a href="${historyUrl(view, null, view.compareBase)}">Newest runs</a>`);
+  if (view.nextRunsBefore !== null) links.push(html`<a href="${historyUrl(view, view.nextRunsBefore, view.compareBase)}">Older runs</a>`);
   if (links.length === 0) return html``;
   const note = view.nextRunsBefore !== null ? html`<span class="muted">More runs exist than are listed here.</span> ` : '';
   return html`<p class="pager">${note}${links.map((link, i) => html`${i > 0 ? ' · ' : ''}${link}`)}</p>`;
 }
 
 function compareForm(view: ProjectView): SafeHtml {
-  if (view.runs.length < 2) return html`<p class="muted">Two runs are needed to compare.</p>`;
-  return html`<form method="get" action="/projects/${view.project.id}/compare" class="form-row">
-    <label>Base run <select name="base">${view.runs.map((r, i) => runOption(r, i === 1))}</select></label>
-    <label>Head run <select name="head">${view.runs.map((r, i) => runOption(r, i === 0))}</select></label>
+  const { runs, latestRun: latest, compareBase: chosen } = view;
+  // The runs of this page, plus the latest run and the chosen base when they are on another page.
+  const options = [...runs];
+  for (const extra of [latest, chosen]) {
+    if (extra !== null && !options.some((r) => r.id === extra.id)) options.push(extra);
+  }
+  options.sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
+  if (options.length < 2) {
+    return html`<p class="muted">${view.runsBefore === null ? 'Two runs are needed to compare.' : 'There is no run on this page to compare with the latest one.'}</p>`;
+  }
+  // With a chosen base, the person came to this page for the other run; otherwise compare with the latest.
+  const head = (chosen === null ? latest : runs.find((r) => r.id !== chosen.id)) ?? options.find((r) => r.id !== chosen?.id);
+  const base = chosen ?? options.find((r) => r.id !== head?.id);
+  const note = hasOtherPages(view)
+    ? html`<p class="muted">These lists hold the runs on this page${runs.some((r) => r.id === latest?.id) ? '' : ' and the latest run'}. To compare with a run on another page, choose "Use as base" next to a run, then open the page with the other run.</p>`
+    : '';
+  return html`${note}<form method="get" action="/projects/${view.project.id}/compare" class="form-row">
+    <label>Base run <select name="base">${options.map((r) => runOption(r, r.id === base?.id))}</select></label>
+    <label>Head run <select name="head">${options.map((r) => runOption(r, r.id === head?.id))}</select></label>
     <button type="submit" class="button">Compare</button>
   </form>`;
 }
@@ -115,28 +148,35 @@ function recheckForm(ctx: PageContext, project: Project): SafeHtml {
   return html`<form method="post" action="/projects/${project.id}/access/refresh" class="inline-form">${csrfField(ctx)}<button type="submit" class="button">${label}</button></form>`;
 }
 
+function checkOption(view: ProjectView, check: CatalogEntry): SafeHtml {
+  const value = checkRefKey(check.ref);
+  // While the lab cannot be asked, nothing is known about its checks (and nothing can be started).
+  const offered = view.lab.checks === null || view.lab.checks.includes(value);
+  const chosen = offered && (view.selection?.checks?.includes(value) ?? true);
+  return html`<div class="check-option">
+          <label><input type="checkbox" name="checks" value="${value}"${chosen ? html` checked` : ''}${offered ? '' : html` disabled`}> <strong>${check.title}</strong>
+            <span class="muted">(${check.kind === 'assertion' ? 'assertion' : 'source review'}${check.needsModel ? ', needs the local model' : ''})</span></label>
+          ${offered ? '' : html`<p><strong>Not available:</strong> the connected lab does not offer version ${check.ref.version} of this check, so it cannot be selected. The operator may need to update the lab.</p>`}
+          <p>${check.description}</p>
+          <p class="muted">Not tested: ${check.notTested}</p>
+          <p class="muted">Supported: ${check.supportedStacks}</p>
+        </div>`;
+}
+
 function reviewForm(ctx: PageContext, view: ProjectView): SafeHtml {
   const { project } = view;
   if (project.accessState === 'revoked') {
     return html`${notice('error', REVOKED_TEXT)}
       ${recheckForm(ctx, project)}`;
   }
-  const canSubmit = view.lab.online && view.commits.state === 'ok' && view.commits.commits.length > 0;
+  const canSubmit = view.lab.online && view.commits.state === 'ok' && view.commits.commits.length > 0 && view.checks.some((c) => view.lab.checks === null || view.lab.checks.includes(checkRefKey(c.ref)));
   return html`<form method="post" action="/projects/${project.id}/reviews" class="review-form">
     ${csrfField(ctx)}
     <input type="hidden" name="requestToken" value="${view.requestToken}">
     ${commitSelect(view)}
     <fieldset class="checks">
       <legend>Checks</legend>
-      ${view.checks.map(
-        (c) => html`<div class="check-option">
-          <label><input type="checkbox" name="checks" value="${c.ref.id}@${c.ref.version}"${(view.selection?.checks ?? null) === null || view.selection?.checks?.includes(`${c.ref.id}@${c.ref.version}`) ? html` checked` : ''}> <strong>${c.title}</strong>
-            <span class="muted">(${c.kind === 'assertion' ? 'assertion' : 'source review'}${c.needsModel ? ', needs the local model' : ''})</span></label>
-          <p>${c.description}</p>
-          <p class="muted">Not tested: ${c.notTested}</p>
-          <p class="muted">Supported: ${c.supportedStacks}</p>
-        </div>`,
-      )}
+      ${view.checks.map((check) => checkOption(view, check))}
     </fieldset>
     <button type="submit" class="button button--primary"${canSubmit ? '' : html` disabled`}>Start review</button>
   </form>`;
@@ -152,6 +192,7 @@ export function renderProject(ctx: PageContext, view: ProjectView): string {
     section: 'projects',
     title: project.repoFullName,
     body: html`<h1>${project.repoFullName}</h1>
+      <p><a class="button" href="/projects/${project.id}/export">Export all findings</a></p>
       ${view.message ? notice(view.message.kind, view.message.text) : ''}
       ${view.lab.online ? '' : notice('warning', LAB_OFFLINE_TEXT)}
       <section class="card">
@@ -179,12 +220,14 @@ export function renderProject(ctx: PageContext, view: ProjectView): string {
       <section class="card">
         <h2>Runs</h2>
         ${runs.length === 0
-          ? html`<p class="empty">No runs yet. Pick a commit and the checks above, then start a review.</p>`
+          ? last
+            ? html`<p class="empty">There are no older runs.</p>`
+            : html`<p class="empty">No runs yet. Pick a commit and the checks above, then start a review.</p>`
           : html`<table class="table">
               <thead><tr><th>Commit</th><th>State</th><th>Started</th><th></th></tr></thead>
               <tbody>${runs.map(
                 (r) => html`<tr><td><a href="/runs/${r.id}">${shortSha(r.commitSha)}</a> ${r.commitSummary}</td><td>${runStateBadge(r.state)}</td><td>${formatTime(r.createdAt)}</td>
-                  <td>${last && r.id !== last.id ? html`<a href="/projects/${project.id}/compare?base=${r.id}&head=${last.id}">Compare with latest</a>` : ''}</td></tr>`,
+                  <td>${last && r.id !== last.id ? html`<a href="/projects/${project.id}/compare?base=${r.id}&head=${last.id}">Compare with latest</a>` : ''}${hasOtherPages(view) ? html` ${r.id === view.compareBase?.id ? html`<span class="muted">Chosen as base</span>` : html`<a href="${historyUrl(view, view.runsBefore, r)}">Use as base</a>`}` : ''}</td></tr>`,
               )}</tbody>
             </table>`}
         ${runPager(view)}

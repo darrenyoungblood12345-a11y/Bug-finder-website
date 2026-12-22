@@ -1,7 +1,9 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
+import { assertHolderProtected, assertOpenedDirShareable, assertShareableWithGroup, assertSharedSnapshotSetup, githubIssuer, notOwnDirectoryError } from '../config.ts';
 import type { AppConfig } from '../config.ts';
 import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
@@ -70,14 +72,90 @@ function clampLimit(limit: number | undefined): number {
   return Math.min(PAGE_SIZE, Math.max(1, Math.floor(limit)));
 }
 
-/** The GitHub instance an operator approval is bound to: the API base URL, without a trailing slash. */
+/** The GitHub instance an operator approval is bound to, spelled as the database's own instance is. */
 export function approvalInstance(config: AppConfig): string {
-  return config.github.apiBaseUrl.replace(/\/+$/, '');
+  return githubIssuer(config.github.apiBaseUrl);
 }
 
 /** Directory and archive modes for snapshots: private to this account, or shared with the worker's group. */
 export function snapshotModes(config: AppConfig): { dir: number; file: number } {
   return config.snapshotSharedGroup === true ? { dir: 0o2750, file: 0o640 } : { dir: 0o700, file: 0o600 };
+}
+
+/**
+ * Makes sure the snapshot directory exists, with the mode the hand-off needs. A private one is
+ * created 0700 and an existing one is left as the operator set it up.
+ */
+async function ensureSnapshotDir(config: AppConfig): Promise<void> {
+  const target = path.resolve(config.snapshotDir);
+  if (config.snapshotSharedGroup === true) return ensureSharedSnapshotDir(target, config);
+  const mode = snapshotModes(config).dir;
+  const created = await fs.mkdir(target, { recursive: true, mode });
+  if (created === undefined) return;
+  // mkdir applies the umask, so what was created here gets its mode set explicitly.
+  const first = path.resolve(created);
+  for (let current = target; ; current = path.dirname(current)) {
+    await fs.chmod(current, mode);
+    if (current === first || current === path.dirname(current)) break;
+  }
+}
+
+/**
+ * The shared hand-off: directories created here, missing parents included, are opened to the group
+ * (the worker has to pass through them), and an existing snapshot directory gets the group bits it
+ * cannot work without (one made before the setting was turned on is 0700).
+ *
+ * None of this may ever open the website's own data. The configuration is checked at start-up too,
+ * but directories can change while the website runs.
+ */
+async function ensureSharedSnapshotDir(target: string, config: AppConfig): Promise<void> {
+  assertSharedSnapshotSetup(config);
+  const missing: string[] = [];
+  for (let current = target; current !== path.dirname(current) && !(await exists(current)); current = path.dirname(current)) {
+    if (current !== target) assertShareableWithGroup(current, config);
+    missing.unshift(current);
+  }
+  for (const dir of missing) {
+    assertHolderProtected(path.dirname(dir));
+    // Created private; the group gets access only through the checked handle.
+    const created = await fs.mkdir(dir, { mode: 0o700 }).then(
+      () => true,
+      (err: NodeJS.ErrnoException) => {
+        if (err.code === 'EEXIST') return false; // another snapshot was being prepared at the same time
+        throw err;
+      },
+    );
+    if (created) await openToGroup(dir, config, () => snapshotModes(config).dir);
+  }
+  await openToGroup(target, config, (mode) => mode | 0o2050);
+}
+
+/**
+ * Changes the mode of a directory for the group. The directory is opened once, without following a
+ * link, and both the checks and the change act on that open directory: a path could lead to the
+ * data directory by the time a chmod by name reaches it.
+ */
+async function openToGroup(dir: string, config: AppConfig, wanted: (mode: number) => number): Promise<void> {
+  const handle = await fs.open(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW).catch((err: NodeJS.ErrnoException) => {
+    throw err.code === 'ELOOP' || err.code === 'ENOTDIR' ? notOwnDirectoryError(dir, 'link') : err;
+  });
+  try {
+    const opened = await handle.stat({ bigint: true });
+    if (Number(opened.uid) !== process.getuid?.()) throw notOwnDirectoryError(dir, 'owner');
+    assertOpenedDirShareable(opened, config);
+    const mode = Number(opened.mode) & 0o7777;
+    if (wanted(mode) !== mode) await handle.chmod(wanted(mode));
+    // The archive is written by name next: not if the name leads elsewhere by now.
+    const named = await fs.lstat(dir, { bigint: true });
+    if (named.dev !== opened.dev || named.ino !== opened.ino) throw notOwnDirectoryError(dir, 'link');
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Whether a name is taken, also by a link that leads nowhere. */
+async function exists(target: string): Promise<boolean> {
+  return fs.lstat(target).then(() => true, () => false);
 }
 
 /** A walk cut short by its bounds cannot tell "not there" from "not reached". */
@@ -327,10 +405,12 @@ export function createRealGitHubProvider(deps: { config: AppConfig; store: Store
       throw new ValidationError('The repository snapshot is too large');
     }
     const modes = snapshotModes(config);
-    // mkdir ignores the setgid bit and applies the umask, so a directory created here gets its mode
-    // set explicitly. An existing directory is left as the operator set it up.
-    const created = await fs.mkdir(config.snapshotDir, { recursive: true, mode: modes.dir });
-    if (created !== undefined) await fs.chmod(config.snapshotDir, modes.dir);
+    try {
+      await ensureSnapshotDir(config);
+    } catch (err) {
+      await response.body?.cancel().catch(() => undefined);
+      throw err;
+    }
     const tmpPath = path.join(config.snapshotDir, `.download-${randomBytes(12).toString('hex')}.part`);
     const handle = await fs.open(tmpPath, 'wx', modes.file);
     let closed = false;

@@ -15,8 +15,8 @@ const HISTORY_SCAN = 50;
 
 export const FIXTURE_PREFIX = 'Fixture mode has no model, so this answer comes straight from the records.';
 export const OUTAGE_TEXT = "The local model is unavailable, so I can't answer in my own words right now. Reports and findings are unaffected.";
-/** Not an outage: questions wait in line for the agent, and this one found the line full. */
-export const AGENT_BUSY_TEXT = 'Your agent for this project has too many questions waiting, so it was not asked this one. Wait for some of the answers, then ask again. This answer comes straight from the records.';
+/** Not an outage: questions wait in line for the agent, and this one found the line full or waited too long in it. */
+export const AGENT_BUSY_TEXT = 'Your agent for this project was not asked this question, because too many earlier questions are waiting or they are taking too long. Ask again in a while. This answer comes straight from the records.';
 export const AGENT_OUTAGE_TEXT = "Your agent for this project is unavailable, so I can't answer in my own words right now. Reports and findings are unaffected.";
 export const EMPTY_REPLY_TEXT = 'The local model returned an empty answer, so this answer comes straight from the records.';
 export const AGENT_EMPTY_REPLY_TEXT = 'Your agent for this project returned an empty answer, so this answer comes straight from the records.';
@@ -46,7 +46,9 @@ type TurnMessage = Pick<AssistantMessage, 'role' | 'source' | 'turnId'>;
  * answer to that same question. A question and its answers share a turn id, so questions
  * asked side by side (two tabs) are never paired with each other's answers. Messages stored
  * before turn ids existed have none; among those, a question immediately followed by an
- * answer still counts as an exchange. Questions that got only outage/records answers are left
+ * answer still counts as an exchange, but only while no earlier question is waiting for its
+ * answer: after "Q1, Q2, A1" nothing says whose answer comes next, and an exchange left out
+ * misleads the model less than a wrong one. Questions that got only outage/records answers are left
  * out, so the chat strictly alternates user/assistant. Keeps the last MAX_HISTORY_PAIRS
  * exchanges, oldest first.
  */
@@ -55,27 +57,38 @@ export function completePairs<T extends TurnMessage>(messages: T[]): T[] {
   const answers = new Map<string, T>();
   for (const m of messages) if (m.turnId && answered(m) && !answers.has(m.turnId)) answers.set(m.turnId, m);
   const out: T[] = [];
+  let waiting = 0; // questions without a turn id that have no answer yet
   for (let i = 0; i < messages.length; i++) {
     const question = messages[i]!;
-    if (question.role !== 'user') continue;
+    if (question.role !== 'user') {
+      // An outage notice is always followed by the records answer, so it does not end a turn.
+      if (question.turnId || question.source === 'outage') continue;
+      if (waiting > 0) waiting -= 1;
+      // One answer too many: its question came before this list, so the answers seen so far
+      // may each belong to the question before the one they follow.
+      else out.splice(0, out.length, ...out.filter((m) => m.turnId));
+      continue;
+    }
     if (question.turnId) {
       const answer = answers.get(question.turnId);
       if (answer) out.push(question, answer);
       continue;
     }
     const next = messages[i + 1];
-    if (next && !next.turnId && answered(next)) {
+    if (waiting === 0 && next && !next.turnId && answered(next)) {
       out.push(question, next);
       i += 1;
-    }
+    } else waiting += 1;
   }
   return out.slice(-MAX_HISTORY_PAIRS * 2);
 }
 
 /**
  * The conversation as it is shown: each question followed by its own answers, whatever order
- * the answers were stored in. Messages without a turn id (stored before turns existed), and
- * answers whose question is not in the list, stay where they are.
+ * the answers were stored in. Messages without a turn id (stored before turns existed) stay
+ * where they are. The list is the newest part of the conversation, so it can start between a
+ * question and its answer; such an answer is left out, or it would read as the answer to the
+ * question shown above it.
  */
 export function transcript<T extends TurnMessage>(messages: T[]): T[] {
   const questions = new Set(messages.filter((m) => m.role === 'user' && m.turnId).map((m) => m.turnId as string));
@@ -86,7 +99,7 @@ export function transcript<T extends TurnMessage>(messages: T[]): T[] {
   }
   const out: T[] = [];
   for (const m of messages) {
-    if (m.role === 'assistant' && m.turnId && questions.has(m.turnId)) continue;
+    if (m.role === 'assistant' && m.turnId) continue;
     out.push(m);
     if (m.role === 'user' && m.turnId) out.push(...(answersOf.get(m.turnId) ?? []));
   }
@@ -198,9 +211,13 @@ export function createAssistantService(deps: {
     let chatModel = model;
     if (agents) {
       try {
-        chatModel = await agents.clientFor(user.id, projectId);
+        const agent = await agents.clientFor(user.id, projectId);
+        // The prompt is built, right below, only once it can be sent. Nothing may be awaited in between.
+        await agent.waitForTurn?.();
+        chatModel = agent;
       } catch (error) {
         if (!(error instanceof InferenceUnavailableError)) throw error;
+        if (error instanceof AgentBusyError) return [recordsInstead(AGENT_BUSY_TEXT)];
         return outageAnswer();
       }
     }
@@ -251,10 +268,10 @@ export function createAssistantService(deps: {
 
     // A statement about a verdict or a resolution must agree with the records it cites, among
     // those sent with this question. One that the cited records contradict means the answer
-    // cannot be shown as resting on them: the records answer is given instead. One that cites
-    // no such record is kept, with a plain line saying it was not checked.
+    // cannot be shown as resting on them: the records answer is given instead. Otherwise it
+    // is kept, with a plain line saying it was not checked unless every sentence of it was.
     const checked = checkModelCitations(store, user.id, projectId, reply);
-    const claims = checkOutcomeClaims(checked.content, prompt.supplied);
+    const claims = checkOutcomeClaims(checked.content, prompt.supplied, text);
     if (claims.contradicted > 0) return [recordsInstead(agents ? AGENT_CONTRADICTED_TEXT : CONTRADICTED_TEXT)];
     const marked = markUnverified(checked, claims.unverified);
     return [addAssistant(user, projectId, turnId, marked.content, marked.citations, agents ? 'agent' : 'model')];

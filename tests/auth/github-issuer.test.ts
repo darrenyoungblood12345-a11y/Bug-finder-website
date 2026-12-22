@@ -2,11 +2,12 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 import { createAuthService, githubIssuer } from '../../src/auth/index.ts';
+import { composeServices, silentLogger } from '../../src/compose.ts';
 import { ConfigError } from '../../src/config.ts';
 import { fixedClock } from '../../src/core/clock.ts';
 import { openStore } from '../../src/db/index.ts';
 import { MIGRATIONS } from '../../src/db/schema.ts';
-import { tempDir, testConfig } from '../github/helpers.ts';
+import { fakeFetch, json, tempDir, testConfig } from '../github/helpers.ts';
 
 function liveConfigFor(apiBaseUrl: string) {
   const base = testConfig({ mode: 'live' });
@@ -53,6 +54,28 @@ describe('a live database belongs to one GitHub instance', () => {
     expect(() => createAuthService({ config: liveConfigFor('https://api.github.com'), store, clock })).not.toThrow();
     expect(() => createAuthService({ config: liveConfigFor('https://github.example.com/api/v3'), store, clock })).toThrow(ConfigError);
     store.close();
+  });
+
+  it('refuses to start at all, so sessions and tokens of the first instance are never used with another', async () => {
+    const dataDir = tempDir('bf-issuer');
+    const gh = fakeFetch(() => json({}, 500));
+    const compose = (apiBaseUrl: string) => {
+      const base = liveConfigFor(apiBaseUrl);
+      const config = { ...base, dataDir, databasePath: path.join(dataDir, 'app.db'), lab: { ...base.lab, url: 'http://127.0.0.1:9', sharedSecret: 'x'.repeat(32) } };
+      return composeServices(config, { clock: fixedClock(), logger: silentLogger, fetch: gh.fetch });
+    };
+    const first = compose('https://api.github.com');
+    const user = first.store.upsertGitHubUser({ githubUserId: 4242, login: 'example-dev', displayName: 'Example' });
+    const { cookieValue } = first.auth.createSession(user.id);
+    await first.close();
+
+    expect(() => compose('https://github.example.com/api/v3')).toThrow(ConfigError);
+    expect(gh.calls).toEqual([]);
+
+    // Setting the address back gives the same people their sessions again.
+    const again = compose('https://api.github.com');
+    expect(again.auth.authenticate(cookieValue)?.user.id).toBe(user.id);
+    await again.close();
   });
 
   it('is not bound in fixture mode', () => {

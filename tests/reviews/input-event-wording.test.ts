@@ -10,6 +10,8 @@ function input(outcome: 'pass' | 'fail', key: string): CheckResultV1 {
   const result = cookieResult(outcome);
   result.check = CHECK_INPUT_NOT_LOGGED;
   result.observations[0]!.key = key;
+  // One test entry, as the lab stores it, whose text was looked for.
+  result.observations[0]!.evidence = [{ type: 'note', summary: 'Written by m as New user', data: { text: 'my card pin is 4711', in_logs: outcome === 'fail', text_searched: true }, redactions: [] }];
   return result;
 }
 function mixed(): CheckResultV1 {
@@ -108,11 +110,12 @@ describe('input finding event wording for mixed outcomes', () => {
     expect(event.detail).toContain('\" passed on commit');
   });
 
-  it('retains whole-check wording for a passing input result and other checks', async () => {
+  it('names the evidence for a passing input result, and retains whole-check wording for other checks', async () => {
     const ctx = setup();
     await run(ctx, C1, input('fail', BODY));
     await run(ctx, C2, input('pass', BODY));
-    expect(events(ctx).at(-1)!.detail).toContain('" passed on commit');
+    expectItemWording(events(ctx).at(-1)!.detail);
+    expect(events(ctx).at(-1)!.detail).toMatch(/so this is verified fixed\. The evidence: the test entry for this field was not found in the complete captured output on commit \w{7}\. This is evidence about the test entries, not proof about all user input\. Content that the app logs shortened or changed is not detected by this check\.$/);
     await run(ctx, C1, cookieResult('fail'));
     await run(ctx, C2, cookieResult('pass'));
     expect(events(ctx, COOKIE.id, COOKIE_KEY).at(-1)!.detail).toContain('" passed on commit');

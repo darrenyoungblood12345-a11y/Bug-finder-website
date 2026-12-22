@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { AgentBusyError, ValidationError } from '../../src/core/errors.ts';
-import { MAX_UNANSWERED_PER_USER, PERSONAL_BUSY_TEXT, PERSONAL_FAILED_TEXT, PERSONAL_FIXTURE_PREFIX, createPersonalAgentService } from '../../src/personal-agent/index.ts';
+import { MAX_UNANSWERED_ON_SITE, MAX_UNANSWERED_PER_USER, PERSONAL_BUSY_TEXT, PERSONAL_FAILED_TEXT, PERSONAL_FIXTURE_PREFIX, PERSONAL_STOPPED_TEXT, createPersonalAgentService } from '../../src/personal-agent/index.ts';
 import { fakeModel, fakeReviews, world } from '../assistant/helpers.ts';
 import { answering, fakeAgents, liveWorld, service } from './helpers.ts';
 
@@ -97,6 +97,39 @@ describe('the line of questions to the personal agent', () => {
     await personal.idle();
     expect(agent.requests).toHaveLength(MAX_UNANSWERED_PER_USER + 1);
     expect(agent.requests.some((r) => r.messages.at(-1)!.content.endsWith('Question: one-too-many'))).toBe(false);
+  });
+
+  it('answers from the records when the whole site has too many questions waiting, whoever asks', async () => {
+    const w = liveWorld();
+    const { agent, personal } = held(w);
+    const people = Array.from({ length: MAX_UNANSWERED_ON_SITE }, (_, i) => w.store.ensureFixtureUser({ login: `user-${i}`, displayName: `User ${i}` }));
+    for (const user of people) personal.submit(user, 'a question');
+    personal.submit(w.alice, 'one more');
+    await tick();
+    expect(personal.waiting(w.alice.id)).toEqual([]);
+    expect(personal.history(w.alice.id).at(-1)!.content.startsWith(PERSONAL_BUSY_TEXT)).toBe(true);
+    expect(agent.requests).toHaveLength(MAX_UNANSWERED_ON_SITE);
+    await personal.stop();
+  });
+
+  it('answers everything from the records when the site stops, once, and takes nothing new to the agent', async () => {
+    const w = liveWorld();
+    const { agent, personal, release } = held(w);
+    personal.submit(w.alice, 'being-answered');
+    personal.submit(w.alice, 'waiting');
+    const asked = personal.ask(w.bob, 'waited-for');
+    await tick();
+    await personal.stop();
+    expect((await asked).map((m) => m.source)).toEqual(['records']);
+    release.get('being-answered')!('too late');
+    personal.submit(w.alice, 'after');
+    await personal.idle();
+    await tick();
+    const history = personal.history(w.alice.id);
+    expect(history.map((m) => m.source)).toEqual(['user', 'records', 'user', 'records', 'user', 'records']);
+    for (const m of history.filter((x) => x.role === 'assistant')) expect(m.content.startsWith(PERSONAL_STOPPED_TEXT)).toBe(true);
+    expect(personal.waiting(w.alice.id)).toEqual([]);
+    expect(agent.requests).toHaveLength(2);
   });
 
   it('gives the same answer when the agent host itself says the agent is busy', async () => {

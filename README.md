@@ -15,7 +15,7 @@ The styling in `public/style.css` is a deliberate placeholder.
 
 | | |
 |---|---|
-| Works today, tested here | Fixture mode end to end: sign-in, projects, reviews, findings, comparison, assistant and personal agent answers from records, JSON API. 1,598 automated tests. The demo path below was also clicked through in headless Chrome. |
+| Works today, tested here | Fixture mode end to end: sign-in, projects, reviews, findings, comparison, assistant and personal agent answers from records, report export, model and token display, JSON API. 2,284 automated tests. The demo path below was also clicked through in headless Chrome. |
 | Built and unit tested, not yet run for real | Live mode: GitHub App sign-in and snapshots (tested against a fake GitHub), the HTTP lab worker (tested over real local HTTP), the Docker executor (tested with a fake `docker` command; no Docker daemon was available), the local model client and model source review (tested against a local fake server). The input-logging check runs the real demo apps in tests, but with stand-in writers instead of local models. |
 | Built and unit tested, with only a first few questions asked of a real Hermes and model | The Personal agent section: one personal agent per user, a Hermes agent about all of their projects. The section also works without an agent, with answers from the records. |
 | Built, and run against a real Hermes with a stand-in model | Project agents, behind the per-project assistant: one Hermes agent per user and project, each with its own home and memory. Twelve more tests drive a real Hermes Agent 0.19.0 gateway (run them with `REAL_HERMES_BIN`); a thirteenth, for a personal agent, is written but has not been run. Not yet run against a real model. See [deploy/hermes](deploy/hermes/README.md). |
@@ -64,7 +64,7 @@ for the input-logging check (see the last step of the demo path). Every page car
 "Fixture mode" banner, and fixture records are kept in their own database file.
 
 ```sh
-npm test             # 1,598 tests, about 40 seconds
+npm test             # 2,284 tests, about a minute
 npm run typecheck
 ```
 
@@ -95,14 +95,15 @@ npm run typecheck
 9. Sign out and sign in as Blake. Alex's project, runs and findings answer 404, exactly like
    ids that do not exist, and Blake's "Personal agent" page shows none of Alex's conversation.
 
-User input stays out of logs (needs local models): start the site with a model server and the
-models that should write the traffic, for example
+Generated input not in captured output (needs local models): start the site with a model server
+and the models that should write the traffic, for example
 
 ```sh
 MODEL_BASE_URL=http://127.0.0.1:8080/v1 TRAFFIC_MODELS=first-local-model,second-local-model npm start
 ```
 
-then add `fixture-lab/team-notes` and review its commits with "User input stays out of logs".
+then add `fixture-lab/team-notes` and review its commits with "Generated input not in captured
+output".
 Without `TRAFFIC_MODELS` this check ends as **Skipped (did not run)**.
 
 Before the first real-model review, an operator can check the configured server and traffic
@@ -130,7 +131,8 @@ guarantee of realistic traffic, model quality, full-review speed, or an app's se
   shows what every model wrote, as which kind of user, and the log lines with the markers and
   the password masked.
 - `f6a8b0c` ("Stop logging request bodies"): **Passed**. All three findings become
-  **Verified fixed**.
+  **Verified fixed**. The report says what that rests on: the generated entries were not found in
+  the captured output of this commit, which is not proof about all user input.
 - `0a7c9e1` ("Move note storage into its own module"): the app does not start, so the check
   ends as **Error (no verdict)** and no finding changes.
 - `fixture-lab/demo-shop` has no `bugfinder.json`, so on that repository the check ends as
@@ -169,6 +171,27 @@ browser ── website (src/server.ts) ──────────── GitH
 More detail, including the rules the code is held to, is in
 [docs/architecture.md](docs/architecture.md).
 
+## Model and token use of a review
+
+While a review runs, and afterwards, its page has a **Model** block with one entry per local model
+the checks used: whether it is answering a request right now, how much of its context window the
+largest prompt took, how many calls it answered, and the input, output and total tokens. Cached
+and reasoning tokens are shown when the model server reports them. `GET /api/v1/runs/:runId`
+carries the same numbers as `run.modelUsage`.
+
+- The counts come from the model server with each reply. When a reply gives no total, its input
+  plus its output is used. While a model is still writing, the page shows only the estimated size
+  of the prompt, marked as an estimate.
+- A review that used more than one model also gets a line with the sum over them.
+- Replies without token counts are listed as not counted. Calls that failed, timed out or were
+  cancelled are not counted at all.
+- The window is the configured `MODEL_CONTEXT_TOKENS` (not something the model reports) and
+  belongs to `MODEL_NAME`. For another model named in
+  `TRAFFIC_MODELS` the size is not known, so no percentage is shown.
+- When the lab worker restarts in the middle of a review, the counts start again with the next
+  attempt and the page says so.
+- Answers of the assistant and of the Hermes agents are not counted.
+
 ## The personal agent
 
 The site has two places to ask questions. Both answer from the stored records, and neither can
@@ -191,8 +214,8 @@ change a result.
   checks stated results against the cited records. It cannot reliably read which project a
   sentence is about, so repository names never support or contradict a statement. They only add
   doubt: a statement that names a project (or follows the mention of one) and rests on another
-  project's record is kept with the "not checked" note. A project named only after the statement
-  is not seen, so compare the project in the sentence with the one on the link.
+  project's record is kept with the "not checked" note. So is every reply that cites a record and
+  holds a sentence the records were not found to support, in the assistant and here alike.
 - In fixture mode, and in live mode without an agent host, the page says that no personal agent
   answers, and answers come straight from the records. The bare local model never answers here.
 - Questions wait in line. A question shows in the conversation as soon as it is asked, marked
@@ -200,14 +223,18 @@ change a result.
   meanwhile. One user's questions are answered one after the other, so each is sent with the
   answers before it, and the agent host answers one question at a time on the whole site, for
   project agents and personal agents alike, in the order the questions came. The page fetches
-  the conversation again every few seconds while a question waits (`public/waiting.js`, the
-  site's only script; without it a "Check now" link does the same). The line is kept in the
-  website's memory: after a restart, a question without an answer is shown as not answered.
+  the conversation again every few seconds while a question waits (`public/waiting.js`;
+  without it a "Check now" link does the same). The line is kept in the
+  website's memory. When the site is stopped normally, questions without an answer are answered
+  from the records and say that the site was restarted; after a crash they are shown as not
+  answered. Neither is asked again by itself.
 - When the agent gives no reply, the conversation shows an outage notice and then an answer from
   the records. This is the case when the agent cannot be reached or set up, does not pass the
   checks made before a question, or when its run fails, times out or ends without an answer.
 - A user with ten questions unanswered gets the next one answered from the records, with the
-  reason and no outage notice: nothing is down, the line is full.
+  reason and no outage notice: nothing is down, the line is full. The same happens when 40
+  questions are unanswered on the whole site, and to a question that has waited for its turn for
+  as long as an answer may take (`MODEL_TIMEOUT_MS`, 10 minutes by default).
 - When a reply came back but cannot be shown (it was empty, cut off, or contradicted by the
   records it cited), or the question was too large to send, there is no outage notice. The
   answer comes from the records and begins with the reason.
@@ -216,12 +243,43 @@ This section is new. It is covered by unit tests with stand-ins. On a live insta
 questions were answered by a real Hermes agent and model; nothing more systematic has been run
 there.
 
+## Exporting a report
+
+"Export report" on a run page, and "Export all findings" on a project page, give the whole
+report as one block of Markdown to paste into a chat, an issue or a document.
+
+| Address | What it gives |
+|---|---|
+| `/runs/<id>/export` | A page with the text in one box, a Copy button and a download link |
+| `/runs/<id>/export.md` | The same text as a file |
+| `/projects/<id>/export`, `/projects/<id>/export.md` | The same pair for every finding of the project |
+
+- A run export has the commit and state of the review and then each bug on its own: severity,
+  state now, whether it is proven by a test or suspected from source, where, expected and
+  observed, all stored evidence, and its history. Events of the same type in a row share one line
+  of the history, with their number and the first and last of them. Then come the findings the
+  review fixed or no longer flags, every check that was asked for with its outcome, the model use
+  the run page shows, and what the report does not cover: what each check does not test, files
+  that were not read, and checks without a verdict. A run that failed or is still active can be
+  exported too, and the text says so. It also says so when the lab could not be reached.
+- Addresses in the text begin with `PUBLIC_BASE_URL`, so they work outside the site.
+- A project export has every finding, open ones first, with the evidence of the review that last
+  saw it, and the limits of the latest finished review.
+- The excerpts are the stored evidence, which was redacted before it was stored (see the limits
+  of that under Security notes). The export never reads the source again.
+- Text from the repository or a model is escaped so that it stays text, and every excerpt is in a
+  fenced block that its content cannot close. That keeps the document's structure intact. It does
+  not stop an AI from acting on words it reads, so each bug says that its excerpts are quoted
+  material.
+- The Copy button needs `public/copy.js`. Without scripts the text can be selected by hand or
+  downloaded.
+
 ## Checks
 
 | Id | Kind | What it does |
 |---|---|---|
-| `session-cookie-httponly@1` | assertion (runs the app) | Starts the app from the snapshot, signs in with a synthetic account (`POST /login`), and checks that every cookie set by the sign-in response carries `HttpOnly`. It gives a verdict only when the sign-in is confirmed: the page the sign-in redirects to (else `/`) must accept the request with those cookies and turn it away (redirect, 401 or 403) without them. Otherwise the result is an error, never a pass. Cookie values are never stored. |
-| `input-not-logged@2` | assertion (runs the app, needs local models) | Local models play four kinds of users (new user, power user, messy paste, other language) and write text for every form field declared in `bugfinder.json`. The lab signs in with a synthetic account, posts that text with a unique marker in each entry, and fails the check if a marker or the sign-in password appears in the app's stdout or stderr. |
+| `session-cookie-httponly@1` | assertion (runs the app) | Starts the app from the snapshot, signs in with a synthetic account (`POST /login`), and checks that every cookie set by the sign-in response carries `HttpOnly`. It gives a verdict only when the sign-in is confirmed: the page the sign-in redirects to (else `/`) must accept the request with those cookies and turn it away (redirect, 401 or 403) without them, and also with the cookies of a second sign-in made with a wrong password. Otherwise the result is an error, never a pass. Cookie values are never stored. |
+| `input-not-logged@2` | assertion (runs the app, needs local models) | Local models play four kinds of users (new user, power user, messy paste, other language) and write text for every form field declared in `bugfinder.json`. The lab signs in with a synthetic account, posts that text with a unique marker in each entry, and fails the check if a marker or the sign-in password appears in the app's stdout or stderr. The text of an entry found without its marker gives no verdict. A pass is evidence about these entries only, not proof about all user input. |
 | `cookie-flags-source@1` | source review (rule based) | Reads JavaScript and TypeScript files and flags places where a cookie appears to be set without `HttpOnly`. |
 | `model-source-review@1` | source review (local model) | Asks the local model for concerns, and keeps only those whose file and line match the real source. |
 
@@ -231,9 +289,10 @@ Only an assertion can pass or fail. A source review can only flag or not flag.
 when output was truncated or a field was no longer tested. Old results and finding statuses
 are not automatically repaired, and old evidence can affect later projections. For disposable
 demo data, configure a fresh `DATA_DIR` and rerun reviews; do not rely on old version 1 reports
-as evidence of fixes. This does not delete old data. Update the website and worker together:
-an older worker refuses version 2 jobs. Before upgrading, allow in-flight version 1 jobs to
-finish or plan to rerun them, since the updated website may reject all results in such a job.
+as evidence of fixes. This does not delete old data. An older worker
+refuses version 2 jobs, so the website offers this check only once the worker is updated too (see
+"Upgrade order" under the job contract). Results of version 1 jobs that finish after the website
+was updated are still stored, under version 1 and with its limits.
 
 Supported stack for the assertions: `node-server-js@1`, a `server.js` at the repository root
 with no dependencies to install. Anything else is reported as unsupported.
@@ -275,9 +334,12 @@ Entries are dealt to the models field by field, so every configured model writes
 and each field gets text from several models; with fewer entries than models, the kinds of
 users come round again. Each entry is `bfm-<8 hex digits>`, the model's text, then
 `ref bfm-<16 hex digits>`: the short marker at the start survives an app that logs only the
-beginning of a value. Both markers are searched for in any case, and so are the first 24
-characters of a text at least that long (as typed, form-encoded, percent-encoded or
-JSON-escaped), as is the password. The result does not depend on how the app formats its logs.
+beginning of a value. Both markers are searched for in any case, as is the password. So are the
+first 24 characters of a text at least that long (as typed, form-encoded, percent-encoded or
+JSON-escaped), but words found without a marker prove nothing by themselves, because the app may
+print the same words on its own: they never count as a leak, and the entry is not evaluated.
+What the app printed counts even when the sign-in was refused: a password or marker found then
+is still reported, and nothing else is evaluated.
 A password found in what the app printed before the lab sent the sign-in is reported as a
 secret the app printed from its environment at start-up, not as a logged sign-in. Log lines
 kept as evidence have the markers and the password removed, and cookie values and tokens
@@ -303,6 +365,22 @@ Every request carries `Authorization: Bearer <shared secret>`.
 - Outcomes: `pass` or `fail` (assertions only), `flagged` or `nothing_flagged` (source reviews
   only), and `skipped`, `unsupported` or `error` for either kind, always with a reason and no
   observations.
+- **Different releases**: fields added after the first release (so far `coverage`, how much of
+  the source a source review read, and `model_usage`, what the job asked of each model) are only sent to a website that lists them in the
+  `x-lab-result-fields` header of its status request. A website from before a field existed can
+  still read the result, a result without `coverage` counts as unknown coverage, and a status
+  without `model_usage` is shown as not reported.
+- **Upgrade order**: update the website first, then the worker. The project page offers and
+  preselects only the check versions the connected worker lists in its health answer, says which
+  ones are not available, and refuses any other selection before it downloads anything. The other
+  way round, an older website may ask for a check version the updated worker no longer runs, and
+  the worker refuses that review. Let running reviews finish before updating the worker: it
+  cannot run a check version it no longer has.
+- **Going back to an older worker**: a worker from before `model_usage` cannot read the job files
+  this release has written, because every finished job's file holds the usage list, also when it is
+  empty. After such a rollback, a finished job whose result the website had not fetched yet is not
+  served, and the website ends that run as lost. A finished job that the website never linked to
+  its run is run again. Updating to this release is not affected.
 - **Duplicate submission**: the same `idempotency_key` returns the existing job. The same key
   with a different body is refused as `idempotency_conflict`.
 - **Worker interruption**: jobs are kept on disk. A job that was running when the worker
@@ -351,8 +429,32 @@ Every request carries `Authorization: Bearer <shared secret>`.
 
    The setgid bit gives every archive the directory's group, and the website then writes
    archives as `0640`: readable by the worker, never writable by it, and closed to other
-   accounts. Restart both services after changing group membership. On a shared mount the
-   two accounts must see the same group id.
+   accounts. `SNAPSHOT_DIR` must be a directory of its own: with the setting on, the website
+   refuses to start in live mode if `SNAPSHOT_DIR` is `DATA_DIR`, lies inside it (the default)
+   or contains it, also through a link. Only the `0700` mode of `DATA_DIR` keeps the group away
+   from the database. The worker's account must also be able to pass through every directory
+   above `SNAPSHOT_DIR`.
+
+   With the setting on, the website also checks these permissions, at start-up in live mode and
+   before each snapshot. It refuses with a message that names the directory, and does not
+   repair what it finds:
+
+   - `DATA_DIR`, and the directory that holds the database file if that is another one, must be
+     closed to the group and to everyone else (`chmod 700 <DATA_DIR>`). The website creates it
+     that way but does not tighten one that already exists.
+   - `SNAPSHOT_DIR` must be a directory, not a link to one, and belong to the website's account.
+   - The directory that holds `SNAPSHOT_DIR` must belong to root or the website's account, and
+     must not be writable by its group or by everyone unless it has the sticky bit. An account
+     that can rename entries there, such as the worker's, could replace the snapshot directory.
+     The same goes for the directory in which missing parents are created.
+
+   If the website's own account made `SNAPSHOT_DIR` before the setting was turned on, the
+   website opens it to the directory's group with the next snapshot; that group must be the
+   shared one, so run the `install` line for an existing directory too. Archives written before
+   the setting was turned on keep their private mode, so a worker under another account still
+   cannot read them: a review already queued on one fails, and starting a new review of that
+   commit writes the archive again, readable by the group. Restart both services after changing
+   group membership. On a shared mount the two accounts must see the same group id.
 
 6. Optional: Hermes agents (project agents and personal agents). Follow
    [deploy/hermes/README.md](deploy/hermes/README.md) on the agent host, then set the
@@ -390,7 +492,10 @@ Notes from a first install on a small Linux machine:
 - A live database belongs to one GitHub instance. The first live start records
   `GITHUB_API_BASE_URL` in it, and the website refuses to start if the setting later names
   another instance, because GitHub account ids are only unique within one instance. Moving to
-  another instance needs a new `DATA_DIR`.
+  another instance needs a new `DATA_DIR`. A database from a version before this check has no
+  instance on record and takes the address of its first live start on the new version. If you
+  are upgrading and changing the GitHub address, start the new version once with the old
+  address first; otherwise the old accounts are taken to belong to the new instance.
 
 ### Environment variables
 
@@ -402,7 +507,7 @@ Every value in `.env.example` is a placeholder.
 | `HOST`, `PORT` | website | Listen address. Defaults `127.0.0.1`, `3000` |
 | `PUBLIC_BASE_URL` | website | Public origin of the site |
 | `DATA_DIR` | both | Database, job records, snapshots. Default `./data` |
-| `SNAPSHOT_DIR` | both | Where snapshots are written and read. Default inside `DATA_DIR` |
+| `SNAPSHOT_DIR` | both | Where snapshots are written and read. Default inside `DATA_DIR`; must be outside it with `SNAPSHOT_SHARED_GROUP=true` |
 | `SNAPSHOT_SHARED_GROUP` | website | `true` makes snapshots readable by the directory's group (directory `2750`, archives `0640`) for a worker under another account; see Live mode step 5. Default `false`: private to the website's account |
 | `SESSION_SECRET` | website | At least 32 characters. Required in live mode |
 | `SESSION_TTL_SECONDS` | website | Session lifetime |
@@ -474,10 +579,10 @@ Every value in `.env.example` is a placeholder.
 
 ## Known limits
 
-- The personal agent's answers are checked record by record, not project by project. A sentence
-  that states one project's result and names a different project only afterwards ("Every check
-  passed in [run]. Next is demo/shop.") is stored without the "not checked" note. The link shows
-  the record's real project. Some true sentences that name two projects get a needless note.
+- The assistant and the personal agent show an answer that cites records without the "not checked"
+  note only when every sentence of it was read and is supported by the records it cites. Only
+  short, plain statements can be read ("The cookie check failed in [run]."), so many true
+  answers get the note too.
 - An input-logging finding omitted from both compared runs may also be omitted from their
   comparison when its discovery and an earlier run share a timestamp. It remains visible
   in the project's findings; the comparison does not assume an order it cannot establish.
@@ -496,20 +601,29 @@ Every value in `.env.example` is a placeholder.
   an app that prints more than that ends with no verdict unless an entry was already found.
 - The input-logging check cannot detect an app that logs a hash, an encryption or another
   encoding (base64, for example) of what users type, or only a piece of it that holds neither
-  marker and is shorter than 24 characters. Such an app passes.
+  marker and is shorter than 24 characters. Such an app passes: a pass says that the markers were
+  not in the captured output, not that user content is never logged.
 - The input-logging check gives no verdict for an app with a declared sign-in whose first
   declared route takes posts from anyone and whose landing page is public, or which sends a
   stranger to a page other than the declared sign-in path with the same kind of redirect a
   signed-in post gets. A route that always redirects to the sign-in path (a sign-up form, for
   example) counts as not accepted. Without a declared sign-in nothing is confirmed: a post
   that is answered with a success or a redirect counts as processed.
-- The input-logging check reads the output once it has stayed the same for half a second, at
-  most three seconds after the last response. Logs an app writes later than that (a batch
-  flushed every minute, for example) are not seen, and the app passes.
+- The input-logging check passes an app only when the app finished on its own: after the last
+  response the lab makes it stop listening and gives it ten seconds to complete whatever it
+  still has scheduled. An app that has not finished by then (one with a repeating timer or a
+  batch flushed every minute, for example), crashes or calls `process.exit()` might have had
+  more to print, so it gets no verdict unless an entry was already found. The same goes for an
+  app that ends with something left behind: a worker thread or child process still alive, an
+  open socket, file watcher or message port, a handler for a stop signal such as `SIGTERM`, a
+  native library loaded while it ran, or work scheduled from `beforeExit`. What still cannot
+  be seen, so the app passes: entries held in memory with nothing scheduled to print them (a
+  batch printed only when it is full, for example), or printed only when memory is garbage
+  collected, and a shared-memory wait (`Atomics.waitAsync`) made in a separate `vm` context.
 - Hermes agents: agent homes are never cleaned up, and a change to the template does not reach
   existing agents. Project agents have only been run with a stand-in model, and personal agents
   have answered only a first few questions on a real Hermes. The lines that questions wait in
-  are kept in the website's memory and are lost when it restarts. More in
+  are kept in the website's memory: a restart ends them, and the questions must be asked again. More in
   [deploy/hermes/README.md](deploy/hermes/README.md).
 
 ## Layout

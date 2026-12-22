@@ -1,11 +1,13 @@
+import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import Database from 'better-sqlite3';
+import { githubIssuer } from '../config.ts';
 import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
 import { NotFoundError, ValidationError } from '../core/errors.ts';
 import { newId } from '../core/ids.ts';
-import type { FindingPatch, ItemObservation, NewFinding, NewFindingEvent, NewProject, NewRun, RunPatch, Store, StoredCommitRelation } from '../core/ports.ts';
+import type { AgentRun, FindingPatch, ItemObservation, NewFinding, NewFindingEvent, NewProject, NewRun, RunPatch, Store, StoredCommitRelation } from '../core/ports.ts';
 import type {
   CheckResultWithObservations,
   CommitRelation,
@@ -71,6 +73,7 @@ const RUN_PATCH_KEYS = [
   'reconciled',
   'startedAt',
   'finishedAt',
+  'modelUsage',
 ] as const;
 
 const FINDING_PATCH_KEYS = ['title', 'severity', 'status', 'lastSeenRunId', 'lastSeenCommitSha', 'resolvedRunId'] as const;
@@ -166,7 +169,8 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     setProjectAccess: db.prepare('UPDATE projects SET access_state = ?, access_checked_at = ? WHERE id = ?'),
     updateProjectRepo: db.prepare('UPDATE projects SET repo_full_name = ?, default_branch = ?, installation_id = ? WHERE id = ?'),
     bindApprovedRepo: db.prepare('INSERT INTO approved_repo_bindings (instance, full_name, repo_id, bound_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING'),
-    approvedRepoBinding: db.prepare('SELECT repo_id FROM approved_repo_bindings WHERE instance = ? AND full_name = ?'),
+    approvedRepoBindings: db.prepare('SELECT instance, repo_id FROM approved_repo_bindings WHERE full_name = ? ORDER BY bound_at, rowid'),
+    deleteApprovedRepoBinding: db.prepare('DELETE FROM approved_repo_bindings WHERE instance = ? AND full_name = ?'),
     oldestLiveProjectRepoId: db.prepare(
       "SELECT repo_id FROM projects WHERE mode = 'live' AND lower(repo_full_name) = ? ORDER BY created_at, rowid LIMIT 1",
     ),
@@ -221,7 +225,7 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     updateRun: db.prepare(
       `UPDATE runs SET lab_job_id = @labJobId, state = @state, attempt = @attempt, progress = @progress, failure = @failure,
          lab_runner = @labRunner, lab_worker_id = @labWorkerId, lab_unreachable_since = @labUnreachableSince,
-         reconciled = @reconciled, started_at = @startedAt, finished_at = @finishedAt
+         reconciled = @reconciled, started_at = @startedAt, finished_at = @finishedAt, model_usage = @modelUsage
        WHERE id = @id`,
     ),
 
@@ -332,6 +336,10 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       `INSERT INTO project_notes (id, user_id, project_id, body, author, created_at)
        VALUES (@id, @userId, @projectId, @body, @author, @createdAt)`,
     ),
+    insertAgentRun: db.prepare('INSERT INTO agent_runs (id, agent_name, run_id, started_at) VALUES (?, ?, NULL, ?)'),
+    setAgentRunId: db.prepare('UPDATE agent_runs SET run_id = ? WHERE id = ?'),
+    deleteAgentRun: db.prepare('DELETE FROM agent_runs WHERE id = ?'),
+    listAgentRuns: db.prepare('SELECT id, agent_name AS agentName, run_id AS runId, started_at AS startedAt FROM agent_runs ORDER BY started_at, rowid'),
     noteById: db.prepare('SELECT * FROM project_notes WHERE id = ?'),
     listNotes: db.prepare(
       `SELECT n.* FROM project_notes n JOIN projects p ON p.id = n.project_id AND p.user_id = n.user_id
@@ -345,6 +353,16 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     const row = q.projectOwned.get(projectId, userId) as ProjectRow | undefined;
     if (!row) throw new NotFoundError('Project not found');
     return toProject(row);
+  }
+
+  /**
+   * The bindings of an approved name on one GitHub instance, oldest first. Earlier versions stored
+   * the instance as the operator typed it, so one instance can be on record under several spellings
+   * (upper case, an explicit default port); the oldest is the one that counts.
+   */
+  function approvedRepoBindings(instance: string, fullName: string): { instance: string; repo_id: number }[] {
+    const issuer = githubIssuer(instance);
+    return (q.approvedRepoBindings.all(fullName) as { instance: string; repo_id: number }[]).filter((row) => githubIssuer(row.instance) === issuer);
   }
 
   function runUnscoped(runId: string): Run | null {
@@ -390,6 +408,7 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       reconciled: run.reconciled ? 1 : 0,
       startedAt: run.startedAt,
       finishedAt: run.finishedAt,
+      modelUsage: toJsonOrNull(run.modelUsage ?? null),
     });
   }
 
@@ -558,7 +577,7 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
 
     bindApprovedRepo(instance, fullName, repoId) {
       return tx(() => {
-        const bound = q.approvedRepoBinding.get(instance, fullName) as { repo_id: number } | undefined;
+        const bound = approvedRepoBindings(instance, fullName)[0];
         if (bound === undefined) {
           // First sight since bindings began (for example just after an upgrade): if a project was
           // already made from a repository with this name, that is the one the operator approved,
@@ -566,17 +585,18 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
           const existing = q.oldestLiveProjectRepoId.get(fullName) as { repo_id: number } | undefined;
           q.bindApprovedRepo.run(instance, fullName, existing?.repo_id ?? repoId, now());
         } else if (bound.repo_id === 0) {
-          q.rebindForgottenRepo.run(repoId, now(), instance, fullName);
+          q.rebindForgottenRepo.run(repoId, now(), bound.instance, fullName);
         }
-        return (q.approvedRepoBinding.get(instance, fullName) as { repo_id: number }).repo_id;
+        return (approvedRepoBindings(instance, fullName)[0] as { repo_id: number }).repo_id;
       });
     },
 
     forgetApprovedRepo(instance, fullName) {
       return tx(() => {
-        const bound = q.approvedRepoBinding.get(instance, fullName) as { repo_id: number } | undefined;
+        const bound = approvedRepoBindings(instance, fullName);
+        for (const row of bound) q.deleteApprovedRepoBinding.run(row.instance, fullName);
         q.forgetApprovedRepo.run(instance, fullName, now());
-        return bound !== undefined && bound.repo_id !== 0;
+        return bound.some((row) => row.repo_id !== 0);
       });
     },
 
@@ -950,6 +970,22 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       const requested = options?.limit;
       const limit = requested === undefined || !Number.isFinite(requested) ? -1 : Math.max(0, Math.floor(requested));
       return (q.listPersonalMessages.all(userId, limit) as PersonalAgentMessageRow[]).map(toPersonalAgentMessage);
+    },
+
+    // ---- runs on the agent host ---------------------------------------------------------
+    beginAgentRun(agentName) {
+      const id = randomUUID();
+      q.insertAgentRun.run(id, agentName, now());
+      return id;
+    },
+    setAgentRunId(id, runId) {
+      q.setAgentRunId.run(runId, id);
+    },
+    endAgentRun(id) {
+      q.deleteAgentRun.run(id);
+    },
+    listAgentRuns() {
+      return q.listAgentRuns.all() as AgentRun[];
     },
   };
 

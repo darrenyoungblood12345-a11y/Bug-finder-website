@@ -17,7 +17,7 @@ export function renderFinding(ctx: PageContext, data: FindingWithEvents): string
           <dt>Status</dt><dd>${findingStatusBadge(finding.status)}</dd>
           <dt>Check</dt><dd>${catalogTitle(finding.checkId)}</dd>
           <dt>Severity</dt><dd>${finding.severity}</dd>
-          <dt>First seen</dt><dd><a href="/runs/${finding.firstRunId}">${finding.firstRunId}</a></dd>
+          <dt>First recorded</dt><dd><a href="/runs/${finding.firstRunId}">${finding.firstRunId}</a></dd>
           <dt>Last seen</dt><dd><a href="/runs/${finding.lastSeenRunId}">${finding.lastSeenRunId}</a> on commit <code>${shortSha(finding.lastSeenCommitSha)}</code></dd>
           ${finding.resolvedRunId ? html`<dt>Resolved by</dt><dd><a href="/runs/${finding.resolvedRunId}">${finding.resolvedRunId}</a></dd>` : ''}
         </dl>

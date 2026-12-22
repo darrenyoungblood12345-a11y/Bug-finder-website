@@ -281,6 +281,22 @@ export const MIGRATIONS: readonly string[] = [
   );
   CREATE INDEX personal_agent_messages_user ON personal_agent_messages (user_id, created_at);
   `,
+  // Runs on the agent host that are not known to be over: written before a run is started and
+  // removed once it has ended and its session is deleted. What is left at a start was left behind
+  // by the process before, and is stopped and cleaned up (src/hermes/agents.ts). `run_id` is NULL
+  // until the host has said it. No question and no user is in here, only the agent's name.
+  `
+  CREATE TABLE agent_runs (
+    id         TEXT PRIMARY KEY,
+    agent_name TEXT NOT NULL,
+    run_id     TEXT,
+    started_at TEXT NOT NULL
+  );
+  `,
+  // What a run asked of each model, as the lab reported it (NULL: nothing reported).
+  `
+  ALTER TABLE runs ADD COLUMN model_usage TEXT;
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

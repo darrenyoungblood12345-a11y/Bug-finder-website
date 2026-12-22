@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { FIXTURE_USERS } from '../../fixtures/manifest.ts';
-import { ConfigError } from '../config.ts';
+import { ConfigError, githubIssuer } from '../config.ts';
 import type { AppConfig } from '../config.ts';
 import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
@@ -10,6 +10,8 @@ import type { AuthService, AuthenticatedRequest, Store } from '../core/ports.ts'
 import type { Session, User } from '../core/types.ts';
 import { API_TIMEOUT_MS, apiHeaders, githubUnavailable, requestUserToken, requireSecureEndpoint } from '../github/client.ts';
 import { createTokenVault } from '../github/token-vault.ts';
+
+export { githubIssuer } from '../config.ts';
 
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const STATE_MAX_AGE_SECONDS = 600;
@@ -40,12 +42,6 @@ function safeEqual(a: string, b: string): boolean {
 
 function isHttps(url: string): boolean {
   return url.toLowerCase().startsWith('https:');
-}
-
-/** The GitHub instance accounts come from, in one spelling: the API address without a trailing slash. */
-export function githubIssuer(apiBaseUrl: string): string {
-  const url = new URL(apiBaseUrl);
-  return `${url.origin}${url.pathname.replace(/\/+$/, '')}`;
 }
 
 export function createAuthService(deps: { config: AppConfig; store: Store; clock?: Clock; fetch?: typeof fetch }): AuthService {

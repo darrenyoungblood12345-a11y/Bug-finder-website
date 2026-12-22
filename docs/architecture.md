@@ -49,8 +49,8 @@ personal agent, answers questions about all of the user's projects together.
 2. **No fake success.** Only an assertion can pass or fail. Source checks flag or do not
    flag. `skipped`, `unsupported`, `error` and a failed job are shown as such and never
    counted as a pass. A missing check is not a fix.
-3. **A finding is `verified_fixed` only** when one run of the same check passed (or reported
-   the item satisfied) on a commit that descends, as confirmed by GitHub, from every commit
+3. **A finding is `verified_fixed` only** when one run of the same check reported the item
+   satisfied (a pass that did not report it says nothing about it) on a commit that descends, as confirmed by GitHub, from every commit
    where the problem was observed. A run on one of those commits, or on a commit whose
    relation to any of them is unknown, resolves nothing. The status is projected from all
    stored results, so it does not depend on the order runs finish in; when several runs
@@ -87,8 +87,9 @@ per-project assistant (`/projects/:projectId/assistant`) and does not change it.
   stated results against the cited records. It cannot reliably read which project a sentence is
   about, so repository names never support or contradict a statement; they only add doubt
   (`src/personal-agent/claims.ts`): a statement that names a project, or follows the mention of
-  one, and rests on another project's record is kept with the "not checked" note. A project
-  named only after the statement is not seen. To make the binding visible either way, each link
+  one, and rests on another project's record is kept with the "not checked" note. So is
+  every reply that cites a record and holds a sentence not positively checked
+  (`src/assistant/verified.ts`). To make the binding visible either way, each link
   names its record's project, looked up in the user's stored records when the page is rendered.
 - **Storage.** The conversation is stored per user in `personal_agent_messages`.
 - **No agent.** In fixture mode, and in live mode without an agent host, answers come straight
@@ -99,8 +100,17 @@ per-project assistant (`/projects/:projectId/assistant`) and does not change it.
   One user's questions run one after the other in the service, so each prompt is built after
   the answer before it. The agent directory (`src/hermes/agents.ts`) lets one question run at a
   time on the whole site, for every kind of agent, since they share one model; each agent's own
-  line still keeps a single writer per home. Both lines live in the website's memory. A user's
-  eleventh unanswered question is answered from the records with the reason.
+  line (`src/hermes/line.ts`) still keeps a single writer per home. The lines live in the
+  website's memory and are bounded: by how many questions one agent, one user and the whole site
+  may have in them, and by how long a question waits from when it was asked (`MODEL_TIMEOUT_MS`).
+  A question over a bound is answered from the records with the reason. The prompt is built only
+  once the question's turn has come.
+- **Stopping and starting.** When the site stops, it takes no more questions, answers the
+  unanswered ones from the records with the reason, and stops the run on the agent host before
+  the database closes (`stopAnswering` in `src/compose.ts`, at most 15 seconds). A run is recorded
+  in `agent_runs` from before it is started until it is over and its session is deleted. Rows
+  found at a start are runs left behind: they are stopped and their sessions deleted before their
+  agent is asked anything else. No question is ever asked again by the site itself.
 - **No reply.** When the agent cannot be reached or set up, does not pass the checks made
   before a question, or its run fails, times out or ends without an answer, the user gets an
   outage notice followed by an answer from the records.

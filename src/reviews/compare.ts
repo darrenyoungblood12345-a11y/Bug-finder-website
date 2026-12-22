@@ -4,6 +4,7 @@ import type { CheckComparison, ComparisonSideState, ObservationChange, RunCompar
 import type { CheckRef, CheckResultWithObservations, CommitRelation, Finding, ObservationWithEvidence, Run, RunReport } from '../core/types.ts';
 import { commitsNotBehind, evidenceReader, observationPath, projectFinding, relationLookup, speaksFor, speaksForItem } from './ledger.ts';
 import type { EvidenceReader, Relation } from './ledger.ts';
+import { inputEvidence } from './reconcile.ts';
 import { clause, outcomeWords, relationWords, shortSha } from './text.ts';
 
 /**
@@ -113,7 +114,12 @@ function judge(
     return { change: 'still_present', explanation: `Reported on commit ${baseShort} and still reported on commit ${headShort}.` };
   }
   if (isProblem(hObs)) {
-    if (baseResult.checkId === CHECK_INPUT_NOT_LOGGED.id && !passedFor(baseResult, bObs)) {
+    // Absent from the base run only means "new" when the base run looked at it.
+    const path = hObs ? observationPath(hObs) : null;
+    if (!speaksForItem(baseResult, bObs, path)) {
+      if (baseResult.kind !== 'assertion') {
+        return { change: 'not_evaluated', explanation: `Flagged on commit ${headShort}, but the base run's result on commit ${baseShort} does not show that ${path ?? 'the flagged code'} was reviewed in full, so it cannot be called new.` };
+      }
       return { change: 'not_evaluated', explanation: `The head run reported this item, but the base run on commit ${baseShort} did not evaluate it, so it cannot be called new.` };
     }
     return { change: 'new', explanation: `Reported on commit ${headShort} but not in the base run on commit ${baseShort}.` };
@@ -125,16 +131,18 @@ function judge(
         explanation: `The head run on commit ${headShort} did not report on this item, so it is not a pass and not a fix.`,
       };
     }
-    const mixedInput = headResult.checkId === CHECK_INPUT_NOT_LOGGED.id && headResult.outcome === 'fail' && hObs?.status === 'satisfied';
+    // The input-logging check speaks for one item and only for what the lab submitted: say so.
+    const inputItem = headResult.checkId === CHECK_INPUT_NOT_LOGGED.id && hObs?.status === 'satisfied';
+    const evidence = inputItem ? ` The evidence: ${inputEvidence(hObs.key, headResult.checkVersion, headShort, hObs.evidence)}` : '';
     if (relation === 'ahead') {
-      return { change: 'fixed', explanation: mixedInput
-        ? `This item was violated on commit ${baseShort}, and the head run reported that this item was satisfied on commit ${headShort}, a newer descendant commit.`
+      return { change: 'fixed', explanation: inputItem
+        ? `This item was violated on commit ${baseShort}, and the head run reported that this item was satisfied on commit ${headShort}, a newer descendant commit.${evidence}`
         : `Failed on commit ${baseShort} and passed on commit ${headShort}, a newer descendant commit.` };
     }
     return {
       change: 'passed_not_newer',
-      explanation: mixedInput
-        ? `The head run reported that this item was satisfied on commit ${headShort}, but this does not count as a fix because ${relationWords(relation)}.`
+      explanation: inputItem
+        ? `The head run reported that this item was satisfied on commit ${headShort}, but this does not count as a fix because ${relationWords(relation)}.${evidence}`
         : `Passed on commit ${headShort}, but this does not count as a fix because ${relationWords(relation)}.`,
     };
   }
@@ -158,7 +166,7 @@ function judge(
       explanation: `Flagged on commit ${baseShort} and not flagged on commit ${headShort}, a newer commit; not flagged is not proof of a fix.`,
     };
   }
-  // An assertion that failed on other items without reporting this key never evaluated it.
+  // An assertion that passed or failed on other items without reporting this key never evaluated it.
   const unreported = [base, head].filter((side, i) => {
     const result = side.result as CheckResultWithObservations;
     return result.kind === 'assertion' && !passedFor(result, i === 0 ? bObs : hObs);
@@ -166,23 +174,24 @@ function judge(
   if (unreported.length > 0) {
     const reasons = unreported.map((s) => s.result?.checkId === CHECK_INPUT_NOT_LOGGED.id
       ? `in the ${s.label} run (commit ${shortSha(s.run.commitSha)}) the check did not report a satisfied observation for this item`
-      : `in the ${s.label} run (commit ${shortSha(s.run.commitSha)}) the check failed on other items without reporting on this one`);
+      : `in the ${s.label} run (commit ${shortSha(s.run.commitSha)}) the check ${s.result?.outcome === 'pass' ? 'passed' : 'failed'} on other items without reporting on this one`);
     return {
       change: 'not_evaluated',
       explanation: `Not evaluated because ${reasons.join(', and ')}; this is not a pass and not a fix.`,
     };
   }
   if (passedFor(baseResult, bObs) && passedFor(headResult, hObs)) {
-    return { change: 'unchanged_ok', explanation: `Satisfied on both commit ${baseShort} and commit ${headShort}.` };
+    const evidence = headResult.checkId === CHECK_INPUT_NOT_LOGGED.id && hObs ? ` The evidence in the head run: ${inputEvidence(hObs.key, headResult.checkVersion, headShort, hObs.evidence)}` : '';
+    return { change: 'unchanged_ok', explanation: `Satisfied on both commit ${baseShort} and commit ${headShort}.${evidence}` };
   }
   return { change: 'unchanged_ok', explanation: `Not reported as a problem on commit ${baseShort} or commit ${headShort}.` };
 }
 
 /** A pairwise fix whose finding is still open: say so, and why, instead of implying it is closed. */
-function stillOpenExplanation(store: Store, reader: EvidenceReader, relation: Relation, head: Run, finding: Finding, change: 'fixed' | 'no_longer_flagged', mixedInput: boolean): string {
+function stillOpenExplanation(store: Store, reader: EvidenceReader, relation: Relation, head: Run, finding: Finding, change: 'fixed' | 'no_longer_flagged', inputItem: boolean): string {
   const unsettled = commitsNotBehind(projectFinding(store, reader, finding, relation), head.commitSha, relation);
   const headShort = shortSha(head.commitSha);
-  if (mixedInput && change === 'fixed') {
+  if (inputItem && change === 'fixed') {
     const intro = `The head run reported that this item was satisfied on commit ${headShort}, a newer commit than the base run's, but the finding is still open`;
     if (unsettled.length === 0) return `${intro} (last seen on ${shortSha(finding.lastSeenCommitSha)}).`;
     return `${intro} because it was also violated on ${unsettled.map(shortSha).join(', ')}, which commit ${headShort} is not known to descend from, and no run where this item was satisfied is known to descend from every commit where it was violated.`;
@@ -248,8 +257,8 @@ export function compareReports(store: Store, baseReport: RunReport, headReport: 
       let { change, explanation } = judged;
       // The pairwise result never stands in for the finding's status: an open finding is not fixed.
       if (finding && finding.status === 'open' && (change === 'fixed' || change === 'no_longer_flagged')) {
-        const mixedInput = ref.id === CHECK_INPUT_NOT_LOGGED.id && headSide.result?.outcome === 'fail' && hObs?.status === 'satisfied';
-        explanation = stillOpenExplanation(store, reader, lookup, head, finding, change, mixedInput);
+        const inputItem = ref.id === CHECK_INPUT_NOT_LOGGED.id && hObs?.status === 'satisfied';
+        explanation = stillOpenExplanation(store, reader, lookup, head, finding, change, inputItem);
         change = change === 'fixed' ? 'passed_finding_open' : 'not_flagged_finding_open';
       }
       return {

@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Services } from '../../compose.ts';
-import { findCatalogEntry } from '../../checks/catalog.ts';
+import { findSelectableCheck } from '../../checks/catalog.ts';
 import {
   AccessRevokedError,
   AppError,
@@ -13,13 +13,16 @@ import {
   ValidationError,
 } from '../../core/errors.ts';
 import { isId } from '../../core/ids.ts';
+import { checkRefKey } from '../../lab/contract.ts';
 import type { RepoRef } from '../../core/ports.ts';
-import type { CheckRef, Citation, Project, User } from '../../core/types.ts';
+import type { CheckRef, Citation, Project, Run, User } from '../../core/types.ts';
 import { GITHUB_UNAVAILABLE } from '../errors.ts';
+import { collectProjectExport, collectRunExport, exportFileName, projectExportMarkdown, runExportMarkdown } from '../../reviews/export.ts';
 import { formField, idParam, newRequestToken, pageContext, requireAuth, requirePost, sendHtml, textField } from '../context.ts';
-import { formatTime } from '../labels.ts';
+import { formatTime, shortSha } from '../labels.ts';
 import { renderAssistant } from '../views/assistant.ts';
 import { renderCompare } from '../views/compare.ts';
+import { renderExport } from '../views/export.ts';
 import { renderFinding } from '../views/finding.ts';
 import { NEWEST_MESSAGE_ID, renderPersonalAgent } from '../views/personal-agent.ts';
 import { renderProject } from '../views/project.ts';
@@ -48,7 +51,7 @@ export function repoRefOf(project: Project): RepoRef {
   return { id: project.repoId, fullName: project.repoFullName, private: false, defaultBranch: project.defaultBranch, installationId: project.installationId };
 }
 
-/** Parses `id@version` values from the form against the catalog. */
+/** Parses `id@version` values from the form against the checks a new review may ask for. */
 export function parseCheckRefs(value: unknown): CheckRef[] {
   const list = value === undefined ? [] : Array.isArray(value) ? value : [value];
   if (list.length === 0) throw new ValidationError('Choose at least one check');
@@ -56,7 +59,7 @@ export function parseCheckRefs(value: unknown): CheckRef[] {
     if (typeof item !== 'string') throw new ValidationError('Unknown check');
     const match = /^([a-z][a-z0-9-]{2,48})@([0-9]{1,4})$/.exec(item);
     const ref = match ? { id: match[1] as string, version: match[2] as string } : null;
-    if (!ref || !findCatalogEntry(ref)) throw new ValidationError('Unknown check');
+    if (!ref || !findSelectableCheck(ref)) throw new ValidationError('Unknown check');
     return ref;
   });
 }
@@ -117,12 +120,31 @@ export function runsCursor(query: unknown): string | undefined {
   return value;
 }
 
-async function projectView(services: Services, user: User, stored: Project, message: Message | null, runsBefore?: string, selection: ReviewSelection | null = null): Promise<ProjectView> {
+/** Which part of the run history a project page shows. */
+interface HistoryQuery {
+  before?: string;
+  /** The run chosen as comparison base, kept while the person moves between pages. */
+  compareBase?: Run;
+}
+
+/** Reads `runs_before` and `compare_base`. The base must be a run of this project. */
+function historyQuery(services: Services, userId: string, projectId: string, query: unknown): HistoryQuery {
+  const before = runsCursor(query);
+  const value = ((query ?? {}) as Record<string, unknown>)['compare_base'];
+  if (value === undefined || value === '') return { before };
+  if (!isId(value, 'run')) throw new ValidationError('compare_base must be a run id');
+  const compareBase = services.store.getRun(userId, value);
+  if (!compareBase || compareBase.projectId !== projectId) throw new NotFoundError();
+  return { before, compareBase };
+}
+
+async function projectView(services: Services, user: User, stored: Project, message: Message | null, history: HistoryQuery = {}, selection: ReviewSelection | null = null): Promise<ProjectView> {
   let lab: ProjectView['lab'];
   try {
-    lab = await services.reviews.labStatus();
+    const status = await services.reviews.labStatus();
+    lab = { online: status.online, detail: status.detail, checks: status.checks?.map(checkRefKey) ?? null };
   } catch {
-    lab = { online: false, detail: null };
+    lab = { online: false, detail: null, checks: null };
   }
   let project = stored;
   let commits: CommitListState = { state: 'not_loaded' };
@@ -144,6 +166,7 @@ async function projectView(services: Services, user: User, stored: Project, mess
       else commits = { state: 'unavailable' };
     }
   }
+  const runsBefore = history.before;
   const page = services.store.listRunsPage(user.id, project.id, { before: runsBefore });
   return {
     project,
@@ -151,6 +174,7 @@ async function projectView(services: Services, user: User, stored: Project, mess
     runs: page.runs,
     runsBefore: runsBefore ?? null,
     nextRunsBefore: page.nextBefore,
+    compareBase: history.compareBase ?? null,
     latestRun: runsBefore === undefined ? (page.runs[0] ?? null) : (services.store.listRuns(user.id, project.id, { limit: 1 })[0] ?? null),
     findings: services.store.listFindings(user.id, project.id),
     commits,
@@ -169,11 +193,11 @@ async function sendProjectPage(
   projectId: string,
   message: Message | null,
   status = 200,
-  runsBefore?: string,
+  history: HistoryQuery = {},
   selection: ReviewSelection | null = null,
 ) {
   const project = ownedProject(services, user.id, projectId);
-  return sendHtml(reply, renderProject(pageContext(services, request), await projectView(services, user, project, message, runsBefore, selection)), status);
+  return sendHtml(reply, renderProject(pageContext(services, request), await projectView(services, user, project, message, history, selection)), status);
 }
 
 /**
@@ -210,6 +234,45 @@ async function sendPersonalAgentPage(services: Services, request: FastifyRequest
     }),
     refused ? 400 : 200,
   );
+}
+
+interface Export {
+  markdown: string;
+  fileName: string;
+}
+
+/** A run's export under the rules of the run page: synced first, and a 404 for another user's run or another mode's. */
+async function runExport(services: Services, userId: string, rawId: unknown): Promise<Export & { runId: string; syncFailed: boolean; labUnreachableSince: string | null }> {
+  const runId = idParam(rawId, 'run');
+  let syncFailed = false;
+  try {
+    if ((await services.reviews.syncRun(userId, runId)) === null) throw new NotFoundError();
+  } catch (err) {
+    if (err instanceof NotFoundError) throw err;
+    services.logger.warn(`web: syncing run ${runId} failed: ${err instanceof Error ? err.name : 'unknown error'}`);
+    syncFailed = true;
+  }
+  const data = collectRunExport(services.store, userId, runId, services.clock.now().toISOString());
+  if (!data || data.report.run.mode !== services.config.mode) throw new NotFoundError();
+  const { run, project } = data.report;
+  return {
+    markdown: runExportMarkdown(data, { baseUrl: services.config.publicBaseUrl, syncFailed }),
+    fileName: exportFileName(project.repoFullName, shortSha(run.commitSha)),
+    runId,
+    syncFailed,
+    labUnreachableSince: run.labUnreachableSince,
+  };
+}
+
+function projectExport(services: Services, userId: string, rawId: unknown): Export & { projectId: string } {
+  const project = ownedProject(services, userId, rawId);
+  const data = collectProjectExport(services.store, userId, project.id, services.clock.now().toISOString());
+  if (!data) throw new NotFoundError();
+  return { markdown: projectExportMarkdown(data, { baseUrl: services.config.publicBaseUrl }), fileName: exportFileName(project.repoFullName, 'all-findings'), projectId: project.id };
+}
+
+function sendMarkdown(reply: FastifyReply, { markdown, fileName }: Export): FastifyReply {
+  return reply.type('text/markdown; charset=utf-8').header('content-disposition', `attachment; filename="${fileName}"`).send(markdown);
 }
 
 export function registerPageRoutes(app: FastifyInstance, services: Services): void {
@@ -249,7 +312,8 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
 
   app.get('/projects/:projectId', async (request, reply) => {
     const { user } = requireAuth(services, request);
-    return sendProjectPage(services, request, reply, user, params(request)['projectId'] ?? '', null, 200, runsCursor(request.query));
+    const project = ownedProject(services, user.id, params(request)['projectId']);
+    return sendProjectPage(services, request, reply, user, project.id, null, 200, historyQuery(services, user.id, project.id, request.query));
   });
 
   app.post('/projects/:projectId/reviews', async (request, reply) => {
@@ -315,6 +379,30 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
     });
     const previousRunId = store.getPreviousRun(user.id, runId)?.id ?? null;
     return sendHtml(reply, renderRun(pageContext(services, request), { report, syncFailed, events, previousRunId }));
+  });
+
+  app.get('/runs/:runId/export', async (request, reply) => {
+    const { user } = requireAuth(services, request);
+    const { runId, markdown, syncFailed, labUnreachableSince } = await runExport(services, user.id, params(request)['runId']);
+    const view = { heading: 'Export of this review', markdown, syncFailed, labUnreachableSince, downloadUrl: `/runs/${runId}/export.md`, back: { href: `/runs/${runId}`, label: 'Back to the review' } };
+    return sendHtml(reply, renderExport(pageContext(services, request), view));
+  });
+
+  app.get('/runs/:runId/export.md', async (request, reply) => {
+    const { user } = requireAuth(services, request);
+    return sendMarkdown(reply, await runExport(services, user.id, params(request)['runId']));
+  });
+
+  app.get('/projects/:projectId/export', async (request, reply) => {
+    const { user } = requireAuth(services, request);
+    const { projectId, markdown } = projectExport(services, user.id, params(request)['projectId']);
+    const view = { heading: 'Export of all findings', markdown, downloadUrl: `/projects/${projectId}/export.md`, back: { href: `/projects/${projectId}`, label: 'Back to the project' } };
+    return sendHtml(reply, renderExport(pageContext(services, request), view));
+  });
+
+  app.get('/projects/:projectId/export.md', async (request, reply) => {
+    const { user } = requireAuth(services, request);
+    return sendMarkdown(reply, projectExport(services, user.id, params(request)['projectId']));
   });
 
   app.get('/findings/:findingId', async (request, reply) => {

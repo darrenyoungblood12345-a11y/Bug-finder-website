@@ -179,6 +179,77 @@ describe('run history beyond the newest 50', () => {
     expect(world.services.store.getPreviousRun(userId, ids[0]!)).toBeNull();
   });
 
+  it('lets any two runs be compared, also when they are on different pages', async () => {
+    const world = makeWorld();
+    const alex = await signIn(world.app);
+    const userId = userIdOf(world, alex);
+    const projectId = await addProject(alex, SHOP.id);
+    const ids = addRuns(world, userId, projectId, 120);
+    const options = (body: string, name: string) => {
+      const select = new RegExp(`<select name="${name}">(.*?)</select>`, 's').exec(body)?.[1] ?? '';
+      return {
+        all: [...select.matchAll(/<option value="(run_[0-9a-z]+)"/g)].map((m) => m[1]),
+        chosen: [...select.matchAll(/<option value="(run_[0-9a-z]+)" selected/g)].map((m) => m[1]),
+      };
+    };
+
+    // ids[119]..ids[70] are on the first page, ids[69]..ids[20] on the second, the rest on the third.
+    const first = await alex.get(`/projects/${projectId}`);
+    expect(options(first.body, 'base').chosen).toEqual([ids[118]]);
+    expect(options(first.body, 'head').chosen).toEqual([ids[119]]);
+    expect(first.body).toContain('These lists hold the runs on this page');
+    expect(first.body).toContain(`href="/projects/${projectId}?compare_base=${ids[90]}"`);
+
+    // Choose a run of the first page as base, then walk to the older pages with the link shown.
+    let page = await alex.get(`/projects/${projectId}?compare_base=${ids[90]}`);
+    for (const reachable of [ids[69], ids[19]]) {
+      const older = /href="([^"]+)">Older runs</.exec(page.body)?.[1]?.replaceAll('&amp;', '&');
+      expect(older).toContain(`compare_base=${ids[90]}`);
+      page = await alex.get(older!);
+      expect(page.status).toBe(200);
+      expect(options(page.body, 'base').chosen).toEqual([ids[90]]);
+      expect(options(page.body, 'head').chosen).toEqual([reachable]);
+      expect(options(page.body, 'head').all).toContain(ids[90]);
+    }
+    const compared = await alex.get(`/projects/${projectId}/compare?base=${ids[90]}&head=${ids[5]}`);
+    expect(compared.status).toBe(200);
+
+    // The other direction: an old base, compared with a run on the first page.
+    const back = await alex.get(`/projects/${projectId}?compare_base=${ids[0]}`);
+    expect(options(back.body, 'base').chosen).toEqual([ids[0]]);
+    expect(options(back.body, 'head').all).toContain(ids[75]);
+  });
+
+  it('never says that runs are missing when they are on another page', async () => {
+    const world = makeWorld();
+    const alex = await signIn(world.app);
+    const userId = userIdOf(world, alex);
+    const projectId = await addProject(alex, SHOP.id);
+    const ids = addRuns(world, userId, projectId, 51);
+
+    // One run is left for the second page: it can still be compared with the latest.
+    const last = await alex.get(`/projects/${projectId}?runs_before=${ids[1]}`);
+    expect(last.body).not.toContain('Two runs are needed to compare.');
+    expect(last.body).toContain(`<option value="${ids[0]}" selected>`);
+    expect(last.body).toContain(`<option value="${ids[50]}" selected>`);
+
+    const past = await alex.get(`/projects/${projectId}?runs_before=${ids[0]}`);
+    expect(past.body).not.toContain('No runs yet. Pick a commit');
+    expect(past.body).not.toContain('Two runs are needed to compare.');
+    expect(past.body).toContain('Newest runs');
+  });
+
+  it('takes only a run of this project as the comparison base', async () => {
+    const world = makeWorld();
+    const alex = await signIn(world.app);
+    const projectId = await addProject(alex, SHOP.id);
+    const [mine] = addRuns(world, userIdOf(world, alex), projectId, 1);
+    const blake = await signIn(world.app, 'fixture-blake');
+    const blakeProject = await addProject(blake, SHOP.id);
+    expect((await blake.get(`/projects/${blakeProject}?compare_base=${mine}`)).status).toBe(404);
+    expect((await alex.get(`/projects/${projectId}?compare_base=nope`)).status).toBe(400);
+  });
+
   it('the project endpoint pages too, owner-scoped', async () => {
     const world = makeWorld();
     const alex = await signIn(world.app);

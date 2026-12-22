@@ -64,7 +64,7 @@ export interface NewRun {
 
 /** Fields the review service may change on a run after it is created. */
 export type RunPatch = Partial<
-  Pick<Run, 'labJobId' | 'state' | 'attempt' | 'progress' | 'failure' | 'labRunner' | 'labWorkerId' | 'labUnreachableSince' | 'reconciled' | 'startedAt' | 'finishedAt'>
+  Pick<Run, 'labJobId' | 'state' | 'attempt' | 'progress' | 'failure' | 'labRunner' | 'labWorkerId' | 'labUnreachableSince' | 'reconciled' | 'startedAt' | 'finishedAt' | 'modelUsage'>
 >;
 
 export interface NewFinding {
@@ -262,6 +262,15 @@ export interface Store {
   }): PersonalAgentMessage;
   /** Oldest first; with a limit, the newest `limit` messages, still oldest first. Scoped by user. */
   listPersonalAgentMessages(userId: string, options?: { limit?: number }): PersonalAgentMessage[];
+
+  // ---- runs on the agent host (src/hermes/client.ts) ------------------------------------
+  /** Records that a run of this agent is about to be started. Returns the id of the record. */
+  beginAgentRun(agentName: string): string;
+  setAgentRunId(id: string, runId: string): void;
+  /** Removes the record: the run is over and cleaned up. Safe to call twice. */
+  endAgentRun(id: string): void;
+  /** Oldest first. */
+  listAgentRuns(): AgentRun[];
 }
 
 // =======================================================================================
@@ -388,7 +397,11 @@ export interface ModelChatRequest {
 export interface ModelChatResponse {
   content: string;
   model: string;
-  usage: { promptTokens: number; completionTokens: number } | null;
+  /**
+   * The model server's own counts, or null when it sent none that can be used. A count it did not
+   * send is left out. `cachedPromptTokens` is part of `promptTokens`, `reasoningTokens` of `completionTokens`.
+   */
+  usage: { promptTokens: number; completionTokens: number; totalTokens?: number; cachedPromptTokens?: number; reasoningTokens?: number } | null;
   /** True when the server reports that the reply stopped at a length limit instead of at its end. */
   truncated?: boolean;
 }
@@ -407,6 +420,26 @@ export interface ModelClient {
   estimateTokens(text: string): number;
 }
 
+/** The chat client of one agent. Questions wait in line, on the whole site and per agent. */
+export interface AgentClient extends ModelClient {
+  /**
+   * Resolves when this agent may be asked, so that the prompt is built then and not held while
+   * the question waits. The turn is for a `chat` called right afterwards, without waiting for
+   * anything else first; otherwise it is given back, and `chat` waits in line itself. Throws
+   * AgentBusyError when the line is full, or after `longestMs` (by default the directory's own limit).
+   */
+  waitForTurn?(longestMs?: number): Promise<void>;
+}
+
+/** A run on the agent host that is not known to be over and cleaned up. */
+export interface AgentRun {
+  id: string;
+  agentName: string;
+  /** Hermes's name for the run and its session. Null until Hermes has said it. */
+  runId: string | null;
+  startedAt: string;
+}
+
 /**
  * One personal agent per (user, project), each with its own home on the agent host
  * (src/hermes). The website only ever names an agent from ids it has already authorized;
@@ -421,7 +454,7 @@ export interface AgentDirectory {
    * when it does not exist yet. Throws InferenceUnavailableError when the agent cannot be
    * reached or created. The caller must already have checked that the project is the user's.
    */
-  clientFor(userId: string, projectId: string): Promise<ModelClient>;
+  clientFor(userId: string, projectId: string): Promise<AgentClient>;
   /**
    * Whether this user's agent for this project can answer, told apart from whether the agent
    * host's gateway is reachable. Never creates anything and never throws. `agent` is "ready"
@@ -435,9 +468,14 @@ export interface AgentDirectory {
    * when it does not exist yet. Throws InferenceUnavailableError when the agent cannot be
    * reached or created.
    */
-  personalClientFor(userId: string): Promise<ModelClient>;
+  personalClientFor(userId: string): Promise<AgentClient>;
   /** As `readiness`, for the user's personal agent. Never creates anything and never throws. */
   personalReadiness?(userId: string): Promise<AgentReadiness>;
+  /**
+   * For when the site stops: turns every waiting and later question away, gives up on the one
+   * being answered, and resolves when its run is stopped and cleaned up. The caller bounds the wait.
+   */
+  stop?(): Promise<void>;
 }
 
 export interface AgentReadiness {
@@ -539,7 +577,8 @@ export interface AccessRecheck extends Project {
 export interface ReviewService {
   /** Operator-approved checks, in display order. */
   listChecks(): CatalogEntry[];
-  labStatus(): Promise<{ online: boolean; detail: string | null }>;
+  /** `checks` is what the connected lab says it accepts. Present only when it is online. */
+  labStatus(): Promise<{ online: boolean; detail: string | null; checks?: CheckRef[] }>;
   /**
    * Rechecks repository access with GitHub and records the result on the project.
    * Returns the updated project, or null if the user does not own it.
@@ -551,8 +590,10 @@ export interface ReviewService {
    * repeated requestToken with the same commit and checks (a different selection is a
    * ValidationError), recheck access (AccessRevokedError), resolve the commit
    * (ValidationError if unknown), check the lab is online (LabUnavailableError, nothing
-   * recorded), prepare the snapshot, record the run with its exact job request, submit the
-   * job and attach its id. A refusal by the lab removes the run and rethrows; an answer
+   * recorded) and offers every chosen check (ValidationError, nothing recorded), prepare the
+   * snapshot, record the run with its exact job request, submit the
+   * job and attach its id. A refusal by the lab removes the run (or fails it, when somebody
+   * already opened it) and rethrows; an answer
    * that was lost keeps the run, and syncing submits the same request again.
    * `created` is false when an earlier or concurrent request with the token made the run.
    * Throws NotFoundError when the project is not the user's.
@@ -658,6 +699,11 @@ export interface PersonalAgentService {
   waiting(userId: string): PersonalAgentWaiting[];
   /** Resolves when no question is being answered or waiting. Never rejects. */
   idle(): Promise<void>;
+  /**
+   * For when the site stops: every question without an answer, and any asked later, is answered
+   * from the records at once, with the reason. Resolves when those answers are stored.
+   */
+  stop(): Promise<void>;
   /** The conversation as it is shown: oldest first, each question followed by its own answers. */
   history(userId: string): PersonalAgentMessage[];
   /** The projects whose records the agent is given, in the order the projects page lists them. */

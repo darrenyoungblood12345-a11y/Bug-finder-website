@@ -1,5 +1,6 @@
-import { findCatalogEntry } from '../../checks/catalog.ts';
-import type { CheckResultWithObservations, EvidenceRecord, FindingEvent, ObservationWithEvidence, RunReport } from '../../core/types.ts';
+import { CHECK_INPUT_NOT_LOGGED, catalogTitle, findCatalogEntry } from '../../checks/catalog.ts';
+import type { CheckResultWithObservations, EvidenceRecord, FindingEvent, ModelUsage, ObservationWithEvidence, Run, RunReport } from '../../core/types.ts';
+import { countedCalls, modelTotalsLine, modelUsageNotes, noAnswerLine, noModelUsageLine } from '../../reviews/model-use.ts';
 import { html, jsonBlock } from '../html.ts';
 import type { SafeHtml } from '../html.ts';
 import {
@@ -7,7 +8,9 @@ import {
   FINDING_EVENT_LABELS,
   INCOMPLETE_LABEL,
   describeLocation,
+  formatCount,
   formatDuration,
+  formatShare,
   formatTime,
   noResultBadge,
   outcomeBadge,
@@ -42,10 +45,10 @@ function writingBlock(e: EvidenceRecord): SafeHtml | null {
       <strong>Written by ${model} as ${userType}</strong>
       <span class="muted">for ${input ? `${input} \u203a ` : ''}${field}</span>
       ${inLogs === true
-        ? html`<span class="badge badge--fail">Found in the logs</span>`
+        ? html`<span class="badge badge--fail">Found in the captured output</span>`
         : inLogs === false
-          ? html`<span class="badge badge--pass">Not in the logs</span>`
-          : ''}
+          ? html`<span class="badge badge--neutral">${e.data.text_searched === true ? 'Marker and text not found in the captured output' : 'Marker not found in the captured output'}</span>`
+          : html`<span class="badge badge--noverdict">Not evaluated</span>`}
     </p>
     <blockquote class="writing" dir="auto">${text}</blockquote>
   </div>`;
@@ -89,6 +92,10 @@ export function observationBlock(o: ObservationWithEvidence): SafeHtml {
   </div>`;
 }
 
+/** Shown with every input-logging result, older stored ones included, whatever their own words say. */
+const INPUT_MARKER_NOTE =
+  'This check submits generated test entries and looks for them, and for the synthetic password, in the output the lab captured. Not finding them is evidence about those entries, not proof about all user input.';
+
 function checkBlock(title: string, kindLabel: string, result: CheckResultWithObservations | null, finished: boolean): SafeHtml {
   if (!result) {
     return html`<article class="card check">
@@ -102,9 +109,62 @@ function checkBlock(title: string, kindLabel: string, result: CheckResultWithObs
     <p class="muted">${kindLabel} &middot; ${formatDuration(result.durationMs)}</p>
     <p>${outcomeBadge(result.outcome)}</p>
     <p>${result.summary}</p>
+    ${result.checkId === CHECK_INPUT_NOT_LOGGED.id ? html`<p class="muted">${INPUT_MARKER_NOTE}</p>` : ''}
     ${result.reason ? html`<p><strong>Reason:</strong> ${result.reason}</p>` : ''}
     ${result.observations.map(observationBlock)}
   </article>`;
+}
+
+/** `stale`: the lab could not be asked just now, so what is shown is what it said last. */
+function modelUsageBlock(usage: ModelUsage, run: Run, stale: boolean): SafeHtml {
+  const active = run.state === 'queued' || run.state === 'running';
+  const { contextTokens: window, inFlight } = usage;
+  const waiting = active && inFlight !== null;
+  const largest = active ? 'largest prompt so far' : 'largest prompt';
+  const context =
+    window === null
+      ? `${formatCount(usage.largestPromptTokens)} tokens (${largest}); the size of this model's context window is not configured`
+      : `${formatCount(usage.largestPromptTokens)} of ${formatCount(window)} tokens, ${formatShare(usage.largestPromptTokens, window)} (${largest})`;
+  return html`<div class="model-usage">
+    <h3>${usage.model}</h3>
+    <dl class="facts">
+      ${waiting
+        ? html`<dt>${stale ? 'When last reported' : 'Right now'}</dt>
+          <dd><span class="badge badge--active">Waiting for the model's reply</span> since ${formatTime(inFlight.startedAt)}.
+            Prompt: about ${formatCount(inFlight.promptTokensEstimate)} tokens${window === null ? '' : `, ${formatShare(inFlight.promptTokensEstimate, window)} of the configured context window`} (estimate).</dd>`
+        : active
+          ? html`<dt>${stale ? 'When last reported' : 'Right now'}</dt><dd>Not working on a request</dd>`
+          : ''}
+      <dt>Answered calls</dt><dd>${formatCount(usage.calls)}</dd>
+      ${countedCalls(usage) > 0
+        ? html`<dt>Configured context window</dt><dd>${context}</dd>
+          <dt>Input tokens</dt><dd>${formatCount(usage.inputTokens)}${usage.cachedInputTokens === null ? '' : `, of which ${formatCount(usage.cachedInputTokens)} reported as cached`}</dd>
+          <dt>Output tokens</dt><dd>${formatCount(usage.outputTokens)}${usage.reasoningTokens === null ? '' : `, of which ${formatCount(usage.reasoningTokens)} reported as reasoning`}</dd>
+          <dt>Total tokens</dt><dd>${formatCount(usage.totalTokens)}</dd>`
+        : ''}
+      ${usage.callsWithoutUsage > 0
+        ? html`<dt>Not counted</dt><dd>${formatCount(usage.callsWithoutUsage)} of ${formatCount(usage.calls)} answered calls: the model server sent no token counts with ${usage.callsWithoutUsage === 1 ? 'that reply' : 'those replies'}.</dd>`
+        : ''}
+    </dl>
+    ${usage.calls === 0 ? html`<p class="muted">${noAnswerLine(run)}</p>` : ''}
+  </div>`;
+}
+
+function modelSection(run: Run, stale: boolean): SafeHtml {
+  const usage = run.modelUsage ?? [];
+  if (usage.length === 0) {
+    return html`<section class="card">
+        <h2>Model</h2>
+        <p class="muted">${noModelUsageLine(run)}</p>
+      </section>`;
+  }
+  const totals = modelTotalsLine(usage);
+  return html`<section class="card">
+        <h2>Model</h2>
+        ${usage.map((entry) => modelUsageBlock(entry, run, stale))}
+        ${totals ? html`<p>${totals}</p>` : ''}
+        <p class="muted">${modelUsageNotes(run)}</p>
+      </section>`;
 }
 
 export function renderRun(ctx: PageContext, view: RunView): string {
@@ -135,7 +195,8 @@ export function renderRun(ctx: PageContext, view: RunView): string {
   const checkBlocks = run.checksRequested.map((ref) => {
     const result = checks.find((c) => c.checkId === ref.id && c.checkVersion === ref.version) ?? null;
     const entry = findCatalogEntry(ref);
-    const title = entry?.title ?? ref.id;
+    // A retired version keeps the title of its check: the bare id (`input-not-logged`) says more than the check shows.
+    const title = entry?.title ?? catalogTitle(ref.id);
     const kind = result?.kind ?? entry?.kind ?? 'assertion';
     return checkBlock(title, CHECK_KIND_LABELS[kind], result, finished);
   });
@@ -151,10 +212,12 @@ export function renderRun(ctx: PageContext, view: RunView): string {
     title: `Run on ${run.commitSha.slice(0, 7)}`,
     refreshSeconds: active ? 3 : undefined,
     body: html`<h1>Review of ${project.repoFullName}</h1>
+      <p><a class="button" href="/runs/${run.id}/export">Export report</a></p>
       ${view.syncFailed ? notice('warning', 'The latest status could not be fetched from the lab. Showing the stored run.') : ''}
       ${run.labUnreachableSince ? notice('warning', `The lab has been unreachable since ${formatTime(run.labUnreachableSince)}.`) : ''}
       ${failure}
       <section class="card">${status}</section>
+      ${modelSection(run, view.syncFailed || Boolean(run.labUnreachableSince))}
       <h2>Checks</h2>
       ${checkBlocks}
       <section class="card">

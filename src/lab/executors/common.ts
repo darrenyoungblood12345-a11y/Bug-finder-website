@@ -34,7 +34,172 @@ export function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promi
   });
 }
 
-/** How long an app's output must stay the same before the input-logging check takes it as complete. */
+/**
+ * How the input-logging check knows it has read everything an app had to print. Quiet output
+ * proves nothing: the app may hold entries in memory and print them a minute later. So the
+ * app runs with a small preload, and once the requests are answered the lab asks it to drain:
+ * it stops listening, drops its connections, and is then left to finish whatever it still has
+ * scheduled. A Node process ends by itself when nothing is left to run; the preload marks that
+ * end with DRAINED_EXIT_CODE, but only when it can account for everything that could still have
+ * printed (see DRAIN_PRELOAD). Output read to its end after such an exit is complete. An app
+ * that does not get there within DRAIN_WAIT_MS (a repeating timer, a long batch), crashes, ends
+ * itself with process.exit(), or leaves anything behind may have had more to print, so its
+ * output is not complete.
+ */
+export const DRAIN_SIGNAL = 'SIGUSR2';
+export const DRAINED_EXIT_CODE = 93;
+export const DRAIN_WAIT_MS = 10_000;
+
+/**
+ * Until the signal it only watches: the app's timers, and its waits on shared memory. At the
+ * signal, timers that would not have kept the process alive are made to, so a batch waiting on
+ * one is printed instead of lost.
+ *
+ * The exit code is decided last, after every `exit` listener of the app, and DRAINED_EXIT_CODE
+ * needs all of this. Anything unknown, or any error while finding out, means not drained:
+ * - `beforeExit` came exactly once: nothing was scheduled after the app first ran dry;
+ * - no exit code was set, which a crash does, and the app did not signal itself. An explicit
+ *   process.exit() ends in process.reallyExit, which never passes the code on;
+ * - no timer, immediate or shared-memory wait is left;
+ * - Node's own report, which also lists what does not keep a process alive, shows no worker
+ *   thread, no native library loaded since the start, and no active handle (socket, pipe, child
+ *   process, file watcher, message port, signal handler) besides those every process has. Its
+ *   timer handles say nothing: Node and V8 use some themselves, so timers are tracked here;
+ * - no child process is alive, also one that was handed over by a child that ended. In a
+ *   container the app is process 1, and every other process ends with it;
+ * - nothing written to stdout or stderr is still waiting there.
+ */
+const DRAIN_PRELOAD = `
+import { createHook } from 'node:async_hooks';
+import { readdirSync, readFileSync } from 'node:fs';
+import net from 'node:net';
+import { isMainThread } from 'node:worker_threads';
+
+if (isMainThread) {
+  const report = process.report;
+  const getReport = report.getReport;
+  const look = () => {
+    // Without this it looks up the host name of every connection.
+    const before = report.excludeNetwork;
+    report.excludeNetwork = true;
+    const seen = getReport.call(report);
+    report.excludeNetwork = before;
+    return typeof seen === 'string' ? JSON.parse(seen) : seen;
+  };
+  const countAsync = (seen) => seen.libuv.filter((h) => h.type === 'async' && h.is_active).length;
+  const start = look();
+  const asyncAtStart = countAsync(start);
+  const librariesAtStart = new Set(start.sharedObjects);
+
+  const later = queueMicrotask;
+  const timer = setTimeout(() => {}, 0);
+  clearTimeout(timer);
+  const immediate = setImmediate(() => {});
+  clearImmediate(immediate);
+  const refable = [timer, immediate].map((item) => Object.getPrototypeOf(item));
+  const scheduled = new Set();
+  let pruneAt = 1000;
+  let draining = false;
+  let unsure = false;
+  let ranDry = 0;
+  let waits = 0;
+
+  const keepAlive = (item) => { if (!item._destroyed) item.ref(); };
+  createHook({
+    init(id, type, trigger, item) {
+      if (type !== 'Timeout' && type !== 'Immediate') return;
+      scheduled.add(item);
+      if (draining) later(() => keepAlive(item));
+      if (scheduled.size < pruneAt) return;
+      for (const old of scheduled) if (old._destroyed) scheduled.delete(old);
+      pruneAt = Math.max(1000, scheduled.size * 2);
+    },
+  }).enable();
+
+  const waitAsync = Atomics.waitAsync;
+  if (waitAsync) {
+    Atomics.waitAsync = function (...args) {
+      const result = Reflect.apply(waitAsync, this, args);
+      if (result.async) {
+        waits++;
+        result.value.then(() => { waits--; });
+      }
+      return result;
+    };
+  }
+
+  const childAlive = () => {
+    if (process.platform !== 'linux') return false;
+    for (const name of readdirSync('/proc')) {
+      if (!/^[0-9]+$/.test(name) || Number(name) === process.pid) continue;
+      let stat;
+      try {
+        stat = readFileSync('/proc/' + name + '/stat', 'utf8');
+      } catch (err) {
+        if (err.code === 'ENOENT' || err.code === 'ESRCH') continue;
+        throw err;
+      }
+      const [state, parent] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+      if (state !== 'Z' && state !== 'X' && (process.pid === 1 || Number(parent) === process.pid)) return true;
+    }
+    return false;
+  };
+  const passive = new Set(['loop', 'check', 'idle', 'prepare', 'timer', 'async']);
+  const nothingLeft = () => {
+    if (unsure || ranDry !== 1 || process.exitCode || waits > 0) return false;
+    for (const item of scheduled) if (!item._destroyed) return false;
+    const seen = look();
+    if (seen.workers.length > 0 || countAsync(seen) > asyncAtStart) return false;
+    if (seen.sharedObjects.some((name) => !librariesAtStart.has(name))) return false;
+    for (const h of seen.libuv) {
+      if (h.is_active && !passive.has(h.type) && !(h.type === 'signal' && h.signal === '${DRAIN_SIGNAL}')) return false;
+    }
+    return !childAlive() && !process.stdout.writableLength && !process.stderr.writableLength;
+  };
+  const decide = () => {
+    let drained = false;
+    try {
+      drained = nothingLeft();
+    } catch {}
+    if (drained) process.exitCode = ${DRAINED_EXIT_CODE};
+    else if (Number(process.exitCode) === ${DRAINED_EXIT_CODE}) process.exitCode = 1;
+  };
+
+  process.on('${DRAIN_SIGNAL}', () => {
+    if (draining) return;
+    draining = true;
+
+    const emit = process.emit;
+    process.emit = function (name, ...args) {
+      if (name === 'beforeExit') ranDry++;
+      const result = Reflect.apply(emit, this, [name, ...args]);
+      if (name === 'exit') decide();
+      return result;
+    };
+    const reallyExit = process.reallyExit;
+    process.reallyExit = function (code) {
+      return Reflect.apply(reallyExit, this, [Number(code) === ${DRAINED_EXIT_CODE} ? 1 : code]);
+    };
+    const kill = process._kill;
+    process._kill = function (pid, signal) {
+      if (signal !== 0 && (pid === process.pid || pid <= 0)) unsure = true;
+      return Reflect.apply(kill, this, [pid, signal]);
+    };
+
+    for (const handle of process._getActiveHandles()) {
+      if (handle instanceof net.Server) handle.close();
+      else if (handle instanceof net.Socket && handle.server) handle.destroy();
+    }
+    for (const proto of refable) proto.unref = function () { return this; };
+    for (const item of scheduled) keepAlive(item);
+  });
+}
+`;
+
+/** Arguments for `node`, before the app's script, that let the app be drained. */
+export const DRAIN_NODE_ARGS: readonly string[] = ['--import', `data:text/javascript,${encodeURIComponent(DRAIN_PRELOAD)}`];
+
+/** How long an app's output must stay the same before the input-logging check asks the app to finish. */
 export const OUTPUT_QUIET_MS = 500;
 /** The most the input-logging check waits for an app's output to stop growing. */
 export const OUTPUT_WAIT_MAX_MS = 3_000;
@@ -42,8 +207,8 @@ export const OUTPUT_WAIT_MAX_MS = 3_000;
 /**
  * Reads an app's output once it stops growing: first after `quietMs`, then again every
  * `quietMs` until two reads in a row have the same size, `stop` says to, or `maxMs` has passed.
- * Returns the last read. This covers an app that writes its log in batches shortly after a
- * request; output written later than that is not seen.
+ * Returns the last read. This gives the app time to handle the last requests undisturbed; it
+ * does not show that the app has nothing more to print (see DRAIN_SIGNAL).
  */
 export async function readWhenQuiet<T>(
   read: () => Promise<T>,

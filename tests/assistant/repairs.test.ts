@@ -117,7 +117,7 @@ describe('chat history', () => {
 
   it('drops an unanswered question between two answered ones', () => {
     const base = { userId: 'u', projectId: 'p', citations: [], createdAt: '2026-01-01T00:00:00.000Z' };
-    const m = (id: string, role: 'user' | 'assistant', source: 'user' | 'model' | 'outage' | 'records') => ({ ...base, id, role, source, content: id });
+    const m = (id: string, role: 'user' | 'assistant', source: 'user' | 'model' | 'outage' | 'records') => ({ ...base, id, role, source, content: id, turnId: `turn-${id.slice(1)}` });
     const pairs = completePairs([
       m('q1', 'user', 'user'),
       m('a1', 'assistant', 'model'),

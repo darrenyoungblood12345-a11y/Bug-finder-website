@@ -2,10 +2,11 @@ import { checkModelCitations, markUnverified, projectOfRecord, withoutCopiedNote
 import { NAMED_RUN, completePairs, requireText, transcript } from '../assistant/index.ts';
 import { DEFAULT_PROMPT_RUNS } from '../assistant/prompt.ts';
 import { buildChangeSummary } from '../assistant/summary.ts';
+import { orAborted } from '../core/abort.ts';
 import type { Clock } from '../core/clock.ts';
 import { AgentBusyError, InferenceUnavailableError } from '../core/errors.ts';
 import { newId } from '../core/ids.ts';
-import type { AgentDirectory, ModelChatResponse, ModelClient, PersonalAgentService, PersonalAgentStatus, PersonalAgentWaiting, ReviewService, Store } from '../core/ports.ts';
+import type { AgentClient, AgentDirectory, ModelChatResponse, ModelClient, PersonalAgentService, PersonalAgentStatus, PersonalAgentWaiting, ReviewService, Store } from '../core/ports.ts';
 import type { AssistantSource, Citation, Mode, PersonalAgentMessage, Project, Run, RunReport, User } from '../core/types.ts';
 import { checkPersonalClaims } from './claims.ts';
 import { buildPersonalPrompt } from './prompt.ts';
@@ -21,10 +22,15 @@ const COUNT_PAGE = 200;
 export const PERSONAL_FIXTURE_PREFIX = 'Fixture mode has no agent, so this answer comes straight from the records.';
 export const PERSONAL_NOT_SET_UP_TEXT = 'Personal agents are not set up on this site, so this answer comes straight from the records.';
 export const PERSONAL_OUTAGE_TEXT = "Your personal agent is unavailable, so it can't answer right now. Reports and findings are unaffected.";
-/** Not an outage: questions wait in line, and this one found the line full. */
-export const PERSONAL_BUSY_TEXT = 'Your personal agent has too many questions waiting, so it was not asked this one. Wait for some of the answers, then ask again. This answer comes straight from the records.';
-/** Questions of one user that may be unanswered at a time: the one being answered and those waiting. */
+/** Not an outage: questions wait in line, and this one found the line full or waited too long in it. */
+export const PERSONAL_BUSY_TEXT = 'Your personal agent was not asked this question, because too many earlier questions are waiting or they are taking too long. Ask again in a while. This answer comes straight from the records.';
+/** The site stopped (for an update, say) before the agent had answered. */
+export const PERSONAL_STOPPED_TEXT = 'The site was restarted before your personal agent answered this question. You can ask it again. This answer comes straight from the records.';
+/** Questions that may be unanswered at a time, the one being answered and those waiting: of one user, and of everybody. */
 export const MAX_UNANSWERED_PER_USER = 10;
+export const MAX_UNANSWERED_ON_SITE = 40;
+/** Longest a question waits for its turn, when nothing else is configured: as long as an answer may take by default. */
+const DEFAULT_WAIT_MS = 600_000;
 /** Something other than an outage went wrong while a question was answered in the background. */
 export const PERSONAL_FAILED_TEXT = 'Something went wrong on the site while this question was being answered, so this answer comes straight from the records. Asking again may work.';
 export const PERSONAL_EMPTY_REPLY_TEXT = 'Your personal agent returned an empty answer, so this answer comes straight from the records.';
@@ -39,6 +45,8 @@ export interface PersonalAgentDeps {
   reviews: Pick<ReviewService, 'compareRuns'>;
   mode: Mode;
   clock?: Clock;
+  /** Longest a question waits for its turn, from when it was asked. After that the records answer it. */
+  waitMs?: number;
   logger?: { error(msg: string): void };
 }
 
@@ -52,6 +60,10 @@ export interface PersonalAgentDeps {
  */
 export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAgentService {
   const { store, reviews, mode } = deps;
+  const waitMs = deps.waitMs ?? DEFAULT_WAIT_MS;
+  /** Aborted once, when the site stops. */
+  const stopping = new AbortController();
+  const orStopped = <T>(work: Promise<T>) => orAborted(work, stopping.signal, () => new InferenceUnavailableError('The site is stopping'));
   /** The agent host, when there is one that can be asked in this mode. */
   const host = (): AgentDirectory | null => (mode === 'live' && deps.agents?.describe().configured ? deps.agents : null);
 
@@ -129,6 +141,20 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
   const tails = new Map<string, Promise<void>>();
   const inBackground = new Set<Promise<void>>();
 
+  /** Waits for the question before this one: true when its turn came, false when it waited too long or the site stops. */
+  function turnCame(before: Promise<void>, longestMs: number): Promise<boolean> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), longestMs);
+    });
+    return orStopped(Promise.race([before.then(() => true), late]))
+      .catch(() => false)
+      .finally(() => clearTimeout(timer));
+  }
+
+  /** Why the agent did not answer, when that is no outage. */
+  const notAsked = () => (stopping.signal.aborted ? PERSONAL_STOPPED_TEXT : PERSONAL_BUSY_TEXT);
+
   /** An answer from the records, stored as the reply to this turn; `why` says why the agent did not answer. */
   function recordsReply(userId: string, text: string, turnId: string, why?: string): PersonalAgentMessage {
     const records = personalRecordsAnswer(store, reviews, userId, store.listProjects(userId, mode), text);
@@ -145,15 +171,19 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
     const turnId = newId('msg');
     const asked = store.addPersonalAgentMessage({ userId: user.id, role: 'user', content: text, citations: [], source: 'user', turnId });
     const mine = [...unanswered.values()].filter((owner) => owner === user.id).length;
-    if (mine >= MAX_UNANSWERED_PER_USER) return { asked, answers: Promise.resolve().then(() => [recordsReply(user.id, text, turnId, PERSONAL_BUSY_TEXT)]) };
+    if (stopping.signal.aborted || mine >= MAX_UNANSWERED_PER_USER || unanswered.size >= MAX_UNANSWERED_ON_SITE) {
+      return { asked, answers: Promise.resolve().then(() => [recordsReply(user.id, text, turnId, notAsked())]) };
+    }
 
     unanswered.set(turnId, user.id);
     const before = tails.get(user.id) ?? Promise.resolve();
-    const answers = before.then(() => answerTurn(user, text, turnId)).finally(() => unanswered.delete(turnId));
-    const tail = answers.then(
-      () => undefined,
-      () => undefined,
-    );
+    const giveUpAt = performance.now() + waitMs;
+    const answers = turnCame(before, waitMs)
+      .then((came) => (came ? answerTurn(user, text, turnId, giveUpAt) : [recordsReply(user.id, text, turnId, notAsked())]))
+      .finally(() => unanswered.delete(turnId));
+    // A question that waited too long has its answer while the one before it may still have none:
+    // the next one waits for both.
+    const tail = Promise.allSettled([before, answers]).then(() => undefined);
     tails.set(user.id, tail);
     void tail.then(() => {
       if (tails.get(user.id) === tail) tails.delete(user.id);
@@ -191,16 +221,21 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
   }
 
   async function idle(): Promise<void> {
-    while (inBackground.size > 0) await Promise.allSettled([...inBackground]);
+    while (inBackground.size > 0 || tails.size > 0) await Promise.allSettled([...inBackground, ...tails.values()]);
   }
 
-  async function answerTurn(user: User, text: string, turnId: string): Promise<PersonalAgentMessage[]> {
+  function stop(): Promise<void> {
+    stopping.abort();
+    return idle();
+  }
+
+  async function answerTurn(user: User, text: string, turnId: string, giveUpAt: number): Promise<PersonalAgentMessage[]> {
     const answer = (content: string, citations: Citation[], source: AssistantSource) =>
       store.addPersonalAgentMessage({ userId: user.id, role: 'assistant', content, citations, source, turnId });
     const fromRecords = (why?: string) => recordsReply(user.id, text, turnId, why);
     const outage = (error: unknown) => {
       if (!(error instanceof InferenceUnavailableError)) throw error;
-      if (error instanceof AgentBusyError) return [fromRecords(PERSONAL_BUSY_TEXT)];
+      if (error instanceof AgentBusyError || stopping.signal.aborted) return [fromRecords(notAsked())];
       return [answer(PERSONAL_OUTAGE_TEXT, [], 'outage'), fromRecords()];
     };
 
@@ -208,9 +243,11 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
     const agents = host();
     if (!agents) return [fromRecords(PERSONAL_NOT_SET_UP_TEXT)];
 
-    let client: ModelClient;
+    let client: AgentClient;
     try {
-      client = await agents.personalClientFor(user.id);
+      client = await orStopped(agents.personalClientFor(user.id));
+      // The prompt holds the records of every project, so it is built only once it can be sent.
+      if (client.waitForTurn) await orStopped(client.waitForTurn(Math.max(0, giveUpAt - performance.now())));
     } catch (error) {
       return outage(error);
     }
@@ -221,7 +258,7 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
 
     let response: ModelChatResponse;
     try {
-      response = await client.chat({ system: prompt.system, messages: prompt.messages });
+      response = await orStopped(client.chat({ system: prompt.system, messages: prompt.messages }));
     } catch (error) {
       return outage(error);
     }
@@ -234,7 +271,7 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
     if (!reply) return [fromRecords(PERSONAL_EMPTY_REPLY_TEXT)];
     if (response.truncated) return [fromRecords(PERSONAL_CUT_OFF_TEXT)];
     const checked = checkModelCitations(store, user.id, new Set(projects.map((p) => p.id)), reply, "your projects' records");
-    const claims = checkPersonalClaims(checked.content, prompt.supplied, projects);
+    const claims = checkPersonalClaims(checked.content, prompt.supplied, projects, text);
     if (claims.contradicted > 0) return [fromRecords(PERSONAL_CONTRADICTED_TEXT)];
     const marked = markUnverified(checked, claims.unverified);
     return [answer(marked.content, marked.citations, 'agent')];
@@ -261,6 +298,7 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
     submit,
     waiting,
     idle,
+    stop,
     history: (userId) => transcript(messages(userId, HISTORY_LIMIT)),
     projects: (userId) =>
       store.listProjects(userId, mode).map((project) => ({

@@ -259,6 +259,35 @@ export const jobProgressSchema = z.strictObject({
 });
 export type JobProgress = z.infer<typeof jobProgressSchema>;
 
+export const MODEL_NAME_MAX = 200;
+const count = z.number().int().min(0);
+
+/**
+ * What a job asked of one model, by the model server's own counts. The sums cover the calls that
+ * were answered. A call that failed or was cancelled is in none of the numbers.
+ */
+export const modelUsageSchema = z.strictObject({
+  /** The model name the lab is configured with and sends in its requests. */
+  model: z.string().min(1).max(MODEL_NAME_MAX),
+  /** Null when the lab's configuration does not say how large this model's context window is. */
+  context_tokens: count.nullable(),
+  calls: count,
+  /** Answered calls whose reply carried no counts: the sums do not include them. */
+  calls_without_usage: count,
+  input_tokens: count,
+  output_tokens: count,
+  total_tokens: count,
+  /** Part of input_tokens. Null when the model server never reported it. */
+  cached_input_tokens: count.nullable(),
+  /** Part of output_tokens. Null when the model server never reported it. */
+  reasoning_tokens: count.nullable(),
+  largest_prompt_tokens: count,
+  /** A call that has no answer yet. Its size is the lab's estimate. Only while the job runs. */
+  in_flight: z.strictObject({ prompt_tokens_estimate: count, started_at: isoDate }).nullable(),
+});
+export type ModelUsageV1 = z.infer<typeof modelUsageSchema>;
+export const modelUsageListSchema = z.array(modelUsageSchema).max(16);
+
 export const jobFailureSchema = z.strictObject({
   code: z.enum(FAILURE_CODES),
   message: z.string().max(1000),
@@ -289,6 +318,12 @@ export const jobStatusSchema = z
       worker_id: z.string().max(100),
       runner: z.enum(RUNNER_KINDS),
     }),
+    /**
+     * One entry per model this attempt of the job has asked so far; empty when it asked none.
+     * Absent when the lab has nothing to report: the job is queued, an interrupted attempt lost
+     * its counts, or the worker is from before this field existed.
+     */
+    model_usage: modelUsageListSchema.optional(),
   })
   .superRefine((status, ctx) => {
     if (status.state === 'complete') {
@@ -304,6 +339,36 @@ export const jobStatusSchema = z
     }
   });
 export type JobStatusV1 = z.infer<typeof jobStatusSchema>;
+
+/**
+ * Status and result fields added after version 1 was first deployed. Every schema here is strict, so a
+ * website from before a field existed refuses the whole status that carries it. The website
+ * therefore names the added fields it can read in this request header, and the worker leaves
+ * out the ones it was not told about. An older worker ignores the header, so a reader must
+ * also accept an answer without them. A new optional field belongs in one of these lists: the
+ * first for a field of a check result, the second for a field of the status itself. The header
+ * names both kinds together, so a name must not be in both.
+ */
+export const RESULT_FIELDS_HEADER = 'x-lab-result-fields';
+export const ADDED_RESULT_FIELDS = ['coverage'] as const satisfies ReadonlyArray<keyof CheckResultV1>;
+export const ADDED_STATUS_FIELDS = ['model_usage'] as const satisfies ReadonlyArray<keyof JobStatusV1>;
+/** The header's value: every added field this version can read. */
+export const READABLE_ADDED_FIELDS = [...ADDED_RESULT_FIELDS, ...ADDED_STATUS_FIELDS].join(',');
+
+/** The status as the reader that sent `accepted` (the header's value, if any) can parse it. */
+export function statusForReader(status: JobStatusV1, accepted: unknown): JobStatusV1 {
+  const readable = new Set(typeof accepted === 'string' ? accepted.split(',').map((name) => name.trim().toLowerCase()) : []);
+  const answer = { ...status };
+  for (const field of ADDED_STATUS_FIELDS) if (!readable.has(field)) delete answer[field];
+  const withheld = ADDED_RESULT_FIELDS.filter((field) => !readable.has(field));
+  if (!status.results || withheld.length === 0) return answer;
+  answer.results = status.results.map((result) => {
+    const copy = { ...result };
+    for (const field of withheld) delete copy[field];
+    return copy;
+  });
+  return answer;
+}
 
 /** Error body the lab returns with a 4xx/5xx status. */
 export const LAB_ERROR_CODES = [
@@ -346,6 +411,8 @@ export type LabHealthV1 = z.infer<typeof labHealthSchema>;
  *   POST /v1/jobs              -> 202 JobAcceptedV1 (new) or 200 JobAcceptedV1 (duplicate)
  *   GET  /v1/jobs/:job_id      -> 200 JobStatusV1 | 404 LabErrorBody
  * Every request carries `Authorization: Bearer <shared secret>`. Errors use LabErrorBody.
+ * A status request may carry RESULT_FIELDS_HEADER; without it the status holds only the
+ * fields version 1 started with.
  */
 export const LAB_ROUTES = {
   health: '/v1/health',

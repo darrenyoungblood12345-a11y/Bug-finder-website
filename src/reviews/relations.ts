@@ -113,22 +113,26 @@ export function createRelationResolver(deps: { store: Store; github: GitHubProvi
    *     run may report the problem; the resolving run must then descend from it too);
    *  4. the run's commit against each other commit with a verdict of its checks (a result that
    *     arrived before the finding it would resolve exists), newest first.
+   * `asked` holds the pairs already asked about for this reconciliation: they are left out,
+   * whatever GitHub said, and count towards the budget.
    */
-  function missingPairs(run: Run): Array<[string, string]> {
+  function missingPairs(run: Run, asked: ReadonlySet<string>): Array<[string, string]> {
     const reader = evidenceReader(store, run.projectId);
     const relation = relationLookup(store, run.projectId);
     const pairs: Array<[string, string]> = [];
     const seen = new Set<string>();
+    const budget = MAX_RELATION_FETCHES - asked.size;
+    if (budget <= 0) return pairs;
     const add = (base: string, head: string): void => {
-      if (base === head || pairs.length >= MAX_RELATION_FETCHES) return;
+      if (base === head || pairs.length >= budget) return;
       const key = pairKey('', base, head);
-      if (seen.has(key)) return;
+      if (seen.has(key) || asked.has(key)) return;
       seen.add(key);
       if (relation(base, head) === 'unknown' && !recentlyUnanswered(run.projectId, base, head)) pairs.push([base, head]);
     };
     const checkIds = [...new Set(run.checksRequested.map((c) => c.id))];
     const findings = store.listFindingsForProject(run.projectId).filter((f) => checkIds.includes(f.checkId));
-    const full = (): boolean => pairs.length >= MAX_RELATION_FETCHES;
+    const full = (): boolean => pairs.length >= budget;
     // Whether `head` may still turn out to descend from `sha`: confirmed, or not asked recently.
     const descent = new Map<string, Map<string, boolean>>();
     const mayDescend = (sha: string, head: string): boolean => {
@@ -195,22 +199,37 @@ export function createRelationResolver(deps: { store: Store; github: GitHubProvi
   }
 
   /**
-   * Fetches the relations reconciling `run` will need, before its results are reconciled in a
-   * (synchronous) transaction. Never throws: whatever stays unknown keeps findings open.
+   * Fetches the relations reconciling `run` needs, then calls `reconcile` (synchronous). Another
+   * run can be reconciled while GitHub is being asked, and bring evidence this run's result has
+   * to be compared with; that run could not ask about this one either, whose results were not
+   * stored yet. So the evidence is read again after every answer, and `reconcile` runs in the
+   * same step as the read that found nothing left to ask. Each pair is asked at most once and
+   * the budget covers all rounds, so this ends. A failed lookup never stops the reconciliation:
+   * whatever stays unknown keeps findings open.
    */
-  async function resolveForRun(run: Run): Promise<void> {
+  async function reconcileWithRelations<T>(run: Run, reconcile: () => T): Promise<T> {
+    const asked = new Set<string>();
+    let repo: RepoRef | null = null;
     try {
-      const pairs = missingPairs(run);
-      if (pairs.length === 0) return;
-      const projectRecord = store.getProject(run.userId, run.projectId);
-      if (!projectRecord) return;
-      const repo = await github.checkRepoAccess(run.userId, projectRecord.repoId);
-      if (!repo) return;
-      await Promise.all(pairs.map(([base, head]) => fetchRelation(run.userId, run.projectId, repo, base, head)));
+      for (let pairs = missingPairs(run, asked); pairs.length > 0; pairs = missingPairs(run, asked)) {
+        if (!repo) {
+          const projectRecord = store.getProject(run.userId, run.projectId);
+          repo = projectRecord ? await github.checkRepoAccess(run.userId, projectRecord.repoId) : null;
+          if (!repo) break;
+          pairs = missingPairs(run, asked); // the access check took time as well
+        }
+        const known = repo;
+        for (const [base, head] of pairs) asked.add(pairKey('', base, head));
+        await Promise.all(pairs.map(([base, head]) => fetchRelation(run.userId, run.projectId, known, base, head)));
+      }
     } catch (err) {
       logger.warn(`reviews: could not look up commit relations before reconciling: ${errorLabel(err)}`);
     }
+    return reconcile();
   }
 
-  return { relationsFor, resolveForRun };
+  /** The lookups alone, for a caller that reconciles later. */
+  const resolveForRun = (run: Run): Promise<void> => reconcileWithRelations(run, () => undefined);
+
+  return { relationsFor, resolveForRun, reconcileWithRelations };
 }

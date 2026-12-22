@@ -8,9 +8,9 @@ import { createLabEngine } from '../../src/lab/engine.ts';
 import { createFixtureExecutor } from '../../src/lab/executors/fixture.ts';
 import { createMemoryJobStore } from '../../src/lab/job-store.ts';
 import type { LabEngine } from '../../src/lab/ports.ts';
-import { idempotencyKeyFor } from '../../src/reviews/index.ts';
+import { RequestTokenConflictError, idempotencyKeyFor } from '../../src/reviews/index.ts';
 import { fixtureSnapshotId } from '../../fixtures/manifest.ts';
-import { ALL_CHECKS, C1, COOKIE, SHOP, cookieResult, quietLogger, scriptedLab, service, token, world } from './helpers.ts';
+import { ALL_CHECKS, C1, C2, COOKIE, SHOP, cookieResult, quietLogger, scriptedLab, service, token, world } from './helpers.ts';
 import type { Script } from './helpers.ts';
 
 function deferred<T = void>() {
@@ -244,5 +244,108 @@ describe('a run recorded before requests were kept, on a renamed repository', ()
     expect(synced.state).toBe('failed');
     expect(synced.failure?.code).toBe('lab_request_not_kept');
     expect(synced.failure?.message).toMatch(/could not be rebuilt/);
+  });
+});
+
+describe('a repeated request while the lab has not answered the first one', () => {
+  /** Starts a review and stops at the lab call, after the run row was recorded. */
+  async function heldAtLab() {
+    const w = world();
+    const lab = scriptedLab();
+    const accept = lab.submit.bind(lab);
+    const gate = deferred<Error | null>();
+    const submitting = deferred();
+    lab.submit = async (request) => {
+      submitting.resolve();
+      const refusal = await gate.promise;
+      if (refusal) throw refusal;
+      return accept(request);
+    };
+    const reviews = service(w, lab);
+    const input = { commitSha: C1, checks: [COOKIE], requestToken: token() };
+    const outcome = (p: Promise<{ created: boolean }>) => p.then((value) => ({ value, error: null }), (error: unknown) => ({ value: null, error }));
+    const first = outcome(reviews.startReview(w.alex, w.shop.id, input));
+    await submitting.promise;
+    const [row] = w.store.listActiveRuns();
+    expect(row?.labJobId).toBeNull();
+    return { w, lab, reviews, input, outcome, first, gate, row: row! };
+  }
+
+  it.each(['check_not_allowed', 'unauthorized'])('%s: gets the same refusal, never the id of a run that is then removed', async (code) => {
+    const ctx = await heldAtLab();
+    let answered = false;
+    const second = ctx.outcome(ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, ctx.input)).finally(() => {
+      answered = true;
+    });
+    await settle();
+    expect(answered).toBe(false);
+    const refusal = new LabRejectedError(code, 'No.');
+    ctx.gate.resolve(refusal);
+    expect(await ctx.first).toEqual({ value: null, error: refusal });
+    expect(await second).toEqual({ value: null, error: refusal });
+    expect(ctx.w.store.getRunUnscoped(ctx.row.id)).toBeNull();
+  });
+
+  it('gets the run with its job once the lab accepted it', async () => {
+    const ctx = await heldAtLab();
+    const second = ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, ctx.input);
+    await settle();
+    ctx.gate.resolve(null);
+    const replayed = await second;
+    expect(replayed.created).toBe(false);
+    expect(replayed.run.id).toBe(ctx.row.id);
+    expect(replayed.run.labJobId).toMatch(/^job_/);
+    expect(ctx.lab.submits).toBe(1);
+  });
+
+  it('gets the waiting run when the answer was lost, and that run stays', async () => {
+    const ctx = await heldAtLab();
+    const second = ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, ctx.input);
+    await settle();
+    ctx.gate.resolve(new LabUnavailableError());
+    const replayed = await second;
+    expect(replayed).toMatchObject({ created: false, run: { id: ctx.row.id, state: 'queued', labJobId: null } });
+    expect(ctx.w.store.getRunUnscoped(ctx.row.id)).toEqual(replayed.run);
+  });
+
+  it('is refused at once when it asks for another selection', async () => {
+    const ctx = await heldAtLab();
+    await expect(ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { ...ctx.input, commitSha: C2 })).rejects.toBeInstanceOf(RequestTokenConflictError);
+    ctx.gate.resolve(null);
+    expect((await ctx.first).value?.created).toBe(true);
+  });
+
+  it('a run somebody opened before the refusal ends as failed instead of disappearing', async () => {
+    const ctx = await heldAtLab();
+    expect((await ctx.reviews.syncRun(ctx.w.alex.id, ctx.row.id))?.state).toBe('queued');
+    const refusal = new LabRejectedError('check_not_allowed', 'No.');
+    ctx.gate.resolve(refusal);
+    expect((await ctx.first).error).toBe(refusal);
+    const kept = (await ctx.reviews.syncRun(ctx.w.alex.id, ctx.row.id))!;
+    expect(kept.state).toBe('failed');
+    expect(kept.failure).toMatchObject({ code: 'lab_refused', message: expect.stringContaining('check_not_allowed') });
+    expect(ctx.w.github.discarded).toEqual([SNAPSHOT_C1]);
+  });
+
+  it('the background poller alone does not keep a refused run', async () => {
+    const ctx = await heldAtLab();
+    await ctx.reviews.syncActiveRuns();
+    ctx.gate.resolve(new LabRejectedError('check_not_allowed', 'No.'));
+    await ctx.first;
+    expect(ctx.w.store.getRunUnscoped(ctx.row.id)).toBeNull();
+  });
+
+  it('after a restart, a run handed to a repeated request stays readable when the lab then refuses it', async () => {
+    const ctx = await heldAtLab();
+    // A new process on the same database; the first one never hears from the lab.
+    const lab = scriptedLab();
+    lab.submit = async () => {
+      throw new LabRejectedError('check_not_allowed', 'No.');
+    };
+    const restarted = service(ctx.w, lab);
+    const replayed = await restarted.startReview(ctx.w.alex, ctx.w.shop.id, ctx.input);
+    expect(replayed).toMatchObject({ created: false, run: { id: ctx.row.id } });
+    await restarted.syncActiveRuns();
+    expect(ctx.w.store.getRun(ctx.w.alex.id, ctx.row.id)).toMatchObject({ state: 'failed', failure: { code: 'lab_refused' } });
   });
 });

@@ -62,7 +62,7 @@ export const PROBE_PASS_LINE = JSON.stringify({
     withoutHttpOnly: 0,
     cookies: [{ name: 'sid', valueLength: 43, attributes: ['Path=/', 'HttpOnly'], unknownAttributes: 0, httpOnly: true, secure: false, sameSite: null }],
   },
-  session: { target: 'redirect', withCookies: 200, withoutCookies: 302 },
+  session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 },
   error: null,
 });
 
@@ -117,6 +117,8 @@ export function stateDocker(answer?: (args: string[], opts: { signal?: AbortSign
       for (const id of args.slice(2)) networks.delete(id);
       return ok();
     }
+    // The app finished by itself after it was asked to.
+    if (cmd === 'wait') return ok('93\n');
     if (cmd === 'ps') return list(containers, args);
     if (cmd === 'rm') {
       for (const id of args.slice(2)) containers.delete(id);

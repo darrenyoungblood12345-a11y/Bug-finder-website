@@ -316,7 +316,7 @@ describe('4. compare: a failing assertion that does not report the key never eva
     const obs = cmp.checks[0]!.observations.find((o) => o.key === COOKIE_KEY)!;
     expect(obs.change).toBe('not_evaluated');
     expect(obs.explanation).toMatch(/head run/);
-    expect(cmp.checks[0]!.observations.find((o) => o.key === 'sign-in:cookie:other')!.change).toBe('new');
+    expect(cmp.checks[0]!.observations.find((o) => o.key === 'sign-in:cookie:other')!.change).toBe('not_evaluated');
   });
 });
 

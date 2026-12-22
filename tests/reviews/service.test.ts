@@ -476,7 +476,7 @@ describe('catalog, lab status and access refresh', () => {
 
   it('labStatus reports online only when the lab is ok', async () => {
     const ctx = setup();
-    expect(await ctx.reviews.labStatus()).toEqual({ online: true, detail: null });
+    expect(await ctx.reviews.labStatus()).toEqual({ online: true, detail: null, checks: CHECK_CATALOG.map((e) => e.ref) });
     ctx.lab.offline = true;
     const off = await ctx.reviews.labStatus();
     expect(off.online).toBe(false);

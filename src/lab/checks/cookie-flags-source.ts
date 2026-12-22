@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { CHECK_COOKIE_FLAGS_SOURCE } from '../../checks/catalog.ts';
 import type { CheckResultV1, ObservationV1 } from '../contract.ts';
 import type { SourceFile } from '../ports.ts';
-import { redactClipped } from '../redact.ts';
+import { redactText, redactWindow } from '../redact.ts';
 import { clipText, elapsedMs, noVerdictResult, omittedCoverage, plainText, sourceCoverage } from './common.ts';
 
 const KIND = 'source_review' as const;
@@ -498,11 +498,42 @@ const RULE_TEXT: Record<CookieRule, { title: string; observed: (where: string) =
 
 const NOT_RUN = ' This is a suspicion from reading the source; the code was not run, so it is not an observed failure.';
 
+/** Quoted text of a flagged line that says how a cookie is set, and holds no value. */
+const COOKIE_WORD = /^(?:set-cookie|lax|strict|none|\/|\[redacted\])$/i;
+const COOKIE_ATTRIBUTE_PART = /^(?:path|domain|expires|max-age|samesite|secure|httponly|partitioned|priority)(?:=.*)?$/i;
+const COOKIE_PAIR_WITHOUT_VALUE = /^[A-Za-z0-9_.$\-{}]+=(?:\[redacted\]|\$\{[^{}]*\}|\.)*$/;
+const LITERAL_IN_LINE = /(\.cookie\s{0,20}\(\s{0,20})?(?:"((?:\\.|[^"\\])*)("|$)|'((?:\\.|[^'\\])*)('|$)|`((?:\\.|[^`\\])*)(`|$))/g;
+
+/**
+ * Every flagged line sets a cookie, so any quoted text left in it may be the cookie's value in a
+ * shape the shared redactor does not know. Only the cookie's name in `.cookie(name, ...)` and
+ * text that describes the cookie are kept; the file and line lead to the rest.
+ */
+function hideOtherLiterals(line: string): { text: string; count: number } {
+  let count = 0;
+  const text = line.replace(LITERAL_IN_LINE, (whole, call: string | undefined, a?: string, _a?: string, b?: string, _b?: string, c?: string) => {
+    const inner = (a ?? b ?? c ?? '').trim();
+    const parts = inner.split(';').map((part) => part.trim());
+    const describesCookie = COOKIE_WORD.test(inner) || parts.every((part) => part === '' || COOKIE_ATTRIBUTE_PART.test(part) || COOKIE_PAIR_WITHOUT_VALUE.test(part));
+    if (call !== undefined || describesCookie || /^(?:\$\{[^{}]*\}\s*)+$/.test(inner)) return whole;
+    count++;
+    const q = whole[0] as string;
+    return `${q}[redacted]${whole.length > 1 && whole.endsWith(q) ? q : ''}`;
+  });
+  return { text, count };
+}
+
 function toObservation(hit: CookieRuleHit, key: string): ObservationV1 {
   const filePath = plainText(hit.path);
   const where = `Line ${hit.line} of ${clipText(filePath, 300)}`;
   // The flagged line is repository text: hard-coded values in it are removed before it is kept.
-  const redacted = redactClipped(hit.text.trim(), EXCERPT_MAX, 'source');
+  let hidden = 0;
+  const redacted = redactWindow(hit.text.trim(), EXCERPT_MAX, (window) => {
+    const known = redactText(window, 'source');
+    const rest = hideOtherLiterals(known.text);
+    hidden = rest.count;
+    return { ...known, text: rest.text };
+  });
   const excerpt = clipText(plainText(redacted.text), EXCERPT_MAX);
   return {
     key,
@@ -520,7 +551,7 @@ function toObservation(hit: CookieRuleHit, key: string): ObservationV1 {
         type: 'source_excerpt',
         summary: clipText(`${filePath}, line ${hit.line}`, 500),
         data: { path: clipText(filePath, 400), line: hit.line, text: excerpt },
-        redactions: redacted.redactions,
+        redactions: [...redacted.redactions, ...(hidden > 0 ? [`${hidden} other quoted value${hidden === 1 ? '' : 's'} in the line`] : [])],
       },
     ],
   };

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { AGENT_BUSY_TEXT, AGENT_OUTAGE_TEXT, FIXTURE_PREFIX, createAssistantService } from '../../src/assistant/index.ts';
+import { AGENT_BUSY_TEXT, AGENT_CONTRADICTED_TEXT, AGENT_OUTAGE_TEXT, FIXTURE_PREFIX, createAssistantService } from '../../src/assistant/index.ts';
 import { AGENT_MEMORY_RULES, ASSISTANT_SYSTEM_PROMPT } from '../../src/assistant/prompt.ts';
 import { AgentBusyError, InferenceUnavailableError, NotFoundError } from '../../src/core/errors.ts';
 import type { AgentDirectory } from '../../src/core/ports.ts';
@@ -45,6 +45,25 @@ describe('assistant with personal agents', () => {
     expect(reply!.content).toBe(`answer of the agent for ${w.alice.id}/${w.project.id}`);
     expect(agents.asked).toEqual([[w.alice.id, w.project.id]]);
     expect(model.requests).toHaveLength(0);
+  });
+
+  it("holds the agent's claims to the records too", async () => {
+    const w = world();
+    const run = addRun(w.store, w.project, { sha: SHA_1, results: [failResult()] });
+    const finding = openFinding(w.store, w.project, run);
+    const agents = fakeAgents();
+    const assistant = createAssistantService({ store: w.store, model: fakeModel(), agents, reviews: fakeReviews(w.store), mode: 'live' });
+    const client = (await agents.clientFor(w.alice.id, w.project.id)) as FakeModel;
+    for (const reply of [`The session cookie check passed [${run.id}].`, `[${finding.id}] was fixed.`, `Status of [${finding.id}]: verified_fixed`]) {
+      client.reply = () => reply;
+      const [shown] = await assistant.ask(w.alice, w.project.id, 'How did it go?');
+      expect(shown!.source).toBe('records');
+      expect(shown!.content.startsWith(AGENT_CONTRADICTED_TEXT)).toBe(true);
+    }
+    client.reply = () => 'Everything passed.';
+    const [uncited] = await assistant.ask(w.alice, w.project.id, 'How did it go?');
+    expect(uncited!.source).toBe('agent');
+    expect(uncited!.content).toContain('Not checked against the records: ');
   });
 
   it('keeps users apart, and keeps the projects of one user apart', async () => {
@@ -138,6 +157,24 @@ describe('assistant with personal agents', () => {
       // No quiet fallback to the bare model, or to anything else.
       expect(model.requests).toHaveLength(0);
     }
+  });
+
+  it("waits for the agent's turn before it reads the records for the prompt, and says so when the turn does not come", async () => {
+    const w = world();
+    const agents = fakeAgents();
+    const client = Object.assign(fakeModel(), { waitForTurn: async () => void w.store.addProjectNote({ userId: w.alice.id, projectId: w.project.id, body: 'written while waiting', author: 'user' }) });
+    agents.clientFor = async () => client;
+    const assistant = createAssistantService({ store: w.store, model: fakeModel(), agents, reviews: fakeReviews(w.store), mode: 'live' });
+    expect((await assistant.ask(w.alice, w.project.id, 'What changed?')).map((r) => r.source)).toEqual(['agent']);
+    expect(promptText(client.requests[0])).toContain('written while waiting');
+
+    client.waitForTurn = async () => {
+      throw new AgentBusyError();
+    };
+    const replies = await assistant.ask(w.alice, w.project.id, 'And now?');
+    expect(replies.map((r) => r.source)).toEqual(['records']);
+    expect(replies[0]!.content.startsWith(AGENT_BUSY_TEXT)).toBe(true);
+    expect(client.requests).toHaveLength(1);
   });
 
   it('says the agent has too many questions waiting, not that it is unavailable, when its line is full', async () => {

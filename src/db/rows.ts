@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import type {
   AccessState,
   AssistantMessage,
@@ -19,6 +20,7 @@ import type {
   JsonValue,
   Location,
   Mode,
+  ModelUsage,
   ObservationRecord,
   ObservationStatus,
   Project,
@@ -96,6 +98,8 @@ export interface RunRow {
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
+  /** JSON, or NULL when the lab reported no model use (and for runs stored before it was recorded). */
+  model_usage: string | null;
 }
 
 export interface CheckResultRow {
@@ -211,6 +215,33 @@ function parseJsonOrNull<T>(text: string | null): T | null {
   return text === null ? null : (JSON.parse(text) as T);
 }
 
+const count = z.number().int().min(0);
+const modelUsageList: z.ZodType<ModelUsage[]> = z.array(
+  z.object({
+    model: z.string().min(1),
+    contextTokens: count.nullable(),
+    calls: count,
+    callsWithoutUsage: count,
+    inputTokens: count,
+    outputTokens: count,
+    totalTokens: count,
+    cachedInputTokens: count.nullable(),
+    reasoningTokens: count.nullable(),
+    largestPromptTokens: count,
+    inFlight: z.object({ promptTokensEstimate: count, startedAt: z.string() }).nullable(),
+  }),
+);
+
+/** Model usage only informs: a value that is not a well-formed list reads as "not reported" and never takes the run down with it. */
+function parseModelUsage(text: string | null): ModelUsage[] | null {
+  if (text === null) return null;
+  try {
+    return modelUsageList.safeParse(JSON.parse(text)).data ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export function toJson(value: unknown): string {
   return JSON.stringify(value);
 }
@@ -291,6 +322,7 @@ export function toRun(row: RunRow): Run {
     createdAt: row.created_at,
     startedAt: row.started_at,
     finishedAt: row.finished_at,
+    modelUsage: parseModelUsage(row.model_usage),
   };
 }
 

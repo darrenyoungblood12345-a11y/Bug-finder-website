@@ -18,6 +18,16 @@ async function serve(handler: (req: IncomingMessage, res: ServerResponse) => voi
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }
 
+/** Answers a sign-in only when it has the right password; a wrong one gets HTTP 401 and no cookie. */
+function onRightPassword(req: IncomingMessage, res: ServerResponse, answer: (body: string) => void): void {
+  let body = '';
+  req.on('data', (c) => (body += c));
+  req.on('end', () => {
+    if (/&password=(?:p|synthetic-pass)$/.test(body)) answer(body);
+    else res.writeHead(401).end();
+  });
+}
+
 /** Pages other than the sign-in turn away a request without cookies, so the sign-in's cookies count as a session. */
 function gate(req: IncomingMessage, res: ServerResponse): void {
   if (req.url !== '/login' && !req.headers.cookie) {
@@ -39,9 +49,7 @@ describe('runSignInProbe', () => {
     let seenBody = '';
     const baseUrl = await serve((req, res) => {
       if (req.method === 'POST' && req.url === '/login') {
-        let body = '';
-        req.on('data', (c) => (body += c));
-        req.on('end', () => {
+        onRightPassword(req, res, (body) => {
           seenBody = body;
           res.setHeader('Location', '/account');
           res.statusCode = 302;
@@ -84,7 +92,7 @@ describe('runSignInProbe', () => {
     const baseUrl = await serve((req, res) => {
       if (req.url === '/login') {
         const cookies = Array.from({ length: 30 }, (_, i) => `${'n'.repeat(110)}${i}=v; Path=/${'a'.repeat(120)}; ${Array.from({ length: 30 }, () => 'Secure').join('; ')}`);
-        res.setHeader('Set-Cookie', cookies);
+        return onRightPassword(req, res, () => res.setHeader('Set-Cookie', cookies).end());
       }
       gate(req, res);
       res.end();
@@ -110,8 +118,8 @@ describe('runSignInProbe', () => {
   it('regression: 25 cookies whose last 5 lack HttpOnly -> counted, listed first, and fail', async () => {
     const baseUrl = await serve((req, res) => {
       if (req.url === '/login') {
-        res.statusCode = 302;
-        res.setHeader('Set-Cookie', Array.from({ length: 25 }, (_, i) => `c${i}=${SECRET_VALUE}; Path=/${i < 20 ? '; HttpOnly' : ''}`));
+        const cookies = Array.from({ length: 25 }, (_, i) => `c${i}=${SECRET_VALUE}; Path=/${i < 20 ? '; HttpOnly' : ''}`);
+        return onRightPassword(req, res, () => res.writeHead(302, { 'Set-Cookie': cookies }).end());
       }
       gate(req, res);
       res.end();

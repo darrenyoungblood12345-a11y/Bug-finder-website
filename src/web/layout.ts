@@ -20,6 +20,8 @@ export interface PageOptions {
   body: HtmlValue;
   /** Seconds; adds a meta refresh while a run is active. */
   refreshSeconds?: number;
+  /** Files in public/ that only this page needs. */
+  scripts?: string[];
 }
 
 export function csrfField(ctx: PageContext): SafeHtml {
@@ -62,7 +64,8 @@ export function layout(ctx: PageContext, page: PageOptions): string {
 ${refresh}
 <title>${page.title} - Bug Finder</title>
 <link rel="stylesheet" href="/static/style.css">
-<script src="/static/waiting.js" defer></script>
+<script src="/static/waiting.js" defer></script>${(page.scripts ?? []).map((name) => html`
+<script src="/static/${name}" defer></script>`)}
 </head>
 <body>
 <header class="site-header">

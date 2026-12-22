@@ -190,6 +190,7 @@ describe('runs', () => {
       createdAt: w.clock.now().toISOString(),
       startedAt: null,
       finishedAt: null,
+      modelUsage: null,
     });
     expect(w.store.getRun(w.alice.id, run.id)).toEqual(run);
     expect(w.store.getRunUnscoped(run.id)).toEqual(run);

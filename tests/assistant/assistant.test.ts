@@ -201,14 +201,14 @@ describe('ask', () => {
     const w = world();
     const run = addRun(w.store, w.project, { results: [failResult()] });
     const finding = openFinding(w.store, w.project, run);
-    const model = fakeModel({ reply: () => `The cookie check failed in [${run.id}], see [${finding.id}] and again [${run.id}].` });
+    const model = fakeModel({ reply: () => `The cookie check failed in [${run.id}] and [${finding.id}] is open in [${run.id}].` });
     const assistant = createAssistantService({ store: w.store, model, reviews: fakeReviews(w.store), mode: 'live' });
 
     const replies = await assistant.ask(w.alice, w.project.id, '  What failed?  ');
     expect(model.requests).toHaveLength(1);
     expect(replies).toHaveLength(1);
     expect(replies[0]!.source).toBe('model');
-    expect(replies[0]!.content).toBe(`The cookie check failed in [${run.id}], see [${finding.id}] and again [${run.id}].`);
+    expect(replies[0]!.content).toBe(`The cookie check failed in [${run.id}] and [${finding.id}] is open in [${run.id}].`);
     expect(replies[0]!.citations).toEqual([
       { type: 'run', id: run.id },
       { type: 'finding', id: finding.id },

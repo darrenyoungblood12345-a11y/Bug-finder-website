@@ -7,12 +7,15 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { FIXTURE_REPOS_DIR } from '../../fixtures/manifest.ts';
 import { CHECK_COOKIE_FLAGS_SOURCE, CHECK_INPUT_NOT_LOGGED, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../../src/checks/catalog.ts';
 import type { WorkerConfig } from '../../src/config.ts';
-import type { CheckRef, CheckResultV1 } from '../../src/lab/contract.ts';
+import type { CheckRef, CheckResultV1, ModelUsageV1 } from '../../src/lab/contract.ts';
 import { JobFailure } from '../../src/lab/ports.ts';
 import type { SourceReviewInput } from '../../src/lab/ports.ts';
 import { createDockerExecutor, sweepLabLeftovers } from '../../src/lab/executors/docker.ts';
 import type { DockerRun, DockerRunResult } from '../../src/lab/executors/docker.ts';
 import { expectValidResult, makeContext, makeJob } from './helpers.ts';
+import { createModelSourceReviewer } from '../../src/lab/checks/model-source-review.ts';
+import { createTrafficWriters } from '../../src/lab/traffic.ts';
+import { createModelClient } from '../../src/model/client.ts';
 import { fakeWriters } from './traffic-helpers.ts';
 
 const ALL: CheckRef[] = [CHECK_SESSION_COOKIE_HTTPONLY, CHECK_COOKIE_FLAGS_SOURCE, CHECK_MODEL_SOURCE_REVIEW];
@@ -65,7 +68,7 @@ const probeLine = (httpOnly: boolean) =>
       withoutHttpOnly: httpOnly ? 0 : 1,
       cookies: [{ name: 'sid', valueLength: 43, attributes: httpOnly ? ['Path=/', 'HttpOnly', 'SameSite=Lax'] : ['Path=/', 'SameSite=Lax'], unknownAttributes: 0, httpOnly, secure: false, sameSite: 'Lax' }],
     },
-    session: { target: 'redirect', withCookies: 200, withoutCookies: 302 },
+    session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 },
     error: null,
   });
 
@@ -109,6 +112,7 @@ function fakeDocker(options: FakeOptions = {}) {
       return options.probe ?? ok(`${probeLine(false)}\n`);
     }
     if (cmd === 'inspect') return ok('exited 1\n');
+    if (cmd === 'wait') return ok('93\n');
     if (cmd === 'logs') return { code: 0, stdout: '', stderr: 'Cannot start: could not read config/settings.json (ENOENT)\n' };
     return ok();
   };
@@ -543,7 +547,7 @@ describe('docker executor', () => {
   });
 });
 
-describe('docker executor: user input stays out of logs', () => {
+describe('docker executor: generated input not in captured output', () => {
   interface Plan {
     signIn: { path: string; usernameField: string; passwordField: string } | null;
     submissions: Array<{ path: string; fields: Record<string, string> }>;
@@ -562,7 +566,7 @@ describe('docker executor: user input stays out of logs', () => {
         if (args[0] === 'run' && args.includes('--rm')) {
           const dir = args[args.indexOf('-v') + 1]!.replace(/:\/probe:ro$/, '');
           plan = JSON.parse(readFileSync(path.join(dir, 'inputs.json'), 'utf8')) as Plan;
-          const line = { reachable: true, signIn: { status: 302, cookieCount: 1 }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, submissions: plan.submissions.map(() => ({ status: probeStatus })), error: null };
+          const line = { reachable: true, signIn: { status: 302, cookieCount: 1 }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, submissions: plan.submissions.map(() => ({ status: probeStatus })), error: null };
           return { code: 0, stdout: `${JSON.stringify(line)}\n`, stderr: '' };
         }
         if (args[0] === 'logs') return { code: 0, stdout: appOutput(plan!, password), stderr: '' };
@@ -608,6 +612,30 @@ describe('docker executor: user input stays out of logs', () => {
     expectCleanup(fake.calls);
     expect(readdirSync(workDir)).toEqual([]);
     expect(JSON.stringify(result)).not.toMatch(/bfm-[0-9a-f]{16}/);
+  });
+
+  it('reports the calls of the traffic writers and of the source review as model usage of the job', async () => {
+    const model = { baseUrl: 'http://model.example.com/v1', apiKey: null, name: 'main-model', contextTokens: 100_000, maxOutputTokens: null, timeoutMs: 5000 };
+    const answer = (content: string) =>
+      (async () => Response.json({ choices: [{ message: { content } }], usage: { prompt_tokens: 100, completion_tokens: 10 } })) as unknown as typeof fetch;
+    const usageOf = async (executor: ReturnType<typeof createDockerExecutor>, job: ReturnType<typeof makeJob>) => {
+      let usage: ModelUsageV1[] | undefined;
+      await executor.execute(job, { ...makeContext().ctx, onModelUsage: (u) => (usage = u) });
+      return usage;
+    };
+
+    const writers = createTrafficWriters(model, ['main-model', 'other-model'], { fetch: answer('A note') });
+    const inputs = await setupInputs('team-notes/rev-2-quiet-logs', inputDocker(() => 'listening\n'), writers);
+    expect(await usageOf(inputs.executor, inputs.job)).toEqual([
+      expect.objectContaining({ model: 'main-model', context_tokens: 100_000, calls: 4, total_tokens: 440, in_flight: null }),
+      expect.objectContaining({ model: 'other-model', context_tokens: null, calls: 4, total_tokens: 440 }),
+    ]);
+
+    const reviewer = createModelSourceReviewer({ model: createModelClient(model, { fetch: answer('{"findings":[]}') }) });
+    const review = await setup(undefined, undefined, reviewer);
+    const usage = await usageOf(review.executor, review.job);
+    expect(usage).toEqual([expect.objectContaining({ model: 'main-model', context_tokens: 100_000, largest_prompt_tokens: 100, in_flight: null })]);
+    expect(usage![0]!.calls).toBeGreaterThan(0);
   });
 
   it('passes when the app output holds none of it', async () => {

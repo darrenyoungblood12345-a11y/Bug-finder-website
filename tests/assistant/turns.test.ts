@@ -64,7 +64,61 @@ describe('overlapping questions', () => {
   });
 });
 
+describe('turns that are not complete', () => {
+  const row = (id: string, turnId: string | null, source?: 'model' | 'outage' | 'records') => ({ id, role: id.startsWith('q') ? ('user' as const) : ('assistant' as const), source: source ?? (id.startsWith('q') ? ('user' as const) : ('model' as const)), turnId });
+  const ids = (rows: Array<{ id: string }>) => rows.map((r) => r.id);
+
+  it('shows a question whose answer never arrived on its own, and keeps it out of the history', () => {
+    const rows = [row('q1', 't1'), row('q2', 't2'), row('a2', 't2'), row('q3', 't3')];
+    expect(ids(transcript(rows))).toEqual(['q1', 'q2', 'a2', 'q3']);
+    expect(ids(completePairs(rows))).toEqual(['q2', 'a2']);
+  });
+
+  it('keeps a failed turn from taking the answer of an overlapping one', async () => {
+    const w = world();
+    let fail: (error: Error) => void = () => undefined;
+    let answer: (text: string) => void = () => undefined;
+    const model = fakeModel({
+      reply: (request) =>
+        new Promise<string>((resolve, reject) => {
+          if (request.messages.at(-1)!.content.endsWith('question-one')) fail = reject;
+          else answer = resolve;
+        }),
+    });
+    const assistant = createAssistantService({ store: w.store, model, reviews: fakeReviews(w.store), mode: 'live' });
+    const first = assistant.ask(w.alice, w.project.id, 'question-one');
+    const second = assistant.ask(w.alice, w.project.id, 'question-two');
+    await tick();
+    fail(new Error('unexpected'));
+    await expect(first).rejects.toThrow('unexpected');
+    answer('answer-two');
+    await second;
+    expect(assistant.history(w.alice.id, w.project.id).map((m) => m.content)).toEqual(['question-one', 'question-two', 'answer-two']);
+    const third = assistant.ask(w.alice, w.project.id, 'question-three');
+    await tick();
+    answer('answer-three');
+    await third;
+    expect(model.requests.at(-1)!.messages.slice(0, -1).map((m) => m.content)).toEqual(['question-two', 'answer-two']);
+  });
+
+  it('does not show an answer under another question when its own is older than the list', () => {
+    expect(ids(transcript([row('q2', 't2'), row('a1', 't1'), row('a2', 't2')]))).toEqual(['q2', 'a2']);
+  });
+});
+
 describe('messages stored before turn ids', () => {
+  const old = (...ids: string[]) => ids.map((id) => ({ id, role: id.startsWith('q') ? ('user' as const) : ('assistant' as const), source: id.startsWith('q') ? ('user' as const) : id.startsWith('o') ? ('outage' as const) : id.startsWith('r') ? ('records' as const) : ('model' as const), turnId: null }));
+
+  it.each([
+    ['overlapping questions', ['q1', 'q2', 'a1', 'a2'], []],
+    ['a question asked while an earlier one waits', ['q1', 'q2', 'a1', 'q3', 'a2', 'a3'], []],
+    ['clean exchanges around an overlap', ['q1', 'a1', 'q2', 'q3', 'a2', 'a3', 'q4', 'a4'], ['q1', 'a1', 'q4', 'a4']],
+    ['an outage between two exchanges', ['q1', 'a1', 'q2', 'o2', 'r2', 'q3', 'a3'], ['q1', 'a1', 'q3', 'a3']],
+    ['a list that starts inside an overlap', ['q2', 'a1', 'a2', 'q3', 'a3'], ['q3', 'a3']],
+  ])('pairs only what is certain: %s', (_name, stored, expected) => {
+    expect(completePairs(old(...stored)).map((m) => m.id)).toEqual(expected);
+  });
+
   it('migrates an existing database and still shows and pairs its old messages', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'bug-finder-turns-'));
     dirs.push(dir);

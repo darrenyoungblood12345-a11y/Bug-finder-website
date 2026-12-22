@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { CONTRACT_VERSION, checkRefKey } from '../lab/contract.ts';
 import type { CheckRef, JobAcceptedV1, JobRequestV1, JobStatusV1, LabErrorCode } from '../lab/contract.ts';
-import { CHECK_CATALOG } from '../checks/catalog.ts';
+import { CHECK_CATALOG, catalogTitle, findCatalogEntry } from '../checks/catalog.ts';
 import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
 import {
@@ -15,7 +15,7 @@ import {
   ValidationError,
 } from '../core/errors.ts';
 import type { AccessRecheck, CatalogEntry, GitHubProvider, LabAdapter, ReviewService, RunPatch, StartedReview, StartReviewInput, Store } from '../core/ports.ts';
-import type { CommitRelation, Mode, Project, Run, User } from '../core/types.ts';
+import type { CommitRelation, Mode, ModelUsage, Project, Run, User } from '../core/types.ts';
 import { compareReports } from './compare.ts';
 import { createRelationResolver } from './relations.ts';
 import { observedCommitsSinceResolved, reconcileCompletedRun, reconcileFailedRun } from './reconcile.ts';
@@ -135,6 +135,32 @@ function goesBackwards(current: Run, status: JobStatusV1): boolean {
   return current.progress !== null && status.progress.checks_done < current.progress.checks_done;
 }
 
+/**
+ * What to store as the run's model usage. The numbers are the latest attempt's alone, so nothing
+ * is counted twice. When the lab reports none for an attempt the run already has numbers of (the
+ * worker stopped, and its counts with it), those stay, but nothing is waiting for a model any more.
+ */
+function modelUsageFrom(current: Run, status: JobStatusV1): ModelUsage[] | null {
+  if (!status.model_usage) return status.attempt === current.attempt ? withoutOpenCalls(current) : null;
+  return status.model_usage.map((usage) => ({
+    model: usage.model,
+    contextTokens: usage.context_tokens,
+    calls: usage.calls,
+    callsWithoutUsage: usage.calls_without_usage,
+    inputTokens: usage.input_tokens,
+    outputTokens: usage.output_tokens,
+    totalTokens: usage.total_tokens,
+    cachedInputTokens: usage.cached_input_tokens,
+    reasoningTokens: usage.reasoning_tokens,
+    largestPromptTokens: usage.largest_prompt_tokens,
+    inFlight: usage.in_flight && { promptTokensEstimate: usage.in_flight.prompt_tokens_estimate, startedAt: usage.in_flight.started_at },
+  }));
+}
+
+function withoutOpenCalls(run: Run): ModelUsage[] | null {
+  return run.modelUsage?.map((usage) => ({ ...usage, inFlight: null })) ?? null;
+}
+
 export function idempotencyKeyFor(userId: string, projectId: string, requestToken: string): string {
   const digest = createHash('sha256').update(`${userId}\n${projectId}\n${requestToken}`).digest('hex');
   return `rv_${digest}`.slice(0, 60);
@@ -223,8 +249,12 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     return relations.relationsFor(user.id, project.id, repo, sha, relationCommits(user, project));
   }
 
-  /** Concurrent requests with the same key in this process share one submission, if they ask for the same thing. */
-  const inFlight = new Map<string, { commitSha: string; checks: string; started: Promise<StartedReview> }>();
+  /**
+   * Concurrent requests with the same key in this process share one submission, if they ask
+   * for the same thing. `shown` is set once somebody opened the run while the lab had not
+   * answered yet: a refusal then ends the run instead of removing it.
+   */
+  const inFlight = new Map<string, { commitSha: string; checks: string; started: Promise<StartedReview>; shown: boolean }>();
 
   /** Replays a stored run for a repeated token, or refuses when the token was used for another selection. */
   function replay(run: Run, commitSha: string, checks: CheckRef[]): StartedReview {
@@ -242,19 +272,23 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     const checks = validateChecks(input?.checks);
 
     const idempotencyKey = idempotencyKeyFor(user.id, project.id, requestToken);
-    const existing = store.getRunByIdempotencyKey(idempotencyKey);
-    if (existing) {
-      if (existing.userId === user.id && existing.projectId === project.id) return replay(existing, commitSha, checks);
-      throw new ValidationError('The request token was already used');
-    }
     // The key is derived from the user and project, so a pending request with it is theirs.
+    // This comes before the stored run: until the lab answers, that row is only an intent, which
+    // a refusal removes, so a repeated request waits for the outcome and gets the same one.
     const pending = inFlight.get(idempotencyKey);
     if (pending) {
       if (pending.commitSha !== commitSha || pending.checks !== checksKey(checks)) throw new RequestTokenConflictError();
       return { run: (await pending.started).run, created: false };
     }
+    // Nothing here is submitting a stored run any more (for example after a restart), so it is
+    // never removed: syncing submits it again, and a refusal then is recorded on it.
+    const existing = store.getRunByIdempotencyKey(idempotencyKey);
+    if (existing) {
+      if (existing.userId === user.id && existing.projectId === project.id) return replay(existing, commitSha, checks);
+      throw new ValidationError('The request token was already used');
+    }
     const started = submitReview(user, project, commitSha, checks, idempotencyKey);
-    inFlight.set(idempotencyKey, { commitSha, checks: checksKey(checks), started });
+    inFlight.set(idempotencyKey, { commitSha, checks: checksKey(checks), started, shown: false });
     try {
       return await started;
     } finally {
@@ -283,6 +317,13 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     const health = await lab.health();
     if (!health.online) throw new LabUnavailableError(health.detail || 'The lab cannot be reached.');
     if (!health.health.ok) throw new LabUnavailableError(health.health.detail ?? 'The lab answered but reports that it is not ready.');
+    // The lab may be on another release than this website: do not send it a job it would refuse.
+    const offered = new Set(health.health.checks.map(checkRefKey));
+    const missing = checks.filter((ref) => !offered.has(checkRefKey(ref)));
+    if (missing.length > 0) {
+      const names = missing.map((ref) => `"${catalogTitle(ref.id)}" (version ${ref.version})`).join(', ');
+      throw new ValidationError(`The connected lab does not offer ${names}. The review was not started and nothing was recorded. Choose only checks the lab offers, or ask the operator to update the lab.`);
+    }
 
     // The run row, with the exact request, exists before the lab hears of the job: whatever
     // happens to the answer, the row keeps the snapshot and lets syncing submit it again.
@@ -345,10 +386,15 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     } catch (err) {
       // The key is new here, so any answer in which the lab turned the call away (a refusal of
       // the request, or a lab that cannot be used right now) means the job was not taken: the
-      // user is told at once and nothing is recorded. Only an unknown outcome keeps the run.
+      // user is told at once and nothing is recorded, unless somebody already opened the run:
+      // it then stays, failed, with the reason. Only an unknown outcome keeps the run active.
       const kind = submitErrorKind(err);
       if (kind === 'refused' || kind === 'lab_unusable') {
-        if (store.deleteUnsubmittedRun(run.id)) await discardSnapshot(snapshotId);
+        if (inFlight.get(idempotencyKey)?.shown) {
+          const code = (err as LabRejectedError).labCode;
+          const failed = failRun(run, { code: 'lab_refused', message: `The lab turned this review away (${code}), so it did not run.` }, now());
+          if (failed) await discardSnapshot(snapshotId);
+        } else if (store.deleteUnsubmittedRun(run.id)) await discardSnapshot(snapshotId);
         throw err;
       }
       // The job may have been accepted and the answer lost. Keep the run; syncing submits
@@ -462,9 +508,10 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     if (status.state === 'complete' && (status.results ?? []).map((r) => checkRefKey(r.check)).join(',') !== want) {
       return 'its results do not match the requested checks';
     }
-    // Only an assertion can pass or fail: a result must be of the kind the catalog gives its check.
+    // Only an assertion can pass or fail: a result must be of the kind the catalog gives its check,
+    // in the version this run asked for. That version may since have been replaced for new reviews.
     for (const result of status.results ?? []) {
-      const entry = CHECK_CATALOG.find((candidate) => checkRefKey(candidate.ref) === checkRefKey(result.check));
+      const entry = findCatalogEntry(result.check);
       if (!entry || entry.kind !== result.kind) return 'a result is not of the kind its check has in the catalog';
     }
     return null;
@@ -487,8 +534,9 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
             startedAt: status.started_at ?? current.startedAt,
             labRunner: status.lab.runner,
             labWorkerId: status.lab.worker_id,
+            modelUsage: modelUsageFrom(current, status),
           }
-        : {};
+        : { modelUsage: withoutOpenCalls(current) };
       return store.updateRun(run.id, { ...final, state: 'failed', failure, finishedAt, labUnreachableSince: null, reconciled: true });
     });
   }
@@ -509,6 +557,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
         labRunner: status.lab.runner,
         labWorkerId: status.lab.worker_id,
         labUnreachableSince: null,
+        modelUsage: modelUsageFrom(current, status),
       });
     });
   }
@@ -525,7 +574,12 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     const current = syncing.get(run.id);
     if (current) return current;
     const started = Promise.resolve()
-      .then(() => syncLoaded(store.getRunUnscoped(run.id) ?? run))
+      .then(() => {
+        // A caller may hold a run from an older list. If its row was removed since (the lab
+        // refused the submission), there is nothing to sync, and it must not be submitted again.
+        const stored = store.getRunUnscoped(run.id);
+        return stored ? syncLoaded(stored) : run;
+      })
       .finally(() => {
         if (syncing.get(run.id) === started) syncing.delete(run.id);
       });
@@ -574,6 +628,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
           labRunner: active.lab.runner,
           labWorkerId: active.lab.worker_id,
           labUnreachableSince: null,
+          modelUsage: modelUsageFrom(run, active),
         },
         (current) => !goesBackwards(current, active),
       );
@@ -582,8 +637,9 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       const failure = status.failure ?? { code: 'internal', message: 'The lab reported a failure without details.' };
       finished = failRun(run, { code: failure.code, message: failure.message }, status.finished_at ?? now(), status);
     } else {
-      await relations.resolveForRun(run); // relations the reconciliation needs, fetched outside its transaction
-      finished = completeRun(run, status);
+      // The relations the reconciliation needs are fetched outside its transaction.
+      const complete = status;
+      finished = await relations.reconcileWithRelations(run, () => completeRun(run, complete));
     }
 
     if (!finished) return store.getRunUnscoped(run.id) ?? run;
@@ -600,7 +656,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       const result = await lab.health();
       if (!result.online) return { online: false, detail: result.detail || 'The lab cannot be reached.' };
       if (!result.health.ok) return { online: false, detail: result.health.detail ?? 'The lab answered but reports that it is not ready.' };
-      return { online: true, detail: null };
+      return { online: true, detail: null, checks: result.health.checks };
     },
 
     async refreshAccess(user: User, projectId: string): Promise<AccessRecheck | null> {
@@ -640,6 +696,8 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     async syncRun(userId: string, runId: string): Promise<Run | null> {
       const run = store.getRun(userId, runId);
       if (!run || run.mode !== mode) return null;
+      const pending = run.labJobId === null ? inFlight.get(run.idempotencyKey) : undefined;
+      if (pending) pending.shown = true;
       return syncSerialized(run);
     },
 
