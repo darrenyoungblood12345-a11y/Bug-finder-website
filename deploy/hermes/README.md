@@ -251,10 +251,23 @@ containers' storage). Remove the old homes only when you are sure you will not g
 - **Assume a container can be taken over.** The design goal is that an agent which is fully
   under someone else's control (through text hidden in a repository, or a fault in Hermes)
   reaches nothing but its own user's storage and the model. It does not make that user's
-  agent trustworthy again: the settings files are written anew at every start and nothing is
-  loaded from the storage when the container starts, but the rest of Hermes's home is the
-  user's own and stays. To reset one user's agents, remove their storage (see the end of this
-  list).
+  agent trustworthy again. At every start the settings files are written anew, Python loads
+  no packages from the storage, and the two folders Hermes runs code from (`hooks`,
+  `plugins`) are emptied; but the rest of Hermes's home is the user's own and stays, and
+  Hermes may read more from it than we looked at. To reset one user's agents, remove their
+  storage (see the end of this list).
+- **One-way packets to the machine.** A container cannot open a connection to the machine it
+  runs on, and gets no answer from it. With a root Docker daemon it can still send single UDP
+  packets, blind, to services of the machine that listen on all addresses. Every user
+  network's interface is named `bfu` plus twelve characters, so one firewall rule closes
+  this: `iptables -I INPUT -i 'bfu+' -j DROP` (or the same in nftables), kept across restarts
+  the way your system keeps firewall rules. We ran that rule and it stopped the packets. With
+  rootless Docker the packets should end in Docker's own network namespace and not at the
+  machine; that has not been run.
+- **Other accounts on the agent host.** The door and the manager listen on the loopback
+  address, where every local account can connect. They get nothing without the keys, but an
+  account that takes the door's port while the door is down would be sent the website's
+  requests. Use the agent host for this only, as for the set-up with profiles.
 - **What a container may ask the model server.** Anything under `MODEL_BASE_URL`, with the
   operator's key, as often as it likes: the door limits connections, not requests or tokens.
   That fits a model server of your own. With a paid provider, or one that stores things per

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ContainerError, createContainerProvisioner } from '../../src/hermes/containers.ts';
 import type { ContainerSettings } from '../../src/hermes/containers.ts';
-import { agentNameFor, containerKeyFor, containerModelTokenFor, doorControlKeyFor, personalAgentNameFor, userContainerNameFor } from '../../src/hermes/names.ts';
+import { agentNameFor, containerKeyFor, containerModelTokenFor, doorAccessKeyFor, doorControlKeyFor, personalAgentNameFor, userContainerNameFor } from '../../src/hermes/names.ts';
 import { fakeDocker } from './fake-docker.ts';
 
 const KEY_SECRET = 'k'.repeat(48);
@@ -54,7 +54,7 @@ function setup(overrides: Partial<ContainerSettings> = {}, options: { evictGrace
     createContainerProvisioner({
       settings: { ...settings, ...changed },
       run: (args, options) => docker.run(args, options),
-      fetch: docker.fetch,
+      fetch: ((input: string | URL | Request, init?: RequestInit) => docker.fetch(input, init)) as typeof fetch,
       logger: { info: (m) => log.push(m), warn: (m) => log.push(`WARN ${m}`) },
       now,
       sleep: async (ms) => {
@@ -86,7 +86,7 @@ describe('container manager: the agent door', () => {
     }
     expect(args).not.toContain('--privileged');
     expect(args).not.toContain('docker.sock');
-    expect(docker.networks.get('bftest-door')).toEqual({ internal: false, hostOnIt: true, labels: { 'bugfinder.role': 'door-net', 'bugfinder.instance': 'bftest' } });
+    expect(docker.networks.get('bftest-door')).toMatchObject({ internal: false, labels: { 'bugfinder.role': 'door-net', 'bugfinder.instance': 'bftest' } });
     expect(log.some((line) => line.includes('agent door started'))).toBe(true);
   });
 
@@ -96,7 +96,7 @@ describe('container manager: the agent door', () => {
     await containers.ensure(ALICE, ALICE_OWN);
     await containers.importMemory(ALICE, ALICE_SHOP, { 'MEMORY.md': 'remembered' });
 
-    const secrets = [KEY_SECRET, MODEL_KEY, doorControlKeyFor(KEY_SECRET), containerKeyFor(KEY_SECRET, ALICE), containerModelTokenFor(KEY_SECRET, ALICE)];
+    const secrets = [KEY_SECRET, MODEL_KEY, doorControlKeyFor(KEY_SECRET), doorAccessKeyFor(KEY_SECRET), containerKeyFor(KEY_SECRET, ALICE), containerModelTokenFor(KEY_SECRET, ALICE)];
     for (const command of docker.commands) for (const secret of secrets) expect(command).not.toContain(secret);
 
     // They travel in the command's environment, and each only to the container that needs it.
@@ -208,7 +208,8 @@ describe('container manager: one container per user', () => {
     expect(container?.args.filter((arg) => arg === '--volume' || arg === '-v' || arg === '--mount')).toEqual(['--volume']);
 
     // No way out of its network, and this machine is not on it either.
-    expect(docker.networks.get(`${ALICE}-net`)).toEqual({ internal: true, hostOnIt: false, labels: { 'bugfinder.role': 'agent-net', 'bugfinder.instance': 'bftest' } });
+    expect(docker.networks.get(`${ALICE}-net`)).toEqual({ internal: true, hostOnIt: false, ipv6: false, bridge: `bfu${ALICE.slice(4, 16)}`, labels: { 'bugfinder.role': 'agent-net', 'bugfinder.instance': 'bftest' } });
+    expect(`bfu${ALICE.slice(4, 16)}`).toHaveLength(15); // as long as an interface name may be
     expect([...(container?.networks ?? [])]).toEqual([`${ALICE}-net`]);
     expect(docker.containers.get('bftest-door')?.networks.has(`${ALICE}-net`)).toBe(true);
     expect(docker.commands).toContain(`network connect --alias door ${ALICE}-net bftest-door`);
@@ -406,13 +407,69 @@ describe('container manager: one container per user', () => {
 
     docker.keepsHostOff = true;
     docker.networks.clear();
-    docker.networks.set('bftest-door', { internal: false, hostOnIt: true, labels: {} });
+    docker.networks.set('bftest-door', { internal: false, hostOnIt: true, ipv6: false, bridge: null, labels: {} });
+    const mine = { 'bugfinder.instance': 'bftest' };
     // Somebody made a network under Bob's name, open to the world.
-    docker.networks.set(`${BOB}-net`, { internal: false, hostOnIt: true, labels: {} });
+    docker.networks.set(`${BOB}-net`, { internal: false, hostOnIt: false, ipv6: false, bridge: null, labels: mine });
     expect(await code(containers.ensure(BOB, BOB_OWN))).toBe('start_failed');
     expect(docker.containers.has(BOB)).toBe(false);
-    docker.networks.set(`${CAROL}-net`, { internal: true, hostOnIt: false, labels: { 'bugfinder.instance': 'someone-else' } });
+    // One that another install made.
+    docker.networks.set(`${CAROL}-net`, { internal: true, hostOnIt: false, ipv6: false, bridge: null, labels: { 'bugfinder.instance': 'someone-else' } });
     expect(await code(containers.ensure(CAROL, CAROL_OWN))).toBe('start_failed');
+    // One with a second kind of address, where the machine is on it after all.
+    docker.networks.set(`${CAROL}-net`, { internal: true, hostOnIt: false, ipv6: true, bridge: null, labels: mine });
+    expect(await code(containers.ensure(CAROL, CAROL_OWN))).toBe('start_failed');
+    docker.networks.set(`${CAROL}-net`, { internal: true, hostOnIt: false, ipv6: false, bridge: null, labels: mine });
+    expect(await containers.ensure(CAROL, CAROL_OWN)).toEqual({ created: true });
+  });
+
+  it('shows each of the door\'s routes the key it needs and no other', async () => {
+    const { docker, containers } = setup();
+    await containers.start();
+    await containers.ensure(ALICE, ALICE_OWN);
+    await containers.sweep();
+    await containers.health();
+    // Whatever sits on the door's port while the door is down gets no key from a health check.
+    expect(docker.doorRequests).toEqual(expect.arrayContaining(['/_door/health', '/_door/activity', `/u/${ALICE}/health`]));
+    expect(docker.keysShownForNothing).toEqual([]);
+  });
+
+  it('keeps its count of what is under way when the door only hiccups', async () => {
+    const { docker, containers, time, log } = setup({ maxRunning: 1 });
+    await containers.start();
+    let release: () => void = () => undefined;
+    let hangs = 1;
+    const real = docker.run;
+    docker.run = async (args, options) => {
+      if (args[0] === 'exec' && args[1] === ALICE && args.includes('/opt/bugfinder/bin/ensure_agent.py') && hangs-- > 0) await new Promise<void>((resolve) => (release = resolve));
+      return real(args, options);
+    };
+    const alice = containers.ensure(ALICE, ALICE_OWN);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // The door misses three health checks, then answers again: the same door, taken over as it is.
+    let misses = 3;
+    const realFetch = docker.fetch;
+    docker.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).endsWith('/_door/health') && misses-- > 0) throw new TypeError('fetch failed');
+      return realFetch(input, init);
+    }) as typeof fetch;
+    time.t += 3_600_000;
+    // Alice's container is still serving a request: it is not the one to make room.
+    expect(await code(containers.ensure(BOB, BOB_OWN))).toBe('at_capacity');
+    expect(log.some((line) => line.includes('the agent door does not answer: starting it again'))).toBe(true);
+    expect(log.some((line) => line.includes('took over 1 running user container'))).toBe(true);
+    // Nor a minute later, when by the clock alone it has been idle long enough.
+    time.t += 60_000;
+    expect(await code(containers.ensure(BOB, BOB_OWN))).toBe('at_capacity');
+    expect(docker.containers.get(ALICE)?.running).toBe(true);
+
+    release();
+    expect(await alice).toEqual({ created: true });
+    // Now it is idle, and the next user gets the place.
+    time.t += 60_000;
+    expect(await containers.ensure(BOB, BOB_OWN)).toEqual({ created: true });
+    expect(containers.running()).toEqual([BOB]);
   });
 
   it('starts the door again when it has gone, and clears what was behind it', async () => {

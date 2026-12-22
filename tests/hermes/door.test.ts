@@ -2,7 +2,7 @@ import http from 'node:http';
 import net from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
-import { DOOR_KEY_HEADER, DOOR_ROUTES, createDoor, modelTokenFor } from '../../src/hermes/door.ts';
+import { DOOR_KEY_HEADER, DOOR_ROUTES, createDoor, doorAccessKeyFor, modelTokenFor } from '../../src/hermes/door.ts';
 import type { DoorOptions } from '../../src/hermes/door.ts';
 
 const CONTROL_KEY = 'c'.repeat(64);
@@ -10,7 +10,7 @@ const MODEL_KEY = 'the-model-key-only-the-door-holds';
 const ALICE = `bfu-${'a'.repeat(24)}`;
 const BOB = `bfu-${'b'.repeat(24)}`;
 /** What the website and the agent manager show the door. */
-const KEY = { [DOOR_KEY_HEADER]: CONTROL_KEY };
+const KEY = { [DOOR_KEY_HEADER]: doorAccessKeyFor(CONTROL_KEY) };
 /** What Alice's container shows the door when it asks the model something. */
 const ALICE_TOKEN = { authorization: `Bearer ${modelTokenFor(CONTROL_KEY, ALICE)}` };
 
@@ -173,7 +173,7 @@ describe('agent door: the way in', () => {
     const alice = await upstream();
     const { inbound, made } = await door({ agents: { [ALICE]: alice.port } });
 
-    for (const headers of [{}, { [DOOR_KEY_HEADER]: 'wrong' }, { [DOOR_KEY_HEADER]: `${CONTROL_KEY}x` }, { authorization: `Bearer ${CONTROL_KEY}` }] as Array<Record<string, string>>) {
+    for (const headers of [{}, { [DOOR_KEY_HEADER]: 'wrong' }, { [DOOR_KEY_HEADER]: `${doorAccessKeyFor(CONTROL_KEY)}x` }, { [DOOR_KEY_HEADER]: CONTROL_KEY }, { authorization: `Bearer ${doorAccessKeyFor(CONTROL_KEY)}` }] as Array<Record<string, string>>) {
       const response = await fetch(`${inbound}/u/${ALICE}/health`, { headers });
       expect(response.status).toBe(401);
       expect(await response.json()).toEqual({ error: { code: 'unauthorized' } });
@@ -206,6 +206,17 @@ describe('agent door: the way in', () => {
     const response = await fetch(`${inbound}/u/${ALICE}/p/bf-x/v1/runs`, { method: 'POST', headers: KEY, body: '{}' });
     expect(response.status).toBe(502);
     expect(await response.json()).toEqual({ error: { code: 'answer_failed' } });
+  });
+
+  it('never passes a container\'s own 503 on as one', async () => {
+    // Only the door may say "nothing was asked, ask again". A container that says it after
+    // it took a question would get the question a second time.
+    const alice = await upstream((_seen, res) => res.writeHead(503, { 'content-type': 'application/json' }).end('{}'));
+    const { inbound } = await door({ agents: { [ALICE]: alice.port } });
+    const response = await fetch(`${inbound}/u/${ALICE}/p/bf-x/v1/runs`, { method: 'POST', headers: KEY, body: '{}' });
+    expect(response.status).toBe(502);
+    expect(await response.json()).toEqual({ error: { code: 'answer_failed' } });
+    expect(alice.seen).toHaveLength(1);
   });
 
   it('cuts off an answer from a container that does not end', async () => {
@@ -272,7 +283,8 @@ describe('agent door: the way in', () => {
     let clock = 5000;
     const { inbound, made } = await door({ agents: { [ALICE]: alice.port }, now: () => clock });
 
-    for (const authorization of [undefined, 'Bearer wrong', `Bearer ${CONTROL_KEY}x`, CONTROL_KEY, `bearer ${CONTROL_KEY}`]) {
+    // The access key the website has is not the key to this.
+    for (const authorization of [undefined, 'Bearer wrong', `Bearer ${CONTROL_KEY}x`, CONTROL_KEY, `bearer ${CONTROL_KEY}`, `Bearer ${doorAccessKeyFor(CONTROL_KEY)}`]) {
       const response = await fetch(`${inbound}${DOOR_ROUTES.activity}`, { headers: authorization ? { authorization } : {} });
       expect(response.status).toBe(401);
       await response.text();

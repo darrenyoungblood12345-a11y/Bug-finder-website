@@ -1,5 +1,5 @@
 import type { DockerRun } from '../../src/hermes/containers.ts';
-import { DOOR_KEY_HEADER, DOOR_ROUTES } from '../../src/hermes/door.ts';
+import { DOOR_KEY_HEADER, DOOR_ROUTES, doorAccessKeyFor } from '../../src/hermes/door.ts';
 
 type Result = { code: number; stdout: string; stderr: string };
 const ok = (stdout = ''): Result => ({ code: 0, stdout: stdout === '' ? '' : `${stdout}\n`, stderr: '' });
@@ -26,7 +26,7 @@ export interface FakeDocker {
   calls: Array<{ args: string[]; env: Record<string, string>; input: string | undefined }>;
   containers: Map<string, FakeContainer>;
   /** `hostOnIt`: this machine has an address on the network, as Docker gives it unless told otherwise. */
-  networks: Map<string, { internal: boolean; hostOnIt: boolean; labels: Record<string, string> }>;
+  networks: Map<string, { internal: boolean; hostOnIt: boolean; ipv6: boolean; bridge: string | null; labels: Record<string, string> }>;
   volumes: Map<string, { device: string; labels: Record<string, string> }>;
   images: Set<string>;
   /** Profiles in each user's storage, which outlives the container. */
@@ -42,6 +42,10 @@ export interface FakeDocker {
   doorCounts: boolean;
   /** What `docker info` says about limits. */
   limits: string;
+  /** True imitates a Docker set up to give every new network IPv6 as well. */
+  ipv6ByDefault: boolean;
+  /** Requests that showed a key where none was needed, as `path: header`. */
+  keysShownForNothing: string[];
   /** False imitates a Docker that takes the options that keep this machine off a network and does nothing with them. */
   keepsHostOff: boolean;
   /** What ensure_agent.py prints, when a test wants something else than the usual. */
@@ -93,6 +97,8 @@ export function fakeDocker(doorPort: number, clock: () => number): FakeDocker {
     doorCounts: true,
     limits: 'true true true',
     keepsHostOff: true,
+    ipv6ByDefault: true,
+    keysShownForNothing: [],
     ensureScript: null,
     doorNow: clock,
     asked: new Map(),
@@ -147,12 +153,13 @@ export function fakeDocker(doorPort: number, clock: () => number): FakeDocker {
           const network = world.networks.get(last);
           if (!network) return fail(`Error response from daemon: network ${last} not found`);
           if (!(valueOf(args, '--format') ?? '').includes('.Internal')) return ok(last);
-          return ok(`${network.internal} ${network.labels['bugfinder.instance'] ?? ''} ${network.hostOnIt ? '172.30.0.1' : ''}`);
+          return ok(`${network.internal} ${network.ipv6} ${network.labels['bugfinder.instance'] ?? ''} [${network.hostOnIt ? '172.30.0.1' : 'invalid IP'}]${network.ipv6 ? ' [fd00::1]' : ''}`);
         }
         if (sub === 'create') {
           if (world.networks.has(last)) return fail(`network with name ${last} already exists`);
           const asksHostOff = args.includes('com.docker.network.bridge.gateway_mode_ipv4=isolated') && args.includes('com.docker.network.bridge.inhibit_ipv4=true');
-          world.networks.set(last, { internal: args.includes('--internal'), hostOnIt: !(asksHostOff && world.keepsHostOff), labels: labelsOf(args) });
+          const bridge = args.find((arg) => arg.startsWith('com.docker.network.bridge.name='))?.split('=')[1] ?? null;
+          world.networks.set(last, { internal: args.includes('--internal'), hostOnIt: !(asksHostOff && world.keepsHostOff), ipv6: world.ipv6ByDefault && !args.includes('--ipv6=false'), bridge, labels: labelsOf(args) });
           return ok('net-id');
         }
         if (sub === 'connect') {
@@ -221,17 +228,23 @@ export function fakeDocker(doorPort: number, clock: () => number): FakeDocker {
       world.doorRequests.push(url.pathname);
       const doorRuns = [...world.containers.values()].some((c) => c.labels['bugfinder.role'] === 'door' && c.running);
       if (!doorRuns) throw new TypeError('fetch failed');
-      if (url.pathname === DOOR_ROUTES.health) return json({ ok: true });
+      const shown = new Headers(init.headers);
+      if (url.pathname === DOOR_ROUTES.health) {
+        for (const header of ['authorization', DOOR_KEY_HEADER]) if (shown.has(header)) world.keysShownForNothing.push(`${url.pathname}: ${header}`);
+        return json({ ok: true });
+      }
       if (url.pathname === DOOR_ROUTES.activity) {
         const key = [...world.containers.values()].find((c) => c.labels['bugfinder.role'] === 'door')?.env.DOOR_CONTROL_KEY;
-        if (new Headers(init.headers).get('authorization') !== `Bearer ${key}`) return json({ error: { code: 'unauthorized' } }, 401);
+        if (shown.get('authorization') !== `Bearer ${key}`) return json({ error: { code: 'unauthorized' } }, 401);
+        if (shown.has(DOOR_KEY_HEADER)) world.keysShownForNothing.push(`${url.pathname}: ${DOOR_KEY_HEADER}`);
         if (!world.doorCounts) return json({ error: 'broken' }, 500);
         return json({ now: world.doorNow(), containers: Object.fromEntries(world.asked) });
       }
       const match = /^\/u\/(bfu-[0-9a-f]{24})\/health$/.exec(url.pathname);
       if (match) {
         const doorKey = [...world.containers.values()].find((c) => c.labels['bugfinder.role'] === 'door')?.env.DOOR_CONTROL_KEY;
-        if (new Headers(init.headers).get(DOOR_KEY_HEADER) !== doorKey) return json({ error: { code: 'unauthorized' } }, 401);
+        if (shown.get(DOOR_KEY_HEADER) !== doorAccessKeyFor(doorKey ?? '')) return json({ error: { code: 'unauthorized' } }, 401);
+        if (shown.has('authorization')) world.keysShownForNothing.push(`${url.pathname}: authorization`);
         const container = world.containers.get(match[1] as string);
         const door = [...world.containers.values()].find((c) => c.labels['bugfinder.role'] === 'door');
         const reachable = container?.running && [...container.networks].some((network) => door?.networks.has(network));

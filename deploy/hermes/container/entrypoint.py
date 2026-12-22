@@ -8,13 +8,14 @@ touched here. The rest of Hermes' home is the user's own storage and is kept as 
 is not a way to clean a container that was taken over (remove its storage for that).
 """
 import os
+import shutil
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import yaml  # noqa: E402
 
-from common import GATEWAY_PORT, HERMES_HOME, PROFILES, SetupError, agent_kind, gateway_config, install_agent_files, is_set_up, write_private  # noqa: E402
+from common import CODE_FOLDERS, GATEWAY_PORT, HERMES_HOME, PROFILES, SetupError, agent_kind, gateway_config, install_agent_files, is_set_up, write_private  # noqa: E402
 
 
 def main():
@@ -29,11 +30,22 @@ def main():
         HERMES_HOME / ".env",
         f"API_SERVER_ENABLED=true\nAPI_SERVER_KEY={key}\nAPI_SERVER_PORT={GATEWAY_PORT}\nAPI_SERVER_HOST=0.0.0.0\n",
     )
+    homes = [HERMES_HOME]
     if PROFILES.is_dir():
         for agent_dir in sorted(PROFILES.iterdir()):
             kind = agent_kind(agent_dir.name)
             if kind is not None and is_set_up(agent_dir):
                 install_agent_files(agent_dir, kind)
+                homes.append(agent_dir)
+    # Hermes runs code it finds in these folders of a home when it starts. An agent with only
+    # its memory has no use for them, so whatever was put there does not run again.
+    for home in homes:
+        for folder in CODE_FOLDERS:
+            target = home / folder
+            if target.is_symlink() or target.is_file():
+                target.unlink()
+            elif target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
     # Hermes reads the key from the file above. Neither secret stays in the environment, and
     # nothing Hermes starts is loaded from the user's storage (see the Dockerfile).
     env = {name: value for name, value in os.environ.items() if name not in ("API_SERVER_KEY", "AGENT_MODEL_TOKEN")}
