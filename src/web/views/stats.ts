@@ -51,7 +51,7 @@ function tokenCell(sum: TokenSum, zero: string, gaps: ReviewGaps | null): SafeHt
 }
 
 export const TOKENS_NOTE =
-  'Tokens are counted by the model server and the agent host with each answer, and added up here. An answer of an agent can take several calls of its model: they count as one call here, with all of their tokens. A review counts under the time it finished, with the last numbers the lab reported for its latest attempt. A question that got no answer from a model or an agent (an outage, a timeout, an answer from the records) is not counted.';
+  'Tokens are counted by the model server and the agent host with each answer, and added up here. An answer of an agent can take several calls of its model: they count as one call here, with all of their tokens. A review counts under the time it finished, with the last numbers the lab reported for its latest attempt. A question that got no answer from a model or an agent (an outage, a timeout, an answer from the records) is counted only when what it used was reported all the same.';
 
 export function answersSinceNote(tokens: TokenUseStat): string {
   return tokens.answersCountedSince

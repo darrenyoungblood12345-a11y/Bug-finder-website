@@ -300,8 +300,9 @@ export interface Store {
 
   // ---- token use (src/stats) -----------------------------------------------------------
   /**
-   * Records what one answered question cost. `counts` is null when the reply came without
-   * usable counts: the call is then counted, its tokens are not. Numbers only are stored.
+   * Records what one question cost, whether or not its reply could be shown. `counts` is null when
+   * the reply came without usable counts: the call is then counted, its tokens are not. Numbers
+   * only are stored.
    */
   addTokenUse(input: {
     userId: string;

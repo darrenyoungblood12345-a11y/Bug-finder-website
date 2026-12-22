@@ -1,5 +1,7 @@
+import { UnusableReplyError } from '../core/errors.ts';
 import type { ModelChatResponse, Store } from '../core/ports.ts';
 import type { Mode, TokenSource } from '../core/types.ts';
+import { AgentRunAbandonedError } from '../hermes/client.ts';
 
 export interface AnsweredCall {
   userId: string;
@@ -29,5 +31,20 @@ export function recordTokenUse(store: Pick<Store, 'addTokenUse'>, call: Answered
     });
   } catch (error) {
     logger?.error(`stats: the token use of an answer could not be recorded: ${error instanceof Error ? error.message : 'unknown error'}`);
+  }
+}
+
+/**
+ * The same for a call that ended in an outage: what it used is recorded when that was reported
+ * all the same. A run that was given up on may only report it when it ends, long after the person
+ * got their answer from the records, so nobody waits for that here. When nothing was reported,
+ * nothing is recorded: whether a model was asked at all is then not known.
+ */
+export function recordUnansweredUse(store: Pick<Store, 'addTokenUse'>, call: AnsweredCall, error: unknown, logger?: { error(msg: string): void }): void {
+  if (error instanceof UnusableReplyError) recordTokenUse(store, call, error, logger);
+  if (error instanceof AgentRunAbandonedError) {
+    void error.settled.then((usage) => {
+      if (usage) recordTokenUse(store, call, { usage }, logger);
+    });
   }
 }
