@@ -333,6 +333,28 @@ export const MIGRATIONS: readonly string[] = [
   CREATE INDEX personal_agent_messages_chat ON personal_agent_messages (chat_id, created_at);
   CREATE INDEX assistant_messages_chat ON assistant_messages (chat_id, created_at);
   `,
+  // What each answer to a question cost in tokens, as the model server or the agent host reported
+  // it: one row per answered call of the personal agent or of a project's assistant (reviews keep
+  // theirs in runs.model_usage). Numbers only: no question, no answer and no agent name is in
+  // here. The rows belong to the user and to no chat, so deleting a chat leaves the sums as they
+  // were. The three counts are NULL together when the reply came without usable counts.
+  // `project_id` is the project of an assistant's answer and is not a reference: it only says
+  // where the tokens went.
+  `
+  CREATE TABLE token_use (
+    id            TEXT PRIMARY KEY,
+    user_id       TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    mode          TEXT NOT NULL CHECK (mode IN ('fixture', 'live')),
+    source        TEXT NOT NULL CHECK (source IN ('personal_agent', 'assistant')),
+    project_id    TEXT,
+    model         TEXT NOT NULL,
+    input_tokens  INTEGER,
+    output_tokens INTEGER,
+    total_tokens  INTEGER,
+    created_at    TEXT NOT NULL
+  );
+  CREATE INDEX token_use_user ON token_use (user_id, mode, created_at);
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

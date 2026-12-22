@@ -7,7 +7,7 @@ import path from 'node:path';
 import type { AppConfig } from './config.ts';
 import type { Clock } from './core/clock.ts';
 import { systemClock } from './core/clock.ts';
-import type { AgentDirectory, AssistantService, AuthService, GitHubProvider, LabAdapter, ModelClient, PersonalAgentService, ReviewService, Store } from './core/ports.ts';
+import type { AgentDirectory, AssistantService, AuthService, GitHubProvider, LabAdapter, ModelClient, PersonalAgentService, ReviewService, StatsService, Store } from './core/ports.ts';
 import type { LabEngine } from './lab/ports.ts';
 import { openStore } from './db/index.ts';
 import { createAuthService } from './auth/index.ts';
@@ -22,6 +22,8 @@ import { createReviewService } from './reviews/index.ts';
 import { createAssistantService } from './assistant/index.ts';
 import { createHermesAgents } from './hermes/agents.ts';
 import { createPersonalAgentService } from './personal-agent/index.ts';
+import { createStatsService } from './stats/index.ts';
+import { tokenUseSource } from './stats/tokens.ts';
 
 export interface Logger {
   info(msg: string): void;
@@ -52,6 +54,8 @@ export interface Services {
   assistant: AssistantService;
   /** The personal agent section: one conversation per user about all of their projects. */
   personalAgent: PersonalAgentService;
+  /** The stats page: each user's own numbers, one card per stat. */
+  stats: StatsService;
   /** The in-process lab engine. Present in fixture mode only (unless the lab was overridden). */
   labEngine: LabEngine | null;
   /** Starts polling the lab for active runs. Safe to call once. */
@@ -149,6 +153,8 @@ export function composeServices(config: AppConfig, overrides: ServiceOverrides =
     },
   };
   const personalAgent = createPersonalAgentService({ store, agents, reviews, mode: config.mode, clock, logger, waitMs: config.model.timeoutMs });
+  // One source per card of the stats page, in the order they are shown.
+  const stats = createStatsService({ sources: [tokenUseSource({ store, mode: config.mode, clock })], logger });
 
   let answersStopped: Promise<void> | null = null;
   function stopAnswering(): Promise<void> {
@@ -184,6 +190,7 @@ export function composeServices(config: AppConfig, overrides: ServiceOverrides =
     reviews,
     assistant,
     personalAgent,
+    stats,
     labEngine,
     startPolling() {
       if (timer) return;

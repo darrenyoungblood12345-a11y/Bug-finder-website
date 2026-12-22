@@ -70,11 +70,27 @@ export interface HermesEndpoint {
 }
 
 const startedSchema = z.object({ run_id: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/) });
+/** No run comes near this: a larger count is not believed, and reads as not sent. */
+const tokenCount = z.number().int().min(0).max(1_000_000_000);
 const statusSchema = z.object({
   status: z.string(),
   output: z.string().nullable().optional(),
+  // What the whole run asked of the agent's model, on a completed run. Counts that cannot be
+  // read are no reason to lose the answer: they read as not sent.
+  usage: z.object({ input_tokens: tokenCount, output_tokens: tokenCount, total_tokens: tokenCount.optional() }).nullable().optional().catch(undefined),
 });
 type RunStatus = z.infer<typeof statusSchema>;
+
+/**
+ * The run's token counts, summed by Hermes over every model call the run made (one question can
+ * take several, when the agent uses its memory tool). Hermes sends zeros when it could not tell,
+ * so all zeros read as no counts.
+ */
+function usageOf(status: RunStatus): ModelChatResponse['usage'] {
+  const usage = status.usage;
+  if (!usage || (usage.input_tokens === 0 && usage.output_tokens === 0)) return null;
+  return { promptTokens: usage.input_tokens, completionTokens: usage.output_tokens, ...(usage.total_tokens ? { totalTokens: usage.total_tokens } : {}) };
+}
 
 /** A run in one of these states will not touch the agent's home again. */
 const ENDED = new Set(['completed', 'failed', 'cancelled']);
@@ -322,7 +338,7 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
           // Hermes puts this notice first when the model said nothing, and after a blank line when
           // the model stopped part-way. Either way the text is not an answer.
           if (content.split('\n').some((line) => line.trimStart().startsWith(HERMES_NO_REPLY_PREFIX))) throw new InferenceUnavailableError('The agent could not produce an answer (its model returned nothing usable)');
-          return { content, model: endpoint.agentName, usage: null };
+          return { content, model: endpoint.agentName, usage: usageOf(status) };
         }
         if (status.status === 'failed' || status.status === 'cancelled') {
           forgetLater(runId, over);

@@ -395,3 +395,12 @@ h1, h2, h3, h4, h5 { line-height: 1.25; margin: 0 0 0.5rem; }
     grid-template-columns: 1fr;
   }
 }
+
+/* Stats: each card is one stat of the signed-in user */
+
+.table--stats td { min-width: 9rem; }
+.table--stats tbody th { font-size: 1rem; color: var(--color-text); font-weight: 600; white-space: nowrap; }
+.table__total th,
+.table__total td { border-top: 2px solid var(--color-border); border-bottom: 0; }
+.stat__number { display: block; font-size: 1.15rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+.stat__detail { display: block; font-size: 0.875rem; color: var(--color-muted); }

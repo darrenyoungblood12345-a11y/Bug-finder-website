@@ -10,6 +10,7 @@ import { AgentBusyError, InferenceUnavailableError, NotFoundError, ValidationErr
 import { newId } from '../core/ids.ts';
 import type { AgentClient, AgentDirectory, ModelChatResponse, ModelClient, PersonalAgentService, PersonalAgentStatus, PersonalAgentWaiting, ReviewService, Store } from '../core/ports.ts';
 import type { AssistantSource, Chat, Citation, Mode, PersonalAgentMessage, Project, Run, RunReport, User } from '../core/types.ts';
+import { recordTokenUse } from '../stats/record.ts';
 import { checkPersonalClaims } from './claims.ts';
 import { buildPersonalPrompt } from './prompt.ts';
 import type { PersonalPrompt, ProjectRecords } from './prompt.ts';
@@ -269,6 +270,7 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
     } catch (error) {
       return outage(error);
     }
+    recordTokenUse(store, { userId: user.id, mode, source: 'personal_agent', projectId: null, model: client.describe().model ?? 'Hermes agent' }, response, deps.logger);
 
     // Held to the same checks as the per-project assistant's replies (see src/assistant/index.ts):
     // an empty or cut-off reply is not an answer, references must be to this user's records, and

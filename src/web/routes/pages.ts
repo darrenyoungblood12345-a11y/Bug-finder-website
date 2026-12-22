@@ -34,6 +34,7 @@ import type { CommitListState, ProjectView, ReviewSelection } from '../views/pro
 import { renderProjects } from '../views/projects.ts';
 import type { ProjectsView, RepoListState } from '../views/projects.ts';
 import { renderRun } from '../views/run.ts';
+import { renderStats } from '../views/stats.ts';
 
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
 const REPO_ID_PATTERN = /^[0-9]{1,15}$/;
@@ -581,6 +582,15 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
     if (!services.assistant.listNotes(user.id, project.id).some((n) => n.id === noteId)) throw new NotFoundError();
     services.assistant.deleteNote(user.id, noteId);
     return reply.redirect(`/projects/${project.id}/assistant`, 303);
+  });
+
+  // ---- the user's own stats ---------------------------------------------------------------
+
+  // The address names nobody: whose stats these are follows from the session alone. There is no
+  // other route here on purpose: the page only shows.
+  app.get('/stats', async (request, reply) => {
+    const { user } = requireAuth(services, request);
+    return sendHtml(reply, renderStats(pageContext(services, request), { cards: await services.stats.cards(user) }));
   });
 
   // ---- the personal agent, and its chats -------------------------------------------------

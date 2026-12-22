@@ -179,7 +179,7 @@ describe('migration to chats', () => {
 
     // A database as the version before chats left it.
     const raw = new Database(path);
-    const before = MIGRATIONS.length - 1;
+    const before = MIGRATIONS.findIndex((sql) => sql.includes('CREATE TABLE chats'));
     for (const sql of MIGRATIONS.slice(0, before)) raw.exec(sql);
     raw.pragma(`user_version = ${before}`);
     const at = (minute: number) => `2026-12-21T10:${String(minute).padStart(2, '0')}:00.000Z`;

@@ -247,7 +247,7 @@ const modelUsageList: z.ZodType<ModelUsage[]> = z.array(
 );
 
 /** Model usage only informs: a value that is not a well-formed list reads as "not reported" and never takes the run down with it. */
-function parseModelUsage(text: string | null): ModelUsage[] | null {
+export function parseModelUsage(text: string | null): ModelUsage[] | null {
   if (text === null) return null;
   try {
     return modelUsageList.safeParse(JSON.parse(text)).data ?? null;
