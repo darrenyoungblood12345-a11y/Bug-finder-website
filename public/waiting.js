@@ -18,6 +18,11 @@
         return;
       }
       form.setAttribute('aria-busy', 'true');
+      // A form can have a button per chat: the one that was pressed says that it is sending.
+      if (event.submitter) {
+        button = event.submitter;
+        label = button.textContent;
+      }
       button.disabled = true;
       button.textContent = form.getAttribute('data-waiting') || label;
     });

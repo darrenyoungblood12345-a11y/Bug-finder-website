@@ -75,8 +75,8 @@ personal agent, answers questions about all of the user's projects together.
 
 ## The personal agent section
 
-`GET /agent` shows the page and `POST /agent/ask` takes a question. It sits beside the
-per-project assistant (`/projects/:projectId/assistant`) and does not change it.
+`GET /agent` shows the page and `POST /agent/chats/<chat id or "new">/ask` takes a question. It
+sits beside the per-project assistant (`/projects/:projectId/assistant`) and does not change it.
 
 - **Its own agent.** Each user has one personal agent, separate from all of their project
   agents, with its own home and memory. `AgentDirectory.personalClientFor` returns its client.
@@ -94,11 +94,15 @@ per-project assistant (`/projects/:projectId/assistant`) and does not change it.
 - **Storage.** Messages are stored per user in `personal_agent_messages`, each in one chat.
 - **Chats.** Table `chats` holds the chats of both places: a personal chat has no project, an
   assistant chat has one. Every message row names its chat, and deleting a chat deletes its
-  messages. A question names its chat, asks for a new one, or joins the chat with the newest
-  message (`src/chats/index.ts`); a chat is created with its first question, never before.
+  messages. A question names its chat or asks for a new one (`src/chats/index.ts`); a chat is
+  created with its first question, never before.
   Only the exchanges of that chat go into the prompt. A chat with a question that has no answer
   yet cannot be deleted. The migration that added the table put each existing conversation into
-  one chat titled "Earlier conversation".
+  one chat titled "Earlier conversation". Table `earlier_chats` says which chat that is, since a
+  title can be edited: `POST /agent/ask` and `POST /projects/:projectId/assistant/ask`, which only
+  pages from before chats send to, put their question there. With no earlier conversation they
+  start a chat; when the earlier chat was deleted, or may have been, they store nothing and
+  answer with the typed question and the chats to choose from.
 - **No agent.** In fixture mode, and in live mode without an agent host, answers come straight
   from the records and the page says so. There is no fallback to the bare model, because the
   section is about the person's own agent.

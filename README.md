@@ -228,8 +228,10 @@ change a result.
   in titles and in message text. A question is sent with the earlier exchanges of its own chat
   only. The agent, its memory and the line of questions stay one per user (or per user and
   project), so a new chat is a fresh conversation, not a fresh agent. Conversations from before
-  chats existed are kept as one chat called "Earlier conversation". On a narrow screen the list
-  folds behind a "Past chats" button.
+  chats existed are kept as one chat called "Earlier conversation". A page that was already open
+  when chats were added still works: its question goes to that chat, and if that chat was
+  deleted, the page asks which chat is meant before anything is stored or sent. On a narrow
+  screen the list folds behind a "Past chats" button.
 - In fixture mode, and in live mode without an agent host, the page says that no personal agent
   answers, and answers come straight from the records. The bare local model never answers here.
 - Questions wait in line. A question shows in the conversation as soon as it is asked, marked

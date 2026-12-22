@@ -7,8 +7,8 @@ import { csrfField, layout, notice } from '../layout.ts';
 import type { PageContext } from '../layout.ts';
 import { SOURCE_LABELS, linkCitations } from './assistant.ts';
 import type { CitationProject } from './assistant.ts';
-import { NEWEST_MESSAGE_ID, askAction, chatHead, chatHref, chatLayout, newChatIntro } from './chats.ts';
-import type { ChatListView } from './chats.ts';
+import { NEWEST_MESSAGE_ID, askAction, chatHead, chatHref, chatLayout, newChatIntro, whichChatForm } from './chats.ts';
+import type { ChatChoiceView, ChatListView } from './chats.ts';
 
 export { NEWEST_MESSAGE_ID };
 
@@ -25,6 +25,8 @@ export interface PersonalAgentView {
   projectOf: CitationProject;
   /** A question that was not accepted, with the reason. */
   refused: { reason: string; question: string } | null;
+  /** Set when it was refused for not saying which chat it is for: the chats to choose from, in place of a chat. */
+  whichChat?: ChatChoiceView | null;
   /** Something else that was asked of a chat and not done (a title, a delete), as a sentence. */
   problem?: string | null;
 }
@@ -32,6 +34,7 @@ export interface PersonalAgentView {
 /** What a new chat offers to ask at a tap. */
 export const PERSONAL_STARTERS = ['What changed since my last runs?', 'Which findings are still open?', 'Which project needs attention first?'];
 
+const QUESTION_LABEL = 'Question about any of your projects';
 const SCOPE = 'It covers all of your projects and keeps its memory for you alone.';
 
 /**
@@ -138,6 +141,7 @@ export function renderPersonalAgent(ctx: PageContext, view: PersonalAgentView): 
           messageItem(m, i === messages.length - 1, view.projectOf),
           ...(m.role === 'user' && m.turnId !== null && !answered.has(m.turnId) ? [unansweredItem(waitingOf.get(m.turnId), chatAddress)] : []),
         ])}</ol>`;
+  const choice = view.whichChat ? whichChatForm(ctx, base, view.whichChat, { label: QUESTION_LABEL, question: refused?.question ?? '', waiting: 'Sending…' }) : null;
   return layout(ctx, {
     section: 'agent',
     title: chat ? `${chat.title} - Personal agent` : 'Personal agent',
@@ -146,7 +150,7 @@ export function renderPersonalAgent(ctx: PageContext, view: PersonalAgentView): 
       ${refused ? notice('error', `Your question was not sent. ${refused.reason}${refused.reason.endsWith('.') ? '' : '.'}`) : ''}
       ${view.problem ? notice('error', view.problem) : ''}
       ${notice('info', personalStatusLine(view.status))}
-      ${chatLayout(
+      ${choice ?? chatLayout(
         view.chats,
         html`${chat
             ? html`${chatHead(ctx, base, chat, messages.length)}${conversation}`
@@ -154,7 +158,7 @@ export function renderPersonalAgent(ctx: PageContext, view: PersonalAgentView): 
           ${agentSpeaks ? html`<p class="muted">${CITATION_NOTE}</p>` : ''}
           <form method="post" action="${askAction(base, chat)}" class="stack-form" data-waiting="Sending…">
             ${csrfField(ctx)}
-            <label class="field">Question about any of your projects <textarea name="question" rows="3" maxlength="2000" required>
+            <label class="field">${QUESTION_LABEL} <textarea name="question" rows="3" maxlength="2000" required>
 ${refused?.question ?? ''}</textarea></label>
             ${waitNote ? html`<p class="muted">${waitNote}</p>` : ''}
             <button type="submit" class="button button--primary">Ask</button>

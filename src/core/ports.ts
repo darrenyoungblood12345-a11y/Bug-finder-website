@@ -279,6 +279,11 @@ export interface Store {
   /** Null when there is no such chat or it is someone else's. */
   getChat(userId: string, chatId: string): Chat | null;
   /**
+   * The chat that holds what this user said here before chats existed. Null when nothing was
+   * said then; with `chatId` null when that chat was deleted, or may have been.
+   */
+  getEarlierChat(userId: string, projectId: string | null): { chatId: string | null } | null;
+  /**
    * The user's chats with the personal agent (`projectId` null) or with one project's assistant,
    * the one with the newest message first. `search` keeps the chats whose title or whose
    * messages contain the text, whatever its case.

@@ -355,6 +355,27 @@ export const MIGRATIONS: readonly string[] = [
   );
   CREATE INDEX token_use_user ON token_use (user_id, mode, created_at);
   `,
+  // Which chat holds what was said before chats existed, for the pages of that time: they knew
+  // one conversation per user (and per project for the assistant), and such a page, still open in
+  // a browser, sends its question without naming a chat. No row: nothing was said then. A row
+  // whose chat_id is NULL: that chat was deleted, or may have been, so none can be named.
+  // The title does not tell, because it can be edited and any chat can be given the same one. The
+  // id does: the migration to chats made its ids of 24 hex digits, the site makes them of 16
+  // characters (src/core/ids.ts). Where there are chats but none of that kind, it is not known
+  // whether there was one.
+  `
+  CREATE TABLE earlier_chats (
+    user_id    TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    project_id TEXT,
+    chat_id    TEXT UNIQUE REFERENCES chats (id) ON DELETE SET NULL,
+    FOREIGN KEY (project_id, user_id) REFERENCES projects (id, user_id) ON DELETE CASCADE
+  );
+  CREATE UNIQUE INDEX earlier_chats_scope ON earlier_chats (user_id, ifnull(project_id, ''));
+
+  INSERT INTO earlier_chats (user_id, project_id, chat_id)
+    SELECT user_id, project_id, MAX(CASE WHEN length(id) = 29 AND substr(id, 6) NOT GLOB '*[^0-9a-f]*' THEN id END)
+    FROM chats GROUP BY user_id, project_id;
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;
