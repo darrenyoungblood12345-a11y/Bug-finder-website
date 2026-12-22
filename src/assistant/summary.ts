@@ -47,7 +47,7 @@ function observationLine(cc: CheckComparison, o: CheckComparison['observations']
       text = source
         ? `${label} is no longer flagged: the source check completed in ${h} on a newer commit without flagging it. A source flag is a suspicion, so this is not an observed fix.`
         : cc.check.id === CHECK_INPUT_NOT_LOGGED.id
-          ? `${label} is verified fixed: it was violated in ${b}, and in ${h}, on a newer commit, ${inputEvidence(o.key, cc.check.version, shortSha(head.commitSha))}`
+          ? `${label} is verified fixed: it was violated in ${b}, and in ${h}, on a newer commit, ${inputEvidence(o.key, cc.check.version, shortSha(head.commitSha), o.head?.evidence ?? [])}`
           : `${label} is verified fixed: it was violated in ${b} and the same check passed in ${h} on a newer commit.`;
       break;
     case 'passed_not_newer':

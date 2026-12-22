@@ -133,7 +133,7 @@ function judge(
     }
     // The input-logging check speaks for one item and only for what the lab submitted: say so.
     const inputItem = headResult.checkId === CHECK_INPUT_NOT_LOGGED.id && hObs?.status === 'satisfied';
-    const evidence = inputItem ? ` The evidence: ${inputEvidence(hObs.key, headResult.checkVersion, headShort)}` : '';
+    const evidence = inputItem ? ` The evidence: ${inputEvidence(hObs.key, headResult.checkVersion, headShort, hObs.evidence)}` : '';
     if (relation === 'ahead') {
       return { change: 'fixed', explanation: inputItem
         ? `This item was violated on commit ${baseShort}, and the head run reported that this item was satisfied on commit ${headShort}, a newer descendant commit.${evidence}`
@@ -181,7 +181,7 @@ function judge(
     };
   }
   if (passedFor(baseResult, bObs) && passedFor(headResult, hObs)) {
-    const evidence = headResult.checkId === CHECK_INPUT_NOT_LOGGED.id && hObs ? ` The evidence in the head run: ${inputEvidence(hObs.key, headResult.checkVersion, headShort)}` : '';
+    const evidence = headResult.checkId === CHECK_INPUT_NOT_LOGGED.id && hObs ? ` The evidence in the head run: ${inputEvidence(hObs.key, headResult.checkVersion, headShort, hObs.evidence)}` : '';
     return { change: 'unchanged_ok', explanation: `Satisfied on both commit ${baseShort} and commit ${headShort}.${evidence}` };
   }
   return { change: 'unchanged_ok', explanation: `Not reported as a problem on commit ${baseShort} or commit ${headShort}.` };

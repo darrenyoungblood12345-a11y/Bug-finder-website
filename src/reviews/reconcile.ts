@@ -1,7 +1,7 @@
 import { NON_VERDICT_OUTCOMES, checkRefKey } from '../lab/contract.ts';
 import { catalogTitle, CHECK_INPUT_NOT_LOGGED } from '../checks/catalog.ts';
 import type { Store } from '../core/ports.ts';
-import type { CheckResultWithObservations, CommitRelation, Finding, FindingEventType, FindingKind, FindingStatus, Run } from '../core/types.ts';
+import type { CheckResultWithObservations, CommitRelation, EvidenceRecord, Finding, FindingEventType, FindingKind, FindingStatus, Run } from '../core/types.ts';
 import { blockerFor, evidenceReader, isProblemObservation, observationPath, problemCommits, project, relationLookup, speaksForItem } from './ledger.ts';
 import type { EvidenceReader, Projection, Sample } from './ledger.ts';
 import { clause, outcomeWords, shortSha } from './text.ts';
@@ -113,23 +113,41 @@ function mixedInput(result: Pick<CheckResultWithObservations, 'checkId' | 'outco
 /**
  * What a satisfied item of the input-logging check rests on, for every sentence that calls it a
  * fix: the check looks for what the lab itself submitted, so it never speaks for all user input.
+ * `evidence` is what is stored with the item's satisfied observation: one note per test entry,
+ * whose `text_searched` says whether its text was looked for besides its markers. Notes from a
+ * worker older than that field do not have it, and such a worker did not look for short texts.
  */
-export function inputEvidence(key: string, checkVersion: string, commit: string): string {
+export function inputEvidence(key: string, checkVersion: string, commit: string, evidence: ReadonlyArray<Pick<EvidenceRecord, 'type' | 'data'>>): string {
   const password = key === 'sign-in-password';
   const what = password ? 'the synthetic sign-in password' : 'the test entry for this field';
   const limit = `This is evidence about ${password ? 'the test sign-in' : 'the test entries'}, not proof about all user input.`;
   // Version 1 did not make sure that it had read all of the output.
   if (checkVersion === '1') return `version 1 of this check did not find ${what} in the output it read on commit ${commit}, and it could miss output that was cut off. ${limit}`;
-  return `${what} was not found in the complete captured output on commit ${commit}. ${limit}`;
+  const output = `in the complete captured output on commit ${commit}`;
+  const caveat = `${limit} Content that the app logs shortened or changed is not detected by this check.`;
+  const entries = evidence.filter((e) => e.type === 'note');
+  const searched = entries.filter((e) => e.data.text_searched === true).length;
+  if (password || (entries.length > 0 && searched === entries.length)) return `${what} was not found ${output}. ${caveat}`;
+  const markers = `the markers of the test entries for this field were not found ${output}`;
+  if (entries.length === 0 || entries.some((e) => typeof e.data.text_searched !== 'boolean')) {
+    return `${markers}; this result comes from a lab version that did not look for short texts and did not record which texts it looked for, so a text printed without its marker may have been missed. ${caveat}`;
+  }
+  return `${markers}, and neither was the text of ${searched} of the ${entries.length} entries; the text of the other ${entries.length - searched} was not looked for (too short, or mostly symbols). ${caveat}`;
+}
+
+/** The evidence stored with the observation a sample rests on; the ledger's samples do not carry it. */
+function storedEvidence(store: Store, by: Sample): EvidenceRecord[] {
+  const result = store.getRunReportUnscoped(by.run.id)?.checks.find((c) => c.id === by.result.id);
+  return result?.observations.find((o) => o.id === by.observation?.id)?.evidence ?? [];
 }
 
 /** The event text for a finding resolved by `by`; true because `by` descends from every problem commit. */
-function resolvedDetail(kind: FindingKind, title: string, by: Sample, projection: Projection): string {
+function resolvedDetail(store: Store, kind: FindingKind, title: string, by: Sample, projection: Projection): string {
   const short = shortSha(by.run.commitSha);
   const seenOn = problemCommits(projection).map(shortSha).join(', ');
   return kind === 'failed_assertion'
     ? by.result.checkId === CHECK_INPUT_NOT_LOGGED.id
-      ? `The check "${title}" reported this item satisfied on commit ${short}, a descendant of every commit where this item failed (${seenOn}), so this is verified fixed. The evidence: ${inputEvidence(by.observation?.key ?? '', by.result.checkVersion, short)}`
+      ? `The check "${title}" reported this item satisfied on commit ${short}, a descendant of every commit where this item failed (${seenOn}), so this is verified fixed. The evidence: ${inputEvidence(by.observation?.key ?? '', by.result.checkVersion, short, storedEvidence(store, by))}`
       : `The check "${title}" passed on commit ${short}, a descendant of every commit where it failed (${seenOn}), so this is verified fixed.`
     : `The check "${title}" did not flag this on commit ${short}, a descendant of every commit where it was flagged (${seenOn}), and ${by.observation?.status === 'satisfied' ? 'reported it satisfied' : 'its result shows the file was reviewed'}; it is no longer flagged, which does not prove the problem is gone.`;
 }
@@ -276,7 +294,7 @@ function recordResolver(store: Store, userId: string, finding: Finding, title: s
     observationId: by.observation?.status === 'satisfied' ? by.observation.id : null,
     type: RESOLVED_STATUS[finding.kind],
     detail:
-      resolvedDetail(finding.kind, title, by, projection) +
+      resolvedDetail(store, finding.kind, title, by, projection) +
       (replaced ? ` This is the earliest created run that qualifies, so it replaces run ${replaced} as the run that resolves this finding.` : ''),
   });
 }
