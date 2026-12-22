@@ -395,3 +395,29 @@ h1, h2, h3, h4, h5 { line-height: 1.25; margin: 0 0 0.5rem; }
     grid-template-columns: 1fr;
   }
 }
+
+/* Stats: each card is one stat of the signed-in user */
+
+.table--stats td { min-width: 9rem; }
+.table--stats tbody th { font-size: 1rem; color: var(--color-text); font-weight: 600; white-space: nowrap; }
+.table__total th,
+.table__total td { border-top: 2px solid var(--color-border); border-bottom: 0; }
+.stat__number { display: block; font-size: 1.15rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+.stat__detail { display: block; font-size: 0.875rem; color: var(--color-muted); }
+.stat__bar { display: block; width: 100%; max-width: 32rem; height: 0.75rem; margin: 0 0 0.75rem; accent-color: var(--color-link); }
+
+/* Agent memory: shown as the agent wrote it, with nothing to edit */
+.memory__agent { border-top: 1px solid var(--color-border); padding: 0.6rem 0; }
+.memory__agent > summary { cursor: pointer; overflow-wrap: anywhere; }
+.memory__name { font-weight: 600; }
+.memory__file h4 { margin: 0.9rem 0 0.4rem; font-size: 1rem; }
+.memory__fill { font-size: 0.875rem; font-weight: 400; }
+.memory__entries { list-style: none; padding: 0; margin: 0; }
+.memory__entries li {
+  padding: 0.5rem 0.75rem;
+  margin-bottom: 0.4rem;
+  background: var(--color-bg);
+  border-left: 3px solid var(--color-border);
+  border-radius: var(--radius);
+  overflow-wrap: anywhere;
+}

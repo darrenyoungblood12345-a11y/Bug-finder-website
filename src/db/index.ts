@@ -14,14 +14,18 @@ import type {
   EvidenceRecord,
   Finding,
   FindingStatus,
+  ModelUsage,
   ObservationWithEvidence,
   Project,
   Run,
   RunReport,
+  TokenSource,
+  TokenSum,
   User,
 } from '../core/types.ts';
 import type { CheckResultV1, JobRequestV1 } from '../lab/contract.ts';
 import {
+  parseModelUsage,
   toAssistantMessage,
   toChat,
   toChatSummary,
@@ -383,6 +387,24 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     setAgentRunId: db.prepare('UPDATE agent_runs SET run_id = ? WHERE id = ?'),
     deleteAgentRun: db.prepare('DELETE FROM agent_runs WHERE id = ?'),
     listAgentRuns: db.prepare('SELECT id, agent_name AS agentName, run_id AS runId, started_at AS startedAt FROM agent_runs ORDER BY started_at, rowid'),
+    insertTokenUse: db.prepare(
+      `INSERT INTO token_use (id, user_id, mode, source, project_id, model, input_tokens, output_tokens, total_tokens, created_at)
+       VALUES (@id, @userId, @mode, @source, @projectId, @model, @inputTokens, @outputTokens, @totalTokens, @createdAt)`,
+    ),
+    sumTokenUse: db.prepare(
+      `SELECT source, COUNT(*) AS calls, SUM(total_tokens IS NULL) AS callsWithoutCounts,
+              COALESCE(SUM(input_tokens), 0) AS inputTokens, COALESCE(SUM(output_tokens), 0) AS outputTokens, COALESCE(SUM(total_tokens), 0) AS totalTokens
+       FROM token_use
+       WHERE user_id = @userId AND mode = @mode AND (@since IS NULL OR created_at >= @since)
+       GROUP BY source ORDER BY source`,
+    ),
+    firstTokenUseAt: db.prepare('SELECT MIN(created_at) AS at FROM token_use WHERE user_id = ? AND mode = ?'),
+    listReviewModelUse: db.prepare(
+      `SELECT COALESCE(r.finished_at, r.started_at, r.created_at) AS at, r.model_usage AS usage
+       FROM runs r
+       WHERE r.user_id = ? AND r.mode = ? AND r.model_usage IS NOT NULL
+       ORDER BY r.created_at, r.rowid`,
+    ),
     noteById: db.prepare('SELECT * FROM project_notes WHERE id = ?'),
     listNotes: db.prepare(
       `SELECT n.* FROM project_notes n JOIN projects p ON p.id = n.project_id AND p.user_id = n.user_id
@@ -1081,6 +1103,35 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     },
     listAgentRuns() {
       return q.listAgentRuns.all() as AgentRun[];
+    },
+
+    // ---- token use ------------------------------------------------------------------------
+    addTokenUse(input) {
+      const { counts } = input;
+      q.insertTokenUse.run({
+        id: randomUUID(),
+        userId: input.userId,
+        mode: input.mode,
+        source: input.source,
+        projectId: input.projectId,
+        model: input.model,
+        inputTokens: counts?.inputTokens ?? null,
+        outputTokens: counts?.outputTokens ?? null,
+        totalTokens: counts?.totalTokens ?? null,
+        createdAt: now(),
+      });
+    },
+    sumTokenUse(userId, mode, since) {
+      return q.sumTokenUse.all({ userId, mode, since: since ?? null }) as Array<TokenSum & { source: TokenSource }>;
+    },
+    firstTokenUseAt(userId, mode) {
+      return (q.firstTokenUseAt.get(userId, mode) as { at: string | null }).at;
+    },
+    listReviewModelUse(userId, mode) {
+      return (q.listReviewModelUse.all(userId, mode) as Array<{ at: string; usage: string }>).flatMap(({ at, usage }) => {
+        const parsed: ModelUsage[] | null = parseModelUsage(usage);
+        return parsed && parsed.length > 0 ? [{ at, usage: parsed }] : [];
+      });
     },
   };
 

@@ -23,6 +23,8 @@ import type { FastifyInstance, FastifyReply } from 'fastify';
 import { ContainerError } from './containers.ts';
 import type { ContainerProvisioner } from './containers.ts';
 import { agentKeyFor, agentKindOf, isAgentName, isUserContainerName } from './names.ts';
+import { readProfileStats, statsAgentNames, statsReply } from './stats-read.ts';
+import type { HostStatsRead } from './stats-read.ts';
 import type { AgentKind } from './names.ts';
 
 export const MANAGER_ROUTES = {
@@ -32,7 +34,15 @@ export const MANAGER_ROUTES = {
   agent: (name: string) => `/v1/agents/${encodeURIComponent(name)}`,
   /** With one container per user: the agent `name` in the container of one user. */
   userAgent: (container: string, name: string) => `/v1/users/${encodeURIComponent(container)}/agents/${encodeURIComponent(name)}`,
+  /**
+   * For the stats page, read-only: the storage and the memory of the agents named, each as one
+   * `agent` in the query. `stats` is for agents kept as profiles, `userStats` for one user's container.
+   */
+  stats: (names: readonly string[]) => `/v1/stats?${statsQuery(names)}`,
+  userStats: (container: string, names: readonly string[]) => `/v1/users/${encodeURIComponent(container)}/stats?${statsQuery(names)}`,
 } as const;
+
+const statsQuery = (names: readonly string[]) => names.map((name) => `agent=${encodeURIComponent(name)}`).join('&');
 
 /** Written into an agent's home once it is fully set up. */
 export const AGENT_MARKER_FILE = '.bug-finder-agent';
@@ -94,6 +104,8 @@ export interface AgentProvisioner {
    * `failed` counts homes that could not be: each is logged, and its files are as they were.
    */
   reconcileAll(): Promise<{ checked: number; updated: number; failed: number }>;
+  /** For the stats page: the size of the homes of the agents named, and their memory. Only reads; a name without a home reads as not set up. */
+  readStats(names: string[]): HostStatsRead;
 }
 
 /** The only variables the `hermes` command gets: none of the manager's own secrets. */
@@ -306,6 +318,7 @@ export function createAgentProvisioner(options: ProvisionerOptions): AgentProvis
       return inTurn(() => ensureNow(name, kind));
     },
     reconcileAll: () => inTurn(reconcileAllNow),
+    readStats: (names) => readProfileStats(profilesDir, names),
   };
 }
 
@@ -386,12 +399,42 @@ export function createManagerServer(options: { provisioner?: AgentProvisioner; c
         return sendError(reply, 500, 'internal', 'Internal error.');
       }
     });
+
+    // Read-only, for the stats page. The user's container is never started for it.
+    app.get<{ Params: { container: string }; Querystring: { agent?: unknown } }>('/v1/users/:container/stats', async (request, reply) => {
+      const { container } = request.params;
+      const names = statsAgentNames(request.query.agent);
+      if (!isUserContainerName(container) || names === null) return sendError(reply, 400, 'invalid_name', 'Not the name of a user container and of its agents.');
+      try {
+        const { read, measuredAt, capMb } = await containers.readStats(container, names);
+        return statsReply('containers', read, capMb, new Date(measuredAt).toISOString());
+      } catch (err) {
+        if (err instanceof ContainerError) return sendError(reply, containerStatus(err.code), err.code, err.message);
+        options.onError?.(`stats of ${container}: could not be read: ${err instanceof Error ? err.message : String(err)}`);
+        return sendError(reply, 500, 'internal', 'Internal error.');
+      }
+    });
+    app.get('/v1/stats', async (_request, reply) => wrongWay(reply));
     return app;
   }
 
   const profiles = provisioner as AgentProvisioner;
   app.put('/v1/users/:container/agents/:name', async (_request, reply) => wrongWay(reply));
   app.get('/v1/users/:container/agents/:name', async (_request, reply) => wrongWay(reply));
+  app.get('/v1/users/:container/stats', async (_request, reply) => wrongWay(reply));
+
+  // Read-only, for the stats page: the homes of the agents named. There is no cap on storage this way.
+  app.get<{ Querystring: { agent?: unknown } }>('/v1/stats', async (request, reply) => {
+    const names = statsAgentNames(request.query.agent);
+    if (names === null) return sendError(reply, 400, 'invalid_name', 'Not the names of agents.');
+    try {
+      return statsReply('profiles', profiles.readStats(names), null, new Date().toISOString());
+    } catch (err) {
+      // The caller learns nothing about the host's files; the operator's own log does.
+      options.onError?.(`stats: the agent homes could not be read: ${err instanceof Error ? err.message : String(err)}`);
+      return sendError(reply, 503, 'read_failed', 'The agent homes could not be read.');
+    }
+  });
 
   app.get(MANAGER_ROUTES.health, async () => ({ ok: profiles.templatePresent(), template_present: profiles.templatePresent() }));
 

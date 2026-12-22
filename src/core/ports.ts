@@ -25,6 +25,7 @@ import type {
   FindingStatus,
   FindingWithEvents,
   Mode,
+  ModelUsage,
   ObservationWithEvidence,
   Project,
   PersonalAgentMessage,
@@ -34,6 +35,8 @@ import type {
   Session,
   Severity,
   StoredGitHubToken,
+  TokenSource,
+  TokenSum,
   User,
 } from './types.ts';
 
@@ -294,6 +297,31 @@ export interface Store {
   endAgentRun(id: string): void;
   /** Oldest first. */
   listAgentRuns(): AgentRun[];
+
+  // ---- token use (src/stats) -----------------------------------------------------------
+  /**
+   * Records what one answered question cost. `counts` is null when the reply came without
+   * usable counts: the call is then counted, its tokens are not. Numbers only are stored.
+   */
+  addTokenUse(input: {
+    userId: string;
+    mode: Mode;
+    source: TokenSource;
+    /** The project of an assistant's answer; null for the personal agent. */
+    projectId: string | null;
+    model: string;
+    counts: { inputTokens: number; outputTokens: number; totalTokens: number } | null;
+  }): void;
+  /** The user's recorded answers in this mode, added up per source, from `since` on (an ISO time) or over all time. */
+  sumTokenUse(userId: string, mode: Mode, since?: string): Array<TokenSum & { source: TokenSource }>;
+  /** When the user's first answer in this mode was recorded, or null when none has been. */
+  firstTokenUseAt(userId: string, mode: Mode): string | null;
+  /**
+   * What the reviews of the user's projects in this mode asked of their models, one entry per
+   * review that reported any, with the time it counts under (when it finished, else started,
+   * else was asked for).
+   */
+  listReviewModelUse(userId: string, mode: Mode): Array<{ at: string; usage: ModelUsage[] }>;
 }
 
 // =======================================================================================
@@ -758,6 +786,74 @@ export interface PersonalAgentService {
   deleteChat(userId: string, chatId: string): void;
   /** The projects whose records the agent is given, in the order the projects page lists them. */
   projects(userId: string): PersonalAgentProject[];
+}
+
+// =======================================================================================
+// Stats (src/stats)
+// =======================================================================================
+
+export type StatsPeriodId = '7d' | '30d' | 'all';
+/** Who used the tokens: the reviews' checks, or the answers of the personal agent or of the projects' assistants. */
+export type TokenUseSource = 'reviews' | TokenSource;
+
+/** The user's token use, per period and per source. Every period lists every source, in the same order. */
+export interface TokenUseStat {
+  periods: Array<{ id: StatsPeriodId; rows: Array<TokenSum & { source: TokenUseSource }>; total: TokenSum }>;
+  /** When the first answer of an agent or assistant was counted. Null: none has been, so only reviews are in the numbers. */
+  answersCountedSince: string | null;
+}
+
+/** One of the two files Hermes keeps an agent's memory in, as the agent wrote it. */
+export interface AgentMemoryFile {
+  /** `notes`: the agent's own notes. `user`: what the agent knows about its user. */
+  id: 'notes' | 'user';
+  /** The entries, in the file's order. Empty when nothing has been written. */
+  entries: string[];
+  /** How full the file is, counted the way Hermes counts it against `limit`. */
+  characters: number;
+  limit: number;
+  /** The file is longer than what was read of it, so the entries and the count are of its start only. */
+  truncated: boolean;
+}
+
+/** The memory of the user's agents: the personal agent first, then one per project. Read-only by nature: nothing here is ever written back. */
+export interface AgentMemoryStat {
+  agents: Array<{
+    /** Null for the personal agent. */
+    project: { id: string; repoFullName: string } | null;
+    /** False while the agent does not exist yet: it is made with the first question. */
+    setUp: boolean;
+    files: AgentMemoryFile[];
+  }>;
+  /** Projects left out because one read covers only so many agents. */
+  projectsNotShown: number;
+}
+
+/** What the user's agents hold on the agent host. */
+export interface StorageStat {
+  usedBytes: number;
+  /** The most the user may hold. Null when the site sets no limit (agents kept without containers). */
+  capBytes: number | null;
+  measuredAt: string;
+}
+
+/** What one card of the stats page shows. A new stat is a new member here, a source for it (src/stats) and a view (src/web/views/stats.ts). */
+export type StatData = { kind: 'tokens'; tokens: TokenUseStat } | { kind: 'memory'; memory: AgentMemoryStat } | { kind: 'storage'; storage: StorageStat };
+
+/** One card. `data` is null when it could not be loaded; `unavailable` then says why, in a sentence for the user. */
+export interface StatCard {
+  id: string;
+  title: string;
+  data: StatData | null;
+  unavailable: string | null;
+}
+
+export interface StatsService {
+  /**
+   * The user's own stats, one card per stat, in a fixed order. Every read is by this user's id.
+   * Never throws: a card that cannot be loaded says so, and the others are unaffected.
+   */
+  cards(user: User): Promise<StatCard[]>;
 }
 
 export type { Finding, FindingEvent, FindingWithEvents, Project, Run, RunReport, User };

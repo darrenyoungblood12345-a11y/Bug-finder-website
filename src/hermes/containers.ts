@@ -24,6 +24,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DOOR_KEY_HEADER, DOOR_ROUTES } from './door.ts';
 import { agentKindOf, containerKeyFor, containerModelTokenFor, doorAccessKeyFor, doorControlKeyFor, isUserContainerName } from './names.ts';
+import { emptyStats, parseScriptStats, statsAgentNames } from './stats-read.ts';
+import type { HostStatsRead } from './stats-read.ts';
 
 const ROLE_LABEL = 'bugfinder.role';
 /** Everything one manager starts carries its instance, so two installs on one machine leave each other's alone. */
@@ -43,6 +45,12 @@ const TIMED_OUT = 124;
 /** Longest setting an agent up, or importing its memory, may take inside a container (seconds), and for the command around it. */
 const SCRIPT_SECONDS = 60;
 const SCRIPT_TIMEOUT_MS = (SCRIPT_SECONDS + 15) * 1000;
+/** Reading for the stats page is given less time: a page waits for it. */
+const READ_SECONDS = 20;
+const READ_TIMEOUT_MS = (READ_SECONDS + 10) * 1000;
+/** A read is kept this long while the container runs. Of a stopped container it is kept until it starts: nothing changes in it meanwhile. */
+const STATS_FRESH_MS = 10_000;
+const STATS_KEPT_MS = 15 * 60_000;
 
 export type DockerRun = (args: string[], options: { timeoutMs: number; input?: string; env?: Record<string, string> }) => Promise<{ code: number; stdout: string; stderr: string }>;
 
@@ -69,7 +77,7 @@ export function defaultDockerRun(bin: string, source: NodeJS.ProcessEnv = proces
 }
 
 export class ContainerError extends Error {
-  readonly code: 'invalid_name' | 'docker_unavailable' | 'door_unavailable' | 'start_failed' | 'storage_missing' | 'storage_full' | 'at_capacity' | 'instructions_missing' | 'create_failed' | 'not_set_up' | 'has_memory' | 'import_failed';
+  readonly code: 'invalid_name' | 'docker_unavailable' | 'door_unavailable' | 'start_failed' | 'storage_missing' | 'storage_full' | 'at_capacity' | 'instructions_missing' | 'create_failed' | 'not_set_up' | 'has_memory' | 'import_failed' | 'read_failed';
   constructor(code: ContainerError['code'], message: string) {
     super(message);
     this.name = 'ContainerError';
@@ -122,6 +130,13 @@ export interface ContainerProvisionerOptions {
   evictGraceMs?: number;
 }
 
+/** A read for the stats page: what was read, when (ms), and the most storage the user may hold. */
+export interface StatsAnswer {
+  read: HostStatsRead;
+  measuredAt: number;
+  capMb: number;
+}
+
 export interface ContainerProvisioner {
   /** Brings the door up and takes stock of containers an earlier manager left running. */
   start(): Promise<void>;
@@ -135,6 +150,12 @@ export interface ContainerProvisioner {
   sweep(): Promise<void>;
   /** Gives a moved agent the memory it had before. Refused when it already has memory in its container. */
   importMemory(container: string, agent: string, files: Record<string, string>): Promise<{ written: string[] }>;
+  /**
+   * For the stats page: how much storage the user holds, and the memory of the agents named.
+   * Only reads, and never starts the user's container: when it does not run, a short-lived
+   * container without a network reads the storage instead.
+   */
+  readStats(container: string, agents: string[]): Promise<StatsAnswer>;
   /** Names of the user containers that run now. */
   running(): string[];
   /** Stops the timer. Containers keep running: the next manager takes them over. */
@@ -488,6 +509,8 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
       throw error;
     }
     running.set(container, { usedAt: now(), busy: 0 });
+    // What was read of its storage while it was stopped is out of date from here on.
+    statsSeen.delete(container);
     log?.info(`container ${container} started (${running.size} of ${settings.maxRunning} running)`);
   }
 
@@ -623,6 +646,86 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     });
   }
 
+  // ---- reading for the stats page ------------------------------------------------------------
+
+  const statsSeen = new Map<string, { key: string; at: number; live: boolean; answer: StatsAnswer }>();
+  /** The short-lived containers run one at a time, whoever they read for: many pages opened at once do not become many containers. */
+  let besideTurn: Promise<unknown> = Promise.resolve();
+  function oneBeside<T>(work: () => Promise<T>): Promise<T> {
+    const next = besideTurn.then(work, work);
+    besideTurn = next.catch(() => undefined);
+    return next;
+  }
+
+  /** The read-only script, in the user's running container. */
+  const readInside = (container: string, agents: string[]) =>
+    docker(['exec', container, 'timeout', '--signal=KILL', String(READ_SECONDS), 'python', '-I', `${SCRIPTS}/read_stats.py`, ...agents], { timeoutMs: READ_TIMEOUT_MS });
+
+  /**
+   * The same script in a container of its own that ends with it: the user's storage read-only,
+   * no network at all, and nothing of the user's container's keys in it. This is how a stopped
+   * container's storage is read without starting the container.
+   */
+  const readBeside = (container: string, agents: string[]) =>
+    docker(
+      [
+        'run', '--rm',
+        '--label', `${ROLE_LABEL}=agent-read`, '--label', mine,
+        '--network', 'none',
+        '--read-only', '--tmpfs', '/tmp:size=16m',
+        '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+        '--memory', '128m', '--memory-swap', '128m', '--cpus', '1', '--pids-limit', '64',
+        '--user', CONTAINER_USER,
+        '--volume', `${container}:/data:ro`,
+        '--entrypoint', 'timeout',
+        settings.agentImage,
+        '--signal=KILL', String(READ_SECONDS), 'python', '-I', `${SCRIPTS}/read_stats.py`, ...agents,
+      ],
+      { timeoutMs: READ_TIMEOUT_MS },
+    );
+
+  async function readStatsNow(container: string, agents: string[]): Promise<StatsAnswer> {
+    const key = agents.join(' ');
+    // Held as busy while it is read, so that it is not stopped under the read. It is not started
+    // for one, and a read does not count as use: looking at a page keeps no container running.
+    const live = await inTurn(() => {
+      const state = running.get(container);
+      if (state) state.busy += 1;
+      return state !== undefined;
+    });
+    try {
+      const seen = statsSeen.get(container);
+      if (seen && seen.key === key && seen.live === live && now() - seen.at < (live ? STATS_FRESH_MS : STATS_KEPT_MS)) return seen.answer;
+      let result: Awaited<ReturnType<DockerRun>>;
+      if (live) {
+        result = await readInside(container, agents);
+      } else {
+        requireStorage();
+        // A user who never asked anything has no storage yet, and nothing is made for a read.
+        const home = path.join(homesDir, container);
+        const volume = await docker(['volume', 'inspect', '--format', '{{index .Options "device"}}', container]);
+        if (fs.statSync(home, { throwIfNoEntry: false })?.isDirectory() !== true || volume.code !== 0 || volume.stdout.trim() !== home) {
+          return { read: emptyStats(agents), measuredAt: now(), capMb: settings.storageCapMb };
+        }
+        result = await oneBeside(() => readBeside(container, agents));
+      }
+      const read = result.code === 0 ? parseScriptStats(result.stdout, agents) : null;
+      if (read === null) {
+        log?.warn(`the storage of ${container} could not be read for the stats page (code ${result.code}): ${firstLine(result.stderr)}`);
+        throw new ContainerError('read_failed', 'The storage of this user could not be read.');
+      }
+      const answer = { read, measuredAt: now(), capMb: settings.storageCapMb };
+      for (const [name, kept] of statsSeen) if (now() - kept.at >= STATS_KEPT_MS) statsSeen.delete(name);
+      statsSeen.set(container, { key, at: now(), live, answer });
+      return answer;
+    } finally {
+      if (live) {
+        const state = running.get(container);
+        if (state) state.busy = Math.max(0, state.busy - 1);
+      }
+    }
+  }
+
   async function sweepNow(): Promise<void> {
     if (running.size === 0) return;
     const used = await lastUsed();
@@ -700,6 +803,12 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
         }
         return { written: answer.written.filter((file): file is string => typeof file === 'string') };
       });
+    },
+
+    readStats(container, agents) {
+      if (!isUserContainerName(container) || statsAgentNames(agents) === null) return Promise.reject(new ContainerError('invalid_name', 'Not the name of a user container and of its agents.'));
+      // In the container's own turn: after a start or a setup that is under way, and holding up nobody else.
+      return inContainerTurn(container, () => readStatsNow(container, agents));
     },
 
     running: () => [...running.keys()].sort(),

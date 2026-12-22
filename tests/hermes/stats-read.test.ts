@@ -1,0 +1,205 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { agentNameFor, personalAgentNameFor } from '../../src/hermes/names.ts';
+import { MEMORY_READ_BYTES, STATS_MAX_AGENTS, emptyStats, parseScriptStats, readProfileStats, statsAgentNames, statsReply, statsReplySchema } from '../../src/hermes/stats-read.ts';
+
+const OWN = personalAgentNameFor('usr_alice');
+const SHOP = agentNameFor('usr_alice', 'prj_shop');
+const BLOG = agentNameFor('usr_alice', 'prj_blog');
+const BOBS = personalAgentNameFor('usr_bob');
+const MARKER = '.bug-finder-agent';
+
+const dirs: string[] = [];
+afterEach(() => {
+  for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+function profiles(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bf-stats-read-'));
+  dirs.push(dir);
+  return dir;
+}
+
+/** An agent home as the manager leaves it, with these memory files. */
+function agentHome(dir: string, name: string, memory: Record<string, string> = {}, options: { marker?: boolean } = {}): string {
+  const home = path.join(dir, name);
+  fs.mkdirSync(path.join(home, 'memories'), { recursive: true });
+  if (options.marker !== false) fs.writeFileSync(path.join(home, MARKER), '{"version":1}\n');
+  for (const [file, text] of Object.entries(memory)) fs.writeFileSync(path.join(home, 'memories', file), text);
+  return home;
+}
+
+describe('the names of a stats read', () => {
+  it('takes one agent name or a list of them', () => {
+    expect(statsAgentNames(OWN)).toEqual([OWN]);
+    expect(statsAgentNames([OWN, SHOP])).toEqual([OWN, SHOP]);
+  });
+
+  it('refuses anything that is not a short list of different agent names', () => {
+    const many = Array.from({ length: STATS_MAX_AGENTS + 1 }, (_, i) => `bf-${String(i).padStart(24, '0')}`);
+    expect(statsAgentNames(many.slice(0, STATS_MAX_AGENTS))).toHaveLength(STATS_MAX_AGENTS);
+    for (const bad of [undefined, null, '', [], many, [OWN, OWN], 'default', 'bugfinder-template', '../etc', `${OWN}/..`, [OWN, '--rm'], [OWN, 7], { agent: OWN }, 'bfu-0123456789abcdef01234567', `${OWN}\n`]) {
+      expect(statsAgentNames(bad), JSON.stringify(bad)).toBeNull();
+    }
+  });
+});
+
+describe("what the container's read script printed", () => {
+  const line = (body: unknown) => `${JSON.stringify(body)}\n`;
+  const file = (text: string, truncated = false) => ({ text, truncated });
+
+  it('gives the size and each agent asked about, in the order asked', () => {
+    const out = line({
+      used_kb: 1520,
+      agents: {
+        [SHOP]: { set_up: true, memory: { 'MEMORY.md': file('shop notes'), 'USER.md': null } },
+        [OWN]: { set_up: true, memory: { 'MEMORY.md': file('a\n§\nb'), 'USER.md': file('likes short answers', true) } },
+      },
+    });
+    expect(parseScriptStats(out, [OWN, SHOP, BLOG])).toEqual({
+      usedKb: 1520,
+      agents: [
+        { name: OWN, setUp: true, memory: { 'MEMORY.md': file('a\n§\nb'), 'USER.md': file('likes short answers', true) } },
+        { name: SHOP, setUp: true, memory: { 'MEMORY.md': file('shop notes'), 'USER.md': null } },
+        // Not in the answer: reads as not set up, with no memory.
+        { name: BLOG, setUp: false, memory: { 'MEMORY.md': null, 'USER.md': null } },
+      ],
+    });
+  });
+
+  it('takes only the last line, and nothing about an agent that was not asked about', () => {
+    const out = `a warning some tool printed\n${line({ used_kb: 7, agents: { [BOBS]: { set_up: true, memory: { 'MEMORY.md': file("bob's notes"), 'USER.md': null } }, [OWN]: { set_up: false, memory: { 'MEMORY.md': file('left behind'), 'USER.md': null } } } })}`;
+    const read = parseScriptStats(out, [OWN]);
+    expect(read?.agents).toEqual([{ name: OWN, setUp: false, memory: { 'MEMORY.md': null, 'USER.md': null } }]);
+    expect(JSON.stringify(read)).not.toContain('bob');
+    expect(JSON.stringify(read)).not.toContain('left behind');
+  });
+
+  it('keeps control characters out of what reaches a page', () => {
+    const out = line({ used_kb: 1, agents: { [OWN]: { set_up: true, memory: { 'MEMORY.md': file('one\ttab\nline\u0000\u001b[31m\u007f'), 'USER.md': null } } } });
+    expect(parseScriptStats(out, [OWN])?.agents[0]?.memory['MEMORY.md']?.text).toBe('one\ttab\nline\ufffd\ufffd[31m\ufffd');
+  });
+
+  it('reads anything else as no answer', () => {
+    const good = { used_kb: 1, agents: { [OWN]: { set_up: true, memory: { 'MEMORY.md': null, 'USER.md': null } } } };
+    for (const out of [
+      '',
+      'not json',
+      line({ error: 'invalid_name' }),
+      line([good]),
+      line({ ...good, used_kb: -1 }),
+      line({ ...good, used_kb: 1.5 }),
+      line({ ...good, used_kb: '1' }),
+      line({ used_kb: 1 }),
+      line({ used_kb: 1, agents: { [OWN]: { set_up: 'yes', memory: { 'MEMORY.md': null, 'USER.md': null } } } }),
+      line({ used_kb: 1, agents: { [OWN]: { set_up: true, memory: { 'MEMORY.md': 'plain text' } } } }),
+      line({ used_kb: 1, agents: { [OWN]: { set_up: true, memory: { 'MEMORY.md': file('x'.repeat(MEMORY_READ_BYTES * 4 + 1)), 'USER.md': null } } } }),
+    ]) {
+      expect(parseScriptStats(out, [OWN]), out.slice(0, 60)).toBeNull();
+    }
+  });
+
+  it('is not fooled by an agent named like something every object has', () => {
+    const out = line({ used_kb: 1, agents: {} });
+    expect(parseScriptStats(out, ['constructor', '__proto__'])?.agents.map((a) => a.setUp)).toEqual([false, false]);
+  });
+});
+
+describe('reading agent homes without containers', () => {
+  it('reads the memory of the agents named and adds up the size of their homes', () => {
+    const dir = profiles();
+    agentHome(dir, OWN, { 'MEMORY.md': 'first\n§\nsecond', 'USER.md': 'likes short answers' });
+    agentHome(dir, SHOP, { 'MEMORY.md': 'shop notes' });
+    fs.writeFileSync(path.join(dir, SHOP, 'state.db'), Buffer.alloc(200_000, 1));
+    agentHome(dir, BOBS, { 'MEMORY.md': "bob's notes" });
+
+    const read = readProfileStats(dir, [OWN, SHOP, BLOG]);
+    expect(read.agents).toEqual([
+      { name: OWN, setUp: true, memory: { 'MEMORY.md': { text: 'first\n§\nsecond', truncated: false }, 'USER.md': { text: 'likes short answers', truncated: false } } },
+      { name: SHOP, setUp: true, memory: { 'MEMORY.md': { text: 'shop notes', truncated: false }, 'USER.md': null } },
+      { name: BLOG, setUp: false, memory: { 'MEMORY.md': null, 'USER.md': null } },
+    ]);
+    // The 200 KB file is in the sum; nobody else's home is.
+    expect(read.usedKb).toBeGreaterThanOrEqual(196);
+    expect(read.usedKb).toBeLessThan(400);
+    expect(JSON.stringify(read)).not.toContain('bob');
+    expect(readProfileStats(dir, [BLOG])).toEqual(emptyStats([BLOG]));
+  });
+
+  it('shows no memory of a home that was never finished, but counts what it holds', () => {
+    const dir = profiles();
+    agentHome(dir, OWN, { 'MEMORY.md': "the template's memory, copied along" }, { marker: false });
+    const read = readProfileStats(dir, [OWN]);
+    expect(read.agents[0]).toEqual({ name: OWN, setUp: false, memory: { 'MEMORY.md': null, 'USER.md': null } });
+    expect(read.usedKb).toBeGreaterThan(0);
+  });
+
+  it('cuts a file that is longer than what a read takes, and says so', () => {
+    const dir = profiles();
+    agentHome(dir, OWN, { 'MEMORY.md': 'x'.repeat(MEMORY_READ_BYTES + 500), 'USER.md': 'y'.repeat(MEMORY_READ_BYTES) });
+    const [agent] = readProfileStats(dir, [OWN]).agents;
+    expect(agent?.memory['MEMORY.md']).toEqual({ text: 'x'.repeat(MEMORY_READ_BYTES), truncated: true });
+    expect(agent?.memory['USER.md']).toEqual({ text: 'y'.repeat(MEMORY_READ_BYTES), truncated: false });
+  });
+
+  it('never follows a link: not in the place of a memory file, of the memories folder, or of the home', () => {
+    const dir = profiles();
+    const secret = path.join(dir, 'secret.txt');
+    fs.writeFileSync(secret, 'the gateway key');
+    const elsewhere = agentHome(dir, BOBS, { 'MEMORY.md': "bob's notes", 'USER.md': 'about bob' });
+
+    // A link where a memory file should be.
+    const own = agentHome(dir, OWN, { 'USER.md': 'about alice' });
+    fs.symlinkSync(secret, path.join(own, 'memories', 'MEMORY.md'));
+    // A link where the memories folder should be.
+    const shop = path.join(dir, SHOP);
+    fs.mkdirSync(shop);
+    fs.writeFileSync(path.join(shop, MARKER), '{}\n');
+    fs.symlinkSync(path.join(elsewhere, 'memories'), path.join(shop, 'memories'));
+    // A link where the home should be.
+    fs.symlinkSync(elsewhere, path.join(dir, BLOG));
+
+    const read = readProfileStats(dir, [OWN, SHOP, BLOG]);
+    expect(read.agents).toEqual([
+      { name: OWN, setUp: true, memory: { 'MEMORY.md': null, 'USER.md': { text: 'about alice', truncated: false } } },
+      { name: SHOP, setUp: true, memory: { 'MEMORY.md': null, 'USER.md': null } },
+      { name: BLOG, setUp: false, memory: { 'MEMORY.md': null, 'USER.md': null } },
+    ]);
+    expect(JSON.stringify(read)).not.toMatch(/gateway key|bob/);
+  });
+
+  it('reads a folder or a pipe in the place of a memory file as no file, without waiting on it', () => {
+    const dir = profiles();
+    const own = agentHome(dir, OWN);
+    fs.mkdirSync(path.join(own, 'memories', 'MEMORY.md'));
+    const [agent] = readProfileStats(dir, [OWN]).agents;
+    expect(agent?.memory).toEqual({ 'MEMORY.md': null, 'USER.md': null });
+  });
+
+  it('ignores a name that is not an agent name, whatever is on the disk under it', () => {
+    const dir = profiles();
+    fs.mkdirSync(path.join(dir, 'bugfinder-template', 'memories'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'bugfinder-template', MARKER), '{}');
+    fs.writeFileSync(path.join(dir, 'bugfinder-template', 'memories', 'MEMORY.md'), 'template memory');
+    expect(readProfileStats(dir, ['bugfinder-template', '..'])).toEqual({ usedKb: 0, agents: [
+      { name: 'bugfinder-template', setUp: false, memory: { 'MEMORY.md': null, 'USER.md': null } },
+      { name: '..', setUp: false, memory: { 'MEMORY.md': null, 'USER.md': null } },
+    ] });
+  });
+});
+
+describe('a stats read on the wire', () => {
+  it('goes out in a shape the website accepts back', () => {
+    const read = { usedKb: 1520, agents: [{ name: OWN, setUp: true, memory: { 'MEMORY.md': { text: 'notes', truncated: false }, 'USER.md': null } }] };
+    const reply = statsReply('containers', read, 3072, '2026-12-22T14:00:00.000Z');
+    expect(reply).toEqual({
+      isolation: 'containers',
+      storage: { used_kb: 1520, cap_mb: 3072, measured_at: '2026-12-22T14:00:00.000Z' },
+      agents: [{ name: OWN, set_up: true, memory: { 'MEMORY.md': { text: 'notes', truncated: false }, 'USER.md': null } }],
+    });
+    expect(statsReplySchema.parse(JSON.parse(JSON.stringify(reply)))).toEqual(reply);
+    expect(statsReplySchema.parse(statsReply('profiles', emptyStats([OWN]), null, '2026-12-22T14:00:00.000Z')).storage.cap_mb).toBeNull();
+  });
+});

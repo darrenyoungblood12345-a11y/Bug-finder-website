@@ -20,6 +20,7 @@ The styling in `public/style.css` is a deliberate placeholder.
 | Built and unit tested, with only a first few questions asked of a real Hermes and model | The Personal agent section: one personal agent per user, a Hermes agent about all of their projects. The section also works without an agent, with answers from the records. |
 | Built, and run against a real Hermes with a stand-in model | Project agents, behind the per-project assistant: one Hermes agent per user and project, each with its own home and memory. Twelve more tests drive a real Hermes Agent 0.19.0 gateway (run them with `REAL_HERMES_BIN`); a thirteenth, for a personal agent, is written but has not been run. Not yet run against a real model. See [deploy/hermes](deploy/hermes/README.md). |
 | Built, and run with real Docker and a real Hermes with a stand-in model | One container per user for the Hermes agents (`AGENT_ISOLATION=containers`, off by default): each user's agents in a container of their own with its own storage, key and private network, behind an agent door that is the only way in and the only way out to the model. Twelve tests drive real containers (run them with `REAL_AGENT_IMAGE` and `REAL_DOOR_IMAGE`), including a look from inside one user's container for a way to another's, to the machine or around the door. Needs Docker 28 or later. Not yet run under rootless Docker or with a real model. See [deploy/hermes](deploy/hermes/README.md#one-container-per-user). |
+| Built and tested here, the agent host's part not yet run on a real install | The Stats page (`/stats`): each user's agent memory (read-only), storage used and token use. The token counts of agent answers rest on what Hermes Agent 0.19.0 reports with a finished run, which was read in its source and not yet seen from a real run with a real model. The read of a stopped container's storage ran against a real Docker with a stand-in image (`tests/hermes/real-stats-read.test.ts`), not yet with the real agent image. |
 | Not built | Deployment scripts, a reverse proxy or TLS setup, clean-up of old snapshots, any check beyond the four listed below. |
 
 ## Requirements
@@ -192,7 +193,8 @@ carries the same numbers as `run.modelUsage`.
   `TRAFFIC_MODELS` the size is not known, so no percentage is shown.
 - When the lab worker restarts in the middle of a review, the counts start again with the next
   attempt and the page says so.
-- Answers of the assistant and of the Hermes agents are not counted.
+- Answers of the assistant and of the Hermes agents are not part of a review, so they are not
+  in this block. The Stats page counts them (see below).
 
 ## The personal agent
 
@@ -254,6 +256,37 @@ change a result.
 This section is new. It is covered by unit tests with stand-ins. On a live install its first
 questions were answered by a real Hermes agent and model; nothing more systematic has been run
 there.
+
+## Your stats
+
+"Stats" in the header (`/stats`) shows a signed-in user three cards about their own account.
+Whose stats they are follows from the session alone: the address takes no name, and the page has
+no form and no other route, so nothing on it can be changed from the site.
+
+| Card | What it shows | Where it comes from |
+|---|---|---|
+| Agent memory | What the personal agent and each project's agent have written down to remember, entry by entry, and how full each memory file is (Hermes allows 2,200 characters of notes and 1,375 about the user). | Read from the agent host by the agent manager, on request. |
+| Storage | How much the user's agents hold on the agent host, against `AGENT_STORAGE_CAP_MB` when agents run in containers. With agents as profiles there is no limit, and the size is that of the user's agent homes. | Measured by the agent manager when the page is opened (kept for a few seconds while a container runs, for some minutes while it is stopped). |
+| Token use | Input, output and total tokens over the last 7 days, the last 30 days and all time, for reviews, the personal agent and the project assistants. | Reviews: added up from each run's stored model use. Answers: one row of numbers per answer in the table `token_use`, written when a model or an agent answered. |
+
+- Each card loads on its own. When the agent host does not answer, the two cards that need it
+  say so and the token card is still shown. In fixture mode there are no agents, and those two
+  cards say that.
+- The website never reads the agent host's files. It asks the agent manager with names it
+  derives itself from the signed-in user's id and the ids of that user's own projects; nothing a
+  browser sent is part of the request. The manager's two stats routes only read (see
+  [deploy/hermes](deploy/hermes/README.md#the-read-for-the-stats-page)).
+- Opening the page never starts a user's container. A stopped container's storage is read from
+  a short-lived container that has the storage read-only and no network.
+- Memory is shown as text. What an agent wrote is never treated as markup.
+- Token counts of answers start with the release that added this page: earlier answers were not
+  counted, and the page says since when it counts. The table holds numbers only (no question or
+  answer text) and stays when a chat is deleted. An answer that came without counts is listed as
+  not counted instead of as zero.
+- The page reads the personal agent and the first 31 projects' agents, and says so when a user
+  has more.
+- A further stat is a new source in `src/stats/` (see `StatSource` in `src/stats/index.ts`), a
+  new member of `StatData` in `src/core/ports.ts` and its view in `src/web/views/stats.ts`.
 
 ## Exporting a report
 
@@ -660,6 +693,7 @@ src/model/       local model client
 src/personal-agent/  the personal agent section: one agent per user, all projects
 src/chats/       separate chats: titles, which chat a question joins
 src/hermes/      Hermes agents: naming, Hermes client, agent manager
+src/stats/       the Stats page: one source per card, the token ledger of answers
 deploy/hermes/   template and set-up notes for the agent host
 src/web/         pages, JSON API
 fixtures/        demo repositories and fixture users

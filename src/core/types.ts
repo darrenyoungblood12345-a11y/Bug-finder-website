@@ -147,6 +147,21 @@ export interface ModelUsage {
   inFlight: { promptTokensEstimate: number; startedAt: string } | null;
 }
 
+/** Where the tokens of an answered question were spent: the user's personal agent, or the assistant of one project. */
+export type TokenSource = 'personal_agent' | 'assistant';
+
+/**
+ * Token counts added up over answered model calls. A call whose reply came without counts is in
+ * `calls` and in `callsWithoutCounts`, and adds nothing to the three sums.
+ */
+export interface TokenSum {
+  calls: number;
+  callsWithoutCounts: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+}
+
 export interface CheckResultRecord {
   id: string; // chk_…
   runId: string;

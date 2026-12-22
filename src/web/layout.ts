@@ -11,7 +11,7 @@ export interface PageContext {
 }
 
 /** The parts of the site the header links to. */
-export type Section = 'projects' | 'agent';
+export type Section = 'projects' | 'agent' | 'stats';
 
 export interface PageOptions {
   title: string;
@@ -35,6 +35,7 @@ export function notice(kind: 'info' | 'warning' | 'error', message: HtmlValue): 
 const SECTIONS: Array<{ id: Section; href: string; label: string }> = [
   { id: 'projects', href: '/projects', label: 'Projects' },
   { id: 'agent', href: '/agent', label: 'Personal agent' },
+  { id: 'stats', href: '/stats', label: 'Stats' },
 ];
 
 function navigation(current: Section | undefined): SafeHtml {
