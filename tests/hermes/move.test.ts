@@ -3,8 +3,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { openStore } from '../../src/db/index.ts';
+import { ContainerError } from '../../src/hermes/containers.ts';
 import { AGENT_MARKER_FILE } from '../../src/hermes/manager.ts';
-import { memoryOf, ownersFrom, planMove } from '../../src/hermes/move-main.ts';
+import { memoryOf, moveAll, ownersFrom, planMove } from '../../src/hermes/move-main.ts';
 import { agentNameFor, personalAgentNameFor, userContainerNameFor } from '../../src/hermes/names.ts';
 
 const dirs: string[] = [];
@@ -108,5 +109,36 @@ describe('moving agents into their users\' containers', () => {
     expect(memoryOf(hermesHome, half)).toEqual({ 'USER.md': 'Only this.\n' });
     expect(memoryOf(hermesHome, none)).toEqual({});
     expect(memoryOf(hermesHome, agentNameFor('usr_nobody', 'prj_nothing'))).toEqual({});
+  });
+
+  it('regression: counts only an agent whose memory is all there as moved, and tells the rest apart', async () => {
+    const agents = ['whole', 'before', 'cut', 'other', 'unclear', 'failed'].map((id) => agentNameFor('usr_alice', id));
+    const [whole, before, cut, other, unclear, failed] = agents as [string, string, string, string, string, string];
+    const container = userContainerNameFor('usr_alice');
+    const importMemory = async (_container: string, agent: string) => {
+      if (agent === whole) return { written: ['MEMORY.md', 'USER.md'] };
+      if (agent === before) return { written: [], already: true };
+      if (agent === cut) throw new ContainerError('import_partial', 'Only a part arrived.');
+      if (agent === other) throw new ContainerError('memory_conflict', 'Other memory.');
+      if (agent === unclear) throw new ContainerError('has_memory', 'Has memory.');
+      throw new ContainerError('start_failed', 'The container did not answer after it was started.');
+    };
+    const lines: string[] = [];
+    const say = { info: (line: string) => lines.push(line), error: (line: string) => lines.push(`ERROR ${line}`) };
+    const move = (names: string[]) => moveAll({ moves: names.map((agent) => ({ agent, container })), containers: { importMemory }, memory: () => ({ 'MEMORY.md': 'a secret it remembers' }), say });
+
+    expect(await move(agents)).toEqual({ complete: 1, already: 1, partial: 1, conflicting: 1, unclear: 1, failed: 1, done: false });
+    const about = (agent: string) => lines.find((line) => line.includes(agent));
+    expect(about(whole)).toMatch(/with MEMORY\.md and USER\.md/);
+    expect(about(before)).toMatch(/moved .* before/);
+    expect(about(cut)).toMatch(/^ERROR .*only a part.*[Rr]un this again/);
+    expect(about(other)).toMatch(/^ERROR .*other memory/);
+    expect(about(unclear)).toMatch(/^ERROR .*[Bb]uild the agent image again/);
+    expect(about(failed)).toMatch(/^ERROR .*could not be moved/);
+    expect(lines.join('\n')).not.toContain('a secret it remembers');
+
+    // Only these two count as a move that is done.
+    expect((await move([whole, before])).done).toBe(true);
+    for (const agent of [cut, other, unclear, failed]) expect((await move([whole, agent])).done, agent).toBe(false);
   });
 });

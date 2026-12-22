@@ -85,15 +85,24 @@ def agent_config():
     }
 
 
-def write_private(path, text):
-    """Replaces the file in one step, readable by this user only."""
+def write_private(path, text, durable=False):
+    """Replaces the file in one step, readable by this user only. With `durable`, it is on the disk when this returns."""
     path = Path(path)
     handle, staged = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as out:
             out.write(text)
+            if durable:
+                out.flush()
+                os.fsync(out.fileno())
         os.chmod(staged, 0o600)
         os.replace(staged, path)
+        if durable:
+            folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(folder)
+            finally:
+                os.close(folder)
     except BaseException:
         try:
             os.unlink(staged)

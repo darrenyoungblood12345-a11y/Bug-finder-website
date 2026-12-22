@@ -687,4 +687,26 @@ describe('container manager: bringing memory along', () => {
     expect(await code(containers.importMemory(ALICE, ALICE_SHOP, { 'MEMORY.md': 'second' }))).toBe('has_memory');
     expect(docker.memory.get(`${ALICE}/${ALICE_SHOP}`)).toEqual({ 'MEMORY.md': 'first' });
   });
+
+  it('regression: tells a finished import from one that is cut off, and from memory that is in the way', async () => {
+    const { docker, containers } = setup();
+    await containers.start();
+    const bring = () => containers.importMemory(ALICE, ALICE_SHOP, { 'MEMORY.md': 'old', 'USER.md': 'old' });
+    const answers = (body: object, exit = 3) => (docker.importScript = () => ({ code: exit, stdout: `${JSON.stringify(body)}\n`, stderr: '' }));
+
+    answers({ error: 'has_memory', state: 'already' });
+    expect(await bring()).toEqual({ written: [], already: true });
+    answers({ error: 'has_memory', state: 'conflict' });
+    expect(await code(bring())).toBe('memory_conflict');
+    answers({ error: 'partial', written: ['MEMORY.md'], missing: ['USER.md'] });
+    expect(await code(bring())).toBe('import_partial');
+    answers({ error: 'write_failed' });
+    expect(await code(bring())).toBe('import_failed');
+    // An image from before these answers only says that there is memory: not that all of it came along.
+    answers({ error: 'has_memory' });
+    expect(await code(bring())).toBe('has_memory');
+    // It was ended in the middle, or fell over: nobody knows how far it came.
+    docker.importScript = () => ({ code: 137, stdout: '', stderr: '' });
+    expect(await code(bring())).toBe('import_failed');
+  });
 });

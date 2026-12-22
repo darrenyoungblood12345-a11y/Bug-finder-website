@@ -227,9 +227,17 @@ they are in their owner's container. What moves is what they remember (`MEMORY.m
    npm run agents:move -- --database /path/to/the/site/data/app.db
    npm run agents:move -- --database /path/to/the/site/data/app.db --apply
    ```
-   It prints names and counts, never what an agent remembers. An agent that already has
-   memory in its container keeps it, so running it twice does no harm. Homes whose user or
-   project no longer exists are listed and left alone.
+   It prints names and counts, never what an agent remembers. Memory an agent already has in
+   its container is never written over, so running it twice does no harm. Homes whose user or
+   project no longer exists are listed and left alone. The move is done when the command ends
+   with status 0: every agent then has all of its memory in its container, brought now or by an
+   earlier run. Otherwise it says for each agent which of these it is:
+   - *only a part of its memory* arrived, because writing the rest failed: run the command
+     again, and it brings what is missing;
+   - the agent *has other memory* in its container, or its old home changed after it was moved:
+     nothing was written, and you decide by hand what to keep;
+   - the agent image *cannot tell* whether the memory there is all of it: it was built before
+     this check existed. Build it again (step 1) and run the command again.
 4. Start the agent manager and the website with the settings above.
 
 The script never changes or removes the old homes. To go back, set `AGENT_ISOLATION=profiles`

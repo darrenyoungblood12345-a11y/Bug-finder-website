@@ -381,7 +381,8 @@ describe.skipIf(!AGENT_IMAGE || !DOOR_IMAGE)('one container per user, with a rea
     const agent = `bfp-${'d'.repeat(24)}`;
     expect(await provisioner.importMemory(mover, agent, { 'USER.md': 'Works in Lisbon.\n', 'MEMORY.md': '' })).toEqual({ written: ['USER.md'] });
     expect(memoryOf(mover, agent)).toContain('Works in Lisbon.');
-    await expect(provisioner.importMemory(mover, agent, { 'USER.md': 'Something else.\n' })).rejects.toMatchObject({ code: 'has_memory' });
+    expect(await provisioner.importMemory(mover, agent, { 'USER.md': 'Works in Lisbon.\n' })).toEqual({ written: [], already: true });
+    await expect(provisioner.importMemory(mover, agent, { 'USER.md': 'Something else.\n' })).rejects.toMatchObject({ code: 'memory_conflict' });
     expect(memoryOf(mover, agent)).toContain('Works in Lisbon.');
     expect(memoryOf(mover, agent)).not.toContain('Something else.');
     // A personal agent got the personal instructions.

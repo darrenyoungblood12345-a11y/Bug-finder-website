@@ -77,7 +77,7 @@ export function defaultDockerRun(bin: string, source: NodeJS.ProcessEnv = proces
 }
 
 export class ContainerError extends Error {
-  readonly code: 'invalid_name' | 'docker_unavailable' | 'door_unavailable' | 'start_failed' | 'storage_missing' | 'storage_full' | 'at_capacity' | 'instructions_missing' | 'create_failed' | 'not_set_up' | 'has_memory' | 'import_failed' | 'read_failed';
+  readonly code: 'invalid_name' | 'docker_unavailable' | 'door_unavailable' | 'start_failed' | 'storage_missing' | 'storage_full' | 'at_capacity' | 'instructions_missing' | 'create_failed' | 'not_set_up' | 'has_memory' | 'memory_conflict' | 'import_partial' | 'import_failed' | 'read_failed';
   constructor(code: ContainerError['code'], message: string) {
     super(message);
     this.name = 'ContainerError';
@@ -148,8 +148,12 @@ export interface ContainerProvisioner {
   health(): Promise<{ ok: boolean; problem: string | null }>;
   /** Stops containers nobody has used for the idle time. Runs on a timer unless that is switched off. */
   sweep(): Promise<void>;
-  /** Gives a moved agent the memory it had before. Refused when it already has memory in its container. */
-  importMemory(container: string, agent: string, files: Record<string, string>): Promise<{ written: string[] }>;
+  /**
+   * Gives a moved agent the memory it had before, and finishes an import that was cut off.
+   * Resolves only when all of it is in the container: `already` when an earlier import had
+   * brought it. Memory the agent has of its own is never written over.
+   */
+  importMemory(container: string, agent: string, files: Record<string, string>): Promise<{ written: string[]; already?: boolean }>;
   /**
    * For the stats page: how much storage the user holds, and the memory of the agents named.
    * Only reads, and never starts the user's container: when it does not run, a short-lived
@@ -580,7 +584,7 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     return true;
   }
 
-  function scriptAnswer(stdout: string): { created?: unknown; written?: unknown; error?: unknown } {
+  function scriptAnswer(stdout: string): { created?: unknown; written?: unknown; error?: unknown; state?: unknown } {
     try {
       const parsed: unknown = JSON.parse(stdout.trim().split('\n').at(-1) ?? '');
       return typeof parsed === 'object' && parsed !== null ? parsed : {};
@@ -797,8 +801,12 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
         const result = await script(container, 'import_memory.py', agent, JSON.stringify(files));
         const answer = scriptAnswer(result.stdout);
         if (result.code !== 0 || !Array.isArray(answer.written)) {
+          if (answer.error === 'has_memory' && answer.state === 'already') return { written: [], already: true };
+          if (answer.error === 'has_memory' && answer.state === 'conflict') throw new ContainerError('memory_conflict', 'The agent has other memory in its container.');
+          // The script of an older image does not say whether that is all of the memory it was given.
           if (answer.error === 'has_memory') throw new ContainerError('has_memory', 'The agent already has memory in its container.');
           log?.warn(`agent ${agent} in ${container}: memory import ended with code ${result.code}: ${firstLine(result.stderr)}`);
+          if (answer.error === 'partial') throw new ContainerError('import_partial', 'Only a part of the memory could be imported.');
           throw new ContainerError('import_failed', 'The memory could not be imported.');
         }
         return { written: answer.written.filter((file): file is string => typeof file === 'string') };

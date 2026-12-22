@@ -12,8 +12,10 @@
  *
  * Only memory is moved: an agent's settings and standing instructions are written fresh in its
  * container. The old homes are read and never changed or removed, so going back is a matter of
- * setting AGENT_ISOLATION=profiles again. An agent that already has memory in its container
- * keeps it, so running this twice does no harm. Nothing an agent remembers is printed.
+ * setting AGENT_ISOLATION=profiles again. Memory an agent has in its container is never written
+ * over, so running this twice does no harm: a move that was cut off is finished, and one that
+ * was finished is left as it is. It ends with status 0 only when every agent it should move has
+ * all of its memory in its container. Nothing an agent remembers is printed.
  */
 import fs from 'node:fs';
 import net from 'node:net';
@@ -21,6 +23,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { ConfigError, loadAgentManagerConfig } from '../config.ts';
 import { ContainerError, createContainerProvisioner, defaultDockerRun } from './containers.ts';
+import type { ContainerProvisioner } from './containers.ts';
 import { AGENT_MARKER_FILE } from './manager.ts';
 import { agentKindOf, agentNameFor, personalAgentNameFor, userContainerNameFor } from './names.ts';
 
@@ -94,6 +97,62 @@ export function memoryOf(hermesHome: string, agent: string): Record<string, stri
   return files;
 }
 
+/** How the agents of a plan fared, each counted once. */
+export interface MoveResult {
+  /** All of its memory is in its container now. */
+  complete: number;
+  /** An earlier run had brought all of it. */
+  already: number;
+  /** Writing failed with a part of it in the container. */
+  partial: number;
+  /** The agent has other memory there, which is not written over. */
+  conflicting: number;
+  /** The agent has memory there, and the agent image is too old to say whether it is this. */
+  unclear: number;
+  failed: number;
+  /** Whether every agent has all of its memory in its container. */
+  done: boolean;
+}
+
+/** Moves one agent after the other. One that cannot be moved does not stop the rest. */
+export async function moveAll(options: {
+  moves: Plan['moves'];
+  containers: Pick<ContainerProvisioner, 'importMemory'>;
+  memory: (agent: string) => Record<string, string>;
+  say: { info(line: string): void; error(line: string): void };
+}): Promise<MoveResult> {
+  const { say } = options;
+  const count = { complete: 0, already: 0, partial: 0, conflicting: 0, unclear: 0, failed: 0 };
+  for (const { agent, container } of options.moves) {
+    try {
+      const { written, already } = await options.containers.importMemory(container, agent, options.memory(agent));
+      if (already) {
+        count.already += 1;
+        say.info(`  ${agent} was moved to ${container} before: left as it is`);
+      } else {
+        count.complete += 1;
+        say.info(`  ${agent} is in ${container}${written.length > 0 ? `, with ${written.join(' and ')}` : ', with no memory to bring'}`);
+      }
+    } catch (error) {
+      const code = error instanceof ContainerError ? error.code : null;
+      if (code === 'import_partial') {
+        count.partial += 1;
+        say.error(`  ${agent} is in ${container} with only a part of its memory: writing the rest failed. Run this again to bring it`);
+      } else if (code === 'memory_conflict') {
+        count.conflicting += 1;
+        say.error(`  ${agent} has other memory in ${container}, which was not written over. Compare it with its old home by hand`);
+      } else if (code === 'has_memory') {
+        count.unclear += 1;
+        say.error(`  ${agent} already has memory in ${container}, and this agent image cannot tell whether it is all of it. Build the agent image again, then run this again`);
+      } else {
+        count.failed += 1;
+        say.error(`  ${agent} could not be moved: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+  return { ...count, done: count.partial + count.conflicting + count.unclear + count.failed === 0 };
+}
+
 function listening(host: string, port: number): Promise<boolean> {
   return new Promise((resolve) => {
     const socket = net.connect({ host, port });
@@ -150,27 +209,18 @@ async function main(argv: string[]): Promise<number> {
   // Nobody is asking anything while this runs, so a container makes room as soon as it is done with.
   const containers = createContainerProvisioner({ settings: config.containers, run: defaultDockerRun(config.containers.dockerBin), logger, sweepTimer: false, evictGraceMs: 0 });
   await containers.start();
-  let moved = 0;
-  let kept = 0;
-  let failed = 0;
-  for (const { agent, container } of plan.moves) {
-    try {
-      const { written } = await containers.importMemory(container, agent, memoryOf(config.hermesHome, agent));
-      moved += 1;
-      console.log(`  ${agent} is in ${container}${written.length > 0 ? `, with ${written.join(' and ')}` : ', with no memory to bring'}`);
-    } catch (error) {
-      if (error instanceof ContainerError && error.code === 'has_memory') {
-        kept += 1;
-        console.log(`  ${agent} already has memory in ${container}: kept as it is`);
-        continue;
-      }
-      failed += 1;
-      console.error(`  ${agent} could not be moved: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
+  const result = await moveAll({
+    moves: plan.moves,
+    containers,
+    memory: (agent) => memoryOf(config.hermesHome, agent),
+    say: { info: (line) => console.log(line), error: (line) => console.error(line) },
+  });
   await containers.stop();
-  console.log(`${moved} moved, ${kept} kept as they were, ${failed} failed. The old homes under ${config.hermesHome} were not changed.`);
-  return failed === 0 ? 0 : 1;
+  console.log(
+    `${result.complete} moved, ${result.already} moved before, ${result.partial} moved in part, ${result.conflicting} with other memory in the way, ${result.unclear} that cannot be told, ${result.failed} failed. The old homes under ${config.hermesHome} were not changed.`,
+  );
+  if (!result.done) console.error('The move is not complete: see the lines above.');
+  return result.done ? 0 : 1;
 }
 
 // Only when run as a program: the tests import the pieces above.

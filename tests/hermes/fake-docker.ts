@@ -50,6 +50,8 @@ export interface FakeDocker {
   keepsHostOff: boolean;
   /** What ensure_agent.py prints, when a test wants something else than the usual. */
   ensureScript: ((container: string, agent: string) => Result) | null;
+  /** What import_memory.py prints, when a test wants something else than the usual. */
+  importScript: (() => Result) | null;
   /** The door's clock, and when it last saw each container asked. */
   doorNow: () => number;
   asked: Map<string, number>;
@@ -100,6 +102,7 @@ export function fakeDocker(doorPort: number, clock: () => number): FakeDocker {
     ipv6ByDefault: true,
     keysShownForNothing: [],
     ensureScript: null,
+    importScript: null,
     doorNow: clock,
     asked: new Map(),
     doorRequests: [],
@@ -211,6 +214,7 @@ export function fakeDocker(doorPort: number, clock: () => number): FakeDocker {
           return ok(JSON.stringify({ created }));
         }
         if (script.endsWith('/import_memory.py')) {
+          if (world.importScript) return world.importScript();
           const key = `${container.name}/${agent}`;
           if (world.memory.has(key)) return { code: 3, stdout: `${JSON.stringify({ error: 'has_memory' })}\n`, stderr: '' };
           const files = JSON.parse(options.input ?? '{}') as Record<string, string>;
