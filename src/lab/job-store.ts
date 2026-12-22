@@ -8,9 +8,10 @@ import {
   checkResultSchema,
   jobFailureSchema,
   jobProgressSchema,
+  modelUsageListSchema,
   jobRequestSchema,
 } from './contract.ts';
-import type { CheckResultV1, JobFailureInfo, JobProgress, JobRequestV1, JobState } from './contract.ts';
+import type { CheckResultV1, JobFailureInfo, JobProgress, JobRequestV1, JobState, ModelUsageV1 } from './contract.ts';
 import { isId } from '../core/ids.ts';
 
 /** Everything the lab keeps about one job. `seq` orders jobs by acceptance. */
@@ -26,6 +27,8 @@ export interface StoredJob {
   accepted_at: string;
   started_at: string | null;
   finished_at: string | null;
+  /** What this attempt asked of the models. Absent until its executor reports it. */
+  model_usage?: ModelUsageV1[];
 }
 
 export interface JobStore {
@@ -59,6 +62,7 @@ const storedJobSchema = z
     accepted_at: timestamp,
     started_at: timestamp.nullable(),
     finished_at: timestamp.nullable(),
+    model_usage: modelUsageListSchema.optional(),
   })
   .superRefine((job, ctx) => {
     if (job.state === 'complete') {

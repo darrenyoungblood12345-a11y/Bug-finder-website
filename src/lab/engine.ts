@@ -1,4 +1,4 @@
-import { CONTRACT_VERSION, FAILURE_CODES, checkRefKey, checkResultSchema, jobProgressSchema, jobRequestSchema, jobStatusSchema } from './contract.ts';
+import { CONTRACT_VERSION, FAILURE_CODES, checkRefKey, checkResultSchema, jobProgressSchema, jobRequestSchema, jobStatusSchema, modelUsageListSchema } from './contract.ts';
 import type { CheckResultV1, FailureCode, JobAcceptedV1, JobRequestV1, JobStatusV1, LabHealthV1 } from './contract.ts';
 import { JobFailure, LabContractError } from './ports.ts';
 import type { JobExecutor, LabEngine } from './ports.ts';
@@ -230,7 +230,13 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
       started_at: job.started_at,
       finished_at: job.finished_at,
       lab: { worker_id: workerId, runner: executor.runner },
+      ...(job.model_usage ? { model_usage: job.model_usage } : {}),
     };
+  }
+
+  /** A job that is over waits for no model, also when a call ignored the abort and is still open. */
+  function endModelCalls(record: StoredJob): void {
+    if (record.model_usage) record.model_usage = record.model_usage.map((usage) => ({ ...usage, in_flight: null }));
   }
 
   /** Sets the record to failed (in memory only), with a contract-valid code and message. */
@@ -240,6 +246,7 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
     record.failure = { code: normaliseFailureCode(code), message: short(typeof message === 'string' ? message : '', FAILURE_MESSAGE_MAX) };
     record.finished_at = now();
     record.progress = { ...record.progress, phase: 'failed' };
+    endModelCalls(record);
   }
 
   function finalFailed(record: StoredJob, code: unknown, message: unknown): StoredJob {
@@ -259,6 +266,7 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
     record.failure = null;
     record.finished_at = now();
     record.progress = { phase: 'complete', checks_done: results.length, checks_total: results.length };
+    endModelCalls(record);
   }
 
   /**
@@ -399,6 +407,16 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
           return;
         }
         record.progress = parsed.data;
+      },
+      // Kept in memory like progress: an interrupted attempt loses its counts, and the next starts anew.
+      onModelUsage(usage: unknown) {
+        if (running !== job || job.recorded || job.abandoned) return;
+        const parsed = modelUsageListSchema.safeParse(usage);
+        if (!parsed.success) {
+          log.warn(`job ${record.job_id}: executor reported invalid model usage; ignored`);
+          return;
+        }
+        record.model_usage = parsed.data;
       },
     };
 

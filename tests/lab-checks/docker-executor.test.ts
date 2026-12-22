@@ -7,12 +7,15 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { FIXTURE_REPOS_DIR } from '../../fixtures/manifest.ts';
 import { CHECK_COOKIE_FLAGS_SOURCE, CHECK_INPUT_NOT_LOGGED, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../../src/checks/catalog.ts';
 import type { WorkerConfig } from '../../src/config.ts';
-import type { CheckRef, CheckResultV1 } from '../../src/lab/contract.ts';
+import type { CheckRef, CheckResultV1, ModelUsageV1 } from '../../src/lab/contract.ts';
 import { JobFailure } from '../../src/lab/ports.ts';
 import type { SourceReviewInput } from '../../src/lab/ports.ts';
 import { createDockerExecutor, sweepLabLeftovers } from '../../src/lab/executors/docker.ts';
 import type { DockerRun, DockerRunResult } from '../../src/lab/executors/docker.ts';
 import { expectValidResult, makeContext, makeJob } from './helpers.ts';
+import { createModelSourceReviewer } from '../../src/lab/checks/model-source-review.ts';
+import { createTrafficWriters } from '../../src/lab/traffic.ts';
+import { createModelClient } from '../../src/model/client.ts';
 import { fakeWriters } from './traffic-helpers.ts';
 
 const ALL: CheckRef[] = [CHECK_SESSION_COOKIE_HTTPONLY, CHECK_COOKIE_FLAGS_SOURCE, CHECK_MODEL_SOURCE_REVIEW];
@@ -609,6 +612,30 @@ describe('docker executor: generated input not in captured output', () => {
     expectCleanup(fake.calls);
     expect(readdirSync(workDir)).toEqual([]);
     expect(JSON.stringify(result)).not.toMatch(/bfm-[0-9a-f]{16}/);
+  });
+
+  it('reports the calls of the traffic writers and of the source review as model usage of the job', async () => {
+    const model = { baseUrl: 'http://model.example.com/v1', apiKey: null, name: 'main-model', contextTokens: 100_000, maxOutputTokens: null, timeoutMs: 5000 };
+    const answer = (content: string) =>
+      (async () => Response.json({ choices: [{ message: { content } }], usage: { prompt_tokens: 100, completion_tokens: 10 } })) as unknown as typeof fetch;
+    const usageOf = async (executor: ReturnType<typeof createDockerExecutor>, job: ReturnType<typeof makeJob>) => {
+      let usage: ModelUsageV1[] | undefined;
+      await executor.execute(job, { ...makeContext().ctx, onModelUsage: (u) => (usage = u) });
+      return usage;
+    };
+
+    const writers = createTrafficWriters(model, ['main-model', 'other-model'], { fetch: answer('A note') });
+    const inputs = await setupInputs('team-notes/rev-2-quiet-logs', inputDocker(() => 'listening\n'), writers);
+    expect(await usageOf(inputs.executor, inputs.job)).toEqual([
+      expect.objectContaining({ model: 'main-model', context_tokens: 100_000, calls: 4, total_tokens: 440, in_flight: null }),
+      expect.objectContaining({ model: 'other-model', context_tokens: null, calls: 4, total_tokens: 440 }),
+    ]);
+
+    const reviewer = createModelSourceReviewer({ model: createModelClient(model, { fetch: answer('{"findings":[]}') }) });
+    const review = await setup(undefined, undefined, reviewer);
+    const usage = await usageOf(review.executor, review.job);
+    expect(usage).toEqual([expect.objectContaining({ model: 'main-model', context_tokens: 100_000, largest_prompt_tokens: 100, in_flight: null })]);
+    expect(usage![0]!.calls).toBeGreaterThan(0);
   });
 
   it('passes when the app output holds none of it', async () => {

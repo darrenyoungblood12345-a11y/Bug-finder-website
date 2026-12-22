@@ -115,8 +115,9 @@ export interface Run {
   startedAt: string | null;
   finishedAt: string | null;
   /**
-   * What the review asked of each model, one entry per model. Null or absent when the lab
-   * reported nothing (an older worker, a run from before this was recorded, or no model used).
+   * What the review's latest attempt asked of each model, one entry per model. Empty when the
+   * lab reported that no model was asked. Null or absent when the lab reported nothing (an older
+   * worker, a run from before this was recorded, or a job that has not started).
    */
   modelUsage?: ModelUsage[] | null;
 }
@@ -126,11 +127,11 @@ export interface Run {
  * finished calls only; a call that is still running shows in `inFlight` with an estimate.
  */
 export interface ModelUsage {
-  /** The name the model server answered with, or the configured name. */
+  /** The name the lab is configured with, which it sends in its requests. */
   model: string;
   /** Size of the model's context window as configured. Null when not known. */
   contextTokens: number | null;
-  /** Model calls that have finished, with or without usage numbers. */
+  /** Model calls that were answered, with or without usage numbers. Failed calls are not counted. */
   calls: number;
   /** Finished calls whose reply carried no usage numbers: their tokens are not in the sums. */
   callsWithoutUsage: number;

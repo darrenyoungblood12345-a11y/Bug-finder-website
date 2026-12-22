@@ -11,6 +11,8 @@ import { runInputProbe, runSignInProbe } from '../../../lab-probe/probe.mjs';
 import { clipTail, elapsedMs, noVerdictResult } from '../checks/common.ts';
 import { cookieFlagsSourceResult } from '../checks/cookie-flags-source.ts';
 import { inputLoggingResult, planInputLogging } from '../checks/input-logging.ts';
+import { createModelMeter } from '../model-meter.ts';
+import { meteredWriters } from '../traffic.ts';
 import type { TrafficWriter } from '../traffic.ts';
 import { sessionCookieResult } from '../checks/session-cookie.ts';
 import { detectStack } from '../checks/stack.ts';
@@ -274,6 +276,7 @@ export function createFixtureExecutor(options: FixtureExecutorOptions = {}): Job
         throw new JobFailure('snapshot_invalid', 'The snapshot does not belong to the requested commit.');
       }
       ctx.onProgress({ phase: 'preparing', checks_done: 0, checks_total: job.checks.length });
+      const writers = meteredWriters(trafficWriters, createModelMeter((usage) => ctx.onModelUsage?.(usage)));
 
       const dir = resolved.dir;
       let sources: Promise<SourceReadResult> | null = null;
@@ -291,7 +294,7 @@ export function createFixtureExecutor(options: FixtureExecutorOptions = {}): Job
             return runFixtureApp(dir, startupTimeoutMs, ctx.signal);
           },
         ],
-        [checkRefKey(CHECK_INPUT_NOT_LOGGED), async () => runFixtureInputs(dir, trafficWriters, startupTimeoutMs, ctx.signal, options.trafficDeadlineMs)],
+        [checkRefKey(CHECK_INPUT_NOT_LOGGED), async () => runFixtureInputs(dir, writers, startupTimeoutMs, ctx.signal, options.trafficDeadlineMs)],
         [
           checkRefKey(CHECK_COOKIE_FLAGS_SOURCE),
           async () => {

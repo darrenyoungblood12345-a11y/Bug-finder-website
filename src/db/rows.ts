@@ -19,6 +19,7 @@ import type {
   JsonValue,
   Location,
   Mode,
+  ModelUsage,
   ObservationRecord,
   ObservationStatus,
   Project,
@@ -96,6 +97,8 @@ export interface RunRow {
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
+  /** JSON, or NULL when the lab reported no model use (and for runs stored before it was recorded). */
+  model_usage: string | null;
 }
 
 export interface CheckResultRow {
@@ -291,6 +294,7 @@ export function toRun(row: RunRow): Run {
     createdAt: row.created_at,
     startedAt: row.started_at,
     finishedAt: row.finished_at,
+    modelUsage: parseJsonOrNull<ModelUsage[]>(row.model_usage),
   };
 }
 

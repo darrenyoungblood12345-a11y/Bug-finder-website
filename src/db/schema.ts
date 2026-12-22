@@ -293,6 +293,10 @@ export const MIGRATIONS: readonly string[] = [
     started_at TEXT NOT NULL
   );
   `,
+  // What a run asked of each model, as the lab reported it (NULL: nothing reported).
+  `
+  ALTER TABLE runs ADD COLUMN model_usage TEXT;
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

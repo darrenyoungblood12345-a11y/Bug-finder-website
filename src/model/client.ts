@@ -21,15 +21,33 @@ const chatResponseSchema = z.object({
   usage: z.unknown().optional(),
 });
 
-/** Usage is informational: anything other than two whole, non-negative counts is ignored. */
+/**
+ * Usage is informational: anything other than two whole, non-negative counts is ignored. So is
+ * each further count that is not one, or that contradicts those two.
+ */
+const tokenCount = z.number().int().min(0);
+const furtherCount = tokenCount.optional().catch(undefined);
 const usageSchema = z.object({
-  prompt_tokens: z.number().int().min(0),
-  completion_tokens: z.number().int().min(0),
+  prompt_tokens: tokenCount,
+  completion_tokens: tokenCount,
+  total_tokens: furtherCount,
+  prompt_tokens_details: z.object({ cached_tokens: furtherCount }).optional().catch(undefined),
+  completion_tokens_details: z.object({ reasoning_tokens: furtherCount }).optional().catch(undefined),
 });
 
 function readUsage(raw: unknown): ModelChatResponse['usage'] {
   const result = usageSchema.safeParse(raw);
-  return result.success ? { promptTokens: result.data.prompt_tokens, completionTokens: result.data.completion_tokens } : null;
+  if (!result.success) return null;
+  const { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: total } = result.data;
+  const cached = result.data.prompt_tokens_details?.cached_tokens;
+  const reasoning = result.data.completion_tokens_details?.reasoning_tokens;
+  return {
+    promptTokens,
+    completionTokens,
+    ...(total !== undefined && total >= promptTokens + completionTokens ? { totalTokens: total } : {}),
+    ...(cached !== undefined && cached <= promptTokens ? { cachedPromptTokens: cached } : {}),
+    ...(reasoning !== undefined && reasoning <= completionTokens ? { reasoningTokens: reasoning } : {}),
+  };
 }
 
 export function estimateTokens(text: string): number {

@@ -1,5 +1,5 @@
 import { CHECK_INPUT_NOT_LOGGED, catalogTitle, findCatalogEntry } from '../../checks/catalog.ts';
-import type { CheckResultWithObservations, EvidenceRecord, FindingEvent, ObservationWithEvidence, RunReport } from '../../core/types.ts';
+import type { CheckResultWithObservations, EvidenceRecord, FindingEvent, ModelUsage, ObservationWithEvidence, Run, RunReport } from '../../core/types.ts';
 import { html, jsonBlock } from '../html.ts';
 import type { SafeHtml } from '../html.ts';
 import {
@@ -7,7 +7,9 @@ import {
   FINDING_EVENT_LABELS,
   INCOMPLETE_LABEL,
   describeLocation,
+  formatCount,
   formatDuration,
+  formatShare,
   formatTime,
   noResultBadge,
   outcomeBadge,
@@ -112,6 +114,68 @@ function checkBlock(title: string, kindLabel: string, result: CheckResultWithObs
   </article>`;
 }
 
+/** Why there are no numbers, in one line. */
+function noModelUsageLine(run: Run): string {
+  const active = run.state === 'queued' || run.state === 'running';
+  if (run.modelUsage) {
+    if (active) return 'No model has been asked yet.';
+    return run.state === 'complete' ? 'No model was used by the checks of this review.' : 'No model had been asked when this review ended.';
+  }
+  if (run.state === 'queued') return 'The checks have not started, so no model has been asked yet.';
+  return active ? 'The lab has not reported any model use for this review.' : 'The lab did not report model use for this review, so there are no numbers to show.';
+}
+
+/** `stale`: the lab could not be asked just now, so what is shown is what it said last. */
+function modelUsageBlock(usage: ModelUsage, active: boolean, stale: boolean): SafeHtml {
+  const { contextTokens: window, inFlight } = usage;
+  const counted = usage.calls - usage.callsWithoutUsage;
+  const waiting = active && inFlight !== null;
+  const largest = active ? 'largest prompt so far' : 'largest prompt';
+  const context =
+    window === null
+      ? `${formatCount(usage.largestPromptTokens)} tokens (${largest}); the size of this model's context window is not configured`
+      : `${formatCount(usage.largestPromptTokens)} of ${formatCount(window)} tokens, ${formatShare(usage.largestPromptTokens, window)} (${largest})`;
+  return html`<div class="model-usage">
+    <h3>${usage.model}</h3>
+    <dl class="facts">
+      ${waiting
+        ? html`<dt>${stale ? 'When last reported' : 'Right now'}</dt>
+          <dd><span class="badge badge--active">Waiting for the model's reply</span> since ${formatTime(inFlight.startedAt)}.
+            Prompt: about ${formatCount(inFlight.promptTokensEstimate)} tokens${window === null ? '' : `, ${formatShare(inFlight.promptTokensEstimate, window)} of the context window`} (estimate).</dd>`
+        : active
+          ? html`<dt>${stale ? 'When last reported' : 'Right now'}</dt><dd>Not working on a request</dd>`
+          : ''}
+      <dt>Answered calls</dt><dd>${formatCount(usage.calls)}</dd>
+      ${counted > 0
+        ? html`<dt>Context window</dt><dd>${context}</dd>
+          <dt>Input tokens</dt><dd>${formatCount(usage.inputTokens)}${usage.cachedInputTokens === null ? '' : `, of which ${formatCount(usage.cachedInputTokens)} reported as cached`}</dd>
+          <dt>Output tokens</dt><dd>${formatCount(usage.outputTokens)}${usage.reasoningTokens === null ? '' : `, of which ${formatCount(usage.reasoningTokens)} reported as reasoning`}</dd>
+          <dt>Total tokens</dt><dd>${formatCount(usage.totalTokens)}</dd>`
+        : ''}
+      ${usage.callsWithoutUsage > 0
+        ? html`<dt>Not counted</dt><dd>${formatCount(usage.callsWithoutUsage)} of ${formatCount(usage.calls)} answered calls: the model server sent no token counts with ${usage.callsWithoutUsage === 1 ? 'that reply' : 'those replies'}.</dd>`
+        : ''}
+    </dl>
+    ${usage.calls === 0 ? html`<p class="muted">${active ? 'No reply from this model yet, so there are no token counts.' : 'This model was asked but gave no answer, so there are no token counts.'}</p>` : ''}
+  </div>`;
+}
+
+function modelSection(run: Run, stale: boolean): SafeHtml {
+  const active = run.state === 'queued' || run.state === 'running';
+  const usage = run.modelUsage ?? [];
+  if (usage.length === 0) {
+    return html`<section class="card">
+        <h2>Model</h2>
+        <p class="muted">${noModelUsageLine(run)}</p>
+      </section>`;
+  }
+  return html`<section class="card">
+        <h2>Model</h2>
+        ${usage.map((entry) => modelUsageBlock(entry, active, stale))}
+        <p class="muted">Token counts are the model server's own and arrive with each reply, not while the model writes. Calls that failed or were cancelled are not counted.${run.state === 'failed' ? ' The review did not finish, so these are the last counts the lab reported.' : ''}${run.attempt > 1 ? ` This is attempt ${run.attempt}: what earlier, interrupted attempts used is not included.` : ''}</p>
+      </section>`;
+}
+
 export function renderRun(ctx: PageContext, view: RunView): string {
   const { run, project, checks } = view.report;
   const active = run.state === 'queued' || run.state === 'running';
@@ -161,6 +225,7 @@ export function renderRun(ctx: PageContext, view: RunView): string {
       ${run.labUnreachableSince ? notice('warning', `The lab has been unreachable since ${formatTime(run.labUnreachableSince)}.`) : ''}
       ${failure}
       <section class="card">${status}</section>
+      ${modelSection(run, view.syncFailed || Boolean(run.labUnreachableSince))}
       <h2>Checks</h2>
       ${checkBlocks}
       <section class="card">

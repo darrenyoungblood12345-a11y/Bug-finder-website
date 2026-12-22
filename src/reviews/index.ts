@@ -15,7 +15,7 @@ import {
   ValidationError,
 } from '../core/errors.ts';
 import type { AccessRecheck, CatalogEntry, GitHubProvider, LabAdapter, ReviewService, RunPatch, StartedReview, StartReviewInput, Store } from '../core/ports.ts';
-import type { CommitRelation, Mode, Project, Run, User } from '../core/types.ts';
+import type { CommitRelation, Mode, ModelUsage, Project, Run, User } from '../core/types.ts';
 import { compareReports } from './compare.ts';
 import { createRelationResolver } from './relations.ts';
 import { observedCommitsSinceResolved, reconcileCompletedRun, reconcileFailedRun } from './reconcile.ts';
@@ -133,6 +133,32 @@ function goesBackwards(current: Run, status: JobStatusV1): boolean {
   if (status.attempt !== current.attempt) return status.attempt < current.attempt;
   if (current.state === 'running' && status.state === 'queued') return true;
   return current.progress !== null && status.progress.checks_done < current.progress.checks_done;
+}
+
+/**
+ * What to store as the run's model usage. The numbers are the latest attempt's alone, so nothing
+ * is counted twice. When the lab reports none for an attempt the run already has numbers of (the
+ * worker stopped, and its counts with it), those stay, but nothing is waiting for a model any more.
+ */
+function modelUsageFrom(current: Run, status: JobStatusV1): ModelUsage[] | null {
+  if (!status.model_usage) return status.attempt === current.attempt ? withoutOpenCalls(current) : null;
+  return status.model_usage.map((usage) => ({
+    model: usage.model,
+    contextTokens: usage.context_tokens,
+    calls: usage.calls,
+    callsWithoutUsage: usage.calls_without_usage,
+    inputTokens: usage.input_tokens,
+    outputTokens: usage.output_tokens,
+    totalTokens: usage.total_tokens,
+    cachedInputTokens: usage.cached_input_tokens,
+    reasoningTokens: usage.reasoning_tokens,
+    largestPromptTokens: usage.largest_prompt_tokens,
+    inFlight: usage.in_flight && { promptTokensEstimate: usage.in_flight.prompt_tokens_estimate, startedAt: usage.in_flight.started_at },
+  }));
+}
+
+function withoutOpenCalls(run: Run): ModelUsage[] | null {
+  return run.modelUsage?.map((usage) => ({ ...usage, inFlight: null })) ?? null;
 }
 
 export function idempotencyKeyFor(userId: string, projectId: string, requestToken: string): string {
@@ -508,8 +534,9 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
             startedAt: status.started_at ?? current.startedAt,
             labRunner: status.lab.runner,
             labWorkerId: status.lab.worker_id,
+            modelUsage: modelUsageFrom(current, status),
           }
-        : {};
+        : { modelUsage: withoutOpenCalls(current) };
       return store.updateRun(run.id, { ...final, state: 'failed', failure, finishedAt, labUnreachableSince: null, reconciled: true });
     });
   }
@@ -530,6 +557,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
         labRunner: status.lab.runner,
         labWorkerId: status.lab.worker_id,
         labUnreachableSince: null,
+        modelUsage: modelUsageFrom(current, status),
       });
     });
   }
@@ -600,6 +628,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
           labRunner: active.lab.runner,
           labWorkerId: active.lab.worker_id,
           labUnreachableSince: null,
+          modelUsage: modelUsageFrom(run, active),
         },
         (current) => !goesBackwards(current, active),
       );

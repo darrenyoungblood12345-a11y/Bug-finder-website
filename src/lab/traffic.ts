@@ -1,8 +1,10 @@
 import { randomBytes } from 'node:crypto';
 import type { ModelConfig } from '../config.ts';
+import type { ModelClient } from '../core/ports.ts';
 import { createModelClient } from '../model/client.ts';
 import { clipText, plainText } from './checks/common.ts';
 import type { DeclaredInput } from './checks/input-manifest.ts';
+import type { ModelMeter } from './model-meter.ts';
 
 /**
  * Local models write the values that the input-logging check submits, each one playing a built-in
@@ -37,6 +39,13 @@ export interface TrafficWriter {
   readonly model: string;
   /** Throws when the model does not answer. The reply is raw model text. */
   write(request: WriteRequest): Promise<string>;
+  /** The same writer with its model calls counted by one job's meter. */
+  metered?(meter: ModelMeter): TrafficWriter;
+}
+
+/** The writers as one job uses them. */
+export function meteredWriters(writers: readonly TrafficWriter[], meter: ModelMeter): TrafficWriter[] {
+  return writers.map((writer) => writer.metered?.(meter) ?? writer);
 }
 
 export const WRITER_SYSTEM_PROMPT = [
@@ -61,22 +70,22 @@ const WRITER_MAX_OUTPUT_TOKENS = 200;
 
 /** One writer per model name, all served by the model server in `model`. */
 export function createTrafficWriters(model: ModelConfig, names: readonly string[], deps: { fetch?: typeof fetch } = {}): TrafficWriter[] {
-  return names.map((name) => {
-    const client = createModelClient({ ...model, name }, deps);
-    return {
-      model: name,
-      async write({ userType, inputLabel, field, signal }) {
-        const reply = await client.chat({
-          system: WRITER_SYSTEM_PROMPT,
-          messages: [{ role: 'user', content: writerPrompt({ userType, inputLabel, field }) }],
-          temperature: WRITER_TEMPERATURE,
-          maxOutputTokens: WRITER_MAX_OUTPUT_TOKENS,
-          signal,
-        });
-        return reply.content;
-      },
-    };
+  const writerWith = (name: string, client: ModelClient): TrafficWriter => ({
+    model: name,
+    async write({ userType, inputLabel, field, signal }) {
+      const reply = await client.chat({
+        system: WRITER_SYSTEM_PROMPT,
+        messages: [{ role: 'user', content: writerPrompt({ userType, inputLabel, field }) }],
+        temperature: WRITER_TEMPERATURE,
+        maxOutputTokens: WRITER_MAX_OUTPUT_TOKENS,
+        signal,
+      });
+      return reply.content;
+    },
+    // MODEL_CONTEXT_TOKENS describes MODEL_NAME; nothing says how large another model's window is.
+    metered: (meter) => writerWith(name, meter.wrap(client, name === model.name ? model.contextTokens : null)),
   });
+  return names.map((name) => writerWith(name, createModelClient({ ...model, name }, deps)));
 }
 
 export const MARKER_PREFIX = 'bfm-';

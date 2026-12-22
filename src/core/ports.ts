@@ -64,7 +64,7 @@ export interface NewRun {
 
 /** Fields the review service may change on a run after it is created. */
 export type RunPatch = Partial<
-  Pick<Run, 'labJobId' | 'state' | 'attempt' | 'progress' | 'failure' | 'labRunner' | 'labWorkerId' | 'labUnreachableSince' | 'reconciled' | 'startedAt' | 'finishedAt'>
+  Pick<Run, 'labJobId' | 'state' | 'attempt' | 'progress' | 'failure' | 'labRunner' | 'labWorkerId' | 'labUnreachableSince' | 'reconciled' | 'startedAt' | 'finishedAt' | 'modelUsage'>
 >;
 
 export interface NewFinding {
@@ -397,7 +397,11 @@ export interface ModelChatRequest {
 export interface ModelChatResponse {
   content: string;
   model: string;
-  usage: { promptTokens: number; completionTokens: number } | null;
+  /**
+   * The model server's own counts, or null when it sent none that can be used. A count it did not
+   * send is left out. `cachedPromptTokens` is part of `promptTokens`, `reasoningTokens` of `completionTokens`.
+   */
+  usage: { promptTokens: number; completionTokens: number; totalTokens?: number; cachedPromptTokens?: number; reasoningTokens?: number } | null;
   /** True when the server reports that the reply stopped at a length limit instead of at its end. */
   truncated?: boolean;
 }

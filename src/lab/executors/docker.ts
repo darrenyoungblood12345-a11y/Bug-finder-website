@@ -16,6 +16,9 @@ import { parseProbeOutput, sessionCookieResult } from '../checks/session-cookie.
 import { detectStack } from '../checks/stack.ts';
 import { extractSnapshot, readSourceFiles } from '../snapshots.ts';
 import type { SourceReadLimits } from '../snapshots.ts';
+import { createModelMeter } from '../model-meter.ts';
+import type { ModelMeter } from '../model-meter.ts';
+import { meteredWriters } from '../traffic.ts';
 import type { TrafficWriter } from '../traffic.ts';
 import { ALL_LAB_CHECKS, DRAINED_EXIT_CODE, DRAIN_NODE_ARGS, DRAIN_SIGNAL, DRAIN_WAIT_MS, abortError, readWhenQuiet, runChecksInOrder, untilAborted } from './common.ts';
 import type { CheckHandler } from './common.ts';
@@ -637,9 +640,9 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     return false;
   }
 
-  async function inputLoggingCheck(check: CheckRef, appDir: string, probeMount: string, signal: AbortSignal): Promise<CheckResultV1> {
+  async function inputLoggingCheck(check: CheckRef, writers: readonly TrafficWriter[], appDir: string, probeMount: string, signal: AbortSignal): Promise<CheckResultV1> {
     const started = performance.now();
-    const planned = await planInputLogging(appDir, trafficWriters, signal, started, options.trafficDeadlineMs);
+    const planned = await planInputLogging(appDir, writers, signal, started, options.trafficDeadlineMs);
     if ('result' in planned) return planned.result;
     const { plan } = planned;
 
@@ -766,14 +769,14 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     }
   }
 
-  async function modelReview(check: CheckRef, sources: Awaited<ReturnType<typeof readSourceFiles>>, signal: AbortSignal): Promise<CheckResultV1> {
+  async function modelReview(check: CheckRef, sources: Awaited<ReturnType<typeof readSourceFiles>>, meter: ModelMeter, signal: AbortSignal): Promise<CheckResultV1> {
     const started = performance.now();
     if (!sourceReviewer) {
       return noVerdictResult(check, 'source_review', 'error', 'The model source review did not run.', 'No local model is configured for the lab, so this check did not run.', 0);
     }
     try {
       // A reviewer that never settles must not keep the job (and its directory) alive after an abort.
-      const result = await untilAborted(Promise.resolve(sourceReviewer({ check: { ...check }, files: sources.files, omitted: sources.omitted, signal })), signal);
+      const result = await untilAborted(Promise.resolve(sourceReviewer({ check: { ...check }, files: sources.files, omitted: sources.omitted, signal, meter })), signal);
       const parsed = checkResultSchema.safeParse(result);
       if (
         parsed.success &&
@@ -834,6 +837,8 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
       const { signal } = ctx;
       if (signal.aborted) throw abortError(signal);
       ctx.onProgress({ phase: 'preparing', checks_done: 0, checks_total: job.checks.length });
+      const meter = createModelMeter((usage) => ctx.onModelUsage?.(usage));
+      const writers = meteredWriters(trafficWriters, meter);
 
       const appChecks = new Set([checkRefKey(CHECK_SESSION_COOKIE_HTTPONLY), checkRefKey(CHECK_INPUT_NOT_LOGGED)]);
       const needsApp = job.checks.some((check) => appChecks.has(checkRefKey(check)));
@@ -888,12 +893,12 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
 
         const handlers = new Map<string, CheckHandler>([
           [checkRefKey(CHECK_SESSION_COOKIE_HTTPONLY), appCheck(guarded('assertion', (check) => sessionCookieCheck(check, appDir, probeMount, signal)))],
-          [checkRefKey(CHECK_INPUT_NOT_LOGGED), appCheck(guarded('assertion', (check) => inputLoggingCheck(check, appDir, probeMount, signal)))],
+          [checkRefKey(CHECK_INPUT_NOT_LOGGED), appCheck(guarded('assertion', (check) => inputLoggingCheck(check, writers, appDir, probeMount, signal)))],
           [checkRefKey(CHECK_COOKIE_FLAGS_SOURCE), guarded('source_review', async () => {
             const read = await readSources();
             return cookieFlagsSourceResult(read.files, { signal, omitted: read.omitted });
           })],
-          [checkRefKey(CHECK_MODEL_SOURCE_REVIEW), guarded('source_review', async (check) => modelReview(check, await readSources(), signal))],
+          [checkRefKey(CHECK_MODEL_SOURCE_REVIEW), guarded('source_review', async (check) => modelReview(check, await readSources(), meter, signal))],
         ]);
         return await runChecksInOrder(job, ctx, handlers);
       } finally {
