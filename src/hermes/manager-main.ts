@@ -5,25 +5,15 @@
  */
 import { ConfigError, loadAgentManagerConfig } from '../config.ts';
 import type { AgentManagerConfig } from '../config.ts';
-import { createContainerProvisioner, defaultDockerRun, ContainerError } from './containers.ts';
+import { ProcessLockError } from '../core/process-lock.ts';
+import { ContainerError } from './containers.ts';
+import { startContainerManager } from './manager-startup.ts';
 import { PERSONAL_INSTRUCTIONS_FILE, createAgentProvisioner, createManagerServer, defaultHermesRun } from './manager.ts';
 
 const logger = {
   info: (msg: string) => console.log(`[agents] ${msg}`),
   warn: (msg: string) => console.warn(`[agents] ${msg}`),
 };
-
-/** One container per user: brings the agent door up, then serves. */
-async function containerServer(config: AgentManagerConfig) {
-  const settings = config.containers;
-  if (settings === null) throw new ConfigError('the container settings are missing');
-  const containers = createContainerProvisioner({ settings, run: defaultDockerRun(settings.dockerBin), logger });
-  await containers.start();
-  const health = await containers.health();
-  if (!health.ok) logger.warn(`no agent can be served yet: ${health.problem}`);
-  logger.info(`one container per user: at most ${settings.maxRunning} running, stopped after ${Math.round(settings.idleMs / 1000)} s without a question, ${settings.storageCapMb} MB of storage each`);
-  return createManagerServer({ containers, sharedSecret: config.sharedSecret, onError: (message) => logger.warn(message) });
-}
 
 async function profileServer(config: AgentManagerConfig) {
   const provisioner = createAgentProvisioner({
@@ -44,18 +34,24 @@ async function profileServer(config: AgentManagerConfig) {
   return createManagerServer({ provisioner, sharedSecret: config.sharedSecret, onError: (message) => logger.warn(message) });
 }
 
-async function main(): Promise<void> {
-  const config = loadAgentManagerConfig();
-  const server = config.isolation === 'containers' ? await containerServer(config) : await profileServer(config);
+/** Starts serving, and resolves to what ends it. */
+async function serve(config: AgentManagerConfig): Promise<() => Promise<void>> {
+  if (config.isolation === 'containers') return (await startContainerManager({ config, logger })).stop;
+  const server = await profileServer(config);
   await server.listen({ host: config.host, port: config.port });
   logger.info(`agent manager listening on ${config.host}:${config.port}`);
+  return () => server.close();
+}
+
+async function main(): Promise<void> {
+  const stop = await serve(loadAgentManagerConfig());
 
   let stopping = false;
   const shutdown = (signal: string) => {
     if (stopping) return;
     stopping = true;
     logger.info(`${signal} received, stopping`);
-    server.close().then(
+    stop().then(
       () => process.exit(0),
       () => process.exit(1),
     );
@@ -67,6 +63,7 @@ async function main(): Promise<void> {
 main().catch((err: unknown) => {
   if (err instanceof ConfigError) console.error(`Configuration error: ${err.message}`);
   else if (err instanceof ContainerError) console.error(`The agent manager could not start: ${err.message} (${err.code}; see the warnings above)`);
+  else if (err instanceof ProcessLockError) console.error(`The agent manager could not start: ${err.message}`);
   else console.error(err);
   process.exit(1);
 });

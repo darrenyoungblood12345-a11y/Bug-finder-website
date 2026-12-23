@@ -127,6 +127,12 @@ export function lockOwnerAlive(record: LockRecord, probe: LockProbe): boolean {
   return true;
 }
 
+/** Whether a process that may still be running holds the lock `file` in `dir`. For a directory that is not one's own: nothing is changed there. */
+export function lockIsHeld(dir: string, file: string, probe: LockProbe = systemProbe): boolean {
+  const record = parseRecord(readText(path.join(dir, file)));
+  return record !== null && lockOwnerAlive(record, probe);
+}
+
 export function ownerKeyFor(dir: string): string {
   return createHash('sha256').update(fs.realpathSync(dir)).digest('hex').slice(0, 16);
 }

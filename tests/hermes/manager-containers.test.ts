@@ -146,6 +146,13 @@ describe('agent manager service with one container per user', () => {
     expect(broken.errors).toEqual(['not ready: the agent door does not answer']);
   });
 
+  it('says which image the door was made from, beside what it always says', async () => {
+    const { app } = stub({ health: async () => ({ ok: true, problem: null, doorImage: 'sha256:0123' }) });
+    const res = await app.inject({ method: 'GET', url: MANAGER_ROUTES.health, headers: auth });
+    expect(res.json()).toEqual({ ok: true, isolation: 'containers', door_image: 'sha256:0123' });
+    expect(res.body).toContain('"ok":true');
+  });
+
   it('refuses a website that expects the other way of keeping agents apart, in both directions', async () => {
     const { app, asked } = stub();
     const res = await app.inject({ method: 'PUT', url: MANAGER_ROUTES.agent(SHOP), headers: auth });

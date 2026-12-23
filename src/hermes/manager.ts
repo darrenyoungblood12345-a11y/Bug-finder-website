@@ -347,7 +347,15 @@ function whenGone(reply: FastifyReply): AbortSignal {
  * (`provisioner`), or in one container per user (`containers`). A request for the other way
  * is refused, so a website and a manager that disagree about the way never half work.
  */
-export function createManagerServer(options: { provisioner?: AgentProvisioner; containers?: ContainerProvisioner; sharedSecret: string; logger?: boolean; onError?: (message: string) => void }): FastifyInstance {
+export function createManagerServer(options: {
+  provisioner?: AgentProvisioner;
+  containers?: ContainerProvisioner;
+  sharedSecret: string;
+  logger?: boolean;
+  onError?: (message: string) => void;
+  /** With containers: false until the manager knows what Docker runs. It then says "not ready", and nothing else. */
+  ready?: () => boolean;
+}): FastifyInstance {
   if (typeof options.sharedSecret !== 'string' || options.sharedSecret.length < MIN_SECRET_LENGTH) {
     throw new Error(`the agent manager secret must be at least ${MIN_SECRET_LENGTH} characters`);
   }
@@ -379,10 +387,16 @@ export function createManagerServer(options: { provisioner?: AgentProvisioner; c
   const wrongWay = (reply: FastifyReply) => sendError(reply, 409, 'wrong_isolation', 'The agent manager keeps agents apart in another way than this request expects (AGENT_ISOLATION).');
 
   if (containers) {
+    const starting = () => options.ready?.() === false;
+    const healthRoutes: string[] = [MANAGER_ROUTES.health, MANAGER_ROUTES.personalHealth];
+    app.addHook('onRequest', async (request, reply) => {
+      if (starting() && !healthRoutes.includes(request.routeOptions.url ?? '')) return sendError(reply, 503, 'starting', 'The agent manager is still starting.');
+    });
     const health = async () => {
-      const { ok, problem } = await containers.health();
+      if (starting()) return { ok: false, isolation: 'containers' };
+      const { ok, problem, doorImage } = await containers.health();
       if (!ok && problem) options.onError?.(`not ready: ${problem}`);
-      return { ok, isolation: 'containers' };
+      return { ok, isolation: 'containers', door_image: doorImage };
     };
     app.get(MANAGER_ROUTES.health, health);
     app.get(MANAGER_ROUTES.personalHealth, health);

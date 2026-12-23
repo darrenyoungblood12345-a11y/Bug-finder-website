@@ -186,7 +186,8 @@ Hermes gateway of the set-up above nor a template profile is needed in this mode
    docker build -f deploy/hermes/container/Dockerfile -t bugfinder-agent:0.19.0 deploy/hermes
    docker build -f deploy/hermes/door/Dockerfile -t bugfinder-door:1 .
    ```
-   Build them again after an update that changes `deploy/hermes` or `src/hermes/door*.ts`.
+   Build them again after an update that changes `deploy/hermes` or `src/hermes/door*.ts`
+   (see [Updating the images](#updating-the-images)).
 2. Make a folder for the agents' storage that only the manager's account can enter, on a
    disk with room for `AGENT_STORAGE_CAP_MB` per user, and set it as `AGENT_DATA_DIR`. It must
    be on a filesystem that keeps Unix owners and modes (ext4, xfs and the like, not NTFS or
@@ -203,8 +204,10 @@ Hermes gateway of the set-up above nor a template profile is needed in this mode
    defaults are in the main README.
 4. Start the agent manager: `npm run start:agents`. It starts the door, says which limits this
    Docker enforces, and from then on starts and stops the users' containers. With the manager
-   secret, `GET /v1/health` answers `{"ok":true,"isolation":"containers"}` when Docker answers,
-   both images are there and the door is up; when it is not ok, the manager's log says why.
+   secret, `GET /v1/health` answers `{"ok":true,"isolation":"containers","door_image":"sha256:…"}`
+   when Docker answers, both images are there and the door is up; when it is not ok, the
+   manager's log says why. `door_image` is the image the running door was made from (null when
+   Docker did not say).
 5. On the website set `AGENT_ISOLATION=containers`, `HERMES_BASE_URL` to the door
    (`http://127.0.0.1:8643` on the same machine), `HERMES_AGENT_KEY_SECRET` to the same value
    as on the manager, and remove `HERMES_API_KEY`. `AGENT_MANAGER_URL` and
@@ -212,6 +215,50 @@ Hermes gateway of the set-up above nor a template profile is needed in this mode
 
 A website and a manager that disagree about `AGENT_ISOLATION` do not half work: the manager
 answers 409 to requests meant for the other way, and users get the outage notice.
+
+### Updating the images
+
+Build them under the same names as in step 1, then restart the agent manager. At its start it
+compares the image the running door was made from with what the name stands for now. When they
+differ it replaces the door, which stops the users' containers once; each comes back with its
+user's next question. `door_image` in the health answer is then what
+`docker image inspect --format '{{.Id}}' bugfinder-door:1` prints. A door whose image cannot be
+looked up is kept, with a warning. A user's container that runs on the older agent image is left
+to finish, and gets the new one with its next start.
+
+### Moving the storage
+
+The manager keeps an id of its own in `AGENT_DATA_DIR/install-id` and puts it on what it makes
+in Docker (label `bugfinder.install`), so that it knows its own things again.
+
+1. Stop the agent manager, and the users' containers:
+   `docker rm --force $(docker ps -aq --filter label=bugfinder.instance=bugfinder)`.
+2. Copy **all** of the old folder, as root and keeping the owners: `cp -a /old/agents /new/agents`.
+3. Set `AGENT_DATA_DIR` to the new folder and start the manager. Each user's volume is made anew
+   on the new folder with their next question. Remove the old folder when you are satisfied.
+
+A container that was left running on the old folder is stopped when the manager starts, so that
+nothing more is written there. A user whose folder was not copied gets the outage notice and not
+an agent with an empty memory; the log names the old folder. If nothing was copied at all, or the
+old folder's manager still runs, the manager does not start and changes nothing. To give a user
+an empty memory on purpose, remove their volume by hand: `docker volume rm <bfu-name>`.
+
+### Two installs on one Docker
+
+Everything on a Docker daemon shares one set of names. Give every install but one a name with
+`AGENT_INSTANCE` (lowercase letters, digits and dashes; the default is `bugfinder`), and its own
+`AGENT_DATA_DIR`, `AGENT_DOOR_PORT`, `AGENT_MANAGER_PORT` and secrets. With `AGENT_INSTANCE=staging`
+the door is `staging-door`, and a user's container, volume and network are `staging-bfu-…`. With
+the default name they are `bugfinder-door` and `bfu-…`, as they always were. Put the prefix before
+`<bfu-name>` in the commands on this page, and the name in the place of `bugfinder` in the label.
+The networks' interfaces are `bfu…` for every install, so the one firewall rule below covers them all.
+
+A manager that finds another install's id under its name, or only storage that is in other
+folders, does not start: it changes nothing, and its log says what to do. What a version without
+ids left behind is taken over when it is this install's by its settings or by where its storage is.
+
+Before you change the name of an install that has run, stop its manager and remove its containers
+as in step 1 above. Its storage folder stays as it is: the names in it do not change.
 
 ### Moving existing agents into containers
 
@@ -227,9 +274,17 @@ they are in their owner's container. What moves is what they remember (`MEMORY.m
    npm run agents:move -- --database /path/to/the/site/data/app.db
    npm run agents:move -- --database /path/to/the/site/data/app.db --apply
    ```
-   It prints names and counts, never what an agent remembers. An agent that already has
-   memory in its container keeps it, so running it twice does no harm. Homes whose user or
-   project no longer exists are listed and left alone.
+   It prints names and counts, never what an agent remembers. Memory an agent already has in
+   its container is never written over, so running it twice does no harm. Homes whose user or
+   project no longer exists are listed and left alone. The move is done when the command ends
+   with status 0: every agent then has all of its memory in its container, brought now or by an
+   earlier run. Otherwise it says for each agent which of these it is:
+   - *only a part of its memory* arrived, because writing the rest failed: run the command
+     again, and it brings what is missing;
+   - the agent *has other memory* in its container, or its old home changed after it was moved:
+     nothing was written, and you decide by hand what to keep;
+   - the agent image *cannot tell* whether the memory there is all of it: it was built before
+     this check existed. Build it again (step 1) and run the command again.
 4. Start the agent manager and the website with the settings above.
 
 The script never changes or removes the old homes. To go back, set `AGENT_ISOLATION=profiles`
@@ -276,6 +331,12 @@ containers' storage). Remove the old homes only when you are sure you will not g
   while an agent is set up in it keeps its own user waiting, not the rest. Starting and
   stopping containers is still done one at a time. If the door is lost, the manager starts
   it again with the next question, which stops every running container once.
+- **One manager per storage folder.** The manager, and `npm run agents:move -- --apply`, hold
+  the lock file `manager.lock` in `AGENT_DATA_DIR` while they run. A second one started on the
+  same folder says who holds it and stops before it asks Docker anything; one whose port is
+  taken stops at the same point. A lock left by a crash is taken over by itself. While a
+  manager starts it answers already: `GET /v1/health` says `"ok":false` and everything else
+  gets 503, until it knows what Docker runs and the door is up.
 - **All containers run as the same unprivileged user id.** They are kept apart by Docker, not
   by that id: a way out of a container that gives its user id on the machine would reach
   every user's storage. Rootless Docker maps that id to one of the account's subordinate ids,

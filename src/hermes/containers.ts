@@ -22,7 +22,10 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { lockIsHeld } from '../core/process-lock.ts';
 import { DOOR_KEY_HEADER, DOOR_ROUTES } from './door.ts';
+import { INSTALL_ID_FILE, installNames, judgeOwner, newInstallId, placeOf, readInstallId, writeInstallId } from './install.ts';
+import type { VolumePlace } from './install.ts';
 import { agentKindOf, containerKeyFor, containerModelTokenFor, doorAccessKeyFor, doorControlKeyFor, isUserContainerName } from './names.ts';
 import { STATS_READ_MS, emptyStats, parseScriptStats, statsAgentNames } from './stats-read.ts';
 import type { HostStatsRead } from './stats-read.ts';
@@ -30,7 +33,11 @@ import type { HostStatsRead } from './stats-read.ts';
 const ROLE_LABEL = 'bugfinder.role';
 /** Everything one manager starts carries its instance, so two installs on one machine leave each other's alone. */
 const INSTANCE_LABEL = 'bugfinder.instance';
+/** The id of the install that made it (install.ts). What versions before that made has none. */
+const INSTALL_LABEL = 'bugfinder.install';
 const CONFIG_LABEL = 'bugfinder.config';
+/** The lock whoever starts and stops the containers holds in the storage folder (manager-startup.ts). */
+export const MANAGER_LOCK_FILE = 'manager.lock';
 /** The unprivileged user of the agent image (deploy/hermes/container/Dockerfile). */
 const CONTAINER_USER = '10001:10001';
 const SCRIPTS = '/opt/bugfinder/bin';
@@ -78,7 +85,7 @@ export function defaultDockerRun(bin: string, source: NodeJS.ProcessEnv = proces
 }
 
 export class ContainerError extends Error {
-  readonly code: 'invalid_name' | 'docker_unavailable' | 'door_unavailable' | 'start_failed' | 'storage_missing' | 'storage_full' | 'at_capacity' | 'instructions_missing' | 'create_failed' | 'not_set_up' | 'has_memory' | 'import_failed' | 'read_failed';
+  readonly code: 'invalid_name' | 'docker_unavailable' | 'door_unavailable' | 'start_failed' | 'storage_missing' | 'storage_moved' | 'storage_full' | 'at_capacity' | 'instructions_missing' | 'create_failed' | 'not_set_up' | 'has_memory' | 'memory_conflict' | 'import_partial' | 'import_failed' | 'read_failed' | 'not_owner' | 'other_install';
   constructor(code: ContainerError['code'], message: string) {
     super(message);
     this.name = 'ContainerError';
@@ -89,7 +96,8 @@ export class ContainerError extends Error {
 export interface ContainerSettings {
   /**
    * Names this install on its machine: the door is the container `<instance>-door`, on a
-   * network of the same name. Lowercase letters, digits and dashes.
+   * network of the same name. Lowercase letters, digits and dashes. Any other than
+   * `bugfinder` is also put before the names of the users' containers (install.ts).
    */
   instance: string;
   /** Where every user's storage and the manager's own index live. */
@@ -129,6 +137,11 @@ export interface ContainerProvisionerOptions {
   sweepTimer?: boolean;
   /** How recently a container must have been asked something to be safe from making room. */
   evictGraceMs?: number;
+  /**
+   * Whether this process may still change what Docker runs for this install: false once another
+   * one has taken the storage folder over (src/hermes/manager-startup.ts). Always, when left out.
+   */
+  owned?: () => boolean;
 }
 
 /** A read for the stats page: what was read, when (ms), and the most storage the user may hold. */
@@ -136,6 +149,13 @@ export interface StatsAnswer {
   read: HostStatsRead;
   measuredAt: number;
   capMb: number;
+}
+
+export interface Health {
+  ok: boolean;
+  problem: string | null;
+  /** When ok: the id of the image the running door was made from, null when Docker did not say. */
+  doorImage?: string | null;
 }
 
 export interface ContainerProvisioner {
@@ -146,11 +166,15 @@ export interface ContainerProvisioner {
   /** Whether the agent was set up in this user's container before. Starts nothing. */
   isSetUp(container: string, agent: string): boolean;
   /** Whether a question could be served now: Docker answers, both images exist, the door answers. Starts nothing. */
-  health(): Promise<{ ok: boolean; problem: string | null }>;
+  health(): Promise<Health>;
   /** Stops containers nobody has used for the idle time. Runs on a timer unless that is switched off. */
   sweep(): Promise<void>;
-  /** Gives a moved agent the memory it had before. Refused when it already has memory in its container. */
-  importMemory(container: string, agent: string, files: Record<string, string>): Promise<{ written: string[] }>;
+  /**
+   * Gives a moved agent the memory it had before, and finishes an import that was cut off.
+   * Resolves only when all of it is in the container: `already` when an earlier import had
+   * brought it. Memory the agent has of its own is never written over.
+   */
+  importMemory(container: string, agent: string, files: Record<string, string>): Promise<{ written: string[]; already?: boolean }>;
   /**
    * For the stats page: how much storage the user holds, and the memory of the agents named.
    * Only reads, and never starts the user's container: when it does not run, a short-lived
@@ -187,15 +211,18 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
   const controlKey = doorControlKeyFor(settings.keySecret);
   const accessKey = doorAccessKeyFor(settings.keySecret);
   const evictGraceMs = options.evictGraceMs ?? EVICT_GRACE_MS;
-  if (!/^[a-z][a-z0-9-]{0,30}$/.test(settings.instance)) throw new Error('the instance name must be lowercase letters, digits and dashes');
+  const names = installNames(settings.instance);
   /** The door, and the network it is started on. Its published port is how the website reaches it. */
-  const DOOR_CONTAINER = `${settings.instance}-door`;
-  const DOOR_NETWORK = `${settings.instance}-door`;
+  const DOOR_CONTAINER = names.door;
+  const DOOR_NETWORK = names.door;
   const mine = `${INSTANCE_LABEL}=${settings.instance}`;
+  /** This install's id, once `claim` has found that what Docker runs under its name is its own. */
+  let installId: string | null = null;
+  const ownLabels = () => ['--label', mine, ...(installId === null ? [] : ['--label', `${INSTALL_LABEL}=${installId}`])];
   const running = new Map<string, Running>();
   let queue: Promise<unknown> = Promise.resolve();
   let timer: ReturnType<typeof setInterval> | null = null;
-  let healthSeen: { at: number; answer: { ok: boolean; problem: string | null } } | null = null;
+  let healthSeen: { at: number; answer: Health } | null = null;
 
   /** Runs one piece of work after the ones before it: containers are only ever changed one at a time. */
   function inTurn<T>(work: () => T | Promise<T>): Promise<T> {
@@ -216,8 +243,13 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     return next;
   }
 
+  /**
+   * Every Docker command goes through here. This is where the name of a user's container, network
+   * or volume gets the install's name put before it: everything else in this file calls them
+   * what a request calls them.
+   */
   const docker = (args: string[], extra: { timeoutMs?: number; input?: string; env?: Record<string, string> } = {}) =>
-    run(args, { timeoutMs: extra.timeoutMs ?? DOCKER_TIMEOUT_MS, input: extra.input, env: extra.env });
+    run(args.map(names.inDocker), { timeoutMs: extra.timeoutMs ?? DOCKER_TIMEOUT_MS, input: extra.input, env: extra.env });
 
   async function must(args: string[], failure: ContainerError['code'], what: string, extra: { timeoutMs?: number; env?: Record<string, string> } = {}): Promise<string> {
     const result = await docker(args, extra);
@@ -229,8 +261,6 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
   }
 
   const networkOf = (container: string) => `${container}-net`;
-  /** The network's interface on this machine: `bfu` and 12 of the name's characters, as long as an interface name may be. */
-  const bridgeOf = (container: string) => `bfu${container.slice(4, 16)}`;
 
   /**
    * The folder all storage is under is never made here. When it is on a drive that is not
@@ -241,6 +271,11 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     if (fs.statSync(settings.dataDir, { throwIfNoEntry: false })?.isDirectory() !== true) {
       throw new ContainerError('storage_missing', 'The folder for the storage of the agents is not there.');
     }
+  }
+
+  /** Two managers must never start and stop the same containers under each other's hands. */
+  function requireOwned(): void {
+    if (options.owned?.() === false) throw new ContainerError('not_owner', 'Another agent manager has taken over the storage of the agents.');
   }
 
   // ---- the manager's own index: which agents were set up for which user -------------------
@@ -332,14 +367,111 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
       .slice(0, 32);
   }
 
-  async function listed(kind: 'ps' | 'network', role: string): Promise<string[]> {
+  /** A label Docker does not have is empty in one of its answers and `<no value>` in another. */
+  const labelIn = (text: string | undefined) => (text === undefined || text === '' || text === '<no value>' ? null : text);
+
+  /** What Docker has of one kind under this install's name, by its name in requests, with the id of the install that made it. */
+  async function listed(kind: 'ps' | 'network' | 'volume', role: string): Promise<Array<{ name: string; install: string | null }>> {
     const filters = ['--filter', `label=${ROLE_LABEL}=${role}`, '--filter', `label=${mine}`];
-    const args = kind === 'ps' ? ['ps', '-a', ...filters, '--format', '{{.Names}}'] : ['network', 'ls', ...filters, '--format', '{{.Name}}'];
+    const format = (name: string) => ['--format', `{{.${name}}}|{{.Label "${INSTALL_LABEL}"}}`];
+    const args = kind === 'ps' ? ['ps', '-a', ...filters, ...format('Names')] : [kind, 'ls', ...filters, ...format('Name')];
     const out = await must(args, 'docker_unavailable', 'Listing what Docker runs');
-    return out.split('\n').map((line) => line.trim()).filter(Boolean);
+    return out.split('\n').map((line) => line.trim().split('|')).flatMap(([name, install]) => (name ? [{ name: names.fromDocker(name), install: labelIn(install) }] : []));
+  }
+
+  /** The door as Docker has it, whoever started it. Null when there is none. */
+  async function doorSeen(): Promise<{ running: boolean; image: string; config: string | null; install: string | null } | null> {
+    // `container inspect`, because plain `inspect` goes on to the network of the same name.
+    const seen = await docker(['container', 'inspect', '--format', `{{.State.Running}}|{{.Image}}|{{index .Config.Labels "${CONFIG_LABEL}"}}|{{index .Config.Labels "${INSTALL_LABEL}"}}`, DOOR_CONTAINER]);
+    if (seen.code !== 0) {
+      if (/no such (container|object)/i.test(seen.stderr)) return null;
+      log?.warn(`looking at the agent door failed (code ${seen.code}): ${firstLine(seen.stderr)}`);
+      throw new ContainerError('docker_unavailable', 'Docker did not say whether the agent door is there.');
+    }
+    const [state, image, config, install] = seen.stdout.trim().split('|');
+    return { running: state === 'true', image: image ?? '', config: labelIn(config), install: labelIn(install) };
+  }
+
+  /** What the door image's tag stands for now: building it again under the same tag gives another id. Null when Docker does not say. */
+  async function doorImageBuilt(): Promise<string | null> {
+    const seen = await docker(['image', 'inspect', '--format', '{{.Id}}', settings.doorImage]);
+    return (seen.code === 0 && seen.stdout.trim()) || null;
+  }
+
+  /** The folder a user's volume leads to. Null when there is no such volume. */
+  async function volumeFolder(container: string): Promise<string | null> {
+    const seen = await docker(['volume', 'inspect', '--format', '{{index .Options "device"}}', container]);
+    if (seen.code === 0) return seen.stdout.trim();
+    if (/no such volume/i.test(seen.stderr)) return null;
+    log?.warn(`looking up the storage volume of ${container} failed (code ${seen.code}): ${firstLine(seen.stderr)}`);
+    throw new ContainerError('docker_unavailable', 'Docker did not say where the storage of this user is.');
+  }
+
+  /** The same for many at once: with one command each, a start would take longer with every user. */
+  async function volumeFolders(containers: string[]): Promise<Map<string, string>> {
+    if (containers.length === 0) return new Map();
+    const out = await must(['volume', 'inspect', '--format', '{{.Name}}|{{index .Options "device"}}', ...containers], 'docker_unavailable', 'Looking up the storage volumes');
+    return new Map(out.split('\n').filter(Boolean).map((line) => [names.fromDocker(line.slice(0, line.indexOf('|'))), line.slice(line.indexOf('|') + 1).trim()]));
+  }
+
+  const homeOf = (container: string) => path.join(homesDir, container);
+
+  /** What Docker has under this install's name. */
+  interface Found {
+    door: Awaited<ReturnType<typeof doorSeen>>;
+    agents: string[];
+    networks: string[];
+    volumes: Map<string, { device: string; place: VolumePlace }>;
+  }
+
+  /**
+   * Looks at everything Docker has under this install's name, and stops when it is another
+   * install's: nothing has been changed then, in Docker or in the storage folder.
+   */
+  async function claim(): Promise<Found> {
+    requireStorage();
+    const door = await doorSeen();
+    const agents = await listed('ps', 'agent');
+    const networks = await listed('network', 'agent-net');
+    const volumes = await listed('volume', 'agent-data');
+    const doorNetworks = await listed('network', 'door-net');
+    const found: Found = { door, agents: agents.map((one) => one.name).filter(isUserContainerName), networks: networks.map((one) => one.name), volumes: new Map() };
+    const folders = await volumeFolders(volumes.map((one) => one.name).filter(isUserContainerName));
+    for (const [name, device] of folders) found.volumes.set(name, { device, place: placeOf(device, homeOf(name)) });
+
+    const ownId = readInstallId(settings.dataDir);
+    const verdict = judgeOwner({
+      ownId,
+      ids: new Set([door?.install, ...[...agents, ...networks, ...volumes, ...doorNetworks].map((one) => one.install)].filter((id) => typeof id === 'string')),
+      containers: door !== null || agents.length > 0,
+      sameDoor: door?.config === doorConfig(),
+      volumes: [...found.volumes.values()].map((one) => one.place),
+      usedBefore: ownId !== null || fs.existsSync(homesDir),
+    });
+    const strays = [...found.volumes.values()].filter((one) => one.place === 'elsewhere');
+    if (!verdict.ours) {
+      const where = strays[0] === undefined ? `it does not carry the id in ${path.join(settings.dataDir, INSTALL_ID_FILE)}` : `its storage is in other folders, such as ${strays[0].device}`;
+      log?.warn(
+        `what Docker has under the name "${settings.instance}" is not this install's: ${where}. Nothing was changed. If two installs share this Docker, give this one a name of its own (AGENT_INSTANCE). If you changed AGENT_DATA_DIR, copy all of the old folder to the new one first. To start with empty memories, remove the old containers and volumes by hand. See "Moving the storage" and "Two installs on one Docker" in deploy/hermes/README.md.`,
+      );
+      throw new ContainerError('other_install', 'The containers or volumes under the name of this install belong to another one.');
+    }
+    // The storage was copied here. Its old place must be out of use, or two managers serve the same users.
+    for (const { device, place } of found.volumes.values()) {
+      const before = path.dirname(path.dirname(device));
+      if (place !== 'copied' || !lockIsHeld(before, MANAGER_LOCK_FILE)) continue;
+      log?.warn(`the storage was copied here from ${before}, where another agent manager still runs. Nothing was changed. Stop that one first, or give this install a name of its own (AGENT_INSTANCE).`);
+      throw new ContainerError('other_install', 'The storage this one was copied from is still in use.');
+    }
+    if (strays.length > 0) log?.warn(`${strays.length} user(s) have their storage in another folder, such as ${strays[0]?.device}, and nothing in this one. They get no agent until it is copied to ${homesDir}, or their old volume is removed by hand to start afresh.`);
+
+    installId = verdict.id ?? newInstallId();
+    if (ownId !== installId) writeInstallId(settings.dataDir, installId);
+    return found;
   }
 
   async function tearDown(container: string): Promise<void> {
+    requireOwned();
     running.delete(container);
     await docker(['stop', '--time', '10', container]);
     await docker(['rm', '--force', container]);
@@ -348,21 +480,34 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
   }
 
   async function startDoor(): Promise<void> {
+    const { door, agents, networks, volumes } = await claim();
     const wanted = doorConfig();
-    const seen = await docker(['inspect', '--format', `{{.State.Running}} {{index .Config.Labels "${CONFIG_LABEL}"}}`, DOOR_CONTAINER]);
-    const agents = (await listed('ps', 'agent')).filter(isUserContainerName);
-    if (seen.code === 0 && seen.stdout.trim() === `true ${wanted}` && (await doorAnswers())) {
+    const built = await doorImageBuilt();
+    requireOwned();
+    const asSet = door !== null && door.running && door.config === wanted;
+    if (asSet && built === null) log?.warn(`the image ${settings.doorImage} could not be looked up: the agent door that runs is kept, whether or not it is made from it`);
+    // A door that only missed a few checks is not the moment to change it for a newer one: that
+    // would end what is under way behind it. The next start of the manager does.
+    const rebuilt = asSet && built !== null && door.image !== built && running.size === 0;
+    if (rebuilt) log?.info(`the image ${settings.doorImage} was built again since the agent door was started: the door is replaced`);
+    if (asSet && !rebuilt && (await doorAnswers())) {
       // The door of an earlier manager, unchanged. The containers behind it may be in the
       // middle of an answer: they are taken over as they are, and stopped once they are idle.
       const state = await docker(['ps', '--filter', `label=${ROLE_LABEL}=agent`, '--filter', `label=${mine}`, '--format', '{{.Names}}']);
-      const up = new Set(state.stdout.split('\n').map((line) => line.trim()));
+      const up = new Set(state.stdout.split('\n').map((line) => names.fromDocker(line.trim())));
       for (const name of agents) {
+        const volume = volumes.get(name);
+        if (up.has(name) && volume?.place !== 'here') {
+          // What it learned from here on would be missing after its next start.
+          log?.warn(`container ${name} is stopped: its storage is not the one in ${homesDir}, but ${volume?.device || 'unknown'}`);
+          await tearDown(name);
+        }
         // One this manager already counts keeps its count: requests may be under way in it.
-        if (up.has(name)) running.set(name, running.get(name) ?? { usedAt: now(), busy: 0 });
+        else if (up.has(name)) running.set(name, running.get(name) ?? { usedAt: now(), busy: 0 });
         else await tearDown(name);
       }
       // A network whose container is gone altogether is of no use, and one more place to watch.
-      for (const network of await listed('network', 'agent-net')) {
+      for (const network of networks) {
         if (running.has(network.replace(/-net$/, ''))) continue;
         await docker(['network', 'disconnect', '--force', network, DOOR_CONTAINER]);
         await docker(['network', 'rm', network]);
@@ -372,17 +517,17 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     }
     // A new door knows none of the users' networks, so nothing may be left on them.
     for (const name of agents) await tearDown(name);
-    for (const network of await listed('network', 'agent-net')) await docker(['network', 'rm', network]);
+    for (const network of networks) await docker(['network', 'rm', network]);
     await docker(['rm', '--force', DOOR_CONTAINER]);
     if ((await docker(['network', 'inspect', '--format', '{{.Name}}', DOOR_NETWORK])).code !== 0) {
-      await must(['network', 'create', '--label', `${ROLE_LABEL}=door-net`, '--label', mine, DOOR_NETWORK], 'door_unavailable', 'Creating the network of the agent door');
+      await must(['network', 'create', '--label', `${ROLE_LABEL}=door-net`, ...ownLabels(), DOOR_NETWORK], 'door_unavailable', 'Creating the network of the agent door');
     }
     const env: Record<string, string> = { DOOR_MODEL_BASE_URL: settings.modelBaseUrl, DOOR_CONTROL_KEY: controlKey };
     if (settings.modelApiKey) env.DOOR_MODEL_API_KEY = settings.modelApiKey;
     await must(
       [
         'run', '--detach', '--name', DOOR_CONTAINER,
-        '--label', `${ROLE_LABEL}=door`, '--label', mine, '--label', `${CONFIG_LABEL}=${wanted}`,
+        '--label', `${ROLE_LABEL}=door`, ...ownLabels(), '--label', `${CONFIG_LABEL}=${wanted}`,
         '--network', DOOR_NETWORK,
         '--publish', `127.0.0.1:${settings.doorPort}:8080`,
         '--restart', 'unless-stopped',
@@ -415,17 +560,21 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
   // ---- one user's container ----------------------------------------------------------------
 
   async function ensureVolume(container: string): Promise<void> {
-    const home = path.join(homesDir, container);
+    const home = homeOf(container);
     requireStorage();
+    const device = await volumeFolder(container);
+    if (device !== null && placeOf(device, home) === 'elsewhere') {
+      log?.warn(`the storage of ${container} is in ${device || 'a volume this manager did not make'}, and there is nothing in ${home}. It is not started with an empty memory: copy the old folder to the new place, or remove the volume by hand ("docker volume rm ${names.inDocker(container)}") to start afresh.`);
+      throw new ContainerError('storage_moved', 'The storage of this user is still in another folder.');
+    }
     fs.mkdirSync(home, { recursive: true, mode: 0o700 });
-    const seen = await docker(['volume', 'inspect', '--format', '{{index .Options "device"}}', container]);
-    if (seen.code === 0 && seen.stdout.trim() === home) return;
+    if (device === home) return;
     // A volume that points somewhere else (the storage was moved) only loses its name here:
     // the folder it pointed to is not touched.
-    if (seen.code === 0) await must(['volume', 'rm', container], 'start_failed', `Renewing the storage volume of ${container}`);
+    if (device !== null) await must(['volume', 'rm', container], 'start_failed', `Renewing the storage volume of ${container}`);
     // The first container to use the volume makes the folder its own user's, as /data is in
     // the image. From then on the manager's account can no longer read or change what is in it.
-    await must(['volume', 'create', '--driver', 'local', '--opt', 'type=none', '--opt', 'o=bind', '--opt', `device=${home}`, '--label', `${ROLE_LABEL}=agent-data`, '--label', mine, container], 'start_failed', `Creating the storage volume of ${container}`);
+    await must(['volume', 'create', '--driver', 'local', '--opt', 'type=none', '--opt', 'o=bind', '--opt', `device=${home}`, '--label', `${ROLE_LABEL}=agent-data`, ...ownLabels(), container], 'start_failed', `Creating the storage volume of ${container}`);
   }
 
   async function gatewayAnswers(container: string): Promise<boolean> {
@@ -454,8 +603,8 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
           '--opt', 'com.docker.network.bridge.gateway_mode_ipv4=isolated',
           '--opt', 'com.docker.network.bridge.inhibit_ipv4=true',
           // A name an operator's firewall can match all of these networks by (see the README).
-          '--opt', `com.docker.network.bridge.name=${bridgeOf(container)}`,
-          '--label', `${ROLE_LABEL}=agent-net`, '--label', mine, network,
+          '--opt', `com.docker.network.bridge.name=${names.bridge(container)}`,
+          '--label', `${ROLE_LABEL}=agent-net`, ...ownLabels(), network,
         ],
         'start_failed',
         `Creating the private network of ${container}`,
@@ -468,7 +617,7 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     // for a network that has no address of the machine on it.
     const machineOnIt = gateways.join(' ').replace(/\[(invalid IP)?\]/g, '').trim() !== '';
     if (seen.code !== 0 || internal !== 'true' || ipv6 !== 'false' || instance !== settings.instance || machineOnIt) {
-      log?.warn(`the network ${network} is not private to its container (it must be internal, made by this manager, and without an address of this machine on it; that needs Docker 28 or later). Remove it with "docker network rm ${network}" once that is so.`);
+      log?.warn(`the network ${network} is not private to its container (it must be internal, made by this manager, and without an address of this machine on it; that needs Docker 28 or later). Remove it with "docker network rm ${names.inDocker(network)}" once that is so.`);
       throw new ContainerError('start_failed', 'The private network of the container is not private.');
     }
   }
@@ -489,8 +638,10 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
       await must(
         [
           'run', '--detach', '--name', container,
-          '--label', `${ROLE_LABEL}=agent`, '--label', mine,
+          '--label', `${ROLE_LABEL}=agent`, ...ownLabels(),
           '--network', network,
+          // The door looks a container up by the name in the request.
+          ...(names.alias(container) === null ? [] : [`--network-alias=${names.alias(container)}`]),
           '--read-only', '--tmpfs', '/tmp:size=64m',
           '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
           '--memory', `${settings.memoryMb}m`, '--memory-swap', `${settings.memoryMb}m`,
@@ -561,6 +712,7 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
 
   /** Makes sure the container is started. True when it was started just now. Changes containers, so it runs in the one turn. */
   async function ensureStarted(container: string): Promise<boolean> {
+    requireOwned();
     // Without the door no container can be reached or counted. A door that has gone is
     // started again, which also clears what was behind it.
     if (!(await doorAnswersSoon())) {
@@ -584,7 +736,7 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     return true;
   }
 
-  function scriptAnswer(stdout: string): { created?: unknown; written?: unknown; error?: unknown } {
+  function scriptAnswer(stdout: string): { created?: unknown; written?: unknown; error?: unknown; state?: unknown } {
     try {
       const parsed: unknown = JSON.parse(stdout.trim().split('\n').at(-1) ?? '');
       return typeof parsed === 'object' && parsed !== null ? parsed : {};
@@ -810,6 +962,7 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
 
   async function sweepNow(): Promise<void> {
     if (running.size === 0) return;
+    requireOwned();
     const used = await lastUsed();
     if (used === null) return;
     for (const [name, at] of used) {
@@ -819,29 +972,35 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     }
   }
 
-  async function healthNow(): Promise<{ ok: boolean; problem: string | null }> {
+  async function healthNow(): Promise<Health> {
+    const problem = await problemNow();
+    if (problem !== null) return { ok: false, problem };
+    return { ok: true, problem, doorImage: (await doorSeen().catch(() => null))?.image || null };
+  }
+
+  async function problemNow(): Promise<string | null> {
     try {
       requireStorage();
     } catch {
-      return { ok: false, problem: 'the folder in AGENT_DATA_DIR is not there (is its drive mounted?)' };
+      return 'the folder in AGENT_DATA_DIR is not there (is its drive mounted?)';
     }
+    if (options.owned?.() === false) return 'another agent manager has taken over the folder in AGENT_DATA_DIR: stop one of the two';
     for (const image of [settings.agentImage, settings.doorImage]) {
       const seen = await docker(['image', 'inspect', '--format', '{{.Id}}', image], { timeoutMs: 10_000 });
-      if (seen.code !== 0) return { ok: false, problem: /no such image/i.test(seen.stderr) ? `the image ${image} is not built on this machine` : 'Docker does not answer' };
+      if (seen.code !== 0) return /no such image/i.test(seen.stderr) ? `the image ${image} is not built on this machine` : 'Docker does not answer';
     }
-    if (!(await doorAnswers())) return { ok: false, problem: 'the agent door does not answer' };
-    return { ok: true, problem: null };
+    return (await doorAnswers()) ? null : 'the agent door does not answer';
   }
 
   return {
     start: () =>
       inTurn(async () => {
         requireStorage();
-        fs.mkdirSync(homesDir, { recursive: true, mode: 0o700 });
-        fs.mkdirSync(indexDir, { recursive: true, mode: 0o700 });
         await must(['version', '--format', '{{.Server.Version}}'], 'docker_unavailable', 'Reaching Docker', { timeoutMs: 15_000 });
         await reportLimits();
         await startDoor();
+        fs.mkdirSync(homesDir, { recursive: true, mode: 0o700 });
+        fs.mkdirSync(indexDir, { recursive: true, mode: 0o700 });
         if (options.sweepTimer !== false && timer === null) {
           timer = setInterval(() => void inTurn(sweepNow).catch((error: unknown) => log?.warn(`idle containers could not be checked: ${error instanceof Error ? error.message : String(error)}`)), SWEEP_EVERY_MS);
           timer.unref();
@@ -879,8 +1038,12 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
         const result = await script(container, 'import_memory.py', agent, JSON.stringify(files));
         const answer = scriptAnswer(result.stdout);
         if (result.code !== 0 || !Array.isArray(answer.written)) {
+          if (answer.error === 'has_memory' && answer.state === 'already') return { written: [], already: true };
+          if (answer.error === 'has_memory' && answer.state === 'conflict') throw new ContainerError('memory_conflict', 'The agent has other memory in its container.');
+          // The script of an older image does not say whether that is all of the memory it was given.
           if (answer.error === 'has_memory') throw new ContainerError('has_memory', 'The agent already has memory in its container.');
           log?.warn(`agent ${agent} in ${container}: memory import ended with code ${result.code}: ${firstLine(result.stderr)}`);
+          if (answer.error === 'partial') throw new ContainerError('import_partial', 'Only a part of the memory could be imported.');
           throw new ContainerError('import_failed', 'The memory could not be imported.');
         }
         return { written: answer.written.filter((file): file is string => typeof file === 'string') };
