@@ -331,8 +331,8 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
   /**
    * Cleanups that could not be confirmed, by label. While any is pending the executor is
    * not ready, so the engine starts no new job, and they are retried in the background.
-   * A `recheck` entry was confirmed once, but its container creation was cut short, so it
-   * is swept again no earlier than `notBefore`.
+   * A `recheck` entry was confirmed once, but creating its container or network was cut short,
+   * so it is swept again no earlier than `notBefore`.
    */
   const pending = new Map<string, { scope: CleanupScope; workerWide: boolean; answered: boolean; recheck?: { notBefore: number }; scratchOnly?: boolean }>();
   /** Directories of finished jobs that could not be removed. Retried, and not ready until gone, like `pending`. */
@@ -381,7 +381,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
             }
             continue;
           }
-          // Too early: the container may not exist yet.
+          // Too early: what was being created may not exist yet.
           if (entry.recheck && Date.now() < entry.recheck.notBefore) continue;
           const outcome = await removeInScope(run, entry.scope);
           if (!outcome.confirmed) {
@@ -485,12 +485,12 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
 
   /**
    * Per-job cleanup: the named resources, then anything else carrying the job label. Never
-   * throws. `cutShort`: a container creation was stopped by an abort or a time limit.
+   * throws. `cutShort`: creating a container or the network was stopped by an abort or a time limit.
    */
   async function cleanupJob(suffix: string, app: string, probe: string, network: string, cutShort: boolean): Promise<void> {
     // Runs without the job signal, so an abort cannot skip it.
     for (const args of [['rm', '-f', app], ['rm', '-f', probe], ['network', 'rm', network]]) await tryRun(run, args);
-    // A container still being created when `run -d` was stopped can appear after the removal
+    // What was still being created when its command was stopped can appear after the removal
     // above: remove anything that still carries this job's label, and confirm nothing does.
     const scope = { label: `${JOB_LABEL_KEY}=${suffix}` };
     const outcome = await removeInScope(run, scope);
@@ -555,7 +555,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     const hardening = hardeningFlags(docker);
     const labels = labelFlags(owner, suffix);
     const fail = (summary: string, reason: string) => noVerdictResult(check, 'assertion', 'error', summary, reason, elapsedMs(started));
-    // Whether a container creation was cut short, so a container may appear after cleanup.
+    // Whether creating something was cut short, so it may appear after cleanup.
     let cutShort = false;
     const create = async (args: string[], timeoutMs?: number): Promise<DockerRunResult> => {
       cutShort = true;
@@ -565,7 +565,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     };
 
     try {
-      const net = await cli(['network', 'create', ...NETWORK_ISOLATION_FLAGS, ...labels, network], signal);
+      const net = await create(['network', 'create', ...NETWORK_ISOLATION_FLAGS, ...labels, network]);
       if (net.code !== 0) return fail('The lab could not prepare an isolated network, so the check did not run.', 'Creating the isolated lab network failed.');
 
       const appRun = await create(
@@ -655,7 +655,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     const hardening = hardeningFlags(docker);
     const labels = labelFlags(owner, suffix);
     const fail = (summary: string, reason: string) => noVerdictResult(check, 'assertion', 'error', summary, reason, elapsedMs(started));
-    // Whether a container creation was cut short, so a container may appear after cleanup.
+    // Whether creating something was cut short, so it may appear after cleanup.
     let cutShort = false;
     const create = async (args: string[], timeoutMs?: number): Promise<DockerRunResult> => {
       cutShort = true;
@@ -668,7 +668,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
       await writeFile(path.join(probeMount, INPUT_PLAN_FILE), JSON.stringify({ signIn: plan.manifest.signIn, submissions: plan.submissions }), { mode: 0o644 });
       await chmod(path.join(probeMount, INPUT_PLAN_FILE), 0o644);
 
-      const net = await cli(['network', 'create', ...NETWORK_ISOLATION_FLAGS, ...labels, network], signal);
+      const net = await create(['network', 'create', ...NETWORK_ISOLATION_FLAGS, ...labels, network]);
       if (net.code !== 0) return fail('The lab could not prepare an isolated network, so the check did not run.', 'Creating the isolated lab network failed.');
 
       const appRun = await create(
