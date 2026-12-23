@@ -19,6 +19,7 @@ import { checkRefKey } from '../../lab/contract.ts';
 import type { RepoRef } from '../../core/ports.ts';
 import type { Chat, ChatSummary, CheckRef, Citation, Project, Run, User } from '../../core/types.ts';
 import { GITHUB_UNAVAILABLE } from '../errors.ts';
+import { resolverOf, restsOnWeakResult } from '../../reviews/disposition.ts';
 import { collectProjectExport, collectRunExport, exportFileName, projectExportMarkdown, runExportMarkdown } from '../../reviews/export.ts';
 import { formField, idParam, newRequestToken, pageContext, requireAuth, requirePost, sendHtml, textField } from '../context.ts';
 import { formatTime, shortSha } from '../labels.ts';
@@ -455,6 +456,8 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
     const report = store.getRunReport(user.id, runId);
     if (!report || report.run.mode !== services.config.mode) throw new NotFoundError();
     const changed = new Set(store.listFindingEventsForRun(user.id, runId).map((event) => event.findingId));
+    // Older records can name the run that settled a finding without an event that says so.
+    for (const finding of store.listFindings(user.id, report.project.id)) if (finding.resolvedRunId === runId) changed.add(finding.id);
     const events = [...changed].map((id) => store.getFinding(user.id, id)).filter((record) => record !== null);
     const previousRunId = store.getPreviousRun(user.id, runId)?.id ?? null;
     return sendHtml(reply, renderRun(pageContext(services, request), { report, syncFailed, events, previousRunId }));
@@ -488,7 +491,9 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
     const { user } = requireAuth(services, request);
     const finding = store.getFinding(user.id, idParam(params(request)['findingId'], 'fnd'));
     if (!finding) throw new NotFoundError();
-    return sendHtml(reply, renderFinding(pageContext(services, request), finding));
+    const resolver = resolverOf(finding);
+    const weak = resolver !== null && restsOnWeakResult(finding, store.getRunReport(user.id, resolver));
+    return sendHtml(reply, renderFinding(pageContext(services, request), finding, weak));
   });
 
   app.get('/projects/:projectId/compare', async (request, reply) => {

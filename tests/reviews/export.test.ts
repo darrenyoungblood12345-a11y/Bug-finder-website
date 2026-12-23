@@ -591,6 +591,32 @@ describe('one statement per finding, by what the records say now', () => {
     expect(section(text, NOT_SETTLED)).toMatch(new RegExp(`Recorded 2026-12-19 12:01:00 UTC\\. State now: Verified fixed, by run \`${fixed.id}\``));
   });
 
+  it('says of a fix that rests on a result which is not evidence any more that it does, everywhere it is counted or shown', async () => {
+    const ctx = setup();
+    await review(ctx, C1, [cookieResult('fail')]);
+    // As the first releases of the check stored a pass, and as the site of that time closed the finding with it.
+    const pass = cookieResult('pass');
+    pass.observations[0]!.evidence[0]!.data = { attributes: ['Path=/'] };
+    const run = await review(ctx, C2, [pass]);
+    const [finding] = ctx.w.store.listFindings(ctx.w.alex.id, ctx.w.shop.id);
+    ctx.w.store.updateFinding(finding!.id, { status: 'verified_fixed', resolvedRunId: run.id });
+    ctx.w.store.addFindingEvent({ findingId: finding!.id, projectId: ctx.w.shop.id, runId: run.id, observationId: null, type: 'verified_fixed', detail: 'The check passed, so this is verified fixed.' });
+    const skipped = await review(ctx, C2, [cookieResult('skipped')]);
+
+    const note = 'It no longer counts as evidence of a fix: run the check again on the newest commit to be sure.';
+    const text = textOf(ctx, run);
+    expect(settledCount(text)).toBe('1 verified fixed, 0 no longer flagged (1 of them on a result that no longer counts as evidence)');
+    expect(section(text, FIXES)).toContain(note);
+    expect(textOf(ctx, skipped)).not.toContain(note); // it has nothing to do with this finding
+    const project = projectText(ctx);
+    expect(project).toContain('1 verified fixed, 0 no longer flagged (1 of them on a result that no longer counts as evidence)');
+    expect(project).toMatch(/\*\*State now:\*\* Verified fixed, by run .*It no longer counts as evidence of a fix/);
+
+    const confirmed = await review(ctx, C3, [cookieResult('pass')]);
+    expect(settledCount(textOf(ctx, confirmed))).toBe('1 verified fixed, 0 no longer flagged');
+    expect(projectText(ctx)).not.toContain(note);
+  });
+
   it('follows the finding where older records moved it to this review without an event', async () => {
     const ctx = setup();
     await review(ctx, C1, [cookieResult('fail')]);

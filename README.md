@@ -363,7 +363,8 @@ sign-in response without confirming that the sign-in had succeeded. A pass whose
 not show that confirmation (stored back then, or sent by a lab worker that is not updated yet)
 no longer resolves a finding, and a comparison calls it "not evaluated"; its failures count as
 before. As above, statuses are not repaired: a finding such a pass already closed stays closed
-until the check fails again. Run the check again on the newest commit to be sure.
+until the check fails again. The page of such a finding, the page of the run that closed it and
+the exports say so. Run the check again on the newest commit to be sure.
 
 Supported stack for the assertions: `node-server-js@1`, a `server.js` at the repository root
 with no dependencies to install. Anything else is reported as unsupported.
