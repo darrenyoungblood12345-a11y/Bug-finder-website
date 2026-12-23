@@ -330,19 +330,38 @@ they hold. The agent manager answers both with one read, and that is all the two
 
 Both need the manager's secret, take up to 32 agent names of the usual shapes, and answer 409
 when asked the way this manager does not keep its agents. The website derives every name from
-the signed-in user; no text from a browser reaches a command.
+the signed-in user; no text from a browser reaches a command. With agents as profiles and more
+projects than one read takes, it asks several times and adds the sizes up. When one of these
+reads fails, the sum is shown as "at least" so much.
 
 With containers, the manager's account cannot read a user's files, so the read runs
 `read_stats.py` from the agent image: inside the user's container when it is running, and
 otherwise in a short-lived container of its own that has the user's storage read-only, no
-network, no keys, a read-only file system and a 20 second limit. A page load never starts a
-user's container and does not count as use, so it keeps none running. The short-lived
-containers run one at a time. The script opens every path step by step without following
-links and reads at most 8 KB of each memory file.
+network, no keys and a read-only file system. A page load never starts a user's container and
+does not count as use, so it keeps none running. The script opens every path step by step
+without following links and reads at most 8 KB of each memory file.
 
-**Build the agent image again** after updating to a version with this page: an older image has
-no `read_stats.py`, and the two cards then say that the agent host is not answering (the
-manager logs the failed read). Nothing else stops working with an older image.
+A read has 10 seconds, waiting included, which is less than the website waits for it. The
+short-lived containers run one at a time, and a question never waits for them. Whoever asks for
+the same while a read waits or runs gets that read's answer. One whose page is gone or whose
+time is nearly up is dropped before it starts anything, and more than 16 at a time are refused.
+With agents as profiles the manager adds up the homes itself: in between its other work, and
+only for as long as a page waits.
+
+The size and the memory are read apart, and one can be missing while the other is shown. A size
+that is not known to be all of it (a folder that could not be read, for example) travels under a
+name of its own and is shown as "at least", without the bar against the limit; the manager logs
+why. A memory file that is there and cannot be read makes the memory unavailable, not empty.
+A user is shown as having nothing yet only when Docker says that there is no such volume and
+there is no folder either. When Docker does not answer, or when the volume and the folder do not
+fit together (right after `AGENT_DATA_DIR` was moved, until the user's next question), the two
+cards say that they cannot be shown.
+
+**Build the agent image again** after updating. An image from before the Stats page has no
+`read_stats.py`, and the two cards then say that the agent host is not answering (the manager
+logs the failed read). One from before the size was checked for completeness does not say when
+part of it is missing, so the storage card says "at least" until the image is built again and
+the user's container has started from it. Nothing else stops working with an older image.
 
 Tested with a fake Docker throughout, and the read of a stopped container against a real
 Docker with a stand-in image that holds the script (`tests/hermes/real-stats-read.test.ts`,

@@ -49,7 +49,7 @@ function containersManager(readStats: ContainerProvisioner['readStats']) {
     health: async () => ({ ok: true, problem: null }),
     sweep: refuse,
     importMemory: refuse,
-    readStats: (container, agents) => (asked.push([container, agents]), readStats(container, agents)),
+    readStats: (container, agents, caller) => (asked.push([container, agents]), readStats(container, agents, caller)),
     running: () => [],
     stop: async () => undefined,
   };
@@ -118,13 +118,45 @@ describe('agent manager: the stats read for agents kept as profiles', () => {
   it('says so, and nothing about the host, when the homes cannot be read', async () => {
     const { app, profiles, errors } = profilesManager({ [OWN]: {} });
     // More entries than a read looks at.
-    const provisioner = { templatePresent: () => true, ensure: async () => ({ created: false }), reconcileAll: async () => ({ checked: 0, updated: 0, failed: 0 }), readStats: () => { throw new Error(`EACCES: ${profiles}`); } };
+    const provisioner = { templatePresent: () => true, ensure: async () => ({ created: false }), reconcileAll: async () => ({ checked: 0, updated: 0, failed: 0 }), readStats: async () => { throw new Error(`EACCES: ${profiles}`); } };
     const broken = createManagerServer({ provisioner, sharedSecret: MANAGER_SECRET, onError: (m) => errors.push(m) });
     const res = await broken.inject({ method: 'GET', url: MANAGER_ROUTES.stats([OWN]), headers: auth });
     expect([res.statusCode, res.json()]).toEqual([503, { error: { code: 'read_failed', message: 'The agent homes could not be read.' } }]);
     expect(res.body).not.toContain(profiles);
     expect(errors).toEqual([`stats: the agent homes could not be read: EACCES: ${profiles}`]);
     await app.close();
+  });
+
+  it('hands the read a signal that its caller is gone, and does not log one that was given up as incomplete', async () => {
+    const errors: string[] = [];
+    let left: () => void = () => undefined;
+    let arrived: () => void = () => undefined;
+    const provisioner = {
+      templatePresent: () => true,
+      ensure: async () => ({ created: false }),
+      reconcileAll: async () => ({ checked: 0, updated: 0, failed: 0 }),
+      readStats: async (names: string[], caller?: AbortSignal) => {
+        arrived();
+        await new Promise<void>((resolve) => caller!.addEventListener('abort', () => resolve()));
+        setImmediate(() => left());
+        return { ...emptyStats(names), complete: false };
+      },
+    };
+    const app = createManagerServer({ provisioner, sharedSecret: MANAGER_SECRET, onError: (m) => errors.push(m) });
+    const base = await app.listen({ host: '127.0.0.1', port: 0 });
+    try {
+      const page = new AbortController();
+      const under = new Promise<void>((resolve) => (arrived = resolve));
+      const over = new Promise<void>((resolve) => (left = resolve));
+      const waiting = fetch(`${base}${MANAGER_ROUTES.stats([OWN])}`, { headers: auth, signal: page.signal }).catch(() => 'gave up');
+      await under;
+      page.abort();
+      expect(await waiting).toBe('gave up');
+      await over;
+      expect(errors).toEqual([]);
+    } finally {
+      await app.close();
+    }
   });
 
   it('refuses the read of a user container: this manager keeps agents the other way', async () => {
@@ -143,7 +175,7 @@ describe('agent manager: the stats read with one container per user', () => {
 
   it("answers with the user's storage against its cap and the memory of the agents named", async () => {
     const { app, asked } = containersManager(async (_c, agents) => ({
-      read: { usedKb: 1520, agents: agents.map((name) => ({ name, setUp: name === OWN, memory: { 'MEMORY.md': name === OWN ? { text: 'notes', truncated: false } : null, 'USER.md': null } })) },
+      read: { usedKb: 1520, complete: true, agents: agents.map((name) => ({ name, setUp: name === OWN, memory: { 'MEMORY.md': name === OWN ? { text: 'notes', truncated: false } : null, 'USER.md': null } })) },
       measuredAt: Date.parse('2026-12-22T14:00:00.000Z'),
       capMb: 3072,
     }));
@@ -151,7 +183,7 @@ describe('agent manager: the stats read with one container per user', () => {
     expect(res.statusCode).toBe(200);
     expect(statsReplySchema.parse(res.json())).toEqual({
       isolation: 'containers',
-      storage: { used_kb: 1520, cap_mb: 3072, measured_at: '2026-12-22T14:00:00.000Z' },
+      storage: { used_kb: 1520, at_least_kb: null, cap_mb: 3072, measured_at: '2026-12-22T14:00:00.000Z' },
       agents: [
         { name: OWN, set_up: true, memory: { 'MEMORY.md': { text: 'notes', truncated: false }, 'USER.md': null } },
         { name: SHOP, set_up: false, memory: { 'MEMORY.md': null, 'USER.md': null } },
@@ -187,6 +219,33 @@ describe('agent manager: the stats read with one container per user', () => {
     const hidden = await odd.app.inject({ method: 'GET', url: MANAGER_ROUTES.userStats(ALICE, [OWN]), headers: auth });
     expect([hidden.statusCode, hidden.json()]).toEqual([500, { error: { code: 'internal', message: 'Internal error.' } }]);
     expect(odd.errors).toEqual([`stats of ${ALICE}: could not be read: spawn docker ENOENT /usr/local/secret`]);
+  });
+
+  it('tells the read when the connection of its caller closes, and not before', async () => {
+    const signals: AbortSignal[] = [];
+    let asked: () => void = () => undefined;
+    const { app } = containersManager((_c, agents, caller) => {
+      signals.push(caller!);
+      asked();
+      return new Promise((resolve) => {
+        if (signals.length === 1) return resolve({ read: emptyStats(agents), measuredAt: 0, capMb: 3072 });
+        caller!.addEventListener('abort', () => resolve({ read: emptyStats(agents), measuredAt: 0, capMb: 3072 }));
+      });
+    });
+    const base = await app.listen({ host: '127.0.0.1', port: 0 });
+    try {
+      expect((await fetch(`${base}${MANAGER_ROUTES.userStats(ALICE, [OWN])}`, { headers: auth })).status).toBe(200);
+      const page = new AbortController();
+      const arrived = new Promise<void>((resolve) => (asked = resolve));
+      const waiting = fetch(`${base}${MANAGER_ROUTES.userStats(ALICE, [OWN])}`, { headers: auth, signal: page.signal }).then(() => 'answered', () => 'gave up');
+      await arrived;
+      expect(signals[1]!.aborted).toBe(false);
+      page.abort();
+      expect(await waiting).toBe('gave up');
+      await new Promise<void>((resolve) => (signals[1]!.aborted ? resolve() : signals[1]!.addEventListener('abort', () => resolve())));
+    } finally {
+      await app.close();
+    }
   });
 
   it('refuses the read of profiles: this manager keeps agents the other way', async () => {

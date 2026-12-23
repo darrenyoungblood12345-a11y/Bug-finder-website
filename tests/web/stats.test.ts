@@ -5,7 +5,7 @@ import type { GitHubProvider, LabAdapter, ModelClient, RunPatch, TokenUseStat } 
 import { agentNameFor, personalAgentNameFor, userContainerNameFor } from '../../src/hermes/names.ts';
 import { HOST_DOWN_TEXT, NO_AGENTS_FIXTURE_TEXT } from '../../src/stats/agent-host.ts';
 import { escapeHtml } from '../../src/web/html.ts';
-import { AGENT_NOT_MADE_YET, MEMORY_CUT_NOTE, NO_MEMORY_YET, STATS_INTRO, STORAGE_FULL_TEXT, STORAGE_NO_LIMIT, formatBytes, renderStats } from '../../src/web/views/stats.ts';
+import { AGENT_NOT_MADE_YET, MEMORY_CUT_NOTE, NO_MEMORY_YET, STATS_INTRO, STORAGE_FULL_TEXT, STORAGE_NO_LIMIT, STORAGE_NOTE, STORAGE_PART_NOTE, formatBytes, renderStats } from '../../src/web/views/stats.ts';
 import { newRunInput } from '../db/helpers.ts';
 import { C1, Client, FIXTURE_BANNER, SHOP, addProject, closeWorlds, finishRun, liveConfig, makeWorld, signIn, startReview, userIdOf } from './helpers.ts';
 
@@ -184,6 +184,8 @@ const SECRET = 'example-manager-secret-not-real-0000000000';
 
 interface Held {
   usedKb: number;
+  /** Not all of the storage could be measured: `usedKb` is what was counted. */
+  part?: boolean;
   memory: Record<string, Record<string, { text: string; truncated: boolean }>>;
 }
 
@@ -226,7 +228,7 @@ function holding(isolation: 'profiles' | 'containers', stores: Record<string, He
       set_up: held.memory[name] !== undefined,
       memory: { 'MEMORY.md': held.memory[name]?.['MEMORY.md'] ?? null, 'USER.md': held.memory[name]?.['USER.md'] ?? null },
     }));
-    return new Response(JSON.stringify({ isolation, storage: { used_kb: held.usedKb, cap_mb: capMb, measured_at: '2026-12-22T14:00:00.000Z' }, agents }), { status: 200, headers: { 'content-type': 'application/json' } });
+    return new Response(JSON.stringify({ isolation, storage: { used_kb: held.part ? null : held.usedKb, at_least_kb: held.part ? held.usedKb : null, cap_mb: capMb, measured_at: '2026-12-22T14:00:00.000Z' }, agents }), { status: 200, headers: { 'content-type': 'application/json' } });
   };
 }
 
@@ -315,6 +317,32 @@ describe('stats page, live mode', () => {
     expect(storage).toContain('45 MB used');
     expect(storage).toContain(STORAGE_NO_LIMIT);
     expect(storage).not.toContain('<progress');
+  });
+
+  it('shows a part of the storage as the least there is: no bar below the limit, and a warning only when it is over it', async () => {
+    const stores: Record<string, Held> = {};
+    const { signInAs } = liveWorld('containers', (url) => holding('containers', stores)(url));
+    const { user, client } = signInAs(4242, 'example-user');
+    const held = { memory: { [personalAgentNameFor(user.id)]: { 'MEMORY.md': { text: 'likes tea', truncated: false } } }, part: true };
+    stores[userContainerNameFor(user.id)] = { ...held, usedKb: 46_080 };
+    const page = (await client.get('/stats')).body;
+    const storage = section(page, 'storage');
+    expect(storage).toContain('At least 45 MB used');
+    expect(storage).toContain('Your limit is 3 GB.');
+    expect(storage).toContain(STORAGE_PART_NOTE);
+    expect(storage).toContain('2026-12-22 14:00:00 UTC');
+    for (const claim of ['<progress', '45 MB of', STORAGE_NOTE, STORAGE_FULL_TEXT]) expect(storage, claim).not.toContain(claim);
+    expect(section(page, 'memory')).toContain('likes tea');
+  });
+
+  it('warns about a limit that the counted part alone is over', async () => {
+    const stores: Record<string, Held> = {};
+    const { signInAs } = liveWorld('containers', (url) => holding('containers', stores)(url));
+    const { user, client } = signInAs(4242, 'example-user');
+    stores[userContainerNameFor(user.id)] = { usedKb: 3200 * 1024, memory: {}, part: true };
+    const storage = section((await client.get('/stats')).body, 'storage');
+    expect(storage).toContain('At least 3.1 GB used');
+    expect(storage).toContain(STORAGE_FULL_TEXT);
   });
 
   it('still shows the token use when the agent host is down, with a plain sentence on the other two cards', async () => {

@@ -132,19 +132,28 @@ export function formatBytes(bytes: number): string {
 }
 
 export const STORAGE_NOTE = 'This is everything your agents keep on the agent host: their memory, the conversations Hermes stores while it answers, its settings and its logs.';
+/** Under a size that may leave something out. */
+export const STORAGE_PART_NOTE = 'It is not certain that everything was counted, so your agents may hold more than this.';
 export const STORAGE_FULL_TEXT = 'Your storage is over its limit. Your agents cannot answer until it is cleared: ask whoever runs this site.';
 export const STORAGE_NO_LIMIT = 'No limit is set on this site.';
 
 function storageCard(storage: StorageStat): SafeHtml {
   const { usedBytes, capBytes } = storage;
   const used = formatBytes(usedBytes);
+  const over = capBytes !== null && usedBytes > capBytes ? notice('warning', STORAGE_FULL_TEXT) : '';
+  if (!storage.complete) {
+    // No bar: one that ends below the limit would say that the storage is below it, which nobody knows.
+    return html`${over}
+      <p><span class="stat__number">At least ${used} used</span><span class="stat__detail">${capBytes === null ? STORAGE_NO_LIMIT : `Your limit is ${formatBytes(capBytes)}.`}</span></p>
+      <p class="muted">Counted at ${formatTime(storage.measuredAt)}. ${STORAGE_PART_NOTE}</p>`;
+  }
   const measured = html`<p class="muted">Measured at ${formatTime(storage.measuredAt)}. ${STORAGE_NOTE}</p>`;
   if (capBytes === null) {
     return html`<p><span class="stat__number">${used} used</span><span class="stat__detail">${STORAGE_NO_LIMIT}</span></p>
       ${measured}`;
   }
   const label = `${used} of ${formatBytes(capBytes)} used`;
-  return html`${usedBytes > capBytes ? notice('warning', STORAGE_FULL_TEXT) : ''}
+  return html`${over}
     <p><span class="stat__number">${label}</span></p>
     <progress class="stat__bar" max="${capBytes}" value="${Math.min(usedBytes, capBytes)}" aria-label="${label}">${label}</progress>
     ${measured}`;

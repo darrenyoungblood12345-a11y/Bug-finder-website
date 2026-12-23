@@ -852,6 +852,8 @@ export interface AgentMemoryStat {
 /** What the user's agents hold on the agent host. */
 export interface StorageStat {
   usedBytes: number;
+  /** False: it is not known that everything was counted, so the user holds at least `usedBytes`. */
+  complete: boolean;
   /** The most the user may hold. Null when the site sets no limit (agents kept without containers). */
   capBytes: number | null;
   measuredAt: string;
