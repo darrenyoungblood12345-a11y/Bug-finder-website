@@ -18,6 +18,7 @@ import { buildApp } from '../../src/web/app.ts';
 import { FIXTURE_REPOS } from '../../fixtures/manifest.ts';
 import { fakeHost, hermesConfig } from '../hermes/helpers.ts';
 import type { FakeHost } from '../hermes/helpers.ts';
+import { COOKIE, COOKIE_KEY, cookieResult } from '../reviews/helpers.ts';
 import { addProject, fixtureConfig, liveConfig, signIn, startReview, userIdOf } from './helpers.ts';
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -156,6 +157,43 @@ describe('starting a website after one that stopped while it was submitting a re
     const site = await started(config, { lab }, asProcess(1001));
     expect(site.services.store.listSubmissions(run.id)).toEqual([]);
     expect(site.services.store.getRunUnscoped(run.id)).toMatchObject({ state: 'queued', labUnreachableSince: expect.any(String) });
+  });
+});
+
+describe('starting a website on findings that an earlier version recorded', () => {
+  it('brings them in line before the first request, and asks GitHub for the rest while it runs', async () => {
+    const config = fixtureConfig(dataDir());
+    const repo = FIXTURE_REPOS[0]!;
+    const store = openStore({ path: config.databasePath });
+    const user = store.ensureFixtureUser({ login: 'fixture-alex', displayName: 'Alex' });
+    const project = store.createProject({ userId: user.id, mode: 'fixture', repoId: repo.id, repoFullName: repo.fullName, installationId: null, defaultBranch: 'main' });
+    const [failed, passed] = (['fail', 'pass'] as const).map((outcome, i) => {
+      const run = store.createRun({
+        projectId: project.id,
+        userId: user.id,
+        mode: 'fixture',
+        commitSha: repo.commits[i]!.sha,
+        commitSummary: 'x',
+        commitCommittedAt: null,
+        checksRequested: [COOKIE],
+        idempotencyKey: `rv_${outcome}`,
+        snapshotId: 'b'.repeat(64),
+        commitRelations: {},
+      });
+      store.saveRunResults(run.id, [cookieResult(outcome)]);
+      return store.updateRun(run.id, { state: 'complete', reconciled: true });
+    });
+    // Closed, though nothing on record says that the commit it passed on is newer.
+    const { id } = store.insertFinding({ projectId: project.id, checkId: COOKIE.id, key: COOKIE_KEY, kind: 'failed_assertion', title: 'x', severity: 'high', firstRunId: failed!.id, lastSeenRunId: failed!.id, lastSeenCommitSha: failed!.commitSha });
+    store.updateFinding(id, { status: 'verified_fixed', resolvedRunId: passed!.id });
+    store.close();
+
+    const { services } = await started({ ...config, lab: { ...config.lab, pollIntervalMs: 10 } }, { lab }, asProcess(1001));
+    const finding = () => services.store.getFinding(user.id, id)!.finding;
+    expect(finding()).toMatchObject({ status: 'open', resolvedRunId: null });
+    services.startPolling();
+    await until('GitHub to be asked how the two commits relate', () => finding().status !== 'open');
+    expect(finding()).toMatchObject({ status: 'verified_fixed', resolvedRunId: passed!.id });
   });
 });
 
