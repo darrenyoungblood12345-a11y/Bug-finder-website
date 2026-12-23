@@ -109,6 +109,9 @@ function isDuplicateIdempotencyKey(err: unknown): boolean {
   );
 }
 
+/** How long apart the database is tried to be put back into WAL mode, when it was in use. */
+const WAL_AGAIN_MS = 1000;
+
 /** `owner` names this process in the runs it records (see AgentRun). */
 export function openStore(options: { path: string; clock?: Clock; owner?: string }): Store {
   const clock = options.clock ?? systemClock;
@@ -128,6 +131,25 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
 
   const now = (): string => clock.now().toISOString();
   const tx = <T>(fn: () => T, options?: { immediate: boolean }): T => (options?.immediate ? db.transaction(fn).immediate() : db.transaction(fn)());
+
+  let walAgain: NodeJS.Timeout | undefined;
+  /**
+   * Goes back to WAL mode after `soleUser` has left it. Somebody may have begun to read in that
+   * moment. They are not waited for, that would hold up the whole site: it is tried again until they
+   * are done. The database works meanwhile, only that a writer has to wait for its readers.
+   */
+  function takeUpWal(): void {
+    clearTimeout(walAgain);
+    let back = false;
+    db.pragma('busy_timeout = 0');
+    try {
+      back = db.pragma('journal_mode = WAL', { simple: true }) === 'wal';
+    } catch {
+      // In use.
+    }
+    db.pragma('busy_timeout = 5000');
+    if (!back) walAgain = setTimeout(takeUpWal, WAL_AGAIN_MS).unref();
+  }
 
   const q = {
     userById: db.prepare('SELECT * FROM users WHERE id = ?'),
@@ -586,6 +608,7 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
     transaction: tx,
 
     close() {
+      clearTimeout(walAgain);
       if (db.open) db.close();
     },
 
@@ -1292,12 +1315,7 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
       } catch {
         return false;
       } finally {
-        db.pragma('busy_timeout = 5000');
-        try {
-          db.pragma('journal_mode = WAL');
-        } catch {
-          // Somebody has begun to read in that moment. The database works in either mode.
-        }
+        takeUpWal();
       }
     },
 
