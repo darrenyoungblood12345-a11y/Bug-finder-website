@@ -17,6 +17,7 @@ import {
 import type { AccessRecheck, CatalogEntry, GitHubProvider, LabAdapter, NewRun, ReviewService, RunPatch, StartedReview, StartReviewInput, Store } from '../core/ports.ts';
 import type { CommitRelation, Mode, ModelUsage, Project, Run, User } from '../core/types.ts';
 import { compareReports } from './compare.ts';
+import { LOST_JOB_WAIT_HOURS } from './lab-wait.ts';
 import { createRelationResolver } from './relations.ts';
 import { observedCommitsSinceResolved, reconcileCompletedRun, reconcileFailedRun } from './reconcile.ts';
 
@@ -46,6 +47,9 @@ const RUNS_SCANNED_FOR_RELATIONS = 200;
  * time limit the configuration allows. One that is older says nothing any more.
  */
 const SUBMISSION_OPEN_MS = 3 * 60_000;
+const LOST_JOB_WAIT_MS = LOST_JOB_WAIT_HOURS * 3_600_000;
+/** After the wait, how long the lab must have kept saying so without a break before the run ends. */
+const LOST_JOB_CONFIRM_MS = 10 * 60_000;
 
 const silentLogger: ReviewLogger = { info() {}, warn() {}, error() {} };
 
@@ -625,7 +629,33 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
             modelUsage: modelUsageFrom(current, status),
           }
         : { modelUsage: withoutOpenCalls(current) };
-      return store.updateRun(run.id, { ...final, state: 'failed', failure, finishedAt, labUnreachableSince: null, reconciled: true });
+      return store.updateRun(run.id, { ...final, state: 'failed', failure, finishedAt, labUnreachableSince: null, labJobMissingSince: null, reconciled: true });
+    });
+  }
+
+  /** Per run: from when on every answer about its job that this process got was that the lab does not know it. */
+  const unknownToLab = new Map<string, number>();
+
+  /**
+   * The lab answers, but does not know the job it took. That can pass: an older worker skips job
+   * files it cannot read until it is updated again, and a jobs directory can be mounted late. So
+   * the run keeps waiting, with its snapshot, and ends only when the time is up. The lab must
+   * have said so for a while just before, too: after a long stop of the website or the lab, the
+   * first answer does not count for the time in between. Returns the run if it is over.
+   */
+  function jobUnknown(run: Run): Run | null {
+    const at = clock.now().getTime();
+    const from = unknownToLab.get(run.id) ?? at;
+    unknownToLab.set(run.id, from);
+    return store.transaction(() => {
+      const current = store.getRunUnscoped(run.id);
+      if (!current || isTerminal(current)) return null;
+      const since = current.labJobMissingSince ?? null;
+      if (since !== null && at - Date.parse(since) >= LOST_JOB_WAIT_MS && at - from >= LOST_JOB_CONFIRM_MS) {
+        return failRun(run, { code: 'lab_lost_job', message: `The lab has not known this job for ${LOST_JOB_WAIT_HOURS} hours, so the run ended without a result.` }, now());
+      }
+      store.updateRun(run.id, { labJobMissingSince: since ?? now(), labUnreachableSince: null });
+      return null;
     });
   }
 
@@ -645,6 +675,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
         labRunner: status.lab.runner,
         labWorkerId: status.lab.worker_id,
         labUnreachableSince: null,
+        labJobMissingSince: null,
         modelUsage: modelUsageFrom(current, status),
       });
     });
@@ -685,11 +716,13 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       if (run.labJobId === null || isTerminal(run)) return run;
     }
 
-    // From here on the lab confirmed the job: a null status means it no longer knows it.
+    // From here on the lab confirmed the job: a null status means that it does not know it now.
     let status: JobStatusV1 | null;
     try {
       status = await lab.status(run.labJobId);
+      if (status !== null) unknownToLab.delete(run.id);
     } catch (err) {
+      unknownToLab.delete(run.id);
       if (err instanceof LabRejectedError) {
         logger.warn(`reviews: the lab gave an unusable answer for run ${run.id}: ${errorLabel(err)} (${err.labCode})`);
       } else if (!(err instanceof LabUnavailableError)) {
@@ -701,7 +734,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     let finished: Run | null;
     const mismatch = status === null ? null : statusMismatch(run, status);
     if (status === null) {
-      finished = failRun(run, { code: 'lab_lost_job', message: 'The lab no longer knows this job, so the run did not finish.' }, now());
+      finished = jobUnknown(run);
     } else if (mismatch !== null) {
       finished = failRun(run, { code: 'lab_mismatch', message: `The lab's answer does not match this run (${mismatch}), so its results were not used.` }, now());
     } else if (status.state === 'queued' || status.state === 'running') {
@@ -716,11 +749,13 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
           labRunner: active.lab.runner,
           labWorkerId: active.lab.worker_id,
           labUnreachableSince: null,
+          labJobMissingSince: null,
           modelUsage: modelUsageFrom(run, active),
         },
         (current) => isAhead(active, current, run),
       );
-      return updated ?? store.getRunUnscoped(run.id) ?? run;
+      // Not newer than what is shown, but the lab does know the job.
+      return updated ?? patchActive(run.id, { labUnreachableSince: null, labJobMissingSince: null }) ?? store.getRunUnscoped(run.id) ?? run;
     } else if (status.state === 'failed') {
       const failure = status.failure ?? { code: 'internal', message: 'The lab reported a failure without details.' };
       finished = failRun(run, { code: failure.code, message: failure.message }, status.finished_at ?? now(), status);
@@ -731,6 +766,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     }
 
     if (!finished) return store.getRunUnscoped(run.id) ?? run;
+    unknownToLab.delete(run.id);
     await discardSnapshot(finished.snapshotId);
     return finished;
   }

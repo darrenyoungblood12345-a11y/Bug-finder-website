@@ -477,15 +477,16 @@ Every request carries `Authorization: Bearer <shared secret>`.
 - The website records a run, with its exact job, before it calls the lab, then links the job
   id the lab answers with. A recorded run is never removed: when the lab refuses the job, the
   person who started the review is told at once, and the run stays in the list as incomplete
-  (`lab_refused`). If the answer is lost (a timeout, a restart), the next sync sends
-  the same job again with the same key and links the job the lab already has. Only a refusal
-  fails such a run; a linked job the lab no longer knows fails as
-  `lab_lost_job`. A refusal speaks only for the attempt it answers: when two website
-  processes overlap (an update, for example) and the other one linked the job, or its attempt
-  has no answer yet or lost it, the run is kept and followed. A run from the release that did not
-  keep the exact job yet can only be linked with the name its repository had then; if the
-  repository was renamed since and no record holds the old name, the run fails as
-  `lab_request_not_kept`, and the review has to be started again.
+  (`lab_refused`). If the answer is lost (a timeout, a restart), the next sync sends the same
+  job again with the same key and links the job the lab already has. Only a refusal fails such
+  a run. When the lab does not know a linked job, for example while an older worker that skips
+  its job files is running, the run waits, says so, and still gets the results if the job
+  comes back; after 24 hours it fails as `lab_lost_job`. A refusal speaks only for the attempt
+  it answers: when two website processes overlap (an update, for example) and the other one
+  linked the job, or its attempt has no answer yet or lost it, the run is kept and followed. A
+  run from the release that did not keep the exact job yet can only be linked with the name
+  its repository had then; if the repository was renamed since and no record holds the old
+  name, the run fails as `lab_request_not_kept`, and the review has to be started again.
 
 ## Live mode
 

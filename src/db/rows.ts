@@ -96,6 +96,7 @@ export interface RunRow {
   lab_runner: string | null;
   lab_worker_id: string | null;
   lab_unreachable_since: string | null;
+  lab_job_missing_since: string | null;
   reconciled: number;
   created_at: string;
   started_at: string | null;
@@ -332,6 +333,7 @@ export function toRun(row: RunRow): Run {
     labRunner: row.lab_runner as RunnerKind | null,
     labWorkerId: row.lab_worker_id,
     labUnreachableSince: row.lab_unreachable_since,
+    labJobMissingSince: row.lab_job_missing_since,
     reconciled: row.reconciled === 1,
     createdAt: row.created_at,
     startedAt: row.started_at,

@@ -186,6 +186,7 @@ describe('runs', () => {
       labRunner: null,
       labWorkerId: null,
       labUnreachableSince: null,
+      labJobMissingSince: null,
       reconciled: false,
       createdAt: w.clock.now().toISOString(),
       startedAt: null,

@@ -70,7 +70,7 @@ export interface NewRun {
 
 /** Fields the review service may change on a run after it is created. */
 export type RunPatch = Partial<
-  Pick<Run, 'labJobId' | 'state' | 'attempt' | 'progress' | 'failure' | 'labRunner' | 'labWorkerId' | 'labUnreachableSince' | 'reconciled' | 'startedAt' | 'finishedAt' | 'modelUsage'>
+  Pick<Run, 'labJobId' | 'state' | 'attempt' | 'progress' | 'failure' | 'labRunner' | 'labWorkerId' | 'labUnreachableSince' | 'labJobMissingSince' | 'reconciled' | 'startedAt' | 'finishedAt' | 'modelUsage'>
 >;
 
 export interface NewFinding {

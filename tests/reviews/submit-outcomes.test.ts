@@ -145,7 +145,7 @@ describe('a finished run is never changed by an active status that arrives after
   // The stale answer is chosen so that it does not look older than the stored run (same
   // attempt, no lost progress): only the terminal guard can keep it out.
   it.each([
-    ['failed (the lab lost the job)', { kind: 'null' } as Script, 'failed'],
+    ['failed (the lab answered for another commit)', { kind: 'mismatch', results: [cookieResult('pass')] } as Script, 'failed'],
     ['complete', { kind: 'complete', results: [cookieResult('fail')] } as Script, 'complete'],
   ])('a stale "running" answer read by one website process lands after another process marked the run %s', async (_name, finalScript, finalState) => {
     const w = world();

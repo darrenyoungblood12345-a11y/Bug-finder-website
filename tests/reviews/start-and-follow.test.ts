@@ -504,6 +504,8 @@ describe('failed-run-loses-final-attempt-metadata: a failure from the lab keeps 
     const ctx = setup();
     ctx.lab.nextScript = { kind: 'null' };
     const run = (await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() })).run;
+    await ctx.reviews.syncRun(ctx.w.alex.id, run.id);
+    ctx.w.clock.advance(24 * 3_600_000);
     const failed = (await ctx.reviews.syncRun(ctx.w.alex.id, run.id))!;
     expect(failed.failure?.code).toBe('lab_lost_job');
     expect(failed.attempt).toBe(1);

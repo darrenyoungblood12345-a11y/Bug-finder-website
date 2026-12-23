@@ -77,6 +77,7 @@ const RUN_PATCH_KEYS = [
   'labRunner',
   'labWorkerId',
   'labUnreachableSince',
+  'labJobMissingSince',
   'reconciled',
   'startedAt',
   'finishedAt',
@@ -248,7 +249,7 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     updateRun: db.prepare(
       `UPDATE runs SET lab_job_id = @labJobId, state = @state, attempt = @attempt, progress = @progress, failure = @failure,
          lab_runner = @labRunner, lab_worker_id = @labWorkerId, lab_unreachable_since = @labUnreachableSince,
-         reconciled = @reconciled, started_at = @startedAt, finished_at = @finishedAt, model_usage = @modelUsage
+         lab_job_missing_since = @labJobMissingSince, reconciled = @reconciled, started_at = @startedAt, finished_at = @finishedAt, model_usage = @modelUsage
        WHERE id = @id`,
     ),
 
@@ -500,6 +501,7 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       labRunner: run.labRunner,
       labWorkerId: run.labWorkerId,
       labUnreachableSince: run.labUnreachableSince,
+      labJobMissingSince: run.labJobMissingSince ?? null,
       reconciled: run.reconciled ? 1 : 0,
       startedAt: run.startedAt,
       finishedAt: run.finishedAt,

@@ -20,6 +20,7 @@ import type { RepoRef } from '../../core/ports.ts';
 import type { Chat, ChatSummary, CheckRef, Citation, Project, Run, User } from '../../core/types.ts';
 import { GITHUB_UNAVAILABLE } from '../errors.ts';
 import { resolverOf, restsOnWeakResult } from '../../reviews/disposition.ts';
+import { labWaitNotes } from '../../reviews/lab-wait.ts';
 import { collectProjectExport, collectRunExport, exportFileName, projectExportMarkdown, runExportMarkdown } from '../../reviews/export.ts';
 import { formField, idParam, newRequestToken, pageContext, requireAuth, requirePost, sendHtml, textField } from '../context.ts';
 import { formatTime, shortSha } from '../labels.ts';
@@ -325,7 +326,7 @@ interface Export {
 }
 
 /** A run's export under the rules of the run page: synced first, and a 404 for another user's run or another mode's. */
-async function runExport(services: Services, userId: string, rawId: unknown): Promise<Export & { runId: string; syncFailed: boolean; labUnreachableSince: string | null }> {
+async function runExport(services: Services, userId: string, rawId: unknown): Promise<Export & { runId: string; syncFailed: boolean; labNotes: string[] }> {
   const runId = idParam(rawId, 'run');
   let syncFailed = false;
   try {
@@ -343,7 +344,7 @@ async function runExport(services: Services, userId: string, rawId: unknown): Pr
     fileName: exportFileName(project.repoFullName, shortSha(run.commitSha)),
     runId,
     syncFailed,
-    labUnreachableSince: run.labUnreachableSince,
+    labNotes: labWaitNotes(run, formatTime),
   };
 }
 
@@ -465,8 +466,8 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
 
   app.get('/runs/:runId/export', async (request, reply) => {
     const { user } = requireAuth(services, request);
-    const { runId, markdown, syncFailed, labUnreachableSince } = await runExport(services, user.id, params(request)['runId']);
-    const view = { heading: 'Export of this review', markdown, syncFailed, labUnreachableSince, downloadUrl: `/runs/${runId}/export.md`, back: { href: `/runs/${runId}`, label: 'Back to the review' } };
+    const { runId, markdown, syncFailed, labNotes } = await runExport(services, user.id, params(request)['runId']);
+    const view = { heading: 'Export of this review', markdown, syncFailed, labNotes, downloadUrl: `/runs/${runId}/export.md`, back: { href: `/runs/${runId}`, label: 'Back to the review' } };
     return sendHtml(reply, renderExport(pageContext(services, request), view));
   });
 

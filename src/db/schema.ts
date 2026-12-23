@@ -474,7 +474,11 @@ export const MIGRATIONS: readonly string[] = [
   // project_former_names remembers what a repository was called before it was renamed: the request
   // of a run from before requests were kept can only be rebuilt with the name of that time. A
   // trigger, because a site of an earlier version records a new name too.
+  // lab_job_missing_since: since when the lab has said that it does not know the job it took. NULL
+  // while it knows it.
   `
+  ALTER TABLE runs ADD COLUMN lab_job_missing_since TEXT;
+
   CREATE TABLE run_submissions (
     id           TEXT PRIMARY KEY,
     run_id       TEXT NOT NULL REFERENCES runs (id) ON DELETE CASCADE,

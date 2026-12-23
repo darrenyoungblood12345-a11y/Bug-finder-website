@@ -109,6 +109,12 @@ export interface Run {
   labWorkerId: string | null;
   /** Set while the lab cannot be reached for this run. Cleared on the next successful poll. */
   labUnreachableSince: string | null;
+  /**
+   * Set while the lab answers, but says that it does not know the job it took (an older version of
+   * it runs, or its job records are not in place). The run waits for a limited time: see
+   * src/reviews/lab-wait.ts. Null or absent while the lab knows the job.
+   */
+  labJobMissingSince?: string | null;
   /** True once findings have been updated from this run's results (exactly once per run). */
   reconciled: boolean;
   createdAt: string;
