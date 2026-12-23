@@ -29,7 +29,7 @@ personal agent, answers questions about all of the user's projects together.
 | Personal agent section | `src/personal-agent/` | One conversation per user about all of their projects, answered by the user's personal agent or from the records. Implements `PersonalAgentService`. |
 | Hermes agents | `src/hermes/`, `deploy/hermes/` | Optional. One project agent per user and project, behind the per-project assistant, and one personal agent per user: naming, the gateway client, and the agent manager that creates homes. Implements `AgentDirectory`. |
 | Web | `src/web/`, `public/` | Fastify pages and JSON API. No business rules of its own. |
-| Composition | `src/compose.ts`, `src/server.ts` | Wires real implementations together from `AppConfig`. |
+| Composition | `src/compose.ts`, `src/startup.ts`, `src/server.ts` | Wires real implementations together from `AppConfig`, and starts and stops the site. |
 
 ## Two modes
 
@@ -50,7 +50,8 @@ personal agent, answers questions about all of the user's projects together.
    flag. `skipped`, `unsupported`, `error` and a failed job are shown as such and never
    counted as a pass. A missing check is not a fix.
 3. **A finding is `verified_fixed` only** when one run of the same check reported the item
-   satisfied (a pass that did not report it says nothing about it) on a commit that descends, as confirmed by GitHub, from every commit
+   satisfied (a pass that did not report it says nothing about it, and neither does a session-cookie
+   pass whose evidence does not show a confirmed sign-in) on a commit that descends, as confirmed by GitHub, from every commit
    where the problem was observed. A run on one of those commits, or on a commit whose
    relation to any of them is unknown, resolves nothing. The status is projected from all
    stored results, so it does not depend on the order runs finish in; when several runs
@@ -58,8 +59,10 @@ personal agent, answers questions about all of the user's projects together.
    under the same rule, and only when that review's coverage shows that the flagged file was
    read. A comparison never calls a pair "Verified fixed" while the finding itself is open.
 4. **Secrets stay on the trusted server.** GitHub tokens are encrypted at rest and never
-   reach the browser, the lab, a model prompt or a log line. Evidence never contains cookie
-   values, passwords or tokens.
+   reach the browser, the lab, a model prompt or a log line. What the lab itself puts in
+   evidence never holds the values of cookies it received or its synthetic password. App output
+   and source lines kept as evidence are redacted before they are stored, by patterns: a secret
+   in a shape no pattern knows can still get through (see "Security" in the README).
 5. **The lab decides nothing from user input** beyond the commit and the list of approved
    check ids. No request carries a command, a path, a mount, a network or a URL to probe.
    The input-logging check takes its routes from `bugfinder.json` inside the snapshot, accepts
@@ -75,8 +78,8 @@ personal agent, answers questions about all of the user's projects together.
 
 ## The personal agent section
 
-`GET /agent` shows the page and `POST /agent/ask` takes a question. It sits beside the
-per-project assistant (`/projects/:projectId/assistant`) and does not change it.
+`GET /agent` shows the page and `POST /agent/chats/<chat id or "new">/ask` takes a question. It
+sits beside the per-project assistant (`/projects/:projectId/assistant`) and does not change it.
 
 - **Its own agent.** Each user has one personal agent, separate from all of their project
   agents, with its own home and memory. `AgentDirectory.personalClientFor` returns its client.
@@ -94,11 +97,20 @@ per-project assistant (`/projects/:projectId/assistant`) and does not change it.
 - **Storage.** Messages are stored per user in `personal_agent_messages`, each in one chat.
 - **Chats.** Table `chats` holds the chats of both places: a personal chat has no project, an
   assistant chat has one. Every message row names its chat, and deleting a chat deletes its
-  messages. A question names its chat, asks for a new one, or joins the chat with the newest
-  message (`src/chats/index.ts`); a chat is created with its first question, never before.
+  messages. A question names its chat or asks for a new one (`src/chats/index.ts`); a chat is
+  created with its first question, never before.
   Only the exchanges of that chat go into the prompt. A chat with a question that has no answer
   yet cannot be deleted. The migration that added the table put each existing conversation into
-  one chat titled "Earlier conversation".
+  one chat titled "Earlier conversation". Table `earlier_chats` says which chat that is, since a
+  title can be edited: `POST /agent/ask` and `POST /projects/:projectId/assistant/ask`, which only
+  pages from before chats send to, put their question there. With no earlier conversation they
+  start a chat; when the earlier chat was deleted, or may have been, they store nothing and
+  answer with the typed question and the chats to choose from.
+  A site of the version before chats, still running after a newer one upgraded the database,
+  stores its messages without a chat. Two triggers in the database put each of them, as it is
+  stored, into the chat of the question with the same turn id, or else into the earlier
+  conversation, which is made when there is none. The migration that adds the triggers does the
+  same for messages left without a chat by an upgrade before it.
 - **No agent.** In fixture mode, and in live mode without an agent host, answers come straight
   from the records and the page says so. There is no fallback to the bare model, because the
   section is about the person's own agent.
@@ -117,7 +129,9 @@ per-project assistant (`/projects/:projectId/assistant`) and does not change it.
   the database closes (`stopAnswering` in `src/compose.ts`, at most 15 seconds). A run is recorded
   in `agent_runs` from before it is started until it is over and its session is deleted. Rows
   found at a start are runs left behind: they are stopped and their sessions deleted before their
-  agent is asked anything else. No question is ever asked again by the site itself.
+  agent is asked anything else. The rows do not say whose run it is, so only the one website that
+  holds the lock next to the database and has its port does this (`src/startup.ts`); the same goes
+  for the interrupted jobs of the in-process lab. No question is ever asked again by the site itself.
 - **No reply.** When the agent cannot be reached or set up, does not pass the checks made
   before a question, or its run fails, times out or ends without an answer, the user gets an
   outage notice followed by an answer from the records.

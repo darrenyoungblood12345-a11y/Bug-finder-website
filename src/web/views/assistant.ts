@@ -5,8 +5,8 @@ import type { SafeHtml } from '../html.ts';
 import { formatTime } from '../labels.ts';
 import { csrfField, layout, notice } from '../layout.ts';
 import type { PageContext } from '../layout.ts';
-import { NEWEST_MESSAGE_ID, askAction, chatHead, chatLayout, newChatIntro } from './chats.ts';
-import type { ChatListView } from './chats.ts';
+import { NEWEST_MESSAGE_ID, askAction, chatHead, chatLayout, newChatIntro, whichChatForm } from './chats.ts';
+import type { ChatChoiceView, ChatListView } from './chats.ts';
 
 export interface AssistantView {
   project: Project;
@@ -29,6 +29,8 @@ export interface AssistantView {
   notes: ProjectNote[];
   /** A question that was not accepted, with the reason. */
   refused?: { reason: string; question: string } | null;
+  /** Set when it was refused for not saying which chat it is for: the chats to choose from, in place of a chat. */
+  whichChat?: ChatChoiceView | null;
   /** Something else that was asked of a chat and not done (a title, a delete), as a sentence. */
   problem?: string | null;
 }
@@ -104,6 +106,7 @@ export function renderAssistant(ctx: PageContext, view: AssistantView): string {
             <div class="prewrap">${linkCitations(m.content, m.citations)}</div>
           </li>`,
         )}</ol>`;
+  const choice = view.whichChat ? whichChatForm(ctx, base, view.whichChat, { label: 'Question', question: refused?.question ?? '', waiting: ASKING }) : null;
   return layout(ctx, {
     section: 'projects',
     title: chat ? `${chat.title} - Assistant: ${project.repoFullName}` : `Assistant: ${project.repoFullName}`,
@@ -113,7 +116,7 @@ export function renderAssistant(ctx: PageContext, view: AssistantView): string {
       ${view.problem ? notice('error', view.problem) : ''}
       ${notice('info', statusLine(view))}
       <p class="muted">This assistant is about this project only. To ask about all of your projects together, open the <a href="/agent">Personal agent</a> page.</p>
-      ${chatLayout(
+      ${choice ?? chatLayout(
         view.chats,
         html`${chat ? html`${chatHead(ctx, base, chat, messages.length)}${conversation}` : newChatIntro(ctx, base, { heading: 'New chat about this project', starters: ASSISTANT_STARTERS, waiting: ASKING })}
           <form method="post" action="${askAction(base, chat)}" class="stack-form" data-waiting="${ASKING}">

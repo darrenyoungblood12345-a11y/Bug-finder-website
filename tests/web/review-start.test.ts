@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { C1, C2, SHOP, addProject, closeWorlds, formValue, makeWorld, reviewForm, signIn } from './helpers.ts';
+import { LabRejectedError } from '../../src/core/errors.ts';
+import { scriptedLab } from '../reviews/helpers.ts';
+import { C1, C2, SHOP, addProject, closeWorlds, formValue, makeWorld, reviewForm, signIn, userIdOf } from './helpers.ts';
 
 afterEach(closeWorlds);
 
@@ -74,5 +76,37 @@ describe('concurrent-api-review-replays-both-report-created: the API status code
     ]);
     expect([a.status, b.status].sort()).toEqual([200, 201]);
     expect(a.json().run.id).toBe(b.json().run.id);
+  });
+});
+
+describe('a review the lab refuses', () => {
+  it.each([
+    ['nobody opened it: it is not recorded', false],
+    ['somebody opened it meanwhile: it is listed as incomplete, and the page does not deny that', true],
+  ])('%s', async (_name, opened) => {
+    const lab = scriptedLab();
+    let refuse!: () => void;
+    let reached!: () => void;
+    const submitting = new Promise<void>((resolve) => (reached = resolve));
+    const answer = new Promise<void>((resolve) => (refuse = resolve));
+    lab.submit = async () => {
+      reached();
+      await answer;
+      throw new LabRejectedError('check_not_allowed', 'No.');
+    };
+    const world = makeWorld({ lab });
+    const alex = await signIn(world.app);
+    const projectId = await addProject(alex, SHOP.id);
+    const response = alex.post(`/projects/${projectId}/reviews`, { ...(await reviewForm(alex, projectId, C1)) });
+    await submitting;
+    const [run] = world.services.store.listRuns(userIdOf(world, alex), projectId);
+    if (opened) expect((await alex.get(`/runs/${run!.id}`)).status).toBe(200);
+    refuse();
+    const page = await response;
+    expect(page.status).toBe(502);
+    expect(page.body).toContain('The lab refused this review (check_not_allowed), so it did not run.');
+    expect(page.body).not.toContain('Nothing was recorded');
+    expect(page.body.includes(`/runs/${run!.id}`)).toBe(opened);
+    expect((await alex.get(`/runs/${run!.id}`)).status).toBe(opened ? 200 : 404);
   });
 });

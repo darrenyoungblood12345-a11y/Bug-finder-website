@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { orAborted } from '../core/abort.ts';
-import { InferenceUnavailableError } from '../core/errors.ts';
+import { InferenceUnavailableError, UnusableReplyError } from '../core/errors.ts';
 import type { AgentRun, ModelChatRequest, ModelChatResponse, ModelClient, Store } from '../core/ports.ts';
 import { estimateTokens } from '../model/client.ts';
 import { replyReserveTokens } from '../model/limits.ts';
@@ -75,8 +75,9 @@ const tokenCount = z.number().int().min(0).max(1_000_000_000);
 const statusSchema = z.object({
   status: z.string(),
   output: z.string().nullable().optional(),
-  // What the whole run asked of the agent's model, on a completed run. Counts that cannot be
-  // read are no reason to lose the answer: they read as not sent.
+  // What the whole run asked of the agent's model. Hermes 0.19.0 sends it with a completed run,
+  // also when its answer is missing or cut short, and not with a failed or cancelled one. Counts
+  // that cannot be read are no reason to lose the answer: they read as not sent.
   usage: z.object({ input_tokens: tokenCount, output_tokens: tokenCount, total_tokens: tokenCount.optional() }).nullable().optional().catch(undefined),
 });
 type RunStatus = z.infer<typeof statusSchema>;
@@ -90,6 +91,12 @@ function usageOf(status: RunStatus): ModelChatResponse['usage'] {
   const usage = status.usage;
   if (!usage || (usage.input_tokens === 0 && usage.output_tokens === 0)) return null;
   return { promptTokens: usage.input_tokens, completionTokens: usage.output_tokens, ...(usage.total_tokens ? { totalTokens: usage.total_tokens } : {}) };
+}
+
+/** The outage a run without an answer ends in. What the run used goes along when Hermes reported it. */
+function noAnswer(message: string, status: RunStatus): InferenceUnavailableError {
+  const usage = usageOf(status);
+  return usage ? new UnusableReplyError(message, usage) : new InferenceUnavailableError(message);
 }
 
 /** A run in one of these states will not touch the agent's home again. */
@@ -112,11 +119,12 @@ export class AgentHttpError extends InferenceUnavailableError {
  * The answer was given up on (too slow, cancelled, or the run could no longer be followed)
  * while the run may still have been going. `settled` resolves, and never rejects, once Hermes
  * reports the run ended or the watch gave up; until then nothing else should be sent to this
- * agent, so that its home keeps a single writer.
+ * agent, so that its home keeps a single writer. It resolves to what the run used when Hermes
+ * reported that at the end, else to null.
  */
 export class AgentRunAbandonedError extends InferenceUnavailableError {
-  readonly settled: Promise<void>;
-  constructor(message: string, settled: Promise<void>) {
+  readonly settled: Promise<ModelChatResponse['usage']>;
+  constructor(message: string, settled: Promise<ModelChatResponse['usage']>) {
     super(message);
     this.settled = settled;
   }
@@ -230,19 +238,23 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
     void cleanup.then(() => cleanups.delete(cleanup));
   }
 
-  /** Asks Hermes to stop the run, then watches until it has ended or the watch gives up. */
-  async function settle(runId: string): Promise<void> {
+  /** Asks Hermes to stop the run, then watches until it has ended or the watch gives up. Resolves to what the run used, if that was reported. */
+  async function settle(runId: string): Promise<ModelChatResponse['usage']> {
     try {
       await discard(await control('POST', `/v1/runs/${runId}/stop`));
     } catch {
       // The status below still tells whether the run ended.
     }
     const giveUpAt = now() + settleMs;
+    let usage: ModelChatResponse['usage'] = null;
     let wait = POLL_FIRST_MS;
     for (;;) {
       const status = await readStatus(runId);
       if (status === 'gone') break; // the host restarted or forgot the run: nothing is running, but its session may remain
-      if (status && ENDED.has(status.status)) break;
+      if (status && ENDED.has(status.status)) {
+        usage = usageOf(status);
+        break;
+      }
       if (now() >= giveUpAt) {
         deps.logger?.warn(`hermes: agent ${endpoint.agentName} did not confirm that a stopped run ended`);
         break;
@@ -251,6 +263,7 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
       wait = Math.min(wait * 2, POLL_MAX_MS);
     }
     await forget(runId);
+    return usage;
   }
 
   async function cleanUpAfterRestart(run: AgentRun): Promise<void> {
@@ -316,7 +329,11 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
 
     record((runs) => runs.setAgentRunId(recordId, runId));
 
-    const abandon = (message: string) => new AgentRunAbandonedError(message, settle(runId).then(over).catch(() => undefined));
+    const ended = (usage: ModelChatResponse['usage']) => {
+      over();
+      return usage;
+    };
+    const abandon = (message: string) => new AgentRunAbandonedError(message, settle(runId).then(ended).catch(() => null));
     let wait = POLL_FIRST_MS;
     let failedPolls = 0;
     for (;;) {
@@ -334,16 +351,16 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
         if (status.status === 'completed') {
           forgetLater(runId, over);
           const content = status.output ?? '';
-          if (!content.trim()) throw new InferenceUnavailableError('The agent returned an empty answer');
+          if (!content.trim()) throw noAnswer('The agent returned an empty answer', status);
           // Hermes puts this notice first when the model said nothing, and after a blank line when
           // the model stopped part-way. Either way the text is not an answer.
-          if (content.split('\n').some((line) => line.trimStart().startsWith(HERMES_NO_REPLY_PREFIX))) throw new InferenceUnavailableError('The agent could not produce an answer (its model returned nothing usable)');
+          if (content.split('\n').some((line) => line.trimStart().startsWith(HERMES_NO_REPLY_PREFIX))) throw noAnswer('The agent could not produce an answer (its model returned nothing usable)', status);
           return { content, model: endpoint.agentName, usage: usageOf(status) };
         }
         if (status.status === 'failed' || status.status === 'cancelled') {
           forgetLater(runId, over);
           // The run's own error text is not passed on: it can quote the model server's reply.
-          throw new InferenceUnavailableError('The agent could not finish an answer (its model may be unavailable)');
+          throw noAnswer('The agent could not finish an answer (its model may be unavailable)', status);
         }
         // An agent with only its memory tool never needs an approval. Asking for one means
         // the agent is not set up as intended, so the run is stopped, not approved.

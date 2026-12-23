@@ -22,6 +22,7 @@ function site(host: FakeHost, store: ReturnType<typeof openStore>, options: Part
     runs: store,
     ...options,
   });
+  agents.recover!();
   return { agents, warnings };
 }
 

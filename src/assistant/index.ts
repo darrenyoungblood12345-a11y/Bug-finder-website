@@ -5,7 +5,7 @@ import { newId } from '../core/ids.ts';
 import { AgentBusyError, InferenceUnavailableError, NotFoundError, ValidationError } from '../core/errors.ts';
 import type { AgentDirectory, AssistantService, ModelChatResponse, ModelClient, ReviewService, Store } from '../core/ports.ts';
 import type { AssistantMessage, Chat, Citation, Mode, Project, RunReport, User } from '../core/types.ts';
-import { recordTokenUse } from '../stats/record.ts';
+import { recordTokenUse, recordUnansweredUse } from '../stats/record.ts';
 import { checkModelCitations, checkOutcomeClaims, markUnverified, withoutCopiedNotes, withoutUnverifiedNote } from './citations.ts';
 import { buildAssistantPrompt, DEFAULT_PROMPT_RUNS, MAX_HISTORY_PAIRS } from './prompt.ts';
 import { buildChangeSummary, openFindingLine, runOutcomeLine } from './summary.ts';
@@ -270,15 +270,17 @@ export function createAssistantService(deps: {
     // would only be refused, so the model is not asked.
     if (!prompt.fits) return [recordsInstead(agents ? AGENT_TOO_LARGE_TEXT : TOO_LARGE_TEXT)];
 
+    const call = { userId: user.id, mode, source: 'assistant' as const, projectId, model: chatModel.describe().model ?? 'unnamed model' };
     let response: ModelChatResponse;
     try {
       response = await chatModel.chat({ system: prompt.system, messages: prompt.messages });
     } catch (error) {
       if (!(error instanceof InferenceUnavailableError)) throw error;
+      recordUnansweredUse(store, call, error);
       if (error instanceof AgentBusyError) return [recordsInstead(AGENT_BUSY_TEXT)];
       return outageAnswer();
     }
-    recordTokenUse(store, { userId: user.id, mode, source: 'assistant', projectId, model: chatModel.describe().model ?? response.model }, response);
+    recordTokenUse(store, call, response);
     const reply = withoutCopiedNotes(response.content);
 
     // A blank reply, or one the server says stopped at its output limit, is not an answer: a

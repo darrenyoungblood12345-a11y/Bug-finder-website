@@ -6,6 +6,7 @@ import { ContainerError, createContainerProvisioner } from '../../src/hermes/con
 import type { ContainerSettings } from '../../src/hermes/containers.ts';
 import { agentNameFor, containerKeyFor, containerModelTokenFor, doorAccessKeyFor, doorControlKeyFor, personalAgentNameFor, userContainerNameFor } from '../../src/hermes/names.ts';
 import { fakeDocker } from './fake-docker.ts';
+import type { FakeDocker } from './fake-docker.ts';
 
 const KEY_SECRET = 'k'.repeat(48);
 const MODEL_KEY = 'model-key-that-only-the-door-may-hold';
@@ -30,7 +31,7 @@ function setup(overrides: Partial<ContainerSettings> = {}, options: { evictGrace
   const now = () => time.t;
   const docker = fakeDocker(DOOR_PORT, now);
   const settings: ContainerSettings = {
-    instance: 'bftest',
+    instance: 'bugfinder',
     dataDir,
     agentImage: 'bugfinder-agent:test',
     doorImage: 'bugfinder-door:test',
@@ -66,6 +67,34 @@ function setup(overrides: Partial<ContainerSettings> = {}, options: { evictGrace
   return { docker, settings, dataDir, time, log, build, containers: build() };
 }
 
+const idIn = (dataDir: string) => fs.readFileSync(path.join(dataDir, 'install-id'), 'utf8').trim();
+const DOOR = 'bugfinder-door';
+
+/** What Docker has and what a storage folder has, to see that nothing was changed. */
+const worldOf = (docker: FakeDocker, dataDir: string) => ({
+  containers: [...docker.containers.values()].map((c) => ({ name: c.name, running: c.running, networks: [...c.networks], args: c.args })),
+  networks: [...docker.networks.keys()],
+  volumes: [...docker.volumes].map(([name, volume]) => ({ name, ...volume })),
+  folder: fs.readdirSync(dataDir, { recursive: true }).map(String).sort(),
+});
+
+/** Makes it look as a version without install ids leaves it. */
+function withoutIds(docker: FakeDocker, dataDir: string): void {
+  for (const all of [docker.containers, docker.networks, docker.volumes]) for (const { labels } of all.values()) delete labels['bugfinder.install'];
+  fs.rmSync(path.join(dataDir, 'install-id'), { force: true });
+}
+
+/** Another storage folder: empty, or a copy of one. */
+function folder(copyOf?: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bf-containers-'));
+  made.push(dir);
+  if (copyOf !== undefined) fs.cpSync(copyOf, dir, { recursive: true });
+  return dir;
+}
+
+/** The container has kept something in the user's storage, as it does from its first start. */
+const remember = (dataDir: string, container: string) => fs.writeFileSync(path.join(dataDir, 'homes', container, 'hermes'), 'kept');
+
 const code = (promise: Promise<unknown>) =>
   promise.then(
     () => 'no error',
@@ -77,16 +106,16 @@ describe('container manager: the agent door', () => {
     const { docker, containers, log } = setup();
     await containers.start();
 
-    const door = docker.containers.get('bftest-door');
+    const door = docker.containers.get('bugfinder-door');
     expect(door?.running).toBe(true);
     expect(door?.image).toBe('bugfinder-door:test');
     const args = door?.args.join(' ') ?? '';
-    for (const flag of ['--read-only', '--cap-drop ALL', '--security-opt no-new-privileges', '--user 10001:10001', '--network bftest-door', `--publish 127.0.0.1:${DOOR_PORT}:8080`, '--pids-limit 128', '--memory 128m']) {
+    for (const flag of ['--read-only', '--cap-drop ALL', '--security-opt no-new-privileges', '--user 10001:10001', '--network bugfinder-door', `--publish 127.0.0.1:${DOOR_PORT}:8080`, '--pids-limit 128', '--memory 128m']) {
       expect(args).toContain(flag);
     }
     expect(args).not.toContain('--privileged');
     expect(args).not.toContain('docker.sock');
-    expect(docker.networks.get('bftest-door')).toMatchObject({ internal: false, labels: { 'bugfinder.role': 'door-net', 'bugfinder.instance': 'bftest' } });
+    expect(docker.networks.get('bugfinder-door')).toMatchObject({ internal: false, labels: { 'bugfinder.role': 'door-net', 'bugfinder.instance': 'bugfinder' } });
     expect(log.some((line) => line.includes('agent door started'))).toBe(true);
   });
 
@@ -100,7 +129,7 @@ describe('container manager: the agent door', () => {
     for (const command of docker.commands) for (const secret of secrets) expect(command).not.toContain(secret);
 
     // They travel in the command's environment, and each only to the container that needs it.
-    expect(docker.containers.get('bftest-door')?.env).toEqual({ DOOR_MODEL_BASE_URL: 'http://models.internal:8000/v1', DOOR_MODEL_API_KEY: MODEL_KEY, DOOR_CONTROL_KEY: doorControlKeyFor(KEY_SECRET) });
+    expect(docker.containers.get('bugfinder-door')?.env).toEqual({ DOOR_MODEL_BASE_URL: 'http://models.internal:8000/v1', DOOR_MODEL_API_KEY: MODEL_KEY, DOOR_CONTROL_KEY: doorControlKeyFor(KEY_SECRET) });
     expect(docker.containers.get(ALICE)?.env).toEqual({ API_SERVER_KEY: containerKeyFor(KEY_SECRET, ALICE), AGENT_MODEL_TOKEN: containerModelTokenFor(KEY_SECRET, ALICE) });
     for (const call of docker.calls) {
       const name = call.args[0] === 'run' ? call.args[call.args.indexOf('--name') + 1] : null;
@@ -114,12 +143,12 @@ describe('container manager: the agent door', () => {
     await containers.ensure(ALICE, ALICE_OWN);
     await containers.ensure(BOB, BOB_OWN);
     docker.containers.get(BOB)!.running = false; // ended while no manager was looking
-    const doorBefore = docker.containers.get('bftest-door');
+    const doorBefore = docker.containers.get('bugfinder-door');
 
     const next = build();
     await next.start();
 
-    expect(docker.containers.get('bftest-door')).toBe(doorBefore);
+    expect(docker.containers.get('bugfinder-door')).toBe(doorBefore);
     expect(next.running()).toEqual([ALICE]);
     expect(docker.containers.has(BOB)).toBe(false);
     expect(docker.networks.has(`${BOB}-net`)).toBe(false);
@@ -130,12 +159,12 @@ describe('container manager: the agent door', () => {
     const { docker, containers, build } = setup();
     await containers.start();
     await containers.ensure(ALICE, ALICE_OWN);
-    const doorBefore = docker.containers.get('bftest-door');
+    const doorBefore = docker.containers.get('bugfinder-door');
 
     const next = build({ modelBaseUrl: 'http://other-models.internal:8000/v1' });
     await next.start();
 
-    const door = docker.containers.get('bftest-door');
+    const door = docker.containers.get('bugfinder-door');
     expect(door).not.toBe(doorBefore);
     expect(door?.env.DOOR_MODEL_BASE_URL).toBe('http://other-models.internal:8000/v1');
     expect(next.running()).toEqual([]);
@@ -156,7 +185,7 @@ describe('container manager: the agent door', () => {
     await other.start().catch(() => undefined);
 
     expect(docker.containers.get(ALICE)?.running).toBe(true);
-    expect(docker.containers.get('bftest-door')?.running).toBe(true);
+    expect(docker.containers.get('bugfinder-door')?.running).toBe(true);
   });
 
   it('does not start without Docker', async () => {
@@ -208,13 +237,13 @@ describe('container manager: one container per user', () => {
     expect(container?.args.filter((arg) => arg === '--volume' || arg === '-v' || arg === '--mount')).toEqual(['--volume']);
 
     // No way out of its network, and this machine is not on it either.
-    expect(docker.networks.get(`${ALICE}-net`)).toEqual({ internal: true, hostOnIt: false, ipv6: false, bridge: `bfu${ALICE.slice(4, 16)}`, labels: { 'bugfinder.role': 'agent-net', 'bugfinder.instance': 'bftest' } });
+    expect(docker.networks.get(`${ALICE}-net`)).toEqual({ internal: true, hostOnIt: false, ipv6: false, bridge: `bfu${ALICE.slice(4, 16)}`, labels: { 'bugfinder.role': 'agent-net', 'bugfinder.instance': 'bugfinder', 'bugfinder.install': idIn(dataDir) } });
     expect(`bfu${ALICE.slice(4, 16)}`).toHaveLength(15); // as long as an interface name may be
     expect([...(container?.networks ?? [])]).toEqual([`${ALICE}-net`]);
-    expect(docker.containers.get('bftest-door')?.networks.has(`${ALICE}-net`)).toBe(true);
-    expect(docker.commands).toContain(`network connect --alias door ${ALICE}-net bftest-door`);
+    expect(docker.containers.get('bugfinder-door')?.networks.has(`${ALICE}-net`)).toBe(true);
+    expect(docker.commands).toContain(`network connect --alias door ${ALICE}-net bugfinder-door`);
 
-    expect(docker.volumes.get(ALICE)).toEqual({ device: path.join(dataDir, 'homes', ALICE), labels: { 'bugfinder.role': 'agent-data', 'bugfinder.instance': 'bftest' } });
+    expect(docker.volumes.get(ALICE)).toEqual({ device: path.join(dataDir, 'homes', ALICE), labels: { 'bugfinder.role': 'agent-data', 'bugfinder.instance': 'bugfinder', 'bugfinder.install': idIn(dataDir) } });
     expect(fs.statSync(path.join(dataDir, 'homes', ALICE)).isDirectory()).toBe(true);
   });
 
@@ -252,7 +281,7 @@ describe('container manager: one container per user', () => {
     const before = docker.commands.length;
 
     const pairs: Array<[string, string]> = [
-      ['bftest-door', ALICE_OWN],
+      ['bugfinder-door', ALICE_OWN],
       [ALICE_OWN, ALICE_OWN],
       [`${ALICE} --privileged`, ALICE_OWN],
       [`${ALICE}\n`, ALICE_OWN],
@@ -407,8 +436,8 @@ describe('container manager: one container per user', () => {
 
     docker.keepsHostOff = true;
     docker.networks.clear();
-    docker.networks.set('bftest-door', { internal: false, hostOnIt: true, ipv6: false, bridge: null, labels: {} });
-    const mine = { 'bugfinder.instance': 'bftest' };
+    docker.networks.set('bugfinder-door', { internal: false, hostOnIt: true, ipv6: false, bridge: null, labels: {} });
+    const mine = { 'bugfinder.instance': 'bugfinder' };
     // Somebody made a network under Bob's name, open to the world.
     docker.networks.set(`${BOB}-net`, { internal: false, hostOnIt: false, ipv6: false, bridge: null, labels: mine });
     expect(await code(containers.ensure(BOB, BOB_OWN))).toBe('start_failed');
@@ -476,13 +505,13 @@ describe('container manager: one container per user', () => {
     const { docker, containers, log } = setup();
     await containers.start();
     await containers.ensure(ALICE, ALICE_OWN);
-    const doorBefore = docker.containers.get('bftest-door');
-    docker.containers.get('bftest-door')!.running = false; // it crashed
+    const doorBefore = docker.containers.get('bugfinder-door');
+    docker.containers.get('bugfinder-door')!.running = false; // it crashed
 
     expect(await containers.ensure(BOB, BOB_OWN)).toEqual({ created: true });
 
-    expect(docker.containers.get('bftest-door')).not.toBe(doorBefore);
-    expect(docker.containers.get('bftest-door')?.running).toBe(true);
+    expect(docker.containers.get('bugfinder-door')).not.toBe(doorBefore);
+    expect(docker.containers.get('bugfinder-door')?.running).toBe(true);
     expect(containers.running()).toEqual([BOB]);
     expect(docker.containers.has(ALICE)).toBe(false);
     expect(log.some((line) => line.includes('the agent door does not answer: starting it again'))).toBe(true);
@@ -589,7 +618,7 @@ describe('container manager: only a few run at the same time', () => {
     expect(containers.running()).toEqual([BOB]);
     expect(docker.containers.has(ALICE)).toBe(false);
     expect(docker.networks.has(`${ALICE}-net`)).toBe(false);
-    expect(docker.containers.get('bftest-door')?.networks.has(`${ALICE}-net`)).toBe(false);
+    expect(docker.containers.get('bugfinder-door')?.networks.has(`${ALICE}-net`)).toBe(false);
     expect(docker.volumes.has(ALICE)).toBe(true);
     expect(log.some((line) => line.includes(`container ${ALICE} stopped after 601 s without a question`))).toBe(true);
 
@@ -631,12 +660,307 @@ describe('container manager: storage that is not there', () => {
   });
 });
 
+describe('container manager: storage that was moved', () => {
+  it('regression: does not take over a container that still uses the old folder', async () => {
+    const { docker, containers, build, dataDir, log } = setup();
+    await containers.start();
+    await containers.ensure(ALICE, ALICE_OWN);
+    remember(dataDir, ALICE);
+    const door = docker.containers.get(DOOR);
+
+    const moved = folder(dataDir);
+    const next = build({ dataDir: moved });
+    await next.start();
+
+    // Kept running, it would go on writing to the folder that is no longer looked at.
+    expect(next.running()).toEqual([]);
+    expect(docker.containers.has(ALICE)).toBe(false);
+    expect(docker.containers.get(DOOR)).toBe(door);
+    expect(log.some((line) => line.includes(`container ${ALICE} is stopped: its storage is not the one in ${moved}`))).toBe(true);
+
+    expect(await next.ensure(ALICE, ALICE_OWN)).toEqual({ created: false });
+    expect(docker.volumes.get(ALICE)?.device).toBe(path.join(moved, 'homes', ALICE));
+    expect(fs.existsSync(path.join(dataDir, 'homes', ALICE, 'hermes'))).toBe(true); // the old copy is left as it was
+  });
+
+  it('regression: gives a user no empty memory in place of one that was not copied', async () => {
+    const { docker, containers, build, dataDir, log } = setup({ maxRunning: 3 });
+    await containers.start();
+    await containers.ensure(ALICE, ALICE_OWN);
+    await containers.ensure(BOB, BOB_OWN);
+    for (const user of [ALICE, BOB]) remember(dataDir, user);
+    const moved = folder(dataDir);
+    fs.rmSync(path.join(moved, 'homes', BOB), { recursive: true });
+
+    const next = build({ dataDir: moved });
+    await next.start();
+    expect(log.some((line) => line.startsWith('WARN 1 user(s) have their storage in another folder'))).toBe(true);
+    expect(await next.ensure(ALICE, ALICE_OWN)).toEqual({ created: false });
+
+    expect(await code(next.ensure(BOB, BOB_OWN))).toBe('storage_moved');
+    expect(docker.containers.has(BOB)).toBe(false);
+    expect(docker.volumes.get(BOB)?.device).toBe(path.join(dataDir, 'homes', BOB));
+    expect(log.some((line) => line.includes(`"docker volume rm ${BOB}"`))).toBe(true);
+    // An empty folder, as a copy leaves it that was not allowed to read the old one, is no better.
+    fs.mkdirSync(path.join(moved, 'homes', BOB));
+    expect(await code(next.ensure(BOB, BOB_OWN))).toBe('storage_moved');
+
+    // Both ways out that the message names.
+    fs.cpSync(path.join(dataDir, 'homes', BOB), path.join(moved, 'homes', BOB), { recursive: true });
+    expect(await next.ensure(BOB, BOB_OWN)).toEqual({ created: false });
+    expect(docker.volumes.get(BOB)?.device).toBe(path.join(moved, 'homes', BOB));
+    // A user who has never been here is no reason for doubt.
+    expect(await next.ensure(CAROL, CAROL_OWN)).toEqual({ created: true });
+  });
+
+  it('regression: does not start on a new folder that nothing was copied to', async () => {
+    const { docker, containers, build, dataDir, log } = setup();
+    await containers.start();
+    await containers.ensure(ALICE, ALICE_OWN);
+    withoutIds(docker, dataDir);
+    const empty = folder();
+    const before = worldOf(docker, empty);
+
+    // The same settings but for the folder: it is the same install, and still not one to start.
+    expect(await code(build({ dataDir: empty }).start())).toBe('other_install');
+    expect(worldOf(docker, empty)).toEqual(before);
+    expect(log.at(-1)).toContain(path.join(dataDir, 'homes', ALICE));
+  });
+
+  it('knows the same folder again by another path', async () => {
+    const { docker, containers, build, dataDir } = setup();
+    await containers.start();
+    await containers.ensure(ALICE, ALICE_OWN);
+    const link = `${dataDir}-link`;
+    fs.symlinkSync(dataDir, link);
+    made.push(link);
+    const alice = docker.containers.get(ALICE);
+
+    const next = build({ dataDir: link });
+    await next.start();
+    expect(next.running()).toEqual([ALICE]);
+    expect(docker.containers.get(ALICE)).toBe(alice);
+  });
+
+  it('starts nothing when Docker does not say where the storage is', async () => {
+    const { docker, containers } = setup();
+    await containers.start();
+    const real = docker.run;
+    docker.run = async (args, options) => (args.slice(0, 2).join(' ') === 'volume inspect' ? { code: 124, stdout: '', stderr: '' } : real(args, options));
+    expect(await code(containers.ensure(ALICE, ALICE_OWN))).toBe('docker_unavailable');
+    expect(docker.volumes.has(ALICE)).toBe(false);
+    expect(docker.containers.has(ALICE)).toBe(false);
+  });
+});
+
+describe('container manager: two installs on one Docker', () => {
+  const SECOND = { doorPort: DOOR_PORT + 1, keySecret: 'z'.repeat(48), modelBaseUrl: 'http://elsewhere.internal/v1' };
+
+  it('regression: keeps everything of a named install apart, even for the same user', async () => {
+    const { docker, containers, build } = setup();
+    await containers.start();
+    await containers.ensure(ALICE, ALICE_OWN);
+    const first = [docker.containers.get(DOOR), docker.containers.get(ALICE)];
+
+    const dataDir = folder();
+    const other = build({ ...SECOND, instance: 'staging', dataDir });
+    await other.start();
+    expect(await other.ensure(ALICE, ALICE_OWN)).toEqual({ created: true });
+
+    // By the name in requests outside, by a name of its own in Docker.
+    expect(other.running()).toEqual([ALICE]);
+    expect([...docker.containers.keys()].sort()).toEqual([DOOR, ALICE, 'staging-door', `staging-${ALICE}`].sort());
+    expect([...docker.networks.keys()].sort()).toEqual([DOOR, `${ALICE}-net`, 'staging-door', `staging-${ALICE}-net`].sort());
+    expect(docker.volumes.get(`staging-${ALICE}`)?.device).toBe(path.join(dataDir, 'homes', ALICE));
+    const started = docker.containers.get(`staging-${ALICE}`);
+    expect(started?.args).toContain(`staging-${ALICE}:/data`);
+    expect(started?.args).toContain(`--network-alias=${ALICE}`);
+    expect(started?.env.API_SERVER_KEY).toBe(containerKeyFor(SECOND.keySecret, ALICE));
+    const bridges = [docker.networks.get(`${ALICE}-net`)?.bridge, docker.networks.get(`staging-${ALICE}-net`)?.bridge];
+    expect(new Set(bridges).size).toBe(2);
+    for (const bridge of bridges) expect(bridge).toMatch(/^bfu[0-9a-f]{12}$/);
+
+    // A read for the stats page looks at its own storage, too.
+    await other.sweep();
+    docker.containers.delete(`staging-${ALICE}`);
+    const later = build({ ...SECOND, instance: 'staging', dataDir });
+    await later.start();
+    await later.readStats(ALICE, [ALICE_OWN]).catch(() => undefined);
+    expect(docker.commands.at(-1)).toContain(`--volume staging-${ALICE}:/data:ro`);
+
+    // Changed settings of the one replace its own door and nothing of the other.
+    await build({ ...SECOND, instance: 'staging', dataDir, modelBaseUrl: 'http://changed.internal/v1' }).start();
+    expect(docker.containers.get('staging-door')?.env.DOOR_MODEL_BASE_URL).toBe('http://changed.internal/v1');
+    expect([docker.containers.get(DOOR), docker.containers.get(ALICE)]).toEqual(first);
+    expect(first.map((c) => c?.running)).toEqual([true, true]);
+  });
+
+  it.each([
+    ['that carries its id', false, true],
+    ['from a version without ids', true, true],
+    ['from a version without ids that nobody has asked anything yet', true, false],
+  ])('regression: under the same name, touches nothing of an install %s', async (_what, old, asked) => {
+    const { docker, containers, build, dataDir, log } = setup();
+    await containers.start();
+    if (asked) await containers.ensure(ALICE, ALICE_OWN);
+    if (old) withoutIds(docker, dataDir);
+    const empty = folder();
+    const before = worldOf(docker, empty);
+
+    expect(await code(build({ ...SECOND, dataDir: empty }).start())).toBe('other_install');
+
+    expect(worldOf(docker, empty)).toEqual(before);
+    expect(log.at(-1)).toContain('AGENT_INSTANCE');
+  });
+
+  it('regression: does not start its door again over one that another install has put there', async () => {
+    const { docker, containers } = setup();
+    await containers.start();
+    const door = docker.containers.get(DOOR)!;
+    door.running = false;
+    door.labels['bugfinder.install'] = 'f'.repeat(32);
+    expect(await code(containers.ensure(ALICE, ALICE_OWN))).toBe('other_install');
+    expect(docker.containers.get(DOOR)).toBe(door);
+  });
+
+  it('takes over what a version without ids left running, as it is', async () => {
+    const { docker, containers, build, dataDir } = setup();
+    await containers.start();
+    await containers.ensure(ALICE, ALICE_OWN);
+    withoutIds(docker, dataDir);
+    const before = [docker.containers.get(DOOR), docker.containers.get(ALICE)];
+
+    const next = build();
+    await next.start();
+    expect([docker.containers.get(DOOR), docker.containers.get(ALICE)]).toEqual(before);
+    expect(next.running()).toEqual([ALICE]);
+    expect(idIn(dataDir)).toMatch(/^[0-9a-f]{32}$/);
+    expect(fs.statSync(path.join(dataDir, 'install-id')).mode & 0o077).toBe(0);
+
+    // Also when a setting changed with the update: its users' storage is in this folder.
+    const changed = build({ modelBaseUrl: 'http://changed.internal/v1' });
+    await changed.start();
+    expect(docker.containers.get(DOOR)?.labels['bugfinder.install']).toBe(idIn(dataDir));
+  });
+
+  it.each([['with ids', false], ['without ids', true]])('starts after an update that removed the door and the containers of a version %s', async (_what, old) => {
+    const { docker, containers, build, dataDir } = setup();
+    await containers.start();
+    await containers.ensure(ALICE, ALICE_OWN);
+    if (old) withoutIds(docker, dataDir);
+    for (const name of [DOOR, ALICE]) {
+      docker.containers.get(name)?.networks.clear();
+      docker.containers.delete(name);
+    }
+    docker.imageIds.set('bugfinder-door:test', 'sha256:new');
+
+    const next = build();
+    await next.start();
+    expect(docker.containers.get(DOOR)).toMatchObject({ running: true, imageId: 'sha256:new' });
+    expect(docker.networks.has(`${ALICE}-net`)).toBe(false);
+    expect(await next.health()).toMatchObject({ ok: true, doorImage: 'sha256:new' });
+    expect(await next.ensure(ALICE, ALICE_OWN)).toEqual({ created: false });
+  });
+
+  it('finds its id again when the storage was put back without it, but not in an empty place', async () => {
+    const { docker, containers, build, dataDir } = setup();
+    await containers.start();
+    await containers.ensure(ALICE, ALICE_OWN);
+    const id = idIn(dataDir);
+    fs.rmSync(path.join(dataDir, 'install-id'));
+    await build().start();
+    expect(idIn(dataDir)).toBe(id);
+
+    // The place of a drive that is not mounted: there, and empty.
+    fs.renameSync(dataDir, `${dataDir}.drive`);
+    made.push(`${dataDir}.drive`);
+    fs.mkdirSync(dataDir);
+    expect(await code(build().start())).toBe('other_install');
+    expect(fs.readdirSync(dataDir)).toEqual([]);
+    expect(docker.containers.get(ALICE)?.running).toBe(true);
+  });
+
+  it('does not take over from the install it was copied from while that one runs', async () => {
+    const { docker, containers, build, dataDir, log } = setup();
+    await containers.start();
+    await containers.ensure(ALICE, ALICE_OWN);
+    remember(dataDir, ALICE);
+    const copy = folder(dataDir);
+    const before = worldOf(docker, copy);
+    // Any process that is not this one and runs: the one that started the tests.
+    fs.writeFileSync(path.join(dataDir, 'manager.lock'), JSON.stringify({ pid: process.ppid, token: 'a'.repeat(32), bootId: null, procStart: null, startedAt: '' }));
+
+    expect(await code(build({ dataDir: copy }).start())).toBe('other_install');
+    expect(worldOf(docker, copy)).toEqual(before);
+    expect(log.at(-1)).toContain('another agent manager still runs');
+
+    fs.rmSync(path.join(dataDir, 'manager.lock'));
+    await build({ dataDir: copy }).start();
+  });
+});
+
+describe('container manager: the image of the door', () => {
+  const rebuild = (docker: FakeDocker) => docker.imageIds.set('bugfinder-door:test', 'sha256:rebuilt');
+
+  it('regression: replaces the door at the next start when its image was built again under the same tag', async () => {
+    const { docker, containers, build, log } = setup();
+    await containers.start();
+    await containers.ensure(ALICE, ALICE_OWN);
+    expect(await containers.health()).toMatchObject({ ok: true, doorImage: 'sha256:abc' });
+    rebuild(docker);
+
+    const next = build();
+    await next.start();
+    expect(docker.containers.get(DOOR)?.imageId).toBe('sha256:rebuilt');
+    expect(await next.health()).toMatchObject({ ok: true, doorImage: 'sha256:rebuilt' });
+    expect(log.some((line) => line.includes('was built again since the agent door was started'))).toBe(true);
+    // As for changed settings: a new door knows none of the users' networks.
+    expect(docker.containers.has(ALICE)).toBe(false);
+    expect(docker.volumes.has(ALICE)).toBe(true);
+    const door = docker.containers.get(DOOR);
+    await build().start();
+    expect(docker.containers.get(DOOR)).toBe(door);
+  });
+
+  it('keeps a door that fits otherwise when its image cannot be looked up', async () => {
+    const { docker, containers, build, log } = setup();
+    await containers.start();
+    await containers.ensure(ALICE, ALICE_OWN);
+    const door = docker.containers.get(DOOR);
+    docker.images.delete('bugfinder-door:test');
+
+    const next = build();
+    await next.start();
+    expect(docker.containers.get(DOOR)).toBe(door);
+    expect(next.running()).toEqual([ALICE]);
+    expect(log.some((line) => line.startsWith('WARN the image bugfinder-door:test could not be looked up'))).toBe(true);
+  });
+
+  it('does not end what is under way for a newer door when the old one only missed some checks', async () => {
+    const { docker, containers } = setup();
+    await containers.start();
+    await containers.ensure(ALICE, ALICE_OWN);
+    const door = docker.containers.get(DOOR);
+    rebuild(docker);
+    let misses = 3;
+    const realFetch = docker.fetch;
+    docker.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).endsWith('/_door/health') && misses-- > 0) throw new TypeError('fetch failed');
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    await containers.ensure(BOB, BOB_OWN);
+    expect(docker.containers.get(DOOR)).toBe(door);
+    expect(containers.running()).toEqual([ALICE, BOB].sort());
+  });
+});
+
 describe('container manager: health', () => {
   it('is ok when Docker, both images and the door are there, and starts nothing to find out', async () => {
     const { docker, containers } = setup();
     await containers.start();
     const before = docker.containers.size;
-    expect(await containers.health()).toEqual({ ok: true, problem: null });
+    expect(await containers.health()).toEqual({ ok: true, problem: null, doorImage: 'sha256:abc' });
     expect(docker.containers.size).toBe(before);
   });
 
@@ -650,10 +974,10 @@ describe('container manager: health', () => {
   it('says when the door or Docker does not answer, and asks again only after a while', async () => {
     const { docker, containers, time } = setup();
     await containers.start();
-    docker.containers.get('bftest-door')!.running = false;
+    docker.containers.get('bugfinder-door')!.running = false;
     expect(await containers.health()).toEqual({ ok: false, problem: 'the agent door does not answer' });
 
-    docker.containers.get('bftest-door')!.running = true;
+    docker.containers.get('bugfinder-door')!.running = true;
     expect((await containers.health()).ok).toBe(false); // the answer of a moment ago
     time.t += 10_001;
     expect((await containers.health()).ok).toBe(true);
@@ -686,5 +1010,47 @@ describe('container manager: bringing memory along', () => {
     await containers.importMemory(ALICE, ALICE_SHOP, { 'MEMORY.md': 'first' });
     expect(await code(containers.importMemory(ALICE, ALICE_SHOP, { 'MEMORY.md': 'second' }))).toBe('has_memory');
     expect(docker.memory.get(`${ALICE}/${ALICE_SHOP}`)).toEqual({ 'MEMORY.md': 'first' });
+  });
+
+  it('regression: tells a finished import from one that is cut off, and from memory that is in the way', async () => {
+    const { docker, containers } = setup();
+    await containers.start();
+    const bring = () => containers.importMemory(ALICE, ALICE_SHOP, { 'MEMORY.md': 'old', 'USER.md': 'old' });
+    const answers = (body: object, exit = 3) => (docker.importScript = () => ({ code: exit, stdout: `${JSON.stringify(body)}\n`, stderr: '' }));
+
+    answers({ error: 'has_memory', state: 'already' });
+    expect(await bring()).toEqual({ written: [], already: true });
+    answers({ error: 'has_memory', state: 'conflict' });
+    expect(await code(bring())).toBe('memory_conflict');
+    answers({ error: 'partial', written: ['MEMORY.md'], missing: ['USER.md'] });
+    expect(await code(bring())).toBe('import_partial');
+    answers({ error: 'write_failed' });
+    expect(await code(bring())).toBe('import_failed');
+    // An image from before these answers only says that there is memory: not that all of it came along.
+    answers({ error: 'has_memory' });
+    expect(await code(bring())).toBe('has_memory');
+    // It was ended in the middle, or fell over: nobody knows how far it came.
+    docker.importScript = () => ({ code: 137, stdout: '', stderr: '' });
+    expect(await code(bring())).toBe('import_failed');
+  });
+
+  it('regression: asks the newer script when the image was built again since the container was started', async () => {
+    const { docker, containers } = setup();
+    await containers.start();
+    await containers.ensure(ALICE, ALICE_SHOP);
+    // What the scripts of the two images say of the same storage.
+    docker.importScript = () => {
+      const newer = docker.containers.get(ALICE)?.imageId === 'sha256:newer';
+      return newer ? { code: 0, stdout: '{"written": ["USER.md"]}\n', stderr: '' } : { code: 3, stdout: '{"error": "has_memory"}\n', stderr: '' };
+    };
+    const bring = () => containers.importMemory(ALICE, ALICE_SHOP, { 'MEMORY.md': 'old', 'USER.md': 'old' });
+
+    // The image is still the one the container runs on: there is nothing better to ask.
+    expect(await code(bring())).toBe('has_memory');
+    expect(docker.commands.filter((command) => command.startsWith('stop'))).toEqual([]);
+
+    docker.imageIds.set('bugfinder-agent:test', 'sha256:newer');
+    expect(await bring()).toEqual({ written: ['USER.md'] });
+    expect(containers.running()).toEqual([ALICE]);
   });
 });

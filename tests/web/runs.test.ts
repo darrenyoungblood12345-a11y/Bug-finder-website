@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { CHECK_CATALOG } from '../../src/checks/catalog.ts';
+import { fixedClock } from '../../src/core/clock.ts';
 import { LabUnavailableError } from '../../src/core/errors.ts';
 import type { LabAdapter } from '../../src/core/ports.ts';
 import { createFixtureGitHubProvider } from '../../src/github/index.ts';
@@ -9,6 +10,7 @@ import { createLabEngine } from '../../src/lab/engine.ts';
 import { createFixtureExecutor } from '../../src/lab/executors/fixture.ts';
 import { createMemoryJobStore } from '../../src/lab/job-store.ts';
 import type { LabEngine } from '../../src/lab/ports.ts';
+import { cookieResult, scriptedLab } from '../reviews/helpers.ts';
 import { C1, C2, C3, NOTES, SHOP, addProject, closeWorlds, finishRun, formValue, makeWorld, reviewForm, signIn, startReview, userIdOf } from './helpers.ts';
 
 const engines: LabEngine[] = [];
@@ -246,5 +248,93 @@ describe('run pages', () => {
     }
     const done = await finishRun(world, alex, runId);
     expect(done.body).not.toContain('http-equiv="refresh"');
+  });
+});
+
+describe('what a run changed in findings', () => {
+  async function shop() {
+    const clock = fixedClock();
+    const lab = scriptedLab();
+    const github = createFixtureGitHubProvider();
+    const compare = github.compareCommits.bind(github);
+    const world = makeWorld({ clock, lab, github });
+    const alex = await signIn(world.app);
+    const projectId = await addProject(alex, SHOP.id);
+    const changes = async (runId: string) => {
+      const { body } = await alex.get(`/runs/${runId}`);
+      return body.slice(body.indexOf('What this run changed in findings')).split('</section>')[0]!.match(/<li>.*?<\/li>/gs) ?? [];
+    };
+    return {
+      changes,
+      store: world.services.store,
+      findingPage: async () => (await alex.get(`/findings/${world.services.store.listFindings(userIdOf(world, alex), projectId)[0]!.id}`)).body,
+      finding: () => world.services.store.listFindings(userIdOf(world, alex), projectId)[0]!,
+      relationsKnown(known: boolean) {
+        github.compareCommits = known ? compare : async () => { throw new Error('compare failed'); };
+      },
+      async review(sha: string, outcome: 'pass' | 'fail', result = cookieResult(outcome)) {
+        lab.nextResults = [result];
+        const runId = await startReview(alex, projectId, sha, ['session-cookie-httponly@1']);
+        await changes(runId);
+        clock.advance(60_000);
+        return runId;
+      },
+    };
+  }
+
+  it('is one statement per finding when a pass that did not count at first counts later', async () => {
+    const { review, changes, relationsKnown } = await shop();
+    await review(C1, 'fail');
+    relationsKnown(false);
+    const late = await review(C2, 'pass');
+    const [before] = await changes(late);
+    expect(before).toContain('the finding stays open. <span class="muted">Recorded 2026-12-19 12:01:00 UTC. State now: Open.</span>');
+    relationsKnown(true);
+    await review(C2, 'pass');
+    const after = await changes(late);
+    expect(after).toHaveLength(1);
+    expect(after[0]).toContain('</a>: Verified fixed. ');
+    expect(after[0]).toContain('Recorded 2026-12-19 12:02:00 UTC. State now: Verified fixed.');
+    expect(after[0]).toContain('Recorded before that: 2026-12-19 12:01:00 UTC, Check passed on a commit that is not newer (not counted as a fix).');
+    expect(after[0]).not.toContain('stays open');
+  });
+
+  it('says the state now where a later run changed it', async () => {
+    const { review, changes } = await shop();
+    const first = await review(C1, 'fail');
+    const fixed = await review(C2, 'pass');
+    expect((await changes(first))[0]).toContain(`State now: Verified fixed, by <a href="/runs/${fixed}">another run</a>.`);
+    expect((await changes(fixed))[0]).toContain('State now: Verified fixed.');
+    await review(C3, 'fail');
+    const [withdrawn] = await changes(fixed);
+    expect(withdrawn).toContain('</a>: Verified fixed. ');
+    expect(withdrawn).toContain('Recorded 2026-12-19 12:01:00 UTC. State now: Open.');
+  });
+
+  it('names a finding that older records credit to this run without an event, as its export does', async () => {
+    const { review, changes, store, finding } = await shop();
+    await review(C1, 'fail');
+    await review(C2, 'pass');
+    const later = await review(C3, 'pass');
+    expect(await changes(later)).toEqual([]);
+    store.updateFinding(finding().id, { resolvedRunId: later });
+    const [item] = await changes(later);
+    expect(item).toContain('</a>: Verified fixed. The records name this run as the one that settled it, but not when.');
+  });
+
+  it('says, as the page of the finding does, when a fix rests on a result that is not evidence any more', async () => {
+    const { review, changes, store, finding, findingPage } = await shop();
+    await review(C1, 'fail');
+    const unconfirmed = cookieResult('pass');
+    unconfirmed.observations[0]!.evidence[0]!.data = { attributes: ['Path=/'] };
+    const old = await review(C2, 'pass', unconfirmed);
+    expect(finding().status).toBe('open');
+    store.updateFinding(finding().id, { status: 'verified_fixed', resolvedRunId: old }); // as the site of that time did
+    expect((await changes(old))[0]).toContain('It no longer counts as evidence of a fix');
+    expect(await findingPage()).toContain('It no longer counts as evidence of a fix');
+
+    const confirmed = await review(C3, 'pass');
+    expect((await changes(confirmed))[0]).not.toContain('no longer counts');
+    expect(await findingPage()).not.toContain('no longer counts');
   });
 });

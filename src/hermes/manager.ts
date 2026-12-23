@@ -104,8 +104,8 @@ export interface AgentProvisioner {
    * `failed` counts homes that could not be: each is logged, and its files are as they were.
    */
   reconcileAll(): Promise<{ checked: number; updated: number; failed: number }>;
-  /** For the stats page: the size of the homes of the agents named, and their memory. Only reads; a name without a home reads as not set up. */
-  readStats(names: string[]): HostStatsRead;
+  /** For the stats page: the size of the homes of the agents named, and their memory. Only reads; a name without a home reads as not set up. `caller` aborts when nobody waits for it any more. */
+  readStats(names: string[], caller?: AbortSignal): Promise<HostStatsRead>;
 }
 
 /** The only variables the `hermes` command gets: none of the manager's own secrets. */
@@ -318,7 +318,7 @@ export function createAgentProvisioner(options: ProvisionerOptions): AgentProvis
       return inTurn(() => ensureNow(name, kind));
     },
     reconcileAll: () => inTurn(reconcileAllNow),
-    readStats: (names) => readProfileStats(profilesDir, names),
+    readStats: (names, caller) => readProfileStats(profilesDir, names, caller),
   };
 }
 
@@ -335,12 +335,27 @@ function containerStatus(code: ContainerError['code']): number {
   return code === 'invalid_name' ? 400 : 503;
 }
 
+/** Aborts when the connection of the request closes: nobody reads the answer after that. */
+function whenGone(reply: FastifyReply): AbortSignal {
+  const gone = new AbortController();
+  reply.raw.once('close', () => gone.abort());
+  return gone.signal;
+}
+
 /**
  * The manager serves agents in one of two ways, never both: as profiles under its own account
  * (`provisioner`), or in one container per user (`containers`). A request for the other way
  * is refused, so a website and a manager that disagree about the way never half work.
  */
-export function createManagerServer(options: { provisioner?: AgentProvisioner; containers?: ContainerProvisioner; sharedSecret: string; logger?: boolean; onError?: (message: string) => void }): FastifyInstance {
+export function createManagerServer(options: {
+  provisioner?: AgentProvisioner;
+  containers?: ContainerProvisioner;
+  sharedSecret: string;
+  logger?: boolean;
+  onError?: (message: string) => void;
+  /** With containers: false until the manager knows what Docker runs. It then says "not ready", and nothing else. */
+  ready?: () => boolean;
+}): FastifyInstance {
   if (typeof options.sharedSecret !== 'string' || options.sharedSecret.length < MIN_SECRET_LENGTH) {
     throw new Error(`the agent manager secret must be at least ${MIN_SECRET_LENGTH} characters`);
   }
@@ -372,10 +387,16 @@ export function createManagerServer(options: { provisioner?: AgentProvisioner; c
   const wrongWay = (reply: FastifyReply) => sendError(reply, 409, 'wrong_isolation', 'The agent manager keeps agents apart in another way than this request expects (AGENT_ISOLATION).');
 
   if (containers) {
+    const starting = () => options.ready?.() === false;
+    const healthRoutes: string[] = [MANAGER_ROUTES.health, MANAGER_ROUTES.personalHealth];
+    app.addHook('onRequest', async (request, reply) => {
+      if (starting() && !healthRoutes.includes(request.routeOptions.url ?? '')) return sendError(reply, 503, 'starting', 'The agent manager is still starting.');
+    });
     const health = async () => {
-      const { ok, problem } = await containers.health();
+      if (starting()) return { ok: false, isolation: 'containers' };
+      const { ok, problem, doorImage } = await containers.health();
       if (!ok && problem) options.onError?.(`not ready: ${problem}`);
-      return { ok, isolation: 'containers' };
+      return { ok, isolation: 'containers', door_image: doorImage };
     };
     app.get(MANAGER_ROUTES.health, health);
     app.get(MANAGER_ROUTES.personalHealth, health);
@@ -406,7 +427,7 @@ export function createManagerServer(options: { provisioner?: AgentProvisioner; c
       const names = statsAgentNames(request.query.agent);
       if (!isUserContainerName(container) || names === null) return sendError(reply, 400, 'invalid_name', 'Not the name of a user container and of its agents.');
       try {
-        const { read, measuredAt, capMb } = await containers.readStats(container, names);
+        const { read, measuredAt, capMb } = await containers.readStats(container, names, whenGone(reply));
         return statsReply('containers', read, capMb, new Date(measuredAt).toISOString());
       } catch (err) {
         if (err instanceof ContainerError) return sendError(reply, containerStatus(err.code), err.code, err.message);
@@ -427,8 +448,12 @@ export function createManagerServer(options: { provisioner?: AgentProvisioner; c
   app.get<{ Querystring: { agent?: unknown } }>('/v1/stats', async (request, reply) => {
     const names = statsAgentNames(request.query.agent);
     if (names === null) return sendError(reply, 400, 'invalid_name', 'Not the names of agents.');
+    const caller = whenGone(reply);
     try {
-      return statsReply('profiles', profiles.readStats(names), null, new Date().toISOString());
+      const read = await profiles.readStats(names, caller);
+      if (!read.complete && !caller.aborted) options.onError?.('stats: not all of the agent homes asked about could be measured');
+      if (read.agents === null) options.onError?.('stats: the memory of the agents asked about could not be read');
+      return statsReply('profiles', read, null, new Date().toISOString());
     } catch (err) {
       // The caller learns nothing about the host's files; the operator's own log does.
       options.onError?.(`stats: the agent homes could not be read: ${err instanceof Error ? err.message : String(err)}`);

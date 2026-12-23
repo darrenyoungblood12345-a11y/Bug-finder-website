@@ -1,6 +1,7 @@
+import { findCatalogEntry } from '../checks/catalog.ts';
 import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
-import type { StatsPeriodId, Store, TokenUseSource, TokenUseStat } from '../core/ports.ts';
+import type { ReviewGaps, ReviewModelUse, StatsPeriodId, Store, TokenUseSource, TokenUseStat } from '../core/ports.ts';
 import type { Mode, ModelUsage, TokenSum } from '../core/types.ts';
 import type { StatSource } from './index.ts';
 
@@ -38,6 +39,19 @@ function ofReview(usage: ModelUsage): TokenSum {
   };
 }
 
+/** The failures that say that the review did not run at all (see src/reviews/index.ts). */
+const DID_NOT_RUN: ReadonlySet<string | null> = new Set(['lab_refused', 'lab_not_submitted']);
+
+/** What is missing of a review's use, or null when nothing is: also when none of its checks could have asked a model. */
+function gapOf(review: ReviewModelUse): keyof ReviewGaps | null {
+  // Of a check that this version does not know, nobody can say here that it asks no model.
+  if (!review.checksRequested.some((check) => findCatalogEntry(check)?.needsModel ?? true)) return null;
+  if (review.usage === 'unreadable') return 'unreadable';
+  const ran = review.state !== 'queued' && !DID_NOT_RUN.has(review.failureCode);
+  if (review.usage === null && ran) return 'notReported';
+  return review.attempt > 1 ? 'earlierAttemptsLost' : null;
+}
+
 export interface TokenUseDeps {
   store: Pick<Store, 'sumTokenUse' | 'firstTokenUseAt' | 'listReviewModelUse'>;
   mode: Mode;
@@ -52,14 +66,18 @@ export function tokenUse(deps: TokenUseDeps, userId: string): TokenUseStat {
   const periods = TOKEN_PERIODS.map(({ id, days }) => {
     const since = days === null ? undefined : new Date(now - days * DAY_MS).toISOString();
     const sums = new Map<TokenUseSource, TokenSum>(TOKEN_SOURCES.map((source) => [source, nothing()]));
+    const reviewGaps: ReviewGaps = { notReported: 0, unreadable: 0, earlierAttemptsLost: 0 };
     // A review counts under the time it finished (or, unfinished, started): ISO times in UTC compare as text.
     for (const review of reviews) {
       if (since !== undefined && review.at < since) continue;
+      const gap = gapOf(review);
+      if (gap) reviewGaps[gap] += 1;
+      if (review.usage === null || review.usage === 'unreadable') continue;
       for (const usage of review.usage) sums.set('reviews', add(sums.get('reviews') as TokenSum, ofReview(usage)));
     }
     for (const { source, ...sum } of store.sumTokenUse(userId, mode, since)) sums.set(source, add(sums.get(source) ?? nothing(), sum));
     const rows = TOKEN_SOURCES.map((source) => ({ source, ...(sums.get(source) as TokenSum) }));
-    return { id, rows, total: rows.reduce<TokenSum>(add, nothing()) };
+    return { id, rows, total: rows.reduce<TokenSum>(add, nothing()), reviewGaps };
   });
   return { periods, answersCountedSince: store.firstTokenUseAt(userId, mode) };
 }

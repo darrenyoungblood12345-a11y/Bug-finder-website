@@ -2,7 +2,8 @@
 // container as `node probe.mjs <baseUrl>` with the credentials in the environment.
 // It reports facts about the sign-in response. Cookie values never leave this module.
 // With `--inputs <plan.json>` it signs in as the repository declared and posts the lab's
-// submissions instead, reporting status codes only.
+// submissions instead, reporting status codes only. Either way it is done, with whatever it has,
+// by LAB_PROBE_ENDS_AT (milliseconds since the epoch) when that is set.
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
@@ -34,6 +35,82 @@ function requestSignal(timeoutMs, outer) {
   const signals = [AbortSignal.timeout(timeoutMs)];
   if (outer) signals.push(outer);
   return AbortSignal.any(signals);
+}
+
+/** The sign-in, then the page it led to with its cookies and without them. */
+const SIGN_IN_REQUESTS = 3;
+/** The sign-in with a wrong password, the same page, then the page that attempt led to, twice. */
+const WRONG_PASSWORD_REQUESTS = 4;
+/** The declared route as a stranger and as the refused attempt sees it. */
+const CONTROL_POSTS = 2;
+
+/**
+ * The most requests a probe makes once the app answers. `inputs` is the plan of the input probe,
+ * null for the sign-in probe. A request added to a probe has to be counted here.
+ */
+export function probeRequests(inputs) {
+  if (!inputs) return SIGN_IN_REQUESTS + WRONG_PASSWORD_REQUESTS;
+  if (!inputs.signIn) return inputs.submissions.length;
+  return SIGN_IN_REQUESTS + WRONG_PASSWORD_REQUESTS + CONTROL_POSTS + inputs.submissions.length;
+}
+
+/** For everything in a probe that is not waiting for the app. */
+const PROBE_MARGIN_MS = 1_000;
+
+/**
+ * The longest a probe takes when every request takes as long as it may. This is the one place
+ * that says so: whoever runs a probe takes its own limit from here.
+ */
+export function probeTimeMs({ startupTimeoutMs, requestTimeoutMs, inputs }) {
+  return startupTimeoutMs + probeRequests(inputs) * requestTimeoutMs + PROBE_MARGIN_MS;
+}
+
+/**
+ * How long one step may take when `leftMs` are left for it and the steps after it: its own limit
+ * while those still fit at their longest (`laterMs`), otherwise at most half of what is left.
+ */
+export function stepTimeMs(ownMs, leftMs, laterMs) {
+  return Math.max(0, Math.min(ownMs, Math.max(leftMs - laterMs, leftMs / 2)));
+}
+
+/** With less time than this, a request is not started. */
+const MIN_REQUEST_MS = 20;
+
+/**
+ * Gives every request of a probe its time limit, so that the probe is done by `endsAt`. Normally
+ * that is `requestTimeoutMs` each. `ranOut()` says that time was too short for that: a request
+ * was not made, or not waited for as long as it should have been. What it would have shown is
+ * then unknown.
+ */
+function createPace({ endsAt, requests, requestTimeoutMs, signal }) {
+  let later = requests;
+  let ranOut = false;
+  return {
+    ranOut: () => ranOut,
+    async waitForApp(base, startupTimeoutMs) {
+      const limitMs = Math.floor(stepTimeMs(startupTimeoutMs, endsAt - Date.now(), requests * requestTimeoutMs));
+      if (await waitUntilReachable(base, limitMs, requestTimeoutMs, signal)) return null;
+      if (signal?.aborted) return 'probe stopped before the app answered';
+      if (limitMs < startupTimeoutMs) ranOut = true;
+      return `no HTTP response within ${limitMs} ms`;
+    },
+    /** `send` gets the signal that ends its request. Rejects without calling it when no time is left. */
+    async request(send) {
+      later = Math.max(0, later - 1);
+      const limitMs = Math.floor(stepTimeMs(requestTimeoutMs, endsAt - Date.now(), later * requestTimeoutMs));
+      const cut = limitMs < requestTimeoutMs;
+      if (cut && limitMs < MIN_REQUEST_MS) {
+        ranOut = true;
+        throw new Error('no time was left for this request');
+      }
+      try {
+        return await send(requestSignal(limitMs, signal));
+      } catch (err) {
+        if (cut && err?.name === 'TimeoutError') ranOut = true;
+        throw err;
+      }
+    },
+  };
 }
 
 async function discardBody(response) {
@@ -129,9 +206,9 @@ async function waitUntilReachable(baseUrl, startupTimeoutMs, requestTimeoutMs, s
 
 /**
  * @param {{ baseUrl: string, username: string, password: string, startupTimeoutMs?: number,
- *   requestTimeoutMs?: number, signal?: AbortSignal }} options
+ *   requestTimeoutMs?: number, endsAt?: number, signal?: AbortSignal }} options
  */
-export async function runSignInProbe({ baseUrl, username, password, startupTimeoutMs = 20_000, requestTimeoutMs = 5_000, signal }) {
+export async function runSignInProbe({ baseUrl, username, password, startupTimeoutMs = 20_000, requestTimeoutMs = 5_000, endsAt, signal }) {
   let base;
   try {
     base = new URL(baseUrl);
@@ -139,25 +216,31 @@ export async function runSignInProbe({ baseUrl, username, password, startupTimeo
   } catch {
     return { reachable: false, signIn: null, error: 'invalid base URL' };
   }
+  const pace = createPace({
+    endsAt: endsAt ?? Date.now() + probeTimeMs({ startupTimeoutMs, requestTimeoutMs, inputs: null }),
+    requests: probeRequests(null),
+    requestTimeoutMs,
+    signal,
+  });
+  const report = (result) => (pace.ranOut() ? { ...result, outOfTime: true } : result);
 
-  const reachable = await waitUntilReachable(base, startupTimeoutMs, requestTimeoutMs, signal);
-  if (!reachable) {
-    const error = signal?.aborted ? 'probe stopped before the app answered' : `no HTTP response within ${startupTimeoutMs} ms`;
-    return { reachable: false, signIn: null, error };
-  }
+  const unreachable = await pace.waitForApp(base, startupTimeoutMs);
+  if (unreachable !== null) return report({ reachable: false, signIn: null, error: unreachable });
 
   let signIn;
   let jar;
   let location;
   const fieldsWith = (secret) => ({ username: String(username ?? ''), password: secret });
   try {
-    const response = await fetch(new URL('/login', base), {
-      method: 'POST',
-      redirect: 'manual',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams(fieldsWith(String(password ?? ''))).toString(),
-      signal: requestSignal(requestTimeoutMs, signal),
-    });
+    const response = await pace.request((requestEnds) =>
+      fetch(new URL('/login', base), {
+        method: 'POST',
+        redirect: 'manual',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams(fieldsWith(String(password ?? ''))).toString(),
+        signal: requestEnds,
+      }),
+    );
     const headers = response.headers.getSetCookie();
     signIn = { status: response.status, ...summarizeSetCookies(headers) };
     jar = new Map();
@@ -165,15 +248,15 @@ export async function runSignInProbe({ baseUrl, username, password, startupTimeo
     location = response.headers.get('location');
     await discardBody(response);
   } catch (err) {
-    return { reachable: true, signIn: null, error: `sign-in request failed: ${describeError(err)}` };
+    return report({ reachable: true, signIn: null, error: `sign-in request failed: ${describeError(err)}` });
   }
   if (!accepted(signIn.status) || jar.size === 0) return { reachable: true, signIn, error: null };
   const followUp = followUpTarget(base, '/login', signIn.status, location);
   if (!followUp) return { reachable: true, signIn, error: null };
-  const session = await checkSession(followUp, jar, requestTimeoutMs, signal);
+  const session = await checkSession(followUp, jar, pace);
   // Last, so that an app that locks an account after a wrong password cannot spoil the real sign-in.
-  const wrong = await tryWrongPassword({ base, signInPath: '/login', fields: fieldsWith(wrongPasswordFor(password)), jar, followUp, session, requestTimeoutMs, signal });
-  return { reachable: true, signIn, session, wrongPassword: wrong.report, error: null };
+  const wrong = await tryWrongPassword({ base, signInPath: '/login', fields: fieldsWith(wrongPasswordFor(password)), jar, followUp, session, pace });
+  return report({ reachable: true, signIn, session, wrongPassword: wrong.report, error: null });
 }
 
 /** A path without the slashes at its end, so "/login/" and "/login" are the same page. */
@@ -208,10 +291,11 @@ function followUpTarget(base, signInPath, status, location) {
   return { target: 'root', url: new URL('/', base) };
 }
 
-async function statusOf(url, cookie, requestTimeoutMs, signal) {
+/** 0 when there was no answer, or no time left to ask. */
+async function statusOf(url, cookie, pace) {
   try {
     const headers = cookie ? { Cookie: cookie } : {};
-    const response = await fetch(url, { method: 'GET', redirect: 'manual', headers, signal: requestSignal(requestTimeoutMs, signal) });
+    const response = await pace.request((requestEnds) => fetch(url, { method: 'GET', redirect: 'manual', headers, signal: requestEnds }));
     await discardBody(response);
     return response.status;
   } catch {
@@ -225,9 +309,9 @@ async function statusOf(url, cookie, requestTimeoutMs, signal) {
  * status codes are reported. That alone does not tell a session from the flash cookie of a
  * refused sign-in, which can open an error page: see tryWrongPassword.
  */
-async function checkSession({ target, url }, jar, requestTimeoutMs, signal) {
-  const withCookies = await statusOf(url, cookieHeader(jar), requestTimeoutMs, signal);
-  const withoutCookies = await statusOf(url, null, requestTimeoutMs, signal);
+async function checkSession({ target, url }, jar, pace) {
+  const withCookies = await statusOf(url, cookieHeader(jar), pace);
+  const withoutCookies = await statusOf(url, null, pace);
   return { target, withCookies, withoutCookies };
 }
 
@@ -259,11 +343,11 @@ function sameNames(a, b) {
  * Reports status codes and whether the attempt set cookies of the same names; the lab decides.
  * Stops at the first request that gets no answer. `jar` in the answer is for the caller only.
  */
-async function tryWrongPassword({ base, signInPath, fields, jar, followUp, session, requestTimeoutMs, signal }) {
+async function tryWrongPassword({ base, signInPath, fields, jar, followUp, session, pace }) {
   const wrongJar = new Map();
   let answer;
   try {
-    answer = await postForm(base, signInPath, fields, wrongJar, requestTimeoutMs, signal);
+    answer = await postForm(base, signInPath, fields, wrongJar, pace);
   } catch {
     return { jar: wrongJar, report: { status: 0 } };
   }
@@ -271,11 +355,11 @@ async function tryWrongPassword({ base, signInPath, fields, jar, followUp, sessi
   const cookies = wrongJar.size > 0 ? cookieHeader(wrongJar) : null;
   if (!followUp || !session) return { jar: wrongJar, report };
   // Without cookies this is the request that was already made.
-  report.page = cookies ? await statusOf(followUp.url, cookies, requestTimeoutMs, signal) : session.withoutCookies;
+  report.page = cookies ? await statusOf(followUp.url, cookies, pace) : session.withoutCookies;
   if (report.page === 0 || !cookies) return { jar: wrongJar, report };
   const own = followUpTarget(base, signInPath, answer.status, answer.location);
   if (own?.target === 'redirect' && own.url.href !== followUp.url.href) {
-    const { withCookies, withoutCookies } = await checkSession(own, wrongJar, requestTimeoutMs, signal);
+    const { withCookies, withoutCookies } = await checkSession(own, wrongJar, pace);
     report.ownPage = { withCookies, withoutCookies };
   }
   return { jar: wrongJar, report };
@@ -351,16 +435,22 @@ function cookieHeader(jar) {
   return Array.from(jar, ([name, value]) => `${name}=${value}`).join('; ');
 }
 
-/** Posts a form with the cookies in `jar` (none when it is null), keeping what the app sets. */
-async function postForm(base, routePath, fields, jar, requestTimeoutMs, signal) {
+/**
+ * Posts a form with the cookies in `jar` (none when it is null), keeping what the app sets.
+ * `onSend` is called right before the request is made, and not when there was no time for it.
+ */
+async function postForm(base, routePath, fields, jar, pace, onSend) {
   const headers = { 'Content-Type': 'application/x-www-form-urlencoded' };
   if (jar && jar.size > 0) headers.Cookie = cookieHeader(jar);
-  const response = await fetch(new URL(routePath, base), {
-    method: 'POST',
-    redirect: 'manual',
-    headers,
-    body: new URLSearchParams(fields).toString(),
-    signal: requestSignal(requestTimeoutMs, signal),
+  const response = await pace.request((requestEnds) => {
+    onSend?.();
+    return fetch(new URL(routePath, base), {
+      method: 'POST',
+      redirect: 'manual',
+      headers,
+      body: new URLSearchParams(fields).toString(),
+      signal: requestEnds,
+    });
   });
   if (jar) keepCookies(jar, response);
   const location = response.headers.get('location');
@@ -385,10 +475,10 @@ function redirectsTo(base, signInPath, status, location) {
 const CONTROL_VALUE = 'lab control request';
 
 /** Posts the declared route once with a fixed value and no marker, with the cookies in `jar` or none. */
-async function controlPost(base, signInPath, submission, jar, requestTimeoutMs, signal) {
+async function controlPost(base, signInPath, submission, jar, pace) {
   const fields = Object.fromEntries(Object.keys(submission.fields).map((name) => [name, CONTROL_VALUE]));
   try {
-    const answered = await postForm(base, submission.path, fields, jar, requestTimeoutMs, signal);
+    const answered = await postForm(base, submission.path, fields, jar, pace);
     return { status: answered.status, toSignIn: redirectsTo(base, signInPath, answered.status, answered.location) };
   } catch {
     return { status: 0, toSignIn: false };
@@ -412,9 +502,10 @@ function accepted(status) {
  * @param {{ baseUrl: string, username: string, password: string,
  *   signIn: { path: string, usernameField: string, passwordField: string } | null,
  *   submissions: Array<{ path: string, fields: Record<string, string> }>,
- *   startupTimeoutMs?: number, requestTimeoutMs?: number, signal?: AbortSignal, onSignIn?: () => void }} options
+ *   startupTimeoutMs?: number, requestTimeoutMs?: number, endsAt?: number, signal?: AbortSignal,
+ *   onSignIn?: () => void }} options
  */
-export async function runInputProbe({ baseUrl, username, password, signIn, submissions, startupTimeoutMs = 20_000, requestTimeoutMs = 5_000, signal, onSignIn }) {
+export async function runInputProbe({ baseUrl, username, password, signIn, submissions, startupTimeoutMs = 20_000, requestTimeoutMs = 5_000, endsAt, signal, onSignIn }) {
   let base;
   try {
     base = new URL(baseUrl);
@@ -426,11 +517,17 @@ export async function runInputProbe({ baseUrl, username, password, signIn, submi
   // Said apart from an app that did not start: nothing was sent to the app.
   if (problem) return { reachable: false, signIn: null, submissions: [], error: clip(problem, MAX_ERROR), invalidPlan: true };
 
-  const reachable = await waitUntilReachable(base, startupTimeoutMs, requestTimeoutMs, signal);
-  if (!reachable) {
-    const error = signal?.aborted ? 'probe stopped before the app answered' : `no HTTP response within ${startupTimeoutMs} ms`;
-    return { reachable: false, signIn: null, submissions: [], error };
-  }
+  const inputs = { signIn, submissions };
+  const pace = createPace({
+    endsAt: endsAt ?? Date.now() + probeTimeMs({ startupTimeoutMs, requestTimeoutMs, inputs }),
+    requests: probeRequests(inputs),
+    requestTimeoutMs,
+    signal,
+  });
+  const report = (result) => (pace.ranOut() ? { ...result, outOfTime: true } : result);
+
+  const unreachable = await pace.waitForApp(base, startupTimeoutMs);
+  if (unreachable !== null) return report({ reachable: false, signIn: null, submissions: [], error: unreachable });
 
   const jar = new Map();
   let signedIn = null;
@@ -444,16 +541,19 @@ export async function runInputProbe({ baseUrl, username, password, signIn, submi
   let signInSentAt;
   if (signIn) {
     let answer;
-    signInSentAt = Date.now();
-    onSignIn?.();
+    const onSend = () => {
+      signInSentAt = Date.now();
+      onSignIn?.();
+    };
     try {
-      answer = await postForm(base, signIn.path, fieldsWith(String(password ?? '')), jar, requestTimeoutMs, signal);
+      answer = await postForm(base, signIn.path, fieldsWith(String(password ?? '')), jar, pace, onSend);
       // Names only, never values: the lab uses them to remove `name=value` from stored log lines.
       const cookieNames = [...jar.keys()].filter((name) => COOKIE_NAME.test(name)).slice(0, MAX_COOKIE_NAMES);
       signedIn = { status: answer.status, cookieCount: jar.size, cookieNames };
       signInCookies = new Map(jar);
     } catch (err) {
-      return { reachable: true, signIn: null, signInSentAt, submissions: [], error: `sign-in request failed: ${describeError(err)}` };
+      const sent = signInSentAt === undefined ? {} : { signInSentAt };
+      return report({ reachable: true, signIn: null, ...sent, submissions: [], error: `sign-in request failed: ${describeError(err)}` });
     }
     // Without a session cookie the posts would only reach the app as a stranger: none is made.
     if (!accepted(signedIn.status) || jar.size === 0) return { reachable: true, signIn: signedIn, signInSentAt, submissions: [], error: null };
@@ -462,18 +562,21 @@ export async function runInputProbe({ baseUrl, username, password, signIn, submi
     // without them (with a fixed value and no marker), which an app with a working sign-in
     // turns away.
     followUp = followUpTarget(base, signIn.path, signedIn.status, answer.location);
-    if (followUp) session = await checkSession(followUp, jar, requestTimeoutMs, signal);
-    control = await controlPost(base, signIn.path, submissions[0], null, requestTimeoutMs, signal);
+    if (followUp) session = await checkSession(followUp, jar, pace);
+    control = await controlPost(base, signIn.path, submissions[0], null, pace);
   }
 
   const results = [];
   let error = null;
   for (const submission of submissions) {
     if (signal?.aborted) break;
+    let sent = false;
     try {
-      const answered = await postForm(base, submission.path, submission.fields, jar, requestTimeoutMs, signal);
+      const answered = await postForm(base, submission.path, submission.fields, jar, pace, () => (sent = true));
       results.push({ status: answered.status, toSignIn: redirectsTo(base, signIn?.path, answered.status, answered.location) });
     } catch (err) {
+      // One entry per submission made: from here on there is no time for any.
+      if (!sent) break;
       results.push({ status: 0, toSignIn: false });
       error ??= `a submission to ${submission.path} failed: ${describeError(err)}`;
     }
@@ -482,21 +585,21 @@ export async function runInputProbe({ baseUrl, username, password, signIn, submi
   // the account, or end its sessions, after a wrong password.
   let wrongPassword;
   if (signIn) {
-    const wrong = await tryWrongPassword({ base, signInPath: signIn.path, fields: fieldsWith(wrongPasswordFor(password)), jar: signInCookies, followUp, session, requestTimeoutMs, signal });
+    const wrong = await tryWrongPassword({ base, signInPath: signIn.path, fields: fieldsWith(wrongPasswordFor(password)), jar: signInCookies, followUp, session, pace });
     wrongPassword = wrong.report;
     // The declared route as the refused attempt sees it. Without cookies that is the post of a stranger, already made.
-    if (wrongPassword.status !== 0) wrongPassword.post = wrong.jar.size > 0 ? await controlPost(base, signIn.path, submissions[0], wrong.jar, requestTimeoutMs, signal) : control;
+    if (wrongPassword.status !== 0) wrongPassword.post = wrong.jar.size > 0 ? await controlPost(base, signIn.path, submissions[0], wrong.jar, pace) : control;
   }
   const result = { reachable: true, signIn: signedIn };
   if (signInSentAt !== undefined) result.signInSentAt = signInSentAt;
   if (session) result.session = session;
   if (control) result.control = control;
   if (wrongPassword) result.wrongPassword = wrongPassword;
-  return { ...result, submissions: results, error: error && clip(error, MAX_ERROR) };
+  return report({ ...result, submissions: results, error: error && clip(error, MAX_ERROR) });
 }
 
-function positiveInt(raw, fallback) {
-  return raw && /^\d{1,7}$/.test(raw) && Number(raw) > 0 ? Number(raw) : fallback;
+function positiveInt(raw, fallback, digits = 7) {
+  return raw && /^\d+$/.test(raw) && raw.length <= digits && Number(raw) > 0 ? Number(raw) : fallback;
 }
 
 async function main() {
@@ -507,6 +610,15 @@ async function main() {
     process.exitCode = 2;
     return;
   }
+  const options = {
+    baseUrl,
+    username: process.env.LAB_SYNTHETIC_USER ?? '',
+    password: process.env.LAB_SYNTHETIC_PASSWORD ?? '',
+    startupTimeoutMs: positiveInt(process.env.LAB_PROBE_STARTUP_TIMEOUT_MS, 20_000),
+    requestTimeoutMs: positiveInt(process.env.LAB_PROBE_REQUEST_TIMEOUT_MS, 5_000),
+    endsAt: positiveInt(process.env.LAB_PROBE_ENDS_AT, undefined, 15),
+  };
+  let result;
   if (mode === '--inputs') {
     const { readFile } = await import('node:fs/promises');
     let plan;
@@ -515,26 +627,10 @@ async function main() {
     } catch {
       plan = null;
     }
-    const result = await runInputProbe({
-      baseUrl,
-      username: process.env.LAB_SYNTHETIC_USER ?? '',
-      password: process.env.LAB_SYNTHETIC_PASSWORD ?? '',
-      signIn: plan?.signIn ?? null,
-      submissions: plan?.submissions,
-      startupTimeoutMs: positiveInt(process.env.LAB_PROBE_STARTUP_TIMEOUT_MS, 20_000),
-      requestTimeoutMs: positiveInt(process.env.LAB_PROBE_REQUEST_TIMEOUT_MS, 5_000),
-    });
-    process.stdout.write(`${JSON.stringify(result)}\n`);
-    process.exitCode = 0;
-    return;
+    result = await runInputProbe({ ...options, signIn: plan?.signIn ?? null, submissions: plan?.submissions });
+  } else {
+    result = await runSignInProbe(options);
   }
-  const result = await runSignInProbe({
-    baseUrl,
-    username: process.env.LAB_SYNTHETIC_USER ?? '',
-    password: process.env.LAB_SYNTHETIC_PASSWORD ?? '',
-    startupTimeoutMs: positiveInt(process.env.LAB_PROBE_STARTUP_TIMEOUT_MS, 20_000),
-    requestTimeoutMs: positiveInt(process.env.LAB_PROBE_REQUEST_TIMEOUT_MS, 5_000),
-  });
   process.stdout.write(`${JSON.stringify(result)}\n`);
   process.exitCode = 0;
 }

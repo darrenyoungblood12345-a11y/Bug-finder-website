@@ -3,7 +3,7 @@ import { CHECK_SESSION_COOKIE_HTTPONLY, SCENARIO_SYNTHETIC_SIGN_IN } from '../..
 import type { CheckResultV1, EvidenceV1, JsonValue } from '../contract.ts';
 import type { ProbeResult, ProbeSession, ProbeWrongPassword } from '../../../lab-probe/probe.mjs';
 import { redactText } from '../redact.ts';
-import { clipText, noVerdictResult, plainText } from './common.ts';
+import { clipTail, clipText, noVerdictResult, plainText } from './common.ts';
 
 export type { ProbeResult, ProbeCookie, ProbeSession } from '../../../lab-probe/probe.mjs';
 
@@ -21,6 +21,9 @@ export const wrongPasswordSchema = z
     post: z.strictObject({ status: httpStatus, toSignIn: z.boolean() }).optional(),
   })
   .optional();
+
+/** Set by a probe that had too little time for all it does. What is missing is then unknown. */
+export const outOfTimeSchema = z.literal(true).optional();
 
 /** Shape of what the probe prints. Anything else coming out of a container is rejected. */
 export const probeResultSchema = z.strictObject({
@@ -62,6 +65,7 @@ export const probeResultSchema = z.strictObject({
     .optional(),
   wrongPassword: wrongPasswordSchema,
   error: z.string().max(1000).nullable(),
+  outOfTime: outOfTimeSchema,
 });
 
 /** How an app answers a request for a page that needs a session it does not have. */
@@ -72,6 +76,11 @@ function turnedAway(status: number): boolean {
 /** A page that opens with an attempt's cookies and not without them. */
 function opensOnlyWithCookies(page: { withCookies: number; withoutCookies: number }): boolean {
   return page.withCookies >= 200 && page.withCookies <= 299 && turnedAway(page.withoutCookies);
+}
+
+/** A page of which that may still be so, because a request that decides it got no answer. */
+function mayOpenOnlyWithCookies(page: { withCookies: number; withoutCookies: number }): boolean {
+  return page.withCookies === 0 || (page.withCookies >= 200 && page.withCookies <= 299 && page.withoutCookies === 0);
 }
 
 /**
@@ -88,13 +97,15 @@ export function wrongPasswordAnswered(control: ProbeWrongPassword | undefined): 
  * redirect, 401 or 403), and also with the cookies of a sign-in with a wrong password. The last
  * part is what tells a session from the flash cookie of a refused sign-in, which can open an
  * error page. A wrong password that sets the same cookies and opens a page of its own with them
- * is treated like the real sign-in, so nothing tells the two apart. Anything else, including no
- * follow-up or no control at all, establishes nothing.
+ * is treated like the real sign-in, so nothing tells the two apart, and the same goes when that
+ * page did not answer. Anything else, including no follow-up or no control at all, establishes
+ * nothing.
  */
 export function sessionEstablished(session: ProbeSession | undefined, control: ProbeWrongPassword | undefined): boolean {
   if (!session || !opensOnlyWithCookies(session)) return false;
   if (!wrongPasswordAnswered(control) || control.page === undefined || !turnedAway(control.page)) return false;
-  return !(control.sameCookies !== false && control.ownPage !== undefined && opensOnlyWithCookies(control.ownPage));
+  if (control.sameCookies === false || control.ownPage === undefined) return true;
+  return !opensOnlyWithCookies(control.ownPage) && !mayOpenOnlyWithCookies(control.ownPage);
 }
 
 /** Text the app chose, with secret-like values removed, as plain text. */
@@ -103,8 +114,8 @@ function safeText(text: string): string {
 }
 
 /**
- * App output for a reason: redacted, as plain text, and without a first line that clipping cut
- * in two (its start, perhaps a name that marks a secret, is gone).
+ * App output for a reason: redacted, as plain text, and without a first line that was cut
+ * in two before it got here (its start, perhaps a name that marks a secret, is gone).
  */
 function safeLogTail(tail: string): string {
   let text = tail;
@@ -136,7 +147,10 @@ export interface SessionCookieInput {
   durationMs: number;
   /** Exit code of the app process, when it had exited. */
   exitCode?: number | null;
-  /** Last lines the app wrote, already clipped by the caller. */
+  /**
+   * Last lines the app wrote, many more than are shown. They are redacted and only then clipped
+   * here: clipped first, a secret could lose the start it is recognized by.
+   */
   logTail?: string | null;
 }
 
@@ -166,6 +180,7 @@ function describeControl(control: ProbeWrongPassword | undefined): string {
   if (control === undefined) return 'no control sign-in with a wrong password was made to compare it with';
   if (!wrongPasswordAnswered(control) || !control.page) return `the control sign-in with a wrong password could not be completed (it got ${statusText(control.status)}${control.page === 0 ? ', and then no answer from that page' : ''})`;
   if (!turnedAway(control.page)) return `it answered ${statusText(control.page)} with the cookies of a sign-in with a wrong password, so it does not tell a session from a refused sign-in`;
+  if (control.ownPage && mayOpenOnlyWithCookies(control.ownPage)) return 'a sign-in with a wrong password set the same cookies and led to a page that did not answer, so nothing tells a session from a refused sign-in';
   return 'a sign-in with a wrong password set the same cookies and led to a page that opens only with them, so nothing tells a session from a refused sign-in';
 }
 
@@ -189,12 +204,15 @@ export function sessionCookieResult(input: SessionCookieInput): CheckResultV1 {
 
   if (!probe.reachable) {
     const seconds = Math.round(input.startupTimeoutMs / 100) / 10;
-    let reason = `The app did not start within ${seconds} seconds`;
+    // An app that exited did not start, however long the lab would have waited.
+    const outOfTime = probe.outOfTime === true && typeof input.exitCode !== 'number';
+    let reason = outOfTime ? `The time for this check ran out before the app had the ${seconds} seconds it may take to start` : `The app did not start within ${seconds} seconds`;
     if (typeof input.exitCode === 'number') reason += ` (it exited with code ${input.exitCode})`;
     reason += '.';
     const tail = input.logTail ? safeLogTail(input.logTail) : '';
-    if (tail) reason += ` Last output (secret-like values removed): ${clipText(tail, 500)}`;
-    return noVerdictResult(check, KIND, 'error', 'The app could not be started, so the check did not run.', reason, durationMs);
+    if (tail) reason += ` Last output (secret-like values removed): ${clipTail(tail, 500)}`;
+    const summary = outOfTime ? 'The time for this check ran out before the app answered, so it has no verdict.' : 'The app could not be started, so the check did not run.';
+    return noVerdictResult(check, KIND, 'error', summary, reason, durationMs);
   }
 
   const signIn = probe.signIn;
@@ -205,7 +223,7 @@ export function sessionCookieResult(input: SessionCookieInput): CheckResultV1 {
       KIND,
       'error',
       'The synthetic sign-in did not complete, so the check did not run.',
-      `The synthetic sign-in request did not get a response${detail}, so the cookie attribute could not be checked.`,
+      `The synthetic sign-in request did not get a response${probe.outOfTime ? ' in the time this check had left' : ''}${detail}, so the cookie attribute could not be checked.`,
       durationMs,
     );
   }
@@ -243,6 +261,7 @@ export function sessionCookieResult(input: SessionCookieInput): CheckResultV1 {
       'error',
       'The synthetic sign-in could not be confirmed, so the check has no verdict.',
       `The sign-in response (HTTP ${signIn.status}) set ${total} cookie(s), but the lab could not confirm that the sign-in succeeded. ${followUp} ` +
+        (probe.outOfTime ? `The time for this check ran out before every request that confirms it was made and answered. ` : '') +
         'The check needs the page a successful sign-in leads to (its redirect target, else the root page) to accept the session cookie, and to turn away a request without it and one with the cookies of a refused sign-in.',
       durationMs,
     );

@@ -15,6 +15,17 @@ describe('secret shapes the redactor removes', () => {
     ['mysql -u root --password rootpw2 app', 'mysql -u root --password [redacted] app'],
     ['pg_dump --pass "rootpw2" app', 'pg_dump --pass "[redacted]" app'],
     ['secret: s3cr3t pass with spaces', 'secret: [redacted]'],
+    ['connecting with password hunter2-Correct-Horse', 'connecting with password [redacted]'],
+    ['password 2024-Su#mmer was refused', 'password [redacted] was refused'],
+    ['the password is p@ssword!, port 5432', 'the password is [redacted], port 5432'],
+    ['Access denied for user svc using password "letmein now"', 'Access denied for user svc using password "[redacted]"'],
+    ["bad api key 'letmein'; token password abc123x", "bad api key '[redacted]'; token password [redacted]"],
+    ["argv: [ 'node', 'server.js', '--password', 'rootpw' ]", "argv: [ 'node', 'server.js', '--password', '[redacted]' ]"],
+    ["[ '--token',\n  'letmein', '-pin', '4711' ]", "[ '--token',\n  '[redacted]', '-pin', '[redacted]' ]"],
+    ["{ clientKey: 'letmein', encryptionKey: 'letmein' }", "{ clientKey: '[redacted]', encryptionKey: '[redacted]' }"],
+    ["{ pin: '4711', passcode: 'letmein' }", "{ pin: '[redacted]', passcode: '[redacted]' }"],
+    ['SIGNING_KEY=letmein', 'SIGNING_KEY=[redacted]'],
+    ["pin '4711' and password secret-pass-2024", "pin '[redacted]' and password [redacted]"],
   ])('output: %s', (input, expected) => {
     expect(redactedText(input, 'output')).toBe(expected);
   });
@@ -40,6 +51,19 @@ describe('ordinary words are kept', () => {
     'Open the password reset page to choose a new one.',
     'The password reset page sends a link by mail.',
     'compass heading 270, passport check done',
+    "SyntaxError: Unexpected token '}'",
+    `SyntaxError: Unexpected token '<', "<!DOCTYPE "... is not valid JSON`,
+    'SyntaxError: Unexpected token i1 in JSON at position 4711',
+    'The password is hashed with scrypt, the token with sha256-hmac.',
+    'token SessionGuard2.ts:41:17 and secret ./config2/keys were read',
+    'A password 12-character minimum, a token 3600sec lifetime, a secret v1.22.333 file',
+    'password %(password1)s, token ${TOKEN_2}, secret (HS256-based), token id=12',
+    "args: [ '--password', '--verbose' ]",
+    // Regression: advice and names in a review were hidden as if they were the value.
+    'Pin actions/checkout@v2 to a commit, pin node:22.1-slim and pin "lodash@4.17.21" as well.',
+    'The secret process.env.SECRET2 is not set, the API key X-Api-Key2 is not checked, the token refresh_token2 never expires.',
+    'The secret is 32bytes long.',
+    'pinned opinions: spinning, pinpoint 12345, mapping 3 pins',
   ])('%s', (text) => {
     expect(redactText(text, 'output')).toMatchObject({ text, redactions: [] });
   });

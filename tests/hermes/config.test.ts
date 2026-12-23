@@ -140,6 +140,13 @@ describe('settings for one container per user', () => {
     ).toMatchObject({ modelApiKey: 'example-model-key', dockerBin: '/usr/bin/docker', agentImage: 'registry.example.com/agents/bugfinder-agent:2', doorImage: 'door', doorPort: 9000, idleMs: 60_000, maxRunning: 5, storageCapMb: 1024, memoryMb: 512, cpus: 0.5, pidsLimit: 100, startTimeoutMs: 30_000 });
   });
 
+  it('gives an install a name of its own for Docker, in a shape that is safe there', () => {
+    expect(loadAgentManagerConfig({ ...MANAGER, AGENT_INSTANCE: 'staging-2' }).containers?.instance).toBe('staging-2');
+    for (const AGENT_INSTANCE of ['Staging', '2nd', '-x', '--privileged', 'a b', 'a/b', 'a_b', 'x'.repeat(32)]) {
+      expect(() => loadAgentManagerConfig({ ...MANAGER, AGENT_INSTANCE }), AGENT_INSTANCE).toThrow(/AGENT_INSTANCE must be/);
+    }
+  });
+
   it('refuses a manager that could not keep users apart or reach the model', () => {
     const without = (key: keyof typeof MANAGER) => {
       const { [key]: _unused, ...rest } = MANAGER;

@@ -1,9 +1,11 @@
+import { spawn } from 'node:child_process';
 import fs, { mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { acquireWorkerLock, breakStaleLock, ownerKeyFor, systemProbe, WorkerLockError } from '../../src/lab/worker-lock.ts';
-import type { LockProbe, LockRecord } from '../../src/lab/worker-lock.ts';
+import { breakStaleLock, ownerKeyFor, systemProbe } from '../../src/core/process-lock.ts';
+import type { LockProbe, LockRecord } from '../../src/core/process-lock.ts';
+import { acquireWorkerLock, WorkerLockError } from '../../src/lab/worker-lock.ts';
 
 const temps: string[] = [];
 function tempDir(): string {
@@ -67,11 +69,51 @@ describe('worker lock', () => {
     expect(acquireWorkerLock(container, probe(1, { 1: '10' }, 'boot-a')).held()).toBe(true);
   });
 
+  it('regression: writes the lock to the disk before it gets its name, so that a power cut leaves no empty one', () => {
+    const dir = tempDir();
+    const steps: string[] = [];
+    const fsync = fs.fsyncSync;
+    const link = fs.linkSync;
+    vi.spyOn(fs, 'fsyncSync').mockImplementation((handle) => {
+      steps.push(`flushed ${fs.fstatSync(handle).size > 0 ? 'with' : 'without'} its content`);
+      fsync(handle);
+    });
+    vi.spyOn(fs, 'linkSync').mockImplementation((from, to) => {
+      steps.push(`named ${path.basename(String(to))}`);
+      link(from, to);
+    });
+    acquireWorkerLock(dir, probe(100, { 100: '5000' }));
+    expect(steps).toEqual(['flushed with its content', 'named worker.lock']);
+  });
+
   it('refuses, rather than guess, when the lock file cannot be read', () => {
     const dir = tempDir();
     writeFileSync(path.join(dir, 'worker.lock'), 'not json');
     expect(() => acquireWorkerLock(dir, probe(200, { 200: '6000' }))).toThrow(/cannot be read/);
     expect(readFileSync(path.join(dir, 'worker.lock'), 'utf8')).toBe('not json');
+  });
+
+  it('regression: says that a lock it may not even open cannot be read, and not that others keep starting', () => {
+    const dir = tempDir();
+    fs.mkdirSync(path.join(dir, 'worker.lock')); // cannot be read, also by root; in practice it is another account's file
+    expect(() => acquireWorkerLock(dir, probe(100, { 100: 'a' }))).toThrow(/exists but cannot be read/);
+  });
+
+  it.skipIf(process.platform !== 'linux')('regression: takes over from a killed process that its parent has not collected yet', async () => {
+    const dir = tempDir();
+    // `sleep` takes the place of the shell and never asks after the shell's child.
+    const parent = spawn('sh', ['-c', 'sleep 0.01 & echo $!; exec sleep 30'], { stdio: ['ignore', 'pipe', 'ignore'] });
+    try {
+      const pid = Number(await new Promise((resolve) => parent.stdout.once('data', (data) => resolve(String(data)))));
+      await vi.waitFor(() => expect(readFileSync(`/proc/${pid}/stat`, 'utf8')).toContain(') Z '));
+      const left = { pid, token: 'a'.repeat(32), bootId: systemProbe.bootId(), procStart: systemProbe.procStart(pid), startedAt: '' };
+      fs.writeFileSync(path.join(dir, 'worker.lock'), JSON.stringify(left));
+      const lock = acquireWorkerLock(dir, systemProbe);
+      expect(lock.held()).toBe(true);
+      lock.release();
+    } finally {
+      parent.kill();
+    }
   });
 
   it('release leaves a lock that another worker has since taken', () => {
@@ -153,7 +195,7 @@ describe('worker lock', () => {
       vi.mocked(fs.renameSync).mockRestore();
       c = acquireWorkerLock(dir, probe(400, { 200: '6000', 300: '7000', 400: '8000' }));
     });
-    expect(() => breakStaleLock(lockPath, stale)).toThrow(WorkerLockError);
+    expect(() => breakStaleLock(lockPath, stale, 'lab worker')).toThrow(WorkerLockError);
 
     expect(c).not.toBeNull();
     expect(c!.held()).toBe(true);

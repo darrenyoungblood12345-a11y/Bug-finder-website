@@ -8,6 +8,8 @@ const fail = (stderr: string, code = 1): Result => ({ code, stdout: '', stderr }
 export interface FakeContainer {
   name: string;
   image: string;
+  /** What the image's name stood for when it was started. */
+  imageId: string;
   /** The whole `docker run` command it was started with. */
   args: string[];
   /** What the command's own environment held: where secrets travel. */
@@ -29,6 +31,8 @@ export interface FakeDocker {
   networks: Map<string, { internal: boolean; hostOnIt: boolean; ipv6: boolean; bridge: string | null; labels: Record<string, string> }>;
   volumes: Map<string, { device: string; labels: Record<string, string> }>;
   images: Set<string>;
+  /** What an image's name stands for: building it again gives another id. */
+  imageIds: Map<string, string>;
   /** Profiles in each user's storage, which outlives the container. */
   profiles: Map<string, Set<string>>;
   memory: Map<string, Record<string, string>>;
@@ -50,6 +54,8 @@ export interface FakeDocker {
   keepsHostOff: boolean;
   /** What ensure_agent.py prints, when a test wants something else than the usual. */
   ensureScript: ((container: string, agent: string) => Result) | null;
+  /** What import_memory.py prints, when a test wants something else than the usual. */
+  importScript: (() => Result) | null;
   /** The door's clock, and when it last saw each container asked. */
   doorNow: () => number;
   asked: Map<string, number>;
@@ -82,6 +88,14 @@ function matching<T extends { labels: Record<string, string> }>(all: Map<string,
  * Docker would, so a test can look at what was really set up, not only at what was typed.
  */
 export function fakeDocker(doorPort: number, clock: () => number): FakeDocker {
+  const idOf = (image: string) => world.imageIds.get(image) ?? 'sha256:abc';
+  /** What `ls` and `ps` print: names, with a label after them when the format asks for one. */
+  const lines = (names: string[], all: Map<string, { labels: Record<string, string> }>, args: string[]) => {
+    const label = /\{\{\.Label "([^"]+)"\}\}/.exec(valueOf(args, '--format') ?? '')?.[1];
+    return ok(names.map((name) => (label === undefined ? name : `${name}|${all.get(name)?.labels[label] ?? ''}`)).join('\n'));
+  };
+  /** The door published on a port of this machine, when it runs. */
+  const doorAt = (port: string) => [...world.containers.values()].find((c) => c.labels['bugfinder.role'] === 'door' && c.running && c.args.includes(`127.0.0.1:${port}:8080`));
   const world: FakeDocker = {
     commands: [],
     calls: [],
@@ -89,6 +103,7 @@ export function fakeDocker(doorPort: number, clock: () => number): FakeDocker {
     networks: new Map(),
     volumes: new Map(),
     images: new Set(['bugfinder-agent:test', 'bugfinder-door:test']),
+    imageIds: new Map(),
     profiles: new Map(),
     memory: new Map(),
     storageKb: () => 1500,
@@ -100,6 +115,7 @@ export function fakeDocker(doorPort: number, clock: () => number): FakeDocker {
     ipv6ByDefault: true,
     keysShownForNothing: [],
     ensureScript: null,
+    importScript: null,
     doorNow: clock,
     asked: new Map(),
     doorRequests: [],
@@ -113,17 +129,19 @@ export function fakeDocker(doorPort: number, clock: () => number): FakeDocker {
 
       if (command === 'version') return ok('29.0.0');
       if (command === 'info') return ok(world.limits);
-      if (command === 'image' && sub === 'inspect') return world.images.has(last) ? ok('sha256:abc') : fail(`Error response from daemon: No such image: ${last}`);
+      if (command === 'image' && sub === 'inspect') return world.images.has(last) ? ok(idOf(last)) : fail(`Error response from daemon: No such image: ${last}`);
 
       if (command === 'ps') {
         const names = matching(world.containers, args).filter((name) => args.includes('-a') || world.containers.get(name)?.running);
-        return ok(names.join('\n'));
+        return lines(names, world.containers, args);
       }
-      if (command === 'inspect') {
+      if (command === 'inspect' || (command === 'container' && sub === 'inspect')) {
         const container = world.containers.get(last);
-        if (!container) return fail(`Error: No such object: ${last}`);
+        // Plain `inspect` goes on to volumes and networks of that name, which have no state.
+        if (!container && command === 'inspect' && (world.networks.has(last) || world.volumes.has(last))) return fail('template parsing error: map has no entry for key "State"');
+        if (!container) return fail(command === 'inspect' ? `Error: No such object: ${last}` : `Error response from daemon: No such container: ${last}`);
         const format = valueOf(args, '--format') ?? '';
-        return ok(format.includes('Labels') ? `${container.running} ${container.labels['bugfinder.config'] ?? ''}` : String(container.running));
+        return ok(format.replaceAll('{{.State.Running}}', String(container.running)).replaceAll('{{.Image}}', container.imageId).replace(/\{\{index \.Config\.Labels "([^"]+)"\}\}/g, (_all, label: string) => container.labels[label] ?? ''));
       }
       if (command === 'run') {
         const name = valueOf(args, '--name') as string;
@@ -133,7 +151,7 @@ export function fakeDocker(doorPort: number, clock: () => number): FakeDocker {
         if (!world.networks.has(network)) return fail(`network ${network} not found`, 125);
         const volume = valueOf(args, '--volume')?.split(':')[0];
         if (volume !== undefined && !world.volumes.has(volume)) return fail(`volume ${volume} not found`, 125);
-        world.containers.set(name, { name, image: last, args, env: options.env ?? {}, labels: labelsOf(args), networks: new Set([network]), running: true });
+        world.containers.set(name, { name, image: last, imageId: idOf(last), args, env: options.env ?? {}, labels: labelsOf(args), networks: new Set([network]), running: true });
         return ok('0123456789ab');
       }
       if (command === 'stop') {
@@ -148,7 +166,7 @@ export function fakeDocker(doorPort: number, clock: () => number): FakeDocker {
       if (command === 'logs') return ok('the last line of the log');
 
       if (command === 'network') {
-        if (sub === 'ls') return ok(matching(world.networks, args).join('\n'));
+        if (sub === 'ls') return lines(matching(world.networks, args), world.networks, args);
         if (sub === 'inspect') {
           const network = world.networks.get(last);
           if (!network) return fail(`Error response from daemon: network ${last} not found`);
@@ -181,9 +199,13 @@ export function fakeDocker(doorPort: number, clock: () => number): FakeDocker {
       }
 
       if (command === 'volume') {
+        if (sub === 'ls') return lines(matching(world.volumes, args), world.volumes, args);
         if (sub === 'inspect') {
-          const volume = world.volumes.get(last);
-          return volume ? ok(volume.device) : fail(`Error response from daemon: get ${last}: no such volume`);
+          const format = valueOf(args, '--format') ?? '';
+          const asked = args.slice(args.indexOf(format) + 1);
+          const missing = asked.find((name) => !world.volumes.has(name));
+          if (missing !== undefined) return fail(`Error response from daemon: get ${missing}: no such volume`);
+          return ok(asked.map((name) => format.replace('{{.Name}}', name).replace('{{index .Options "device"}}', world.volumes.get(name)?.device ?? '')).join('\n'));
         }
         if (sub === 'rm') return world.volumes.delete(last) ? ok(last) : fail('no such volume');
         if (sub === 'create') {
@@ -211,6 +233,7 @@ export function fakeDocker(doorPort: number, clock: () => number): FakeDocker {
           return ok(JSON.stringify({ created }));
         }
         if (script.endsWith('/import_memory.py')) {
+          if (world.importScript) return world.importScript();
           const key = `${container.name}/${agent}`;
           if (world.memory.has(key)) return { code: 3, stdout: `${JSON.stringify({ error: 'has_memory' })}\n`, stderr: '' };
           const files = JSON.parse(options.input ?? '{}') as Record<string, string>;
@@ -224,30 +247,27 @@ export function fakeDocker(doorPort: number, clock: () => number): FakeDocker {
     fetch: (async (input: string | URL | Request, init: RequestInit = {}) => {
       const url = new URL(String(input));
       const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-      if (url.origin !== `http://127.0.0.1:${doorPort}`) throw new TypeError(`unexpected request to ${url.origin}`);
+      const door = doorAt(url.port);
+      if (url.hostname !== '127.0.0.1' || (!door && url.port !== String(doorPort))) throw new TypeError(`unexpected request to ${url.origin}`);
       world.doorRequests.push(url.pathname);
-      const doorRuns = [...world.containers.values()].some((c) => c.labels['bugfinder.role'] === 'door' && c.running);
-      if (!doorRuns) throw new TypeError('fetch failed');
+      if (!door) throw new TypeError('fetch failed');
       const shown = new Headers(init.headers);
       if (url.pathname === DOOR_ROUTES.health) {
         for (const header of ['authorization', DOOR_KEY_HEADER]) if (shown.has(header)) world.keysShownForNothing.push(`${url.pathname}: ${header}`);
         return json({ ok: true });
       }
       if (url.pathname === DOOR_ROUTES.activity) {
-        const key = [...world.containers.values()].find((c) => c.labels['bugfinder.role'] === 'door')?.env.DOOR_CONTROL_KEY;
-        if (shown.get('authorization') !== `Bearer ${key}`) return json({ error: { code: 'unauthorized' } }, 401);
+        if (shown.get('authorization') !== `Bearer ${door.env.DOOR_CONTROL_KEY}`) return json({ error: { code: 'unauthorized' } }, 401);
         if (shown.has(DOOR_KEY_HEADER)) world.keysShownForNothing.push(`${url.pathname}: ${DOOR_KEY_HEADER}`);
         if (!world.doorCounts) return json({ error: 'broken' }, 500);
         return json({ now: world.doorNow(), containers: Object.fromEntries(world.asked) });
       }
       const match = /^\/u\/(bfu-[0-9a-f]{24})\/health$/.exec(url.pathname);
       if (match) {
-        const doorKey = [...world.containers.values()].find((c) => c.labels['bugfinder.role'] === 'door')?.env.DOOR_CONTROL_KEY;
-        if (shown.get(DOOR_KEY_HEADER) !== doorAccessKeyFor(doorKey ?? '')) return json({ error: { code: 'unauthorized' } }, 401);
+        if (shown.get(DOOR_KEY_HEADER) !== doorAccessKeyFor(door.env.DOOR_CONTROL_KEY ?? '')) return json({ error: { code: 'unauthorized' } }, 401);
         if (shown.has('authorization')) world.keysShownForNothing.push(`${url.pathname}: authorization`);
-        const container = world.containers.get(match[1] as string);
-        const door = [...world.containers.values()].find((c) => c.labels['bugfinder.role'] === 'door');
-        const reachable = container?.running && [...container.networks].some((network) => door?.networks.has(network));
+        // As Docker's name service answers the door: by a container's name or alias, on the networks they share.
+        const reachable = [...world.containers.values()].some((c) => c.running && (c.name === match[1] || c.args.includes(`--network-alias=${match[1]}`)) && [...c.networks].some((network) => door.networks.has(network)));
         if (!reachable || !world.gatewaysAnswer) return json({ error: { code: 'container_unreachable' } }, 503);
         return json({ status: 'ok' });
       }

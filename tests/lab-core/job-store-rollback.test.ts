@@ -1,0 +1,217 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
+import { fixedClock } from '../../src/core/clock.ts';
+import { JOB_STATES, checkResultSchema, jobFailureSchema, jobProgressSchema, jobRequestSchema } from '../../src/lab/contract.ts';
+import type { ModelUsageV1 } from '../../src/lab/contract.ts';
+import { createLabEngine } from '../../src/lab/engine.ts';
+import { createFileJobStore } from '../../src/lab/job-store.ts';
+import type { StoredJob } from '../../src/lab/job-store.ts';
+import type { LabEngine } from '../../src/lab/ports.ts';
+import { fakeExecutor, makeRequest, passResult, quietLogger, tempDir } from './helpers.ts';
+
+const engines: LabEngine[] = [];
+afterEach(async () => {
+  for (const e of engines.splice(0)) await e.stop();
+  vi.restoreAllMocks();
+});
+
+const USAGE: ModelUsageV1 = {
+  model: 'local-model',
+  context_tokens: 8192,
+  calls: 2,
+  calls_without_usage: 0,
+  input_tokens: 100,
+  output_tokens: 20,
+  total_tokens: 120,
+  cached_input_tokens: null,
+  reasoning_tokens: null,
+  largest_prompt_tokens: 70,
+  in_flight: null,
+};
+
+/**
+ * A job file as a worker from before `model_usage` reads it: strict, so a key it does not know
+ * makes it skip the whole job. The keys are written out, not derived, so any key added to the
+ * job file later is refused here as well.
+ */
+const timestamp = z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/);
+const shape = checkResultSchema.shape;
+const olderJobFile = z.strictObject({
+  format: z.literal(1),
+  job_id: z.string().regex(/^job_[0-9a-z]{8,40}$/),
+  seq: z.number().int().min(0),
+  request: jobRequestSchema,
+  state: z.enum(JOB_STATES),
+  attempt: z.number().int().min(1),
+  progress: jobProgressSchema,
+  results: z
+    .array(
+      z.strictObject({
+        check: shape.check,
+        kind: shape.kind,
+        outcome: shape.outcome,
+        summary: shape.summary,
+        reason: shape.reason,
+        observations: shape.observations,
+        duration_ms: shape.duration_ms,
+        coverage: shape.coverage,
+      }),
+    )
+    .nullable(),
+  failure: jobFailureSchema.nullable(),
+  accepted_at: timestamp,
+  started_at: timestamp.nullable(),
+  finished_at: timestamp.nullable(),
+});
+
+/** What the older worker does with each name in the folder at its start. */
+function olderWorkerReads(dir: string) {
+  const jobs = [];
+  for (const name of fs.readdirSync(dir)) {
+    expect(name).not.toMatch(/^\.job_[0-9a-z]{8,40}\.[0-9a-f]+\.tmp$/); // It would delete this one.
+    if (!name.endsWith('.json')) continue;
+    jobs.push(olderJobFile.parse(JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'))));
+  }
+  return jobs;
+}
+
+function engineOn(dir: string, execute?: Parameters<typeof fakeExecutor>[0]): LabEngine {
+  const engine = createLabEngine({
+    executor: fakeExecutor(execute),
+    jobs: createFileJobStore(dir, { logger: quietLogger }),
+    workerId: 'lab-test',
+    maxAttempts: 2,
+    jobTimeoutMs: 5000,
+    clock: fixedClock(),
+    logger: quietLogger,
+  });
+  engines.push(engine);
+  engine.start();
+  return engine;
+}
+
+const finished = (overrides: Partial<StoredJob> = {}): StoredJob => {
+  const request = makeRequest();
+  return {
+    job_id: 'job_rollback0001',
+    seq: 0,
+    request,
+    state: 'complete',
+    attempt: 1,
+    progress: { phase: 'complete', checks_done: 2, checks_total: 2 },
+    results: request.checks.map(passResult),
+    failure: null,
+    accepted_at: '2026-12-19T12:00:00.000Z',
+    started_at: '2026-12-19T12:00:01.000Z',
+    finished_at: '2026-12-19T12:00:09.000Z',
+    model_usage: [USAGE],
+    ...overrides,
+  };
+};
+const usageFile = (dir: string, jobId = 'job_rollback0001') => path.join(dir, `${jobId}.model-usage`);
+
+describe('going back to a worker from before the model use was counted', () => {
+  it.each([
+    ['a job that asked no model', []],
+    ['a job that asked one', [USAGE]],
+  ])('it can read the file of %s, results and all', async (_name, usage) => {
+    const dir = tempDir();
+    const engine = engineOn(dir, async (job, ctx) => {
+      ctx.onModelUsage?.(usage);
+      return job.checks.map(passResult);
+    });
+    const request = makeRequest();
+    const { job_id } = engine.submit(request);
+    await engine.idle();
+    // Finished, and its acceptance may have been lost: the older worker finds both by this file.
+    const [job, ...others] = olderWorkerReads(dir);
+    expect(others).toEqual([]);
+    expect(job).toMatchObject({ job_id, state: 'complete', request: { idempotency_key: request.idempotency_key } });
+    expect(job!.results).toHaveLength(2);
+    // This worker still knows the numbers after a restart.
+    await engine.stop();
+    expect(engineOn(dir).status(job_id)?.model_usage).toEqual(usage);
+  });
+
+  it('it can read the files of failed, queued and running jobs too', () => {
+    const dir = tempDir();
+    const store = createFileJobStore(dir, { logger: quietLogger });
+    const open = { results: null, finished_at: null, progress: { phase: 'x', checks_done: 0, checks_total: 2 } };
+    store.save(finished({ job_id: 'job_rollback0002', request: makeRequest(), state: 'failed', results: null, failure: { code: 'timeout', message: 'Too long.' } }));
+    store.save(finished({ job_id: 'job_rollback0003', request: makeRequest(), state: 'running', ...open }));
+    store.save(finished({ job_id: 'job_rollback0004', request: makeRequest(), state: 'queued', ...open, started_at: null }));
+    expect(olderWorkerReads(dir).map((job) => job.state).sort()).toEqual(['failed', 'queued', 'running']);
+  });
+});
+
+describe('the model use kept next to a job file', () => {
+  it('is read from inside a job file that still has it there', () => {
+    const dir = tempDir();
+    fs.writeFileSync(path.join(dir, 'job_rollback0001.json'), JSON.stringify({ format: 1, ...finished() }));
+    expect(createFileJobStore(dir, { logger: quietLogger }).get('job_rollback0001')?.model_usage).toEqual([USAGE]);
+  });
+
+  it('is not reported, and costs nothing else, when its file is missing or damaged', () => {
+    for (const damage of [null, 'x', '{}', '[]', JSON.stringify({ format: 1, attempt: 1, finished_at: '2026-12-19T12:00:09.000Z', model_usage: [{}] })]) {
+      const dir = tempDir();
+      createFileJobStore(dir, { logger: quietLogger }).save(finished());
+      if (damage === null) fs.rmSync(usageFile(dir));
+      else fs.writeFileSync(usageFile(dir), damage);
+      const job = createFileJobStore(dir, { logger: quietLogger }).get('job_rollback0001');
+      expect(job?.state).toBe('complete');
+      expect(job).not.toHaveProperty('model_usage');
+    }
+  });
+
+  it('belongs to one ending of one attempt: a stop between the two files leaves an unfinished job without it', () => {
+    const dir = tempDir();
+    const running = finished({ state: 'running', results: null, finished_at: null });
+    delete running.model_usage;
+    const store = createFileJobStore(dir, { logger: quietLogger });
+    store.save(running);
+    // The worker stops after the first of the two files, whichever that is.
+    const rename = fs.renameSync.bind(fs);
+    let renames = 0;
+    vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (++renames > 1) throw new Error('simulated stop');
+      rename(from, to);
+    });
+    expect(() => store.save(finished())).toThrow('simulated stop');
+    vi.restoreAllMocks();
+    const job = createFileJobStore(dir, { logger: quietLogger }).get('job_rollback0001');
+    expect(job?.state).toBe('running');
+    expect(job).not.toHaveProperty('model_usage');
+    expect(fs.existsSync(usageFile(dir))).toBe(false);
+  });
+
+  it('does not keep a job from being saved when only the numbers cannot be', () => {
+    const dir = tempDir();
+    const warnings: string[] = [];
+    const store = createFileJobStore(dir, { logger: { warn: (m) => warnings.push(m) } });
+    const rename = fs.renameSync.bind(fs);
+    vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (String(to).endsWith('.model-usage')) throw new Error('simulated');
+      rename(from, to);
+    });
+    store.save(finished());
+    vi.restoreAllMocks();
+    expect(warnings).toEqual([expect.stringContaining('job_rollback0001')]);
+    expect(store.get('job_rollback0001')?.model_usage).toEqual([USAGE]);
+    expect(createFileJobStore(dir, { logger: quietLogger }).get('job_rollback0001')).toMatchObject({ state: 'complete' });
+    expect(fs.readdirSync(dir)).toEqual(['job_rollback0001.json']);
+  });
+
+  it('goes with its job: a start removes one whose job file is gone, and leaves other files alone', () => {
+    const dir = tempDir();
+    createFileJobStore(dir, { logger: quietLogger }).save(finished());
+    fs.rmSync(path.join(dir, 'job_rollback0001.json'));
+    fs.writeFileSync(path.join(dir, 'notes.model-usage'), 'not ours');
+    // A job file that cannot be read keeps its numbers: the file may be repaired.
+    fs.writeFileSync(path.join(dir, 'job_rollback0002.json'), '{');
+    fs.writeFileSync(usageFile(dir, 'job_rollback0002'), '{}');
+    createFileJobStore(dir, { logger: quietLogger });
+    expect(fs.readdirSync(dir).sort()).toEqual(['job_rollback0002.json', 'job_rollback0002.model-usage', 'notes.model-usage']);
+  });
+});

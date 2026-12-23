@@ -12,19 +12,20 @@ import {
   RepoNotApprovedError,
   ValidationError,
 } from '../../core/errors.ts';
-import { CHAT_LIST_LIMIT, LATEST_CHAT, NEW_CHAT, searchText } from '../../chats/index.ts';
+import { CHAT_LIST_LIMIT, NEW_CHAT, chatOfOldPage, searchText } from '../../chats/index.ts';
 import type { ChatChoice } from '../../chats/index.ts';
 import { isId } from '../../core/ids.ts';
 import { checkRefKey } from '../../lab/contract.ts';
 import type { RepoRef } from '../../core/ports.ts';
 import type { Chat, ChatSummary, CheckRef, Citation, Project, Run, User } from '../../core/types.ts';
 import { GITHUB_UNAVAILABLE } from '../errors.ts';
+import { resolverOf, restsOnWeakResult } from '../../reviews/disposition.ts';
 import { collectProjectExport, collectRunExport, exportFileName, projectExportMarkdown, runExportMarkdown } from '../../reviews/export.ts';
 import { formField, idParam, newRequestToken, pageContext, requireAuth, requirePost, sendHtml, textField } from '../context.ts';
 import { formatTime, shortSha } from '../labels.ts';
 import { renderAssistant } from '../views/assistant.ts';
 import { NEWEST_MESSAGE_ID, chatHref } from '../views/chats.ts';
-import type { ChatListView } from '../views/chats.ts';
+import type { ChatChoiceView, ChatListView } from '../views/chats.ts';
 import { renderCompare } from '../views/compare.ts';
 import { renderExport } from '../views/export.ts';
 import { renderFinding } from '../views/finding.ts';
@@ -75,7 +76,8 @@ export function reviewErrorMessage(err: unknown): { status: number; text: string
   if (err instanceof AccessRevokedError) return { status: 409, text: 'Access to this repository was revoked, so the review was not started. Recheck access once the GitHub App can read the repository again.' };
   if (err instanceof RepoNotApprovedError) return { status: 403, text: "This repository is not on the operator's approved list, so the review was not started." };
   if (err instanceof LabUnavailableError) return { status: 503, text: 'The lab is offline, so the review was not started and nothing was recorded. Reports stay readable.' };
-  if (err instanceof LabRejectedError) return { status: 502, text: `The lab refused this review (${err.labCode}). Nothing was recorded.` };
+  // A review somebody opened before the refusal is kept as incomplete, so this does not say that nothing was recorded.
+  if (err instanceof LabRejectedError) return { status: 502, text: `The lab refused this review (${err.labCode}), so it did not run.` };
   if (err instanceof GitHubAuthRequiredError) return { status: 401, text: 'Your GitHub sign-in has expired. Sign in with GitHub again to start a review.' };
   if (err instanceof GitHubAccessInconclusiveError) return { status: 502, text: `The review was not started and nothing was recorded. ${err.message}` };
   if (err instanceof AppError && err.code === GITHUB_UNAVAILABLE) return { status: 502, text: 'GitHub could not be reached, so the review was not started and nothing was recorded. Try again shortly.' };
@@ -227,8 +229,18 @@ function citationProjects(services: Services, userId: string): (citation: Citati
 /** What was asked of a chat and not done: a question that was not accepted (what the person typed is kept), or a title or a delete. */
 interface ChatFailure {
   refused?: { reason: string; question: string };
+  /** The question was refused because nothing says which chat it is for: the page asks. */
+  whichChat?: true;
   problem?: string;
 }
+
+/** A question from a page that was open before chats existed, for which no chat can be named (see chatOfOldPage). */
+const whichChat = (question: string): ChatFailure => ({
+  refused: { reason: 'It came from a page that was opened before the site kept separate chats, and the site cannot tell which chat it belongs to. Choose the chat below.', question },
+  whichChat: true,
+});
+/** 409: nothing is wrong with a question that only lacks its chat. */
+const failureStatus = (failure: ChatFailure | null): number => (failure === null ? 200 : failure.whichChat ? 409 : 400);
 
 /** The most chats a list shows when it is asked for in full. */
 const ALL_CHATS_LIMIT = 500;
@@ -249,6 +261,12 @@ function chatList(
   const limit = all ? ALL_CHATS_LIMIT : CHAT_LIST_LIMIT;
   const listed = list({ ...(search ? { search } : {}), limit: limit + 1 });
   return { base, chats: listed.slice(0, limit), current, search: search ?? '', more: listed.length > limit, all, answering };
+}
+
+/** Every chat a question can be put into, to choose from. */
+function chatsToChoose(list: (options: { limit: number }) => ChatSummary[]): ChatChoiceView {
+  const listed = list({ limit: ALL_CHATS_LIMIT + 1 });
+  return { chats: listed.slice(0, ALL_CHATS_LIMIT), more: listed.length > ALL_CHATS_LIMIT };
 }
 
 /** What a person typed into a form field, to show it again when it was not accepted. */
@@ -274,9 +292,10 @@ async function sendPersonalAgentPage(services: Services, request: FastifyRequest
       waiting,
       projectOf: citationProjects(services, user.id),
       refused: failure?.refused ?? null,
+      whichChat: failure?.whichChat ? chatsToChoose((options) => personalAgent.chats(user.id, options)) : null,
       problem: failure?.problem ?? null,
     }),
-    failure ? 400 : 200,
+    failureStatus(failure),
   );
 }
 
@@ -293,9 +312,10 @@ async function sendAssistantPage(services: Services, request: FastifyRequest, re
       messages: chat ? assistant.history(user.id, project.id, chat.id) : [],
       notes: assistant.listNotes(user.id, project.id),
       refused: failure?.refused ?? null,
+      whichChat: failure?.whichChat ? chatsToChoose((options) => assistant.chats(user.id, project.id, options)) : null,
       problem: failure?.problem ?? null,
     }),
-    failure ? 400 : 200,
+    failureStatus(failure),
   );
 }
 
@@ -435,11 +455,10 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
     }
     const report = store.getRunReport(user.id, runId);
     if (!report || report.run.mode !== services.config.mode) throw new NotFoundError();
-    const titles = new Map<string, string>();
-    const events = store.listFindingEventsForRun(user.id, runId).map((event) => {
-      if (!titles.has(event.findingId)) titles.set(event.findingId, store.getFinding(user.id, event.findingId)?.finding.title ?? 'Finding');
-      return { event, findingTitle: titles.get(event.findingId) as string };
-    });
+    const changed = new Set(store.listFindingEventsForRun(user.id, runId).map((event) => event.findingId));
+    // Older records can name the run that settled a finding without an event that says so.
+    for (const finding of store.listFindings(user.id, report.project.id)) if (finding.resolvedRunId === runId) changed.add(finding.id);
+    const events = [...changed].map((id) => store.getFinding(user.id, id)).filter((record) => record !== null);
     const previousRunId = store.getPreviousRun(user.id, runId)?.id ?? null;
     return sendHtml(reply, renderRun(pageContext(services, request), { report, syncFailed, events, previousRunId }));
   });
@@ -472,7 +491,9 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
     const { user } = requireAuth(services, request);
     const finding = store.getFinding(user.id, idParam(params(request)['findingId'], 'fnd'));
     if (!finding) throw new NotFoundError();
-    return sendHtml(reply, renderFinding(pageContext(services, request), finding));
+    const resolver = resolverOf(finding);
+    const weak = resolver !== null && restsOnWeakResult(finding, store.getRunReport(user.id, resolver));
+    return sendHtml(reply, renderFinding(pageContext(services, request), finding, weak));
   });
 
   app.get('/projects/:projectId/compare', async (request, reply) => {
@@ -494,11 +515,12 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
     return chat;
   };
 
-  /** Asks in a chat and opens it at the answer. The page waits for the answer. */
-  async function askAssistant(request: FastifyRequest, reply: FastifyReply, choice: (userId: string, project: Project) => { ask: ChatChoice; shown: Chat | null }) {
+  /** Asks in a chat and opens it at the answer. The page waits for the answer. `choice` null: the page asks which chat is meant. */
+  async function askAssistant(request: FastifyRequest, reply: FastifyReply, choice: (userId: string, project: Project) => { ask: ChatChoice; shown: Chat | null } | null) {
     const { user } = requirePost(services, request);
     const project = ownedProject(services, user.id, params(request)['projectId']);
     const chat = choice(user.id, project);
+    if (chat === null) return sendAssistantPage(services, request, reply, user, project, null, whichChat(typedField(request.body, 'question')));
     try {
       const answers = await services.assistant.ask(user, project.id, questionField(request.body), chat.ask);
       return reply.redirect(`${chatHref(assistantChats(project), answers[0]?.chatId ?? '')}#${NEWEST_MESSAGE_ID}`, 303);
@@ -527,10 +549,13 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
     return sendAssistantPage(services, request, reply, user, project, assistantChat(user.id, project, params(request)['chatId']));
   });
 
-  // A question without a chat goes on in the chat with the newest message: a page that was
-  // open before chats existed still sends its question here.
+  // No page of the site sends its question here any more, except one that has been open since
+  // before chats existed.
   app.post('/projects/:projectId/assistant/ask', (request, reply) =>
-    askAssistant(request, reply, (userId, project) => ({ ask: LATEST_CHAT, shown: services.assistant.chats(userId, project.id, { limit: 1 })[0] ?? null })),
+    askAssistant(request, reply, (userId, project) => {
+      const ask = chatOfOldPage(store, userId, project.id);
+      return ask === null ? null : { ask, shown: ask === NEW_CHAT ? null : assistantChat(userId, project, ask) };
+    }),
   );
 
   app.post('/projects/:projectId/assistant/chats/new/ask', (request, reply) => askAssistant(request, reply, () => ({ ask: NEW_CHAT, shown: null })));
@@ -603,10 +628,14 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
   };
   const latestPersonalChat = (userId: string): Chat | null => services.personalAgent.chats(userId, { limit: 1 })[0] ?? null;
 
-  /** Puts a question in line in a chat and opens the chat at it. The answer is not waited for: the page shows the question as waiting. */
-  async function askPersonalAgent(request: FastifyRequest, reply: FastifyReply, choice: (userId: string) => { ask: ChatChoice; shown: Chat | null }) {
+  /**
+   * Puts a question in line in a chat and opens the chat at it. The answer is not waited for: the
+   * page shows the question as waiting. `choice` null: the page asks which chat is meant.
+   */
+  async function askPersonalAgent(request: FastifyRequest, reply: FastifyReply, choice: (userId: string) => { ask: ChatChoice; shown: Chat | null } | null) {
     const { user } = requirePost(services, request);
     const chat = choice(user.id);
+    if (chat === null) return sendPersonalAgentPage(services, request, reply, user, null, whichChat(typedField(request.body, 'question')));
     try {
       const asked = services.personalAgent.submit(user, questionField(request.body), chat.ask);
       return reply.redirect(`${chatHref(PERSONAL_CHATS, asked.chatId ?? '')}#${NEWEST_MESSAGE_ID}`, 303);
@@ -632,9 +661,13 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
     return sendPersonalAgentPage(services, request, reply, user, personalChat(user.id, params(request)['chatId']));
   });
 
-  // A question without a chat goes on in the chat with the newest message: a page that was
-  // open before chats existed still sends its question here.
-  app.post('/agent/ask', (request, reply) => askPersonalAgent(request, reply, (userId) => ({ ask: LATEST_CHAT, shown: latestPersonalChat(userId) })));
+  // As with the assistant: only a page that has been open since before chats existed sends here.
+  app.post('/agent/ask', (request, reply) =>
+    askPersonalAgent(request, reply, (userId) => {
+      const ask = chatOfOldPage(store, userId, null);
+      return ask === null ? null : { ask, shown: ask === NEW_CHAT ? null : personalChat(userId, ask) };
+    }),
+  );
 
   app.post('/agent/chats/new/ask', (request, reply) => askPersonalAgent(request, reply, () => ({ ask: NEW_CHAT, shown: null })));
 

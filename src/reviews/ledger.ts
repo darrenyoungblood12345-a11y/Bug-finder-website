@@ -1,8 +1,8 @@
 import { NON_VERDICT_OUTCOMES, checkRefKey } from '../lab/contract.ts';
 import type { SourceCoverageV1 } from '../lab/contract.ts';
-import { CHECK_INPUT_NOT_LOGGED } from '../checks/catalog.ts';
+import { CHECK_INPUT_NOT_LOGGED, CHECK_SESSION_COOKIE_HTTPONLY } from '../checks/catalog.ts';
 import type { ItemObservation, StoredCheckResult, Store } from '../core/ports.ts';
-import type { CheckResultRecord, CheckResultWithObservations, CommitRelation, Finding, ObservationRecord, Run } from '../core/types.ts';
+import type { CheckResultRecord, CheckResultWithObservations, CommitRelation, Finding, ObservationRecord, ObservationWithEvidence, Run } from '../core/types.ts';
 
 /**
  * The evidence behind a finding, read from the stored results rather than from the order in
@@ -55,19 +55,42 @@ export function coverageReviewed(coverage: SourceCoverageV1 | null | undefined, 
   return !coverage.unreviewed_paths.some((p) => p.replace(/^\.\//, '') === path);
 }
 
+/** An item's own observation, as the ledger's samples carry it or as a whole stored result does. */
+type OwnObservation = Pick<ItemObservation, 'status' | 'sessionConfirmed'> | Pick<ObservationWithEvidence, 'status' | 'evidence'>;
+
+/**
+ * Whether the evidence shows that the session-cookie check confirmed the sign-in: a page opened
+ * only with the cookies it set, and not after a wrong password. The check gives no verdict
+ * without that now, but its first releases, under the same version, passed any response that set
+ * a cookie, also a refused sign-in's. The database query of listItemObservations looks for the same.
+ */
+export function sessionConfirmed(own: OwnObservation): boolean {
+  if (!('evidence' in own)) return own.sessionConfirmed;
+  return own.evidence.some(({ data }) => {
+    const check = data.session_check;
+    return typeof check === 'object' && check !== null && !Array.isArray(check) && (check.after_wrong_password ?? null) !== null;
+  });
+}
+
+/** Whether a satisfied observation comes from a session-cookie check that may never have seen a session. */
+export function isUnconfirmedSession(result: Pick<CheckResultRecord, 'checkId' | 'checkVersion'>, own: OwnObservation | null): boolean {
+  return own?.status === 'satisfied' && result.checkId === CHECK_SESSION_COOKIE_HTTPONLY.id && result.checkVersion === '1' && !sessionConfirmed(own);
+}
+
 /**
  * Whether a result counts as "not observed" for an item, given its own observation of that
  * item (if any), as evidence against a problem observed at `path`. A result that reports the
  * problem itself never does.
  */
-export function speaksForItem(result: CheckResultRecord, own: Pick<ObservationRecord, 'status'> | null, path: string | null): boolean {
+export function speaksForItem(result: CheckResultRecord, own: OwnObservation | null, path: string | null): boolean {
   if (!hasVerdict(result)) return false;
   if (own?.status === 'violated' || own?.status === 'suspected') return false;
   // Version 1 could mark a field satisfied in a failed mixed result without proving it was
   // absent from the full log. Ignore that negative evidence, but retain its violations.
+  // The same goes for a session cookie that was never shown to belong to a session.
   // This does not automatically repair statuses already persisted by older versions.
   if (own?.status === 'satisfied') {
-    return !(result.checkId === CHECK_INPUT_NOT_LOGGED.id && result.checkVersion === '1' && result.outcome === 'fail');
+    return !(result.checkId === CHECK_INPUT_NOT_LOGGED.id && result.checkVersion === '1' && result.outcome === 'fail') && !isUnconfirmedSession(result, own);
   }
   if (result.kind === 'assertion') return false; // it did not report on this item, whatever its outcome
   return coverageReviewed(result.coverage, path);

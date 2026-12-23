@@ -63,6 +63,8 @@ export interface FakeHost {
   answer: (agent: string, body: any) => RunEnd | Promise<RunEnd>;
   /** When true (the default), a stopped run is reported as cancelled at once. */
   cancelOnStop: boolean;
+  /** The token counts in the status of every run that has ended. Undefined: none are sent. Hermes 0.19.0 sends them with completed runs only. */
+  usage: unknown;
   /** When set, status reads answer with this HTTP status instead. */
   statusReadFails: number | null;
   runs: Map<string, FakeRun>;
@@ -91,6 +93,7 @@ export function fakeHost(): FakeHost {
     toolsets: () => ['memory'],
     answer: (agent) => `answer from ${agent}`,
     cancelOnStop: true,
+    usage: undefined,
     statusReadFails: null,
     runs: new Map(),
     stops: [],
@@ -179,7 +182,7 @@ export function fakeHost(): FakeHost {
           }
           if (call.method === 'GET') {
             if (host.statusReadFails !== null) return json({ error: 'unavailable' }, host.statusReadFails);
-            return json({ object: 'hermes.run', run_id: run.id, status: run.status, session_id: run.id, ...(run.output !== undefined ? { output: run.output } : {}), ...(run.error !== undefined ? { error: run.error } : {}) });
+            return json({ object: 'hermes.run', run_id: run.id, status: run.status, session_id: run.id, ...(run.output !== undefined ? { output: run.output } : {}), ...(run.error !== undefined ? { error: run.error } : {}), ...(host.usage !== undefined && ['completed', 'failed', 'cancelled'].includes(run.status) ? { usage: host.usage } : {}) });
           }
         }
         const session = /^\/api\/sessions\/([^/]+)$/.exec(route);

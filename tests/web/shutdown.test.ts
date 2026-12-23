@@ -96,21 +96,26 @@ async function liveSite(host: FakeHost) {
   store.close();
 
   const url = `http://127.0.0.1:${port}`;
-  async function start(): Promise<{ child: ChildProcess; exited: Promise<number | null>; output: () => string }> {
+  interface SiteProcess { child: ChildProcess; exited: Promise<number | null>; output: () => string }
+  function run(settings: Record<string, string> = {}): SiteProcess {
     let output = '';
-    const child = spawn(process.execPath, ['src/server.ts'], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, ['src/server.ts'], { cwd: ROOT, env: { ...env, ...settings }, stdio: ['ignore', 'pipe', 'pipe'] });
     cleanups.push(() => child.kill('SIGKILL'));
     child.stdout!.on('data', (d) => (output += d));
     child.stderr!.on('data', (d) => (output += d));
-    const exited = new Promise<number | null>((resolve) => child.on('exit', (code) => resolve(code)));
-    await until(`the site to listen (${output})`, () => output.includes('listening on'));
+    const exited = new Promise<number | null>((resolve) => child.on('close', (code) => resolve(code)));
     return { child, exited, output: () => output };
+  }
+  async function start(): Promise<SiteProcess> {
+    const site = run();
+    await until(`the site to listen (${site.output()})`, () => site.output().includes('listening on'));
+    return site;
   }
   async function post(where: string, question: string): Promise<Response> {
     const page = await (await fetch(`${url}/agent`, { headers: { cookie } })).text();
     return fetch(`${url}${where}`, { method: 'POST', redirect: 'manual', headers: { cookie }, body: new URLSearchParams({ _csrf: formValue(page, '_csrf'), question }) });
   }
-  return { start, post, user, project, open: () => openStore({ path: config.databasePath }) };
+  return { dir, run, start, post, user, project, open: () => openStore({ path: config.databasePath }) };
 }
 
 describe('the site process', () => {
@@ -163,6 +168,37 @@ describe('the site process', () => {
     expect(host.runStarts()).toHaveLength(1);
     second.child.kill('SIGTERM');
     expect(await second.exited, second.output()).toBe(0);
+  });
+
+  it('refuses to start beside another one on the same database, and leaves the answer in progress alone', { timeout: 40_000 }, async () => {
+    const host = fakeHost();
+    let finish: (end: RunEnd) => void = () => undefined;
+    host.answer = () => new Promise<RunEnd>((resolve) => (finish = resolve));
+    const site = await liveSite(host);
+    const first = await site.start();
+    expect((await site.post('/agent/ask', 'a question that takes a while')).status).toBe(303);
+    await until('the question to reach the agent host', () => host.runStarts().length === 1);
+    const [run] = [...host.runs.values()];
+
+    // On the same port and on one of its own, where nothing but the lock is in its way.
+    for (const second of [site.run(), site.run({ PORT: String(await freePort()) })]) {
+      expect(await second.exited, second.output()).toBe(1);
+      expect(second.output()).toContain(`Another website (process ${first.child.pid}) holds`);
+      expect(second.output()).toContain('stop it first');
+    }
+    expect(host.stops).toEqual([]);
+    expect(host.deletedSessions).toEqual([]);
+
+    finish('the whole answer');
+    const store = site.open();
+    await until('the answer to be stored', () => store.listPersonalAgentMessages(site.user.id).length === 2);
+    expect(store.listPersonalAgentMessages(site.user.id)[1]).toMatchObject({ role: 'assistant', source: 'agent' });
+    store.close();
+    expect(run!.status).toBe('completed');
+
+    first.child.kill('SIGTERM');
+    expect(await first.exited, first.output()).toBe(0);
+    expect(fs.readdirSync(site.dir).filter((name) => name.includes('.lock'))).toEqual([]);
   });
 });
 

@@ -116,7 +116,7 @@ describe('docker executor: cleanup is confirmed, not assumed', () => {
       }
       return undefined;
     });
-    const { executor, job } = await setup(docker.run, { abortRecheckMs: 40 });
+    const { executor, job } = await setup(docker.run, { abortRecheckMs: 400 });
     await expect(executor.execute(job, makeContext(controller.signal).ctx)).rejects.toThrow('stopped');
     expect(docker.containers.size).toBe(0);
     // Cleanup found nothing, but the creation was cut short: not confirmed yet.
@@ -147,6 +147,32 @@ describe('docker executor: cleanup is confirmed, not assumed', () => {
     const second = await setup(clean.run, { abortRecheckMs: 60_000 });
     await second.executor.execute(second.job, makeContext().ctx);
     expect(second.executor.readiness()).toEqual({ ok: true, detail: null });
+  });
+
+  it.each([
+    ['session-cookie', CHECK_SESSION_COOKIE_HTTPONLY, 'demo-shop/rev-2-httponly-set'],
+    ['input-logging', CHECK_INPUT_NOT_LOGGED, 'team-notes/rev-2-quiet-logs'],
+  ])('regression: a network Docker finishes creating after its command was stopped is removed too (%s check)', async (_name, check, revision) => {
+    let networkArgs: string[] = [];
+    let listings = 0;
+    const docker = stateDocker((args) => {
+      if (args[0] !== 'network') return undefined;
+      if (args[1] === 'create') {
+        networkArgs = args;
+        return { code: 1, stdout: '', stderr: '\n[stopped: time limit or output limit reached]', cutOff: true };
+      }
+      // The daemon finishes creating it right after the listing that confirms the cleanup.
+      if (args[1] === 'ls' && ++listings === 2) {
+        docker.networks.set('eeeeeeeeeeee', labelsOf(networkArgs));
+        return ok();
+      }
+      return undefined;
+    });
+    const { executor, job } = await setup(docker.run, { checks: [check], revision, abortRecheckMs: 40 });
+    const [result] = await executor.execute(job, makeContext().ctx);
+    expect(result?.outcome).toBe('error');
+    await expect.poll(() => docker.networks.size, { timeout: 2000, interval: 10 }).toBe(0);
+    await expect.poll(() => executor.readiness().ok, { timeout: 2000, interval: 10 }).toBe(true);
   });
 
   it('regression: the startup sweep counts as removed only what a later listing confirms gone', async () => {

@@ -81,4 +81,26 @@ describe('model source review coverage', () => {
     expect(result.observations).toHaveLength(25);
     expect(result.coverage).toEqual({ complete: false, unreviewed_paths: [], indeterminate: true });
   });
+
+  it.each([
+    ['a quote that is not in the file', { ...FINDING, quote: "res.cookie('session', token, { httpOnly: false })" }],
+    ['a quote too short to look up', { ...FINDING, quote: 'cookie' }],
+    ['a claim that is missing its quote', { ...FINDING, quote: undefined }],
+  ])('a claim dropped for %s leaves its file not reviewed, and only that file', async (_, claim) => {
+    const model = fakeModel({ reply: () => JSON.stringify({ findings: [claim] }) });
+    const result = valid(await createModelSourceReviewer({ model })(input([SERVER, UTIL])));
+    expect(result.outcome).toBe('nothing_flagged');
+    expect(result.coverage).toEqual({ complete: false, unreviewed_paths: ['server.js'], indeterminate: false });
+    expect(result.summary).toContain('nothing is concluded from what was not flagged in 1 file.');
+  });
+
+  it.each([
+    ['a file that was not reviewed', { ...FINDING, path: 'src/server.js' }],
+    ['no file', { ...FINDING, path: undefined }],
+  ])('a dropped claim that names %s could be about any file -> indeterminate', async (_, claim) => {
+    const model = fakeModel({ reply: () => JSON.stringify({ findings: [claim, 7] }) });
+    const result = valid(await createModelSourceReviewer({ model })(input([SERVER, UTIL])));
+    expect(result.coverage).toEqual({ complete: false, unreviewed_paths: [], indeterminate: true });
+    expect(result.summary).toContain('nothing is concluded from what was not flagged in any file.');
+  });
 });

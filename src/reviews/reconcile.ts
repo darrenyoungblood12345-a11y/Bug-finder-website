@@ -1,13 +1,14 @@
 import { NON_VERDICT_OUTCOMES, checkRefKey } from '../lab/contract.ts';
-import { catalogTitle, CHECK_INPUT_NOT_LOGGED } from '../checks/catalog.ts';
+import { catalogTitle, CHECK_INPUT_NOT_LOGGED, CHECK_SESSION_COOKIE_HTTPONLY } from '../checks/catalog.ts';
 import type { Store } from '../core/ports.ts';
-import type { CheckResultWithObservations, CommitRelation, EvidenceRecord, Finding, FindingEventType, FindingKind, FindingStatus, Run } from '../core/types.ts';
-import { blockerFor, evidenceReader, isProblemObservation, observationPath, problemCommits, project, relationLookup, speaksForItem } from './ledger.ts';
+import type { CheckResultWithObservations, CommitRelation, EvidenceRecord, Finding, FindingEvent, FindingEventType, FindingKind, FindingStatus, Run } from '../core/types.ts';
+import { blockerFor, evidenceReader, isProblemObservation, isUnconfirmedSession, observationPath, problemCommits, project, relationLookup, sessionConfirmed, speaksForItem } from './ledger.ts';
 import type { EvidenceReader, Projection, Sample } from './ledger.ts';
 import { clause, outcomeWords, shortSha } from './text.ts';
 
 const OBSERVED_EVENTS: ReadonlySet<FindingEventType> = new Set<FindingEventType>(['opened', 'observed_again', 'reopened']);
-const RESOLVED_EVENTS: ReadonlySet<FindingEventType> = new Set<FindingEventType>(['verified_fixed', 'no_longer_flagged']);
+/** The events that say a run resolved the finding. */
+export const RESOLVED_EVENTS: ReadonlySet<FindingEventType> = new Set<FindingEventType>(['verified_fixed', 'no_longer_flagged']);
 
 /**
  * Every distinct commit on which the finding was observed since it was last resolved (or
@@ -135,6 +136,12 @@ export function inputEvidence(key: string, checkVersion: string, commit: string,
   return `${markers}, and neither was the text of ${searched} of the ${entries.length} entries; the text of the other ${entries.length - searched} was not looked for (too short, or mostly symbols). ${caveat}`;
 }
 
+/** What an assertion must have done to count for an item. A pass that proves less can be on record, so "passed" alone would say too much. */
+function provenWords(checkId: string): string {
+  if (checkId === CHECK_INPUT_NOT_LOGGED.id) return 'reported this item satisfied';
+  return checkId === CHECK_SESSION_COOKIE_HTTPONLY.id ? 'passed with a confirmed sign-in' : 'passed';
+}
+
 /** The evidence stored with the observation a sample rests on; the ledger's samples do not carry it. */
 function storedEvidence(store: Store, by: Sample): EvidenceRecord[] {
   const result = store.getRunReportUnscoped(by.run.id)?.checks.find((c) => c.id === by.result.id);
@@ -209,7 +216,7 @@ function reconcileVerdict(store: Store, run: Run, result: CheckResultWithObserva
       store.addFindingEvent({
         ...base,
         type: 'reopened',
-        detail: `"${observation.title}" ${word} again on commit ${short}, and no run where the check "${title}" ${existing.kind === 'failed_assertion' ? (result.checkId === CHECK_INPUT_NOT_LOGGED.id ? 'reported this item satisfied' : 'passed') : 'did not flag it'} is known to descend from every commit where it ${word}, so the finding is open again.`,
+        detail: `"${observation.title}" ${word} again on commit ${short}, and no run where the check "${title}" ${existing.kind === 'failed_assertion' ? provenWords(result.checkId) : 'did not flag it'} is known to descend from every commit where it ${word}, so the finding is open again.`,
       });
     }
   }
@@ -224,7 +231,9 @@ function reconcileVerdict(store: Store, run: Run, result: CheckResultWithObserva
         store.addFindingEvent({
           findingId: finding.id, projectId: run.projectId, runId: run.id, observationId: null,
           type: 'not_evaluated',
-          detail: `The check "${title}" did not report a satisfied observation for this item on commit ${short}, so this finding was not evaluated and stays open.`,
+          detail: isUnconfirmedSession(result, own)
+            ? `The check "${title}" passed on commit ${short}, but its result does not show that the sign-in was confirmed (an older lab worker did not check that), so this finding was not evaluated and stays open.`
+            : `The check "${title}" did not report a satisfied observation for this item on commit ${short}, so this finding was not evaluated and stays open.`,
         });
       }
       continue;
@@ -233,7 +242,7 @@ function reconcileVerdict(store: Store, run: Run, result: CheckResultWithObserva
 
     const { samples, projection } = projectionOf(result.checkId, finding.key);
     if (projection.problems.length === 0) continue;
-    const head = samples.find((s) => s.result.id === result.id) ?? { run, result, observation: own ? { ...own, path: observationPath(own) } : null };
+    const head = samples.find((s) => s.result.id === result.id) ?? { run, result, observation: own ? { ...own, path: observationPath(own), sessionConfirmed: sessionConfirmed(own) } : null };
     const base = { findingId: finding.id, projectId: run.projectId, runId: run.id, observationId: satisfied?.id ?? null };
     if (projection.resolver?.run.id === run.id) {
       recordResolver(store, run.userId, finding, title, projection.resolver, projection);
@@ -271,8 +280,8 @@ function reconcileVerdict(store: Store, run: Run, result: CheckResultWithObserva
 }
 
 /** The run the finding's history says resolves it now; null when it was never resolved, or reopened since. */
-function resolverInHistory(store: Store, userId: string, findingId: string): string | null {
-  const last = (store.getFinding(userId, findingId)?.events ?? []).findLast((e) => RESOLVED_EVENTS.has(e.type) || e.type === 'reopened');
+export function resolverInHistory(events: FindingEvent[]): string | null {
+  const last = events.findLast((e) => RESOLVED_EVENTS.has(e.type) || e.type === 'reopened');
   return last && last.type !== 'reopened' ? last.runId : null;
 }
 
@@ -283,7 +292,7 @@ function resolverInHistory(store: Store, userId: string, findingId: string): str
  * a finding whose run was once moved without an event gets the missing event.
  */
 function recordResolver(store: Store, userId: string, finding: Finding, title: string, by: Sample, projection: Projection): void {
-  const recorded = finding.status === 'open' ? null : resolverInHistory(store, userId, finding.id);
+  const recorded = finding.status === 'open' ? null : resolverInHistory(store.getFinding(userId, finding.id)?.events ?? []);
   if (finding.status !== 'open' && finding.resolvedRunId === by.run.id && recorded === by.run.id) return;
   const replaced = recorded !== by.run.id ? recorded : null;
   store.updateFinding(finding.id, { status: RESOLVED_STATUS[finding.kind], resolvedRunId: by.run.id });

@@ -15,12 +15,12 @@ The styling in `public/style.css` is a deliberate placeholder.
 
 | | |
 |---|---|
-| Works today, tested here | Fixture mode end to end: sign-in, projects, reviews, findings, comparison, assistant and personal agent answers from records, separate chats in both, report export, model and token display, JSON API. 2,455 automated tests. The demo path below was also clicked through in headless Chrome. |
-| Built and unit tested, not yet run for real | Live mode: GitHub App sign-in and snapshots (tested against a fake GitHub), the HTTP lab worker (tested over real local HTTP), the Docker executor (tested with a fake `docker` command; no Docker daemon was available), the local model client and model source review (tested against a local fake server). The input-logging check runs the real demo apps in tests, but with stand-in writers instead of local models. |
+| Works today, tested here | Fixture mode end to end: sign-in, projects, reviews, findings, comparison, assistant and personal agent answers from records, separate chats in both, report export, model and token display, JSON API. 2,933 automated tests. The demo path below was also clicked through in headless Chrome. |
+| Built and unit tested, not yet run for real | Live mode: GitHub App sign-in and snapshots (tested against a fake GitHub), the HTTP lab worker (tested over real local HTTP), the Docker executor (tested with a fake `docker` command, and tried by hand with a real Docker on the demo repositories and a stand-in model), the local model client and model source review (tested against a local fake server). The input-logging check runs the real demo apps in tests, but with stand-in writers instead of local models. |
 | Built and unit tested, with only a first few questions asked of a real Hermes and model | The Personal agent section: one personal agent per user, a Hermes agent about all of their projects. The section also works without an agent, with answers from the records. |
 | Built, and run against a real Hermes with a stand-in model | Project agents, behind the per-project assistant: one Hermes agent per user and project, each with its own home and memory. Twelve more tests drive a real Hermes Agent 0.19.0 gateway (run them with `REAL_HERMES_BIN`); a thirteenth, for a personal agent, is written but has not been run. Not yet run against a real model. See [deploy/hermes](deploy/hermes/README.md). |
 | Built, and run with real Docker and a real Hermes with a stand-in model | One container per user for the Hermes agents (`AGENT_ISOLATION=containers`, off by default): each user's agents in a container of their own with its own storage, key and private network, behind an agent door that is the only way in and the only way out to the model. Twelve tests drive real containers (run them with `REAL_AGENT_IMAGE` and `REAL_DOOR_IMAGE`), including a look from inside one user's container for a way to another's, to the machine or around the door. Needs Docker 28 or later. Not yet run under rootless Docker or with a real model. See [deploy/hermes](deploy/hermes/README.md#one-container-per-user). |
-| Built and tested here, the agent host's part not yet run on a real install | The Stats page (`/stats`): each user's agent memory (read-only), storage used and token use. The token counts of agent answers rest on what Hermes Agent 0.19.0 reports with a finished run, which was read in its source and not yet seen from a real run with a real model. The read of a stopped container's storage ran against a real Docker with a stand-in image (`tests/hermes/real-stats-read.test.ts`), not yet with the real agent image. |
+| Built and tested here, the agent host's part not yet run on a real install | The Stats page (`/stats`): each user's agent memory (read-only), storage used and token use. The token counts of agent answers rest on what Hermes Agent 0.19.0 reports with a finished run, which was read in its source and not yet seen from a real run with a real model. The read of a stopped container's storage ran against a real Docker with the real agent image (`tests/hermes/real-stats-read.test.ts`). |
 | Not built | Deployment scripts, a reverse proxy or TLS setup, clean-up of old snapshots, any check beyond the four listed below. |
 
 ## Requirements
@@ -66,7 +66,7 @@ for the input-logging check (see the last step of the demo path). Every page car
 "Fixture mode" banner, and fixture records are kept in their own database file.
 
 ```sh
-npm test             # 2,455 tests, about a minute
+npm test             # 2,933 tests, about a minute
 npm run typecheck
 ```
 
@@ -228,8 +228,10 @@ change a result.
   in titles and in message text. A question is sent with the earlier exchanges of its own chat
   only. The agent, its memory and the line of questions stay one per user (or per user and
   project), so a new chat is a fresh conversation, not a fresh agent. Conversations from before
-  chats existed are kept as one chat called "Earlier conversation". On a narrow screen the list
-  folds behind a "Past chats" button.
+  chats existed are kept as one chat called "Earlier conversation". A page that was already open
+  when chats were added still works: its question goes to that chat, and if that chat was
+  deleted, the page asks which chat is meant before anything is stored or sent. On a narrow
+  screen the list folds behind a "Past chats" button.
 - In fixture mode, and in live mode without an agent host, the page says that no personal agent
   answers, and answers come straight from the records. The bare local model never answers here.
 - Questions wait in line. A question shows in the conversation as soon as it is asked, marked
@@ -266,12 +268,14 @@ no form and no other route, so nothing on it can be changed from the site.
 | Card | What it shows | Where it comes from |
 |---|---|---|
 | Agent memory | What the personal agent and each project's agent have written down to remember, entry by entry, and how full each memory file is (Hermes allows 2,200 characters of notes and 1,375 about the user). | Read from the agent host by the agent manager, on request. |
-| Storage | How much the user's agents hold on the agent host, against `AGENT_STORAGE_CAP_MB` when agents run in containers. With agents as profiles there is no limit, and the size is that of the user's agent homes. | Measured by the agent manager when the page is opened (kept for a few seconds while a container runs, for some minutes while it is stopped). |
-| Token use | Input, output and total tokens over the last 7 days, the last 30 days and all time, for reviews, the personal agent and the project assistants. | Reviews: added up from each run's stored model use. Answers: one row of numbers per answer in the table `token_use`, written when a model or an agent answered. |
+| Storage | How much the user's agents hold on the agent host, against `AGENT_STORAGE_CAP_MB` when agents run in containers. With agents as profiles there is no limit, and the size is that of all of the user's agent homes, also of the projects whose memory is not shown. | Measured by the agent manager when the page is opened (kept for a few seconds while a container runs, for some minutes while it is stopped). |
+| Token use | Input, output and total tokens over the last 7 days, the last 30 days and all time, for reviews, the personal agent and the project assistants. | Reviews: added up from each run's stored model use. Answers: one row of numbers per answer in the table `token_use`, written when a model or an agent answered, also when the answer could not be shown. |
 
 - Each card loads on its own. When the agent host does not answer, the two cards that need it
   say so and the token card is still shown. In fixture mode there are no agents, and those two
   cards say that.
+- A storage size that may leave something out is shown as "at least" so much, without the bar
+  against the limit.
 - The website never reads the agent host's files. It asks the agent manager with names it
   derives itself from the signed-in user's id and the ids of that user's own projects; nothing a
   browser sent is part of the request. The manager's two stats routes only read (see
@@ -283,6 +287,16 @@ no form and no other route, so nothing on it can be changed from the site.
   counted, and the page says since when it counts. The table holds numbers only (no question or
   answer text) and stays when a chat is deleted. An answer that came without counts is listed as
   not counted instead of as zero.
+- An agent's run that ended without a usable answer (empty, cut short or failed) is counted when
+  the agent host reports what it used, even if that comes after the site gave up on the run.
+  Hermes 0.19.0 reports it for runs that completed, not for ones that failed or were stopped:
+  those, most timeouts among them, are not in the numbers. A reply of the local model without any
+  text counts too when the model server sent its token counts along.
+- A review adds the numbers the lab reported for its latest attempt. A review that asked for a
+  check that uses a model but has no numbers (it ran before they were recorded, or on an older
+  lab worker), whose stored numbers cannot be read, or that was interrupted and started again
+  makes the sum of its period, and the "All together" sum, partial. The card then says how many
+  such reviews there are, and shows "not counted" instead of a zero when there is no sum at all.
 - The page reads the personal agent and the first 31 projects' agents, and says so when a user
   has more.
 - A further stat is a new source in `src/stats/` (see `StatSource` in `src/stats/index.ts`), a
@@ -307,6 +321,11 @@ report as one block of Markdown to paste into a chat, an issue or a document.
   the run page shows, and what the report does not cover: what each check does not test, files
   that were not read, and checks without a verdict. A run that failed or is still active can be
   exported too, and the text says so. It also says so when the lab could not be reached.
+- Each earlier finding stands in one place of a run export, by what the records say at that
+  moment. A pass that counted as a fix only once GitHub confirmed how the commits relate is
+  listed as a fix, with the date of what was recorded before. A fix that was withdrawn (the
+  finding was opened again, or an earlier review settles it) is not counted, and is listed with
+  its date and the state now. The run page follows the same rule.
 - Addresses in the text begin with `PUBLIC_BASE_URL`, so they work outside the site.
 - A project export has every finding, open ones first, with the evidence of the review that last
   saw it, and the limits of the latest finished review.
@@ -338,6 +357,14 @@ as evidence of fixes. This does not delete old data. An older worker
 refuses version 2 jobs, so the website offers this check only once the worker is updated too (see
 "Upgrade order" under the job contract). Results of version 1 jobs that finish after the website
 was updated are still stored, under version 1 and with its limits.
+
+**Older session-cookie results:** the first releases of `session-cookie-httponly@1` passed a
+sign-in response without confirming that the sign-in had succeeded. A pass whose evidence does
+not show that confirmation (stored back then, or sent by a lab worker that is not updated yet)
+no longer resolves a finding, and a comparison calls it "not evaluated"; its failures count as
+before. As above, statuses are not repaired: a finding such a pass already closed stays closed
+until the check fails again. The page of such a finding, the page of the run that closed it and
+the exports say so. Run the check again on the newest commit to be sure.
 
 Supported stack for the assertions: `node-server-js@1`, a `server.js` at the repository root
 with no dependencies to install. Anything else is reported as unsupported.
@@ -386,7 +413,8 @@ print the same words on its own: they never count as a leak, and the entry is no
 What the app printed counts even when the sign-in was refused: a password or marker found then
 is still reported, and nothing else is evaluated.
 A password found in what the app printed before the lab sent the sign-in is reported as a
-secret the app printed from its environment at start-up, not as a logged sign-in. Log lines
+secret the app printed from its environment at start-up, not as a logged sign-in. When the lab
+cannot tell when it was printed, the result says so. Log lines
 kept as evidence have the markers and the password removed, and cookie values and tokens
 where the lab can recognise them: after a `cookie` or `authorization` label, after the name
 of a cookie the sign-in set, or in a known token format.
@@ -421,16 +449,23 @@ Every request carries `Authorization: Bearer <shared secret>`.
   way round, an older website may ask for a check version the updated worker no longer runs, and
   the worker refuses that review. Let running reviews finish before updating the worker: it
   cannot run a check version it no longer has.
-- **Going back to an older worker**: a worker from before `model_usage` cannot read the job files
-  this release has written, because every finished job's file holds the usage list, also when it is
-  empty. After such a rollback, a finished job whose result the website had not fetched yet is not
-  served, and the website ends that run as lost. A finished job that the website never linked to
-  its run is run again. Updating to this release is not affected.
+- **Going back to an older worker**: a worker from before `model_usage` can read every job file
+  this release writes: the usage of a finished job is in a file of its own next to it
+  (`<job_id>.model-usage`), which the older worker leaves alone. So a finished job that the
+  website has not fetched yet, or never linked to its run, is still there after such a rollback.
+  The exception is a job that finished under the one release that kept the usage inside the job
+  file: the older worker skips it, so let the website fetch those results (with that release or
+  this one) before going back.
 - **Duplicate submission**: the same `idempotency_key` returns the existing job. The same key
   with a different body is refused as `idempotency_conflict`.
 - **Worker interruption**: jobs are kept on disk. A job that was running when the worker
   stopped is retried up to `LAB_MAX_ATTEMPTS`, then fails as `worker_interrupted`. The website
   shows such a run as incomplete, with no result for any check.
+- **Time**: a job has one time limit (`LAB_JOB_TIMEOUT_MS`), and each check gets a part of what
+  is left of it, so that the checks after it can still run and what it started can be removed.
+  A check that uses up its part ends with no verdict of its own and the job keeps its other
+  results. Within a short part the lab asks the app less than usual: what it did not get to is
+  not evaluated, and a leak that it did see still counts.
 - **Health**: `ok` is `false`, with a `detail`, while the worker cannot safely take a job: a
   timed-out job has not stopped, a job's result could not be saved to disk yet, or the executor
   reports that it is not ready. Queued jobs wait meanwhile. A job's state only becomes
@@ -443,7 +478,9 @@ Every request carries `Authorization: Bearer <shared secret>`.
   id the lab answers with. If that answer is lost (a timeout, a restart), the next sync sends
   the same job again with the same key and links the job the lab already has. Only a refusal
   fails such a run (`lab_refused`); a linked job the lab no longer knows fails as
-  `lab_lost_job`.
+  `lab_lost_job`. A refusal speaks only for the attempt it answers: when two website
+  processes overlap (an update, for example) and the other one linked the job, or is waiting to
+  hear about its own attempt, the run is kept and followed.
 
 ## Live mode
 
@@ -533,6 +570,13 @@ Notes from a first install on a small Linux machine:
   (label `bug-finder-worker`, plus unlabelled ones from versions before it) and its own stale
   scratch directories in `LAB_WORK_DIR`. If Docker does not confirm a cleanup, the worker
   reports itself not ready and retries until it can.
+- Only one website may use a database. The website holds `app.db.lock` (`fixture.db.lock` in
+  fixture mode) next to the database while it runs, and a second one refuses to start, on any
+  port, without touching anything; a lock left by a crashed website is taken over. A version from
+  before this lock does not hold it, so stop the old website before you start a new version. If
+  the old one still has the port, the new one gives up without ending an answer or a review, but
+  by then it has upgraded the database: the old one works on until it is stopped, what it still
+  stores is kept and shown, and it cannot be started on that database again.
 - Live mode needs `ALLOWED_GITHUB_LOGINS`: the invite list, or `*` to let any GitHub account
   sign in. Read [docs/testers.md](docs/testers.md) before inviting people.
 - A live database belongs to one GitHub instance. The first live start records
@@ -568,7 +612,8 @@ Every value in `.env.example` is a placeholder.
 | `LAB_REQUEST_TIMEOUT_MS`, `LAB_POLL_INTERVAL_MS` | website | Talking to the lab |
 | `LAB_HOST`, `LAB_PORT`, `LAB_WORKER_ID` | worker | Listen address and name |
 | `LAB_JOBS_DIR`, `LAB_WORK_DIR` | worker | Job records and scratch space |
-| `LAB_MAX_ATTEMPTS`, `LAB_JOB_TIMEOUT_MS` | worker | Retry and time limits |
+| `LAB_MAX_ATTEMPTS` | worker | How often a job may be started in all, when the worker keeps being stopped in the middle of it. Default 2 |
+| `LAB_JOB_TIMEOUT_MS` | worker | Time limit of a whole job, shared by its checks. Default 900,000 (15 minutes). Much less than that leaves slow models or apps without a verdict |
 | `LAB_DOCKER_BIN`, `LAB_RUNTIME_IMAGE` | worker | Docker command and the image apps run in |
 | `LAB_APP_MEMORY`, `LAB_APP_CPUS`, `LAB_APP_PIDS`, `LAB_APP_STARTUP_TIMEOUT_MS` | worker | Limits for the app under test |
 | `MODEL_BASE_URL`, `MODEL_API_KEY`, `MODEL_NAME` | both | Optional local model, OpenAI-compatible, ending in `/v1` |
@@ -588,6 +633,7 @@ Every value in `.env.example` is a placeholder.
 | `HERMES_CREATE_TIMEOUT_MS` | agent manager | Time limit for creating one agent home |
 | `AGENT_ISOLATION` | website, agent manager | How users' agents are kept apart: `profiles` (default: Hermes profiles under one account) or `containers` (one Docker container per user). The same value on both. See [deploy/hermes](deploy/hermes/README.md#one-container-per-user) |
 | `AGENT_DATA_DIR` | agent manager | With containers: the folder every user's agent storage is under. Required, must exist, never created by the manager |
+| `AGENT_INSTANCE` | agent manager | With containers: names what this install makes in Docker. Default `bugfinder`. Every further install on the same Docker needs a name of its own: at most 31 lowercase letters, digits and dashes |
 | `AGENT_STORAGE_CAP_MB` | agent manager | With containers: most storage one user's agents may hold, checked when their container starts. Default 3,072 |
 | `AGENT_IDLE_MS`, `AGENT_MAX_RUNNING` | agent manager | With containers: a container nobody asked anything for this long is stopped (default 600,000), and how many may run at once (default 3) |
 | `AGENT_MEMORY_MB`, `AGENT_CPUS`, `AGENT_PIDS_LIMIT` | agent manager | With containers: limits of one user's container. Defaults 400, 1, 256 |
@@ -619,8 +665,11 @@ Every value in `.env.example` is a placeholder.
   (a startup log tail, logged lines) and source lines kept by a check go through one shared
   redactor (`src/lab/redact.ts`) that removes values after secret-like names, credentials in
   URLs, authorization values, cookie values, tokens in known formats, long token-like strings
-  and email addresses. It is conservative but pattern based: a secret in an unusual shape can
-  still get through, so checks prefer a file and line or a count to raw text.
+  and email addresses. A line cited by a source check also loses every quoted text that is not a
+  name, a route, a plain address, a version or a fixed word, and the model's text about it loses
+  the same values. It is conservative but pattern based: a secret in an unusual shape (an
+  ordinary word after "password", an unquoted value in a comment) can still get through, so
+  checks prefer a file and line or a count to raw text.
 - A project agent or personal agent is named by the website from ids it has already
   authorized, never from anything a user sent. The agent manager can only create a home with such a name from the
   operator's template; neither the browser nor an agent can choose a path, a command, a
@@ -642,6 +691,11 @@ Every value in `.env.example` is a placeholder.
 - The source rule check is a heuristic. It reads one line at a time with a small look-around,
   so it can miss cookies built in unusual ways, and in code written without semicolons a
   nearby statement that mentions `HttpOnly` can suppress a flag. It says so in every result.
+- A source finding is only shown as no longer flagged when the review read its file in full. A
+  symbolic link to a directory or out of the repository, and files that `.gitattributes` keeps out of
+  GitHub's archives (`export-ignore`), can hide any file, so in a repository with them source
+  findings stay open unless the pattern names one source file. A `.gitattributes` that also keeps
+  itself out of the archive cannot be noticed: files it hides then look deleted.
 - A finding that has been observed on more than about 60 different commits can no longer be
   resolved automatically, because commit relations are only computed for a bounded set.
 - Old snapshots are not cleaned up yet.

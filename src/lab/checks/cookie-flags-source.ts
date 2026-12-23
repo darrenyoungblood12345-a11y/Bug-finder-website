@@ -3,7 +3,7 @@ import { CHECK_COOKIE_FLAGS_SOURCE } from '../../checks/catalog.ts';
 import type { CheckResultV1, ObservationV1 } from '../contract.ts';
 import type { SourceFile } from '../ports.ts';
 import { redactText, redactWindow } from '../redact.ts';
-import { clipText, elapsedMs, noVerdictResult, omittedCoverage, plainText, sourceCoverage } from './common.ts';
+import { clipText, elapsedMs, EXPORT_IGNORE_NOTE, isExportIgnore, noVerdictResult, omittedCoverage, plainText, sourceCoverage } from './common.ts';
 
 const KIND = 'source_review' as const;
 const SOURCE_EXTENSIONS = ['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.jsx', '.tsx'];
@@ -360,6 +360,8 @@ export interface CookieScan {
   hits: CookieRuleHit[];
   /** Lines skipped for being longer than MAX_LINE_CHARS. */
   longLinesSkipped: number;
+  /** `.cookie(` calls whose end was not found within the limits, so whether they set httpOnly is not known. */
+  callsNotRead: number;
   /** True when the work budget ran out and the rest of the file was not read. */
   outOfBudget: boolean;
   /** True when a comment never closed and the text after it was read as code. */
@@ -391,6 +393,7 @@ export function scanCookieRules(
   };
 
   let outOfBudget = false;
+  let callsNotRead = 0;
   scan: for (let i = 0; i < visible.length && hits.length < maxHits; i++) {
     const { code: line, literals } = visible[i] as LexedLine;
     if (!line.trim()) continue;
@@ -445,7 +448,11 @@ export function scanCookieRules(
           budget.remaining -= call.scanned;
           budget.work += call.scanned;
         }
-        if (!call.closed || call.count < 2) continue;
+        if (!call.closed) {
+          callsNotRead++;
+          continue;
+        }
+        if (call.count < 2) continue;
         const options = call.count >= 3 ? call.third : null;
         if (options === null) {
           add(i, 'cookie-call');
@@ -458,7 +465,7 @@ export function scanCookieRules(
     // (c) httpOnly explicitly turned off.
     if (HTTPONLY_FALSE.test(line)) add(i, 'httponly-false');
   }
-  return { hits, longLinesSkipped, outOfBudget, unclosedComment };
+  return { hits, longLinesSkipped, callsNotRead, outOfBudget, unclosedComment };
 }
 
 /** Finds the places in one file that the three rules match (at most MAX_OBSERVATIONS). */
@@ -580,7 +587,7 @@ export async function cookieFlagsSourceResult(files: readonly SourceFile[], opti
   throwIfAborted();
   const sources = files.filter((file) => isSourceCodePath(file.path));
   const omitted = options.omitted ?? [];
-  const omittedSources = omitted.filter((entry) => isSourceCodePath(entry.path)).length;
+  const omittedSources = omitted.filter((entry) => isSourceCodePath(entry.path) && !isExportIgnore(entry)).length;
   const sourceBudgetReached = omitted.some((entry) => entry.reason?.startsWith('source budget reached'));
   if (sources.length === 0) {
     const none = omittedSources === 0;
@@ -601,10 +608,12 @@ export async function cookieFlagsSourceResult(files: readonly SourceFile[], opti
   let longLines = 0;
   let filesWithLongLines = 0;
   let unclosedCommentFiles = 0;
+  let callsNotRead = 0;
+  let filesWithCallsNotRead = 0;
   let filesRead = 0;
   let outOfBudget = false;
   let pausedAt = 0;
-  /** Files not read, or read only in part (a skipped long line, a stop inside the file). */
+  /** Files not read, or read only in part (a skipped long line, a call too long to read, a stop inside the file). */
   const unreviewed: string[] = [];
   let capReached = false;
   let next = 0;
@@ -621,11 +630,13 @@ export async function cookieFlagsSourceResult(files: readonly SourceFile[], opti
     if (scan.longLinesSkipped > 0) filesWithLongLines++;
     longLines += scan.longLinesSkipped;
     if (scan.unclosedComment) unclosedCommentFiles++;
+    if (scan.callsNotRead > 0) filesWithCallsNotRead++;
+    callsNotRead += scan.callsNotRead;
     if (scan.outOfBudget) outOfBudget = true;
     else filesRead++;
     // The scan of a file stops at the report cap, so a file that reached it may have more.
     if (hits.length >= MAX_OBSERVATIONS) capReached = true;
-    if (scan.longLinesSkipped > 0 || scan.outOfBudget || hits.length >= MAX_OBSERVATIONS) unreviewed.push(file.path);
+    if (scan.longLinesSkipped > 0 || scan.callsNotRead > 0 || scan.outOfBudget || hits.length >= MAX_OBSERVATIONS) unreviewed.push(file.path);
   }
   for (; next < sources.length; next++) unreviewed.push((sources[next] as SourceFile).path);
   throwIfAborted();
@@ -639,6 +650,9 @@ export async function cookieFlagsSourceResult(files: readonly SourceFile[], opti
   if (longLines > 0) {
     limits.push(`${longLines} line(s) longer than ${MAX_LINE_CHARS} characters in ${filesWithLongLines} file(s) were skipped.`);
   }
+  if (callsNotRead > 0) {
+    limits.push(`${callsNotRead} .cookie() call(s) in ${filesWithCallsNotRead} file(s) were not judged, because their end was not found within ${CALL_REACH} lines and ${CALL_MAX_CHARS} characters.`);
+  }
   if (unclosedCommentFiles > 0) {
     limits.push(`${unclosedCommentFiles} file(s) had a comment that never closes; the text after it was read as code.`);
   }
@@ -646,6 +660,7 @@ export async function cookieFlagsSourceResult(files: readonly SourceFile[], opti
     limits.push(`${omittedSources} JavaScript/TypeScript file(s) were left out when the snapshot was read (for example because they are too large) and were not reviewed.`);
   }
   if (sourceBudgetReached) limits.push('The snapshot is larger than the source budget, so some of its files were not read.');
+  if (omitted.some(isExportIgnore)) limits.push(EXPORT_IGNORE_NOTE);
   const limitNote = limits.length > 0 ? ` ${limits.join(' ')}` : '';
 
   if (hits.length === 0) {

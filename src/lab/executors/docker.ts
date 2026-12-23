@@ -9,8 +9,12 @@ import { checkRefKey, checkResultSchema } from '../contract.ts';
 import type { CheckKind, CheckRef, CheckResultV1, JobRequestV1 } from '../contract.ts';
 import { JobFailure } from '../ports.ts';
 import type { ExecutionContext, JobExecutor, SourceReviewer } from '../ports.ts';
-import { clipTail, elapsedMs, noVerdictResult } from '../checks/common.ts';
+import { elapsedMs, noVerdictResult } from '../checks/common.ts';
 import { cookieFlagsSourceResult } from '../checks/cookie-flags-source.ts';
+import { probeTimeMs } from '../../../lab-probe/probe.mjs';
+import type { InputProbePlan } from '../../../lab-probe/probe.mjs';
+import { stepTimeMs } from '../check-time.ts';
+import type { CheckTime } from '../check-time.ts';
 import { inputLoggingResult, parseInputProbeOutput, planInputLogging } from '../checks/input-logging.ts';
 import { parseProbeOutput, sessionCookieResult } from '../checks/session-cookie.ts';
 import { detectStack } from '../checks/stack.ts';
@@ -18,9 +22,9 @@ import { extractSnapshot, readSourceFiles } from '../snapshots.ts';
 import type { SourceReadLimits } from '../snapshots.ts';
 import { createModelMeter } from '../model-meter.ts';
 import type { ModelMeter } from '../model-meter.ts';
-import { meteredWriters } from '../traffic.ts';
+import { meteredWriters, trafficDeadlineMs } from '../traffic.ts';
 import type { TrafficWriter } from '../traffic.ts';
-import { ALL_LAB_CHECKS, DRAINED_EXIT_CODE, DRAIN_NODE_ARGS, DRAIN_SIGNAL, DRAIN_WAIT_MS, abortError, readWhenQuiet, runChecksInOrder, untilAborted } from './common.ts';
+import { ALL_LAB_CHECKS, DRAINED_EXIT_CODE, DRAIN_NODE_ARGS, DRAIN_SIGNAL, DRAIN_WAIT_MS, OUTPUT_WAIT_MAX_MS, abortError, readWhenQuiet, runChecksInOrder, untilAborted } from './common.ts';
 import type { CheckHandler } from './common.ts';
 
 export interface DockerRunResult {
@@ -45,8 +49,6 @@ export interface DockerExecutorOptions {
   sourceReviewer: SourceReviewer | null;
   /** Local models for the input-logging check. None, and that check is skipped. */
   trafficWriters?: readonly TrafficWriter[];
-  /** The most the models may take to write that check's input, all together. See trafficDeadlineMs. */
-  trafficDeadlineMs?: number;
   run?: DockerRun;
   /**
    * Owner label value for everything this executor creates, and the prefix of its scratch
@@ -87,6 +89,10 @@ const ABORT_RECHECK_MS = 5_000;
 /** What defaultDockerRun appends when it killed the CLI. */
 const CLI_STOPPED = '[stopped:';
 const PROBE_REQUEST_TIMEOUT_MS = 5_000;
+/** Between the end of the probe and that of its container. At most a fifth of the container's time. */
+const PROBE_EXIT_MS = 2_000;
+/** For stopping the app and reading its output once more. */
+const LAST_READS_MS = 5_000;
 const INPUT_PLAN_FILE = 'inputs.json';
 const APP_PORT = 8080;
 const CONTAINER_USER = '10001:10001';
@@ -331,8 +337,8 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
   /**
    * Cleanups that could not be confirmed, by label. While any is pending the executor is
    * not ready, so the engine starts no new job, and they are retried in the background.
-   * A `recheck` entry was confirmed once, but its container creation was cut short, so it
-   * is swept again no earlier than `notBefore`.
+   * A `recheck` entry was confirmed once, but creating its container or network was cut short,
+   * so it is swept again no earlier than `notBefore`.
    */
   const pending = new Map<string, { scope: CleanupScope; workerWide: boolean; answered: boolean; recheck?: { notBefore: number }; scratchOnly?: boolean }>();
   /** Directories of finished jobs that could not be removed. Retried, and not ready until gone, like `pending`. */
@@ -381,7 +387,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
             }
             continue;
           }
-          // Too early: the container may not exist yet.
+          // Too early: what was being created may not exist yet.
           if (entry.recheck && Date.now() < entry.recheck.notBefore) continue;
           const outcome = await removeInScope(run, entry.scope);
           if (!outcome.confirmed) {
@@ -485,12 +491,12 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
 
   /**
    * Per-job cleanup: the named resources, then anything else carrying the job label. Never
-   * throws. `cutShort`: a container creation was stopped by an abort or a time limit.
+   * throws. `cutShort`: creating a container or the network was stopped by an abort or a time limit.
    */
   async function cleanupJob(suffix: string, app: string, probe: string, network: string, cutShort: boolean): Promise<void> {
     // Runs without the job signal, so an abort cannot skip it.
     for (const args of [['rm', '-f', app], ['rm', '-f', probe], ['network', 'rm', network]]) await tryRun(run, args);
-    // A container still being created when `run -d` was stopped can appear after the removal
+    // What was still being created when its command was stopped can appear after the removal
     // above: remove anything that still carries this job's label, and confirm nothing does.
     const scope = { label: `${JOB_LABEL_KEY}=${suffix}` };
     const outcome = await removeInScope(run, scope);
@@ -503,7 +509,30 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
   }
 
   async function cli(args: string[], signal?: AbortSignal, timeoutMs = CLI_TIMEOUT_MS): Promise<DockerRunResult> {
-    return run(args, signal ? { timeoutMs, signal } : { timeoutMs });
+    // At least 1: no limit at all is what 0 would mean.
+    const limit = Math.max(1, Math.floor(timeoutMs));
+    return run(args, signal ? { timeoutMs: limit, signal } : { timeoutMs: limit });
+  }
+
+  /**
+   * How long the probe container may run, and the settings that make the probe in it finish
+   * before that. Normally that is time to start the container and then every request the probe
+   * can make, controls included. When the check has less, with `laterMs` for what it does after
+   * the probe, the probe makes do with that and says what it could not ask.
+   */
+  function probeLimits(inputs: InputProbePlan | null, laterMs: number, time: CheckTime): { timeoutMs: number; env: string[] } {
+    const limits = { startupTimeoutMs: docker.startupTimeoutMs, requestTimeoutMs: PROBE_REQUEST_TIMEOUT_MS };
+    const timeoutMs = stepTimeMs(CLI_TIMEOUT_MS + probeTimeMs({ ...limits, inputs }), time.leftMs(), laterMs);
+    // A point in time, so that starting the container counts too: it reads the same host clock.
+    const endsAt = Math.floor(Date.now() + timeoutMs - Math.min(PROBE_EXIT_MS, timeoutMs / 5));
+    return {
+      timeoutMs,
+      env: [
+        '-e', `LAB_PROBE_STARTUP_TIMEOUT_MS=${limits.startupTimeoutMs}`,
+        '-e', `LAB_PROBE_REQUEST_TIMEOUT_MS=${limits.requestTimeoutMs}`,
+        '-e', `LAB_PROBE_ENDS_AT=${endsAt}`,
+      ],
+    };
   }
 
   /**
@@ -539,7 +568,8 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     return null;
   }
 
-  async function sessionCookieCheck(check: CheckRef, appDir: string, probeMount: string, signal: AbortSignal): Promise<CheckResultV1> {
+  async function sessionCookieCheck(check: CheckRef, appDir: string, probeMount: string, time: CheckTime): Promise<CheckResultV1> {
+    const { signal } = time;
     const started = performance.now();
     const stack = await detectStack(appDir);
     if (!stack.supported) {
@@ -555,7 +585,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     const hardening = hardeningFlags(docker);
     const labels = labelFlags(owner, suffix);
     const fail = (summary: string, reason: string) => noVerdictResult(check, 'assertion', 'error', summary, reason, elapsedMs(started));
-    // Whether a container creation was cut short, so a container may appear after cleanup.
+    // Whether creating something was cut short, so it may appear after cleanup.
     let cutShort = false;
     const create = async (args: string[], timeoutMs?: number): Promise<DockerRunResult> => {
       cutShort = true;
@@ -565,7 +595,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     };
 
     try {
-      const net = await cli(['network', 'create', ...NETWORK_ISOLATION_FLAGS, ...labels, network], signal);
+      const net = await create(['network', 'create', ...NETWORK_ISOLATION_FLAGS, ...labels, network]);
       if (net.code !== 0) return fail('The lab could not prepare an isolated network, so the check did not run.', 'Creating the isolated lab network failed.');
 
       const appRun = await create(
@@ -588,6 +618,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
       );
       if (appRun.code !== 0) return fail('The app container could not be created, so the check did not run.', 'The container runtime refused to start the app container.');
 
+      const limits = probeLimits(null, LAST_READS_MS, time);
       const probeRun = await create(
         [
           'run', '--rm', '--pull', 'never',
@@ -598,11 +629,11 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
           '-v', `${probeMount}:/probe:ro`,
           '-e', `LAB_SYNTHETIC_USER=${username}`,
           '-e', `LAB_SYNTHETIC_PASSWORD=${password}`,
-          '-e', `LAB_PROBE_STARTUP_TIMEOUT_MS=${docker.startupTimeoutMs}`,
+          ...limits.env,
           docker.runtimeImage,
           'node', `/probe/${PROBE_FILE}`, `http://app:${APP_PORT}`,
         ],
-        docker.startupTimeoutMs + CLI_TIMEOUT_MS,
+        limits.timeoutMs,
       );
       const result = probeRun.code === 0 ? parseProbeOutput(probeRun.stdout) : null;
       if (!result) {
@@ -615,9 +646,10 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
         const state = await cli(['inspect', '--format', '{{.State.Status}} {{.State.ExitCode}}', app], signal);
         const match = /^(\w+) (-?\d+)\s*$/.exec(state.stdout.trim());
         if (match && match[1] === 'exited') exitCode = Number(match[2]);
-        const logs = await cli(['logs', '--tail', '20', app], signal);
-        const text = `${logs.stdout}\n${logs.stderr}`.trim();
-        logTail = text ? clipTail(text, 500) : null;
+        // Far more than is shown: the check redacts first and clips after, and a secret such as a
+        // private key is recognized by its first line. A read that was cut off lacks the last lines.
+        const logs = await cli(['logs', '--tail', '500', app], signal);
+        logTail = logs.cutOff ? null : `${logs.stdout}\n${logs.stderr}`.trim() || null;
       }
       return sessionCookieResult({ probe: result, startupTimeoutMs: docker.startupTimeoutMs, exitCode, logTail, durationMs: elapsedMs(started) });
     } finally {
@@ -630,19 +662,21 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
    * (see DRAIN_SIGNAL). Otherwise it is stopped, so the read that follows sees all it printed.
    * Docker reports a container as ended only after its output has reached the log.
    */
-  async function drainApp(app: string, signal: AbortSignal): Promise<boolean> {
+  async function drainApp(app: string, time: CheckTime): Promise<boolean> {
+    const { signal } = time;
     const asked = await cli(['kill', '--signal', DRAIN_SIGNAL, app], signal);
     if (asked.code === 0) {
-      const ended = await cli(['wait', app], signal, DRAIN_WAIT_MS);
+      const ended = await cli(['wait', app], signal, stepTimeMs(DRAIN_WAIT_MS, time.leftMs(), LAST_READS_MS));
       if (ended.code === 0) return ended.stdout.trim() === String(DRAINED_EXIT_CODE);
     }
     await cli(['kill', app], signal);
     return false;
   }
 
-  async function inputLoggingCheck(check: CheckRef, writers: readonly TrafficWriter[], appDir: string, probeMount: string, signal: AbortSignal): Promise<CheckResultV1> {
+  async function inputLoggingCheck(check: CheckRef, writers: readonly TrafficWriter[], appDir: string, probeMount: string, time: CheckTime, writingMs: number): Promise<CheckResultV1> {
+    const { signal } = time;
     const started = performance.now();
-    const planned = await planInputLogging(appDir, writers, signal, started, options.trafficDeadlineMs);
+    const planned = await planInputLogging(appDir, writers, signal, started, writingMs);
     if ('result' in planned) return planned.result;
     const { plan } = planned;
 
@@ -655,7 +689,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     const hardening = hardeningFlags(docker);
     const labels = labelFlags(owner, suffix);
     const fail = (summary: string, reason: string) => noVerdictResult(check, 'assertion', 'error', summary, reason, elapsedMs(started));
-    // Whether a container creation was cut short, so a container may appear after cleanup.
+    // Whether creating something was cut short, so it may appear after cleanup.
     let cutShort = false;
     const create = async (args: string[], timeoutMs?: number): Promise<DockerRunResult> => {
       cutShort = true;
@@ -665,10 +699,11 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     };
 
     try {
-      await writeFile(path.join(probeMount, INPUT_PLAN_FILE), JSON.stringify({ signIn: plan.manifest.signIn, submissions: plan.submissions }), { mode: 0o644 });
+      const inputs = { signIn: plan.manifest.signIn, submissions: plan.submissions };
+      await writeFile(path.join(probeMount, INPUT_PLAN_FILE), JSON.stringify(inputs), { mode: 0o644 });
       await chmod(path.join(probeMount, INPUT_PLAN_FILE), 0o644);
 
-      const net = await cli(['network', 'create', ...NETWORK_ISOLATION_FLAGS, ...labels, network], signal);
+      const net = await create(['network', 'create', ...NETWORK_ISOLATION_FLAGS, ...labels, network]);
       if (net.code !== 0) return fail('The lab could not prepare an isolated network, so the check did not run.', 'Creating the isolated lab network failed.');
 
       const appRun = await create(
@@ -691,6 +726,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
       );
       if (appRun.code !== 0) return fail('The app container could not be created, so the check did not run.', 'The container runtime refused to start the app container.');
 
+      const limits = probeLimits(inputs, OUTPUT_WAIT_MAX_MS + DRAIN_WAIT_MS + LAST_READS_MS, time);
       const probeRun = await create(
         [
           'run', '--rm', '--pull', 'never',
@@ -701,17 +737,14 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
           '-v', `${probeMount}:/probe:ro`,
           '-e', `LAB_SYNTHETIC_USER=${username}`,
           '-e', `LAB_SYNTHETIC_PASSWORD=${password}`,
-          '-e', `LAB_PROBE_STARTUP_TIMEOUT_MS=${docker.startupTimeoutMs}`,
-          '-e', `LAB_PROBE_REQUEST_TIMEOUT_MS=${PROBE_REQUEST_TIMEOUT_MS}`,
+          ...limits.env,
           docker.runtimeImage,
           'node', `/probe/${PROBE_FILE}`, `http://app:${APP_PORT}`, '--inputs', `/probe/${INPUT_PLAN_FILE}`,
         ],
-        docker.startupTimeoutMs + CLI_TIMEOUT_MS + (plan.submissions.length + 1) * PROBE_REQUEST_TIMEOUT_MS,
+        limits.timeoutMs,
       );
+      // Null: nothing is known of what the app was asked or answered. What it printed is read all the same.
       const result = probeRun.code === 0 ? parseInputProbeOutput(probeRun.stdout) : null;
-      if (!result) {
-        return fail('The input probe did not return a readable result, so the check did not run.', 'The probe container did not print a valid result, so the app logs were not checked.');
-      }
 
       // By the flag and by bytes, never by text: the app's own output could imitate the note
       // the runner appends, and the cap counts bytes, not characters.
@@ -719,39 +752,60 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
         read.cutOff === true || Buffer.byteLength(read.stdout) >= OUTPUT_CAP || Buffer.byteLength(read.stderr) >= OUTPUT_CAP;
       const readLogs = () => cli(['logs', app], signal);
       let exitCode: number | null = null;
-      let logs: DockerRunResult;
+      /** The last read that worked out, kept when time runs out during a later step. */
+      const kept: { logs: DockerRunResult | null } = { logs: null };
       let drained = false;
-      if (!result.reachable) {
+      if (result && !result.reachable) {
         const state = await cli(['inspect', '--format', '{{.State.Status}} {{.State.ExitCode}}', app], signal);
         const match = /^(\w+) (-?\d+)\s*$/.exec(state.stdout.trim());
         if (match && match[1] === 'exited') exitCode = Number(match[2]);
-        logs = await readLogs();
+        kept.logs = await readLogs();
       } else {
-        // Output written while handling the last requests can arrive after their responses: the
-        // app gets until its output stops growing, then is asked to finish, and is read again.
-        logs = await readWhenQuiet(readLogs, (read) => Buffer.byteLength(read.stdout) + Buffer.byteLength(read.stderr), signal, {
-          stop: (read) => read.code !== 0 || isCutOff(read),
-        });
-        if (logs.code === 0 && !isCutOff(logs)) {
-          const ended = await drainApp(app, signal);
-          const last = await readLogs();
-          // A failed last read leaves the earlier one, which is then not known to be complete.
-          if (last.code === 0 || isCutOff(last)) {
-            logs = last;
-            drained = ended;
+        try {
+          // Output written while handling the last requests can arrive after their responses: the
+          // app gets until its output stops growing, then is asked to finish, and is read again.
+          const quiet = await readWhenQuiet(
+            async () => {
+              const read = await readLogs();
+              if (kept.logs === null || read.code === 0 || isCutOff(read)) kept.logs = read;
+              return read;
+            },
+            (read) => Buffer.byteLength(read.stdout) + Buffer.byteLength(read.stderr),
+            signal,
+            { maxMs: stepTimeMs(OUTPUT_WAIT_MAX_MS, time.leftMs(), DRAIN_WAIT_MS + LAST_READS_MS), stop: (read) => read.code !== 0 || isCutOff(read) },
+          );
+          if (quiet.code === 0 && !isCutOff(quiet)) {
+            const ended = await drainApp(app, time);
+            const last = await readLogs();
+            // A failed last read leaves the earlier one, which is then not known to be complete.
+            if (last.code === 0 || isCutOff(last)) {
+              kept.logs = last;
+              drained = ended;
+            }
           }
+        } catch (err) {
+          // Out of time: what was read counts, but not as all of it.
+          if (!time.isUp() || kept.logs === null) throw err;
         }
       }
+      const { logs } = kept;
+      if (logs === null) throw abortError(signal);
       const cutOff = isCutOff(logs);
       if (logs.code !== 0 && !cutOff) return fail('The app logs could not be read, so the check has no verdict.', 'Reading the app container output failed.');
       const outputComplete = drained && logs.code === 0 && !cutOff;
       const output = `${logs.stdout}\n${logs.stderr}`;
       // Only when the password is in the output: what the app printed before the probe sent it.
       // The probe and the Docker daemon read the same host clock.
-      let startupOutput: string | null = null;
-      if (result.signInSentAt !== undefined && output.toLowerCase().includes(password.toLowerCase())) {
-        const early = await cli(['logs', '--until', new Date(result.signInSentAt).toISOString(), app], signal);
-        if (early.code === 0) startupOutput = `${early.stdout}\n${early.stderr}`;
+      // Without a sign-in that is all of it, and without a report of the probe it is not known.
+      let startupOutput: string | null = result && result.signInSentAt === undefined ? output : null;
+      if (result?.signInSentAt !== undefined && output.toLowerCase().includes(password.toLowerCase())) {
+        try {
+          const early = await cli(['logs', '--until', new Date(result.signInSentAt).toISOString(), app], signal);
+          if (early.code === 0) startupOutput = `${early.stdout}\n${early.stderr}`;
+        } catch (err) {
+          // Out of time: the password was printed all the same, only not known when.
+          if (!time.isUp()) throw err;
+        }
       }
       return inputLoggingResult({
         ...plan,
@@ -837,6 +891,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
       const { signal } = ctx;
       if (signal.aborted) throw abortError(signal);
       ctx.onProgress({ phase: 'preparing', checks_done: 0, checks_total: job.checks.length });
+      const jobMs = ctx.timeLeftMs?.() ?? Number.POSITIVE_INFINITY;
       const meter = createModelMeter((usage) => ctx.onModelUsage?.(usage));
       const writers = meteredWriters(trafficWriters, meter);
 
@@ -852,7 +907,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
         const appDir = path.join(jobDir, 'src');
         await mkdir(appDir, { mode: 0o755 });
         await chmod(appDir, 0o755);
-        await extractSnapshot({ snapshotDir, snapshotId: job.source.snapshot_id, destDir: appDir, signal });
+        const extracted = await extractSnapshot({ snapshotDir, snapshotId: job.source.snapshot_id, destDir: appDir, signal });
         if (signal.aborted) throw abortError(signal);
         // The probe container runs as an unprivileged user that is not the worker's. It gets
         // its own world-readable copy, so the modes of the worker's checkout do not matter.
@@ -868,17 +923,18 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
           }
         }
         let sources: ReturnType<typeof readSourceFiles> | null = null;
-        const readSources = () => (sources ??= readSourcesUntilAborted(appDir, undefined, signal));
+        const readSources = () =>
+          (sources ??= readSourcesUntilAborted(appDir, undefined, signal).then((read) => ({ ...read, omitted: [...read.omitted, ...extracted.omitted] })));
 
-        /** An ordinary error inside one check becomes that check's error result; an abort still rejects. */
+        /** An ordinary error inside one check becomes that check's error result; an abort, or the end of its time, still rejects. */
         const guarded =
           (kind: CheckKind, handler: CheckHandler): CheckHandler =>
-          async (check) => {
+          async (check, time) => {
             const started = performance.now();
             try {
-              return await handler(check);
+              return await handler(check, time);
             } catch {
-              if (signal.aborted) throw abortError(signal);
+              if (time.signal.aborted) throw abortError(time.signal);
               return noVerdictResult(check, kind, 'error', 'The check did not finish.', 'The check failed inside the lab before it produced a result.', elapsedMs(started));
             }
           };
@@ -886,19 +942,19 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
         /** A check that needs a container, run only when the runtime can isolate it. */
         const appCheck =
           (handler: CheckHandler): CheckHandler =>
-          async (check) =>
+          async (check, time) =>
             appBlocked === null
-              ? handler(check)
+              ? handler(check, time)
               : noVerdictResult(check, 'assertion', 'error', 'The lab could not start the app, so the check did not run.', appBlocked, 0);
 
         const handlers = new Map<string, CheckHandler>([
-          [checkRefKey(CHECK_SESSION_COOKIE_HTTPONLY), appCheck(guarded('assertion', (check) => sessionCookieCheck(check, appDir, probeMount, signal)))],
-          [checkRefKey(CHECK_INPUT_NOT_LOGGED), appCheck(guarded('assertion', (check) => inputLoggingCheck(check, writers, appDir, probeMount, signal)))],
-          [checkRefKey(CHECK_COOKIE_FLAGS_SOURCE), guarded('source_review', async () => {
-            const read = await readSources();
-            return cookieFlagsSourceResult(read.files, { signal, omitted: read.omitted });
+          [checkRefKey(CHECK_SESSION_COOKIE_HTTPONLY), appCheck(guarded('assertion', (check, time) => sessionCookieCheck(check, appDir, probeMount, time)))],
+          [checkRefKey(CHECK_INPUT_NOT_LOGGED), appCheck(guarded('assertion', (check, time) => inputLoggingCheck(check, writers, appDir, probeMount, time, trafficDeadlineMs(jobMs, time.leftMs()))))],
+          [checkRefKey(CHECK_COOKIE_FLAGS_SOURCE), guarded('source_review', async (_check, time) => {
+            const read = await untilAborted(readSources(), time.signal);
+            return cookieFlagsSourceResult(read.files, { signal: time.signal, omitted: read.omitted });
           })],
-          [checkRefKey(CHECK_MODEL_SOURCE_REVIEW), guarded('source_review', async (check) => modelReview(check, await readSources(), meter, signal))],
+          [checkRefKey(CHECK_MODEL_SOURCE_REVIEW), guarded('source_review', async (check, time) => modelReview(check, await untilAborted(readSources(), time.signal), meter, time.signal))],
         ]);
         return await runChecksInOrder(job, ctx, handlers);
       } finally {

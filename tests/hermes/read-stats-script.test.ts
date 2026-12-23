@@ -44,9 +44,29 @@ function storage() {
     for (const [file, text] of Object.entries(memory)) fs.writeFileSync(path.join(home, 'memories', file), text);
     return home;
   };
-  const run = (...names: string[]) => spawnSync('python3', ['-I', '-B', SCRIPT, ...names], { env: { PATH: process.env.PATH ?? '', HERMES_HOME: path.join(data, 'hermes') }, encoding: 'utf8', timeout: 30_000 });
-  return { data, profiles, agent, run };
+  const env = { PATH: process.env.PATH ?? '', HERMES_HOME: path.join(data, 'hermes') };
+  const run = (...names: string[]) => spawnSync('python3', ['-I', '-B', SCRIPT, ...names], { env, encoding: 'utf8', timeout: 30_000 });
+  /** The same with this shell script in the place of `du`, and `seconds` as the time the manager gives. */
+  const runWithDu = (du: string, seconds: string, ...names: string[]) => {
+    const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'bf-read-stats-bin-'));
+    dirs.push(bin);
+    fs.writeFileSync(path.join(bin, 'du'), `#!/bin/sh\n${du}\n`, { mode: 0o755 });
+    return spawnSync('python3', ['-I', '-B', SCRIPT, ...names], { env: { ...env, PATH: `${bin}:${env.PATH}`, STATS_SECONDS: seconds }, encoding: 'utf8', timeout: 30_000 });
+  };
+  /** The same as an account for which file modes count, also when the tests run as root. */
+  const runUnprivileged = (...names: string[]) => {
+    if (process.getuid?.() !== 0) return run(...names);
+    const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'bf-read-stats-bin-'));
+    dirs.push(bin);
+    fs.chmodSync(bin, 0o755);
+    for (const file of ['read_stats.py', 'common.py']) fs.copyFileSync(path.join(path.dirname(SCRIPT), file), path.join(bin, file));
+    execFileSync('chown', ['-R', '65534:65534', data]);
+    return spawnSync('python3', ['-I', '-B', path.join(bin, 'read_stats.py'), ...names], { env, encoding: 'utf8', timeout: 30_000, uid: 65534, gid: 65534 });
+  };
+  return { data, profiles, agent, run, runWithDu, runUnprivileged };
 }
+
+const notes = (text: string) => ({ 'MEMORY.md': { text, truncated: false }, 'USER.md': null });
 
 describe.skipIf(!python)("the container's read script for the stats page", () => {
   it("prints the size of the storage and the memory of the agents named, in the shape the manager checks", () => {
@@ -64,8 +84,56 @@ describe.skipIf(!python)("the container's read script for the stats page", () =>
       { name: BLOG, setUp: false, memory: { 'MEMORY.md': null, 'USER.md': null } },
     ]);
     // The whole storage is measured, as the cap measures it: the 300 KB beside the agents is in it.
+    expect(read?.complete).toBe(true);
     expect(read?.usedKb).toBeGreaterThanOrEqual(292);
     expect(read?.usedKb).toBeLessThan(1000);
+  });
+
+  it('gives what was counted as the least there is, never as the size, when a part could not be read', () => {
+    const s = storage();
+    s.agent(OWN, { 'MEMORY.md': 'my notes' });
+    const closed = path.join(s.data, 'hermes', 'closed');
+    fs.mkdirSync(closed);
+    fs.writeFileSync(path.join(closed, 'big.db'), Buffer.alloc(300_000, 1));
+    fs.chmodSync(closed, 0o000);
+    const done = s.runUnprivileged(OWN);
+    fs.chmodSync(closed, 0o700);
+    expect(done.status, done.stderr).toBe(0);
+    const printed = JSON.parse(done.stdout) as { used_kb: number | null; at_least_kb: number | null };
+    expect(printed.used_kb).toBeNull();
+    expect(printed.at_least_kb).toBeGreaterThan(0);
+    expect(printed.at_least_kb).toBeLessThan(200);
+    expect(done.stderr).toContain('du ended with code 1');
+    // The memory that was read is not lost over it.
+    expect(parseScriptStats(done.stdout, [OWN])).toEqual({ usedKb: printed.at_least_kb, complete: false, agents: [{ name: OWN, setUp: true, memory: notes('my notes') }] });
+  });
+
+  it('still gives the memory when the storage cannot be measured at all, or not in time', () => {
+    const s = storage();
+    s.agent(OWN, { 'MEMORY.md': 'my notes' });
+    for (const du of ['echo "du: broken" >&2; exit 1', 'echo "not a number"', 'exec sleep 30']) {
+      const done = s.runWithDu(du, '2', OWN);
+      expect(done.status, `${du}: ${done.stderr}`).toBe(0);
+      expect(JSON.parse(done.stdout), du).toMatchObject({ used_kb: null, at_least_kb: null });
+      expect(parseScriptStats(done.stdout, [OWN]), du).toEqual({ usedKb: null, complete: false, agents: [{ name: OWN, setUp: true, memory: notes('my notes') }] });
+    }
+  });
+
+  it('says that the memory could not be read, not that there is none, and still gives the size', () => {
+    const s = storage();
+    const own = s.agent(OWN, { 'MEMORY.md': 'my notes' });
+    s.agent(SHOP, { 'MEMORY.md': 'shop notes' });
+    fs.chmodSync(path.join(own, 'memories', 'MEMORY.md'), 0o000);
+    const file = s.runUnprivileged(OWN, SHOP);
+    expect(file.status, file.stderr).toBe(0);
+    expect(JSON.parse(file.stdout).agents).toBeNull();
+    expect(parseScriptStats(file.stdout, [OWN, SHOP])).toMatchObject({ complete: true, agents: null });
+    // The home itself closed: whether an agent is there is not known either.
+    fs.chmodSync(own, 0o000);
+    const home = s.runUnprivileged(OWN, SHOP);
+    fs.chmodSync(own, 0o700);
+    expect(home.status, home.stderr).toBe(0);
+    expect(JSON.parse(home.stdout).agents).toBeNull();
   });
 
   it('changes nothing in the storage', () => {
@@ -82,9 +150,9 @@ describe.skipIf(!python)("the container's read script for the stats page", () =>
     s.agent(OWN, { 'MEMORY.md': 'x'.repeat(MEMORY_READ_BYTES + 100), 'USER.md': Buffer.from([0x61, 0x00, 0x1b, 0xff, 0x0a, 0x62]) });
     s.agent(SHOP, { 'MEMORY.md': 'left by a creation that was cut short' }, false);
     const read = parseScriptStats(s.run(OWN, SHOP).stdout, [OWN, SHOP]);
-    expect(read?.agents[0]?.memory['MEMORY.md']).toEqual({ text: 'x'.repeat(MEMORY_READ_BYTES), truncated: true });
-    expect(read?.agents[0]?.memory['USER.md']).toEqual({ text: 'a\ufffd\ufffd\ufffd\nb', truncated: false });
-    expect(read?.agents[1]).toEqual({ name: SHOP, setUp: false, memory: { 'MEMORY.md': null, 'USER.md': null } });
+    expect(read?.agents?.[0]?.memory['MEMORY.md']).toEqual({ text: 'x'.repeat(MEMORY_READ_BYTES), truncated: true });
+    expect(read?.agents?.[0]?.memory['USER.md']).toEqual({ text: 'a\ufffd\ufffd\ufffd\nb', truncated: false });
+    expect(read?.agents?.[1]).toEqual({ name: SHOP, setUp: false, memory: { 'MEMORY.md': null, 'USER.md': null } });
   });
 
   it('follows no link, wherever it is put', () => {
@@ -115,7 +183,7 @@ describe.skipIf(!python)("the container's read script for the stats page", () =>
     execFileSync('mkfifo', [path.join(own, 'memories', 'MEMORY.md')]);
     const done = s.run(OWN);
     expect(done.status, done.stderr).toBe(0);
-    expect(parseScriptStats(done.stdout, [OWN])?.agents[0]?.memory['MEMORY.md']).toBeNull();
+    expect(parseScriptStats(done.stdout, [OWN])?.agents?.[0]?.memory['MEMORY.md']).toBeNull();
   });
 
   it('refuses names that are not agent names, no names, and too many', () => {

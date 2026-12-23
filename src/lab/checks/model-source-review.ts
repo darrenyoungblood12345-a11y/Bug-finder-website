@@ -5,9 +5,9 @@ import type { ModelClient } from '../../core/ports.ts';
 import { checkResultSchema, SEVERITIES } from '../contract.ts';
 import type { CheckRef, CheckResultV1, ObservationV1, Severity } from '../contract.ts';
 import type { SourceFile, SourceReviewer, SourceReviewInput } from '../ports.ts';
-import { modeForFile, redactText, redactWindow, valueScrubber } from '../redact.ts';
+import { hideLiterals, isHarmlessLiteral, modeForFile, redactText, redactWindow, valueScrubber } from '../redact.ts';
 import type { Scrubber } from '../redact.ts';
-import { clipText, elapsedMs, noVerdictResult, omittedCoverage, sourceCoverage } from './common.ts';
+import { clipText, elapsedMs, EXPORT_IGNORE_NOTE, isExportIgnore, noVerdictResult, omittedCoverage, sourceCoverage } from './common.ts';
 
 const KIND = 'source_review' as const;
 const MAX_OBSERVATIONS = 25;
@@ -197,6 +197,8 @@ interface ReviewedFile {
   scrub: Scrubber | null;
   /** The same for the file's own lines: only values long enough not to be ordinary code. */
   scrubLine: Scrubber | null;
+  /** The scrubbers of citedValueScrubber by line: many claims can cite one long line. */
+  cited: Map<number, Scrubber>;
 }
 
 const MIN_LINE_SCRUB = 8;
@@ -221,28 +223,60 @@ function prepareScrubbers(file: ReviewedFile): { prose: Scrubber; line: Scrubber
 /** One line of the file as kept in a result. */
 function safeLine(text: string, file: ReviewedFile): { text: string; redactions: string[] } {
   const scrub = prepareScrubbers(file).line;
+  const mode = modeForFile(file.path);
   let scrubbed = 0;
+  let hidden = 0;
   const result = redactWindow(text, EXCERPT_MAX, (window) => {
-    const redacted = redactText(window, modeForFile(file.path));
+    const redacted = redactText(window, mode);
     const clean = scrub(redacted.text);
     scrubbed = clean.count;
-    return { ...redacted, text: clean.text };
+    // The line was cited as a problem: a literal still in it may be a secret in a shape the redactor does not know.
+    const rest = hideLiterals(clean.text, mode);
+    hidden = rest.hidden.length;
+    return { ...redacted, text: rest.text };
   });
-  return { text: result.text, redactions: [...result.redactions, ...(scrubbed > 0 ? ['a value found to be secret-like elsewhere in the file'] : [])] };
+  return {
+    text: result.text,
+    redactions: [
+      ...result.redactions,
+      ...(scrubbed > 0 ? ['a value found to be secret-like elsewhere in the file'] : []),
+      ...(hidden > 0 ? [`${hidden} other quoted value${hidden === 1 ? '' : 's'} in the line`] : []),
+    ],
+  };
+}
+
+/** A cited call or object often goes on over a few lines, and the model may name a value on any of them. */
+const NEARBY_LINES = 10;
+
+/**
+ * Takes the literals hidden in the cited line (1-based) out of text about it. Of the lines around
+ * it, and of parts of a literal, only what has a digit in it is taken out: words are left alone.
+ */
+function citedValueScrubber(file: ReviewedFile, line: number): Scrubber {
+  const known = file.cited.get(line);
+  if (known) return known;
+  const mode = modeForFile(file.path);
+  const cited = hideLiterals(file.lines[line - 1] ?? '', mode).hidden;
+  const nearby = file.lines.slice(Math.max(0, line - 1 - NEARBY_LINES), line + NEARBY_LINES).flatMap((text) => hideLiterals(text, mode).hidden);
+  const parts = nearby.flatMap((value) => [value, ...value.split(/[\s:;,=@&|/?'"`()<>{}[\]]+/)]).filter((part) => /[0-9]/.test(part) && !isHarmlessLiteral(part));
+  const scrubber = valueScrubber([...cited, ...parts]);
+  file.cited.set(line, scrubber);
+  return scrubber;
 }
 
 /**
- * Model text about a file, with every value the redactor would remove from that file taken out:
- * a model explaining a hard-coded secret tends to repeat it.
+ * Model text about a cited line, with every value the redactor would remove from its file taken
+ * out, and the literals of the line that were hidden: a model explaining a hard-coded secret tends to repeat it.
  */
-function safeProse(text: string, file: ReviewedFile, max: number): { text: string; changed: boolean } {
+function safeProse(text: string, file: ReviewedFile, cited: Scrubber, max: number): { text: string; changed: boolean } {
   const scrub = prepareScrubbers(file).prose;
   let scrubbed = 0;
   // The reply has no length limit: only a bounded window at its start is scrubbed and redacted.
   // Model prose is not code: an unquoted value in it (`token=abc123`) is the value itself.
   const result = redactWindow(text, max, (window) => {
-    const clean = scrub(window);
-    scrubbed = clean.count;
+    const known = scrub(window);
+    const clean = cited(known.text);
+    scrubbed = known.count + clean.count;
     return redactText(clean.text, 'prose');
   });
   return { text: result.text, changed: scrubbed > 0 || result.removed.length > 0 };
@@ -325,9 +359,10 @@ function buildObservation({ claim, file, key, line: best }: MatchedClaim): Obser
   // The cited line is repository text and the rest is model text about it: both may repeat a
   // value hard-coded in the file, so both go through the shared redactor before they are kept.
   const line = safeLine(lines[best - 1] ?? '', file);
+  const cited = citedValueScrubber(file, best);
   let proseChanged = false;
   const prose = (text: string, max: number): string => {
-    const safe = safeProse(text, file, max);
+    const safe = safeProse(text, file, cited, max);
     proseChanged ||= safe.changed;
     return safe.text;
   };
@@ -451,7 +486,7 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
       if (input.signal.aborted) return cancelled();
       if (claims === null) return fail('The model source review did not produce a result.', truncated ? REASON_TRUNCATED : REASON_UNREADABLE);
 
-      const fileLines = new Map<string, ReviewedFile>(included.map((f) => [f.path, { path: f.path, lines: f.lines, normalized: null, scrub: null, scrubLine: null }] as const));
+      const fileLines = new Map<string, ReviewedFile>(included.map((f) => [f.path, { path: f.path, lines: f.lines, normalized: null, scrub: null, scrubLine: null, cited: new Map() }] as const));
       const observations: ObservationV1[] = [];
       // Whether each key seen so far matched the source. Claims with one key share a file and a
       // normalized quote, so they match or fail alike: each key is looked up once. The reply has
@@ -459,18 +494,29 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
       // prose is built only for the results that are kept.
       const outcomes = new Map<string, boolean>();
       let unmatched = 0;
+      // What a dropped claim was about is not known to be absent: the model may have raised a
+      // real concern and copied its line wrongly. Its file is not counted as reviewed, and a
+      // claim that names none of the files leaves a gap that could be in any of them.
+      const doubtful = new Set<string>();
+      let unplaced = false;
+      const drop = (raw: unknown): void => {
+        unmatched += 1;
+        const path = (raw as { path?: unknown } | null)?.path;
+        if (typeof path === 'string' && fileLines.has(path)) doubtful.add(path);
+        else unplaced = true;
+      };
       let overCap = 0;
       let unchecked = 0;
       for (const raw of claims) {
         const parsed = claimSchema.safeParse(raw);
         const key = parsed.success ? claimKey(parsed.data, fileLines) : null;
         if (!parsed.success || key === null) {
-          unmatched += 1;
+          drop(raw);
           continue;
         }
         const known = outcomes.get(key);
         if (known !== undefined) {
-          if (!known) unmatched += 1;
+          if (!known) drop(raw);
           continue;
         }
         if (outcomes.size >= MAX_CLAIM_LOOKUPS) {
@@ -482,21 +528,21 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
         const matched = full ? quoteInFile(parsed.data, fileLines) : matchClaim(parsed.data, key, fileLines);
         outcomes.set(key, matched !== null && matched !== false);
         if (!matched) {
-          unmatched += 1;
+          drop(raw);
           continue;
         }
         if (matched === true) overCap += 1;
         else observations.push(buildObservation(matched));
       }
 
-      const omittedTotal = input.omitted.length + ownOmitted;
+      const omittedTotal = input.omitted.filter((entry) => !isExportIgnore(entry)).length + ownOmitted;
       // Every file the reader passed in is in scope: unreadable, or dropped to fit the prompt, it
       // was not reviewed. So is every file the reader left out, except binary assets named as
       // such. A cut-off reply, or verified suspicions over the report cap, leave a gap that no
-      // file list describes.
+      // file list describes. A dropped claim counts against its file (see drop above).
       const left = omittedCoverage(input.omitted, inReviewScope, isSourceFileName);
       const unreadable = input.files.filter((f) => typeof f.content !== 'string').map((f) => f.path);
-      const coverage = sourceCoverage([...left.paths, ...unreadable, ...droppedPaths], left.indeterminate || truncated || overCap > 0 || unchecked > 0);
+      const coverage = sourceCoverage([...left.paths, ...unreadable, ...droppedPaths, ...doubtful], left.indeterminate || truncated || unplaced || overCap > 0 || unchecked > 0);
       const summary = clipText(
         [
           `The local model raised ${plural(observations.length, 'suspicion', 'suspicions')}.`,
@@ -504,10 +550,13 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
             ? [`${plural(overCap, 'further verified suspicion was', 'further verified suspicions were')} left out because a review reports at most ${MAX_OBSERVATIONS}.`]
             : []),
           `${plural(unmatched, 'model claim was', 'model claims were')} dropped because ${unmatched === 1 ? 'it' : 'they'} could not be matched to the source.`,
+          ...(doubtful.size > 0 ? [`Because of that, nothing is concluded from what was not flagged in ${plural(doubtful.size, 'file', 'files')}.`] : []),
+          ...(unplaced ? ['A dropped claim named no file of this review, so nothing is concluded from what was not flagged in any file.'] : []),
           ...(unchecked > 0
             ? [`${plural(unchecked, 'further model claim was', 'further model claims were')} not checked because a review checks at most ${MAX_CLAIM_LOOKUPS} distinct claims.`]
             : []),
           `${plural(omittedTotal, 'file was', 'files were')} left out of the review.`,
+          ...(input.omitted.some(isExportIgnore) ? [EXPORT_IGNORE_NOTE] : []),
           ...(truncated ? ["The model's reply was cut off, so it may not cover every file it was given."] : []),
           'These are suspicions to confirm, not observed failures.',
         ].join(' '),

@@ -2,19 +2,19 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import Database from 'better-sqlite3';
+import { CHECK_SESSION_COOKIE_HTTPONLY } from '../checks/catalog.ts';
 import { githubIssuer } from '../config.ts';
 import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
 import { NotFoundError, ValidationError } from '../core/errors.ts';
 import { newId } from '../core/ids.ts';
-import type { AgentRun, FindingPatch, ItemObservation, NewFinding, NewFindingEvent, NewProject, NewRun, RunPatch, Store, StoredCommitRelation } from '../core/ports.ts';
+import type { AgentRun, FindingPatch, ItemObservation, NewFinding, NewFindingEvent, NewProject, NewRun, ReviewModelUse, RunPatch, Store, StoredCommitRelation } from '../core/ports.ts';
 import type {
   CheckResultWithObservations,
   CommitRelation,
   EvidenceRecord,
   Finding,
   FindingStatus,
-  ModelUsage,
   ObservationWithEvidence,
   Project,
   Run,
@@ -23,7 +23,7 @@ import type {
   TokenSum,
   User,
 } from '../core/types.ts';
-import type { CheckResultV1, JobRequestV1 } from '../lab/contract.ts';
+import type { CheckRef, CheckResultV1, JobRequestV1 } from '../lab/contract.ts';
 import {
   parseModelUsage,
   toAssistantMessage,
@@ -199,7 +199,7 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     ),
     runLabRequest: db.prepare('SELECT lab_request FROM runs WHERE id = ?'),
     deleteUnsubmittedRun: db.prepare(
-      `DELETE FROM runs WHERE id = ? AND lab_job_id IS NULL AND state = 'queued' AND reconciled = 0
+      `DELETE FROM runs WHERE id = ? AND lab_job_id IS NULL AND lab_unreachable_since IS NULL AND state = 'queued' AND reconciled = 0
          AND NOT EXISTS (SELECT 1 FROM check_results c WHERE c.run_id = runs.id)
          AND NOT EXISTS (SELECT 1 FROM finding_events e WHERE e.run_id = runs.id)`,
     ),
@@ -260,7 +260,10 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     ),
     itemObservationsForCheck: db.prepare(
       `SELECT o.id, o.check_result_id, o.key, o.status,
-              CASE WHEN json_extract(o.location, '$.type') = 'source' THEN json_extract(o.location, '$.path') END AS path
+              CASE WHEN json_extract(o.location, '$.type') = 'source' THEN json_extract(o.location, '$.path') END AS path,
+              c.check_id = '${CHECK_SESSION_COOKIE_HTTPONLY.id}' AND EXISTS (
+                SELECT 1 FROM evidence e WHERE e.observation_id = o.id AND json_extract(e.data, '$.session_check.after_wrong_password') IS NOT NULL
+              ) AS session_confirmed
        FROM check_results c
        JOIN observations o ON o.check_result_id = c.id
        WHERE c.project_id = ? AND c.check_id = ?
@@ -358,6 +361,8 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
        VALUES (@id, @userId, @projectId, @title, @createdAt, @createdAt)`,
     ),
     chatOwned: db.prepare('SELECT * FROM chats WHERE id = ? AND user_id = ?'),
+    earlierPersonalChat: db.prepare('SELECT chat_id AS chatId FROM earlier_chats WHERE user_id = ? AND project_id IS NULL'),
+    earlierProjectChat: db.prepare('SELECT chat_id AS chatId FROM earlier_chats WHERE user_id = ? AND project_id = ?'),
     touchChat: db.prepare('UPDATE chats SET last_message_at = ? WHERE id = ?'),
     renameChat: db.prepare('UPDATE chats SET title = ? WHERE id = ? AND user_id = ?'),
     deleteChat: db.prepare('DELETE FROM chats WHERE id = ? AND user_id = ?'),
@@ -400,9 +405,10 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     ),
     firstTokenUseAt: db.prepare('SELECT MIN(created_at) AS at FROM token_use WHERE user_id = ? AND mode = ?'),
     listReviewModelUse: db.prepare(
-      `SELECT COALESCE(r.finished_at, r.started_at, r.created_at) AS at, r.model_usage AS usage
+      `SELECT COALESCE(r.finished_at, r.started_at, r.created_at) AS at, r.state, r.attempt, r.checks_requested AS checksRequested,
+              json_extract(r.failure, '$.code') AS failureCode, r.model_usage AS usage
        FROM runs r
-       WHERE r.user_id = ? AND r.mode = ? AND r.model_usage IS NOT NULL
+       WHERE r.user_id = ? AND r.mode = ?
        ORDER BY r.created_at, r.rowid`,
     ),
     noteById: db.prepare('SELECT * FROM project_notes WHERE id = ?'),
@@ -960,13 +966,14 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     },
 
     listItemObservations(projectId, checkId) {
-      const rows = q.itemObservationsForCheck.all(projectId, checkId) as Array<Pick<ObservationRow, 'id' | 'check_result_id' | 'key' | 'status'> & { path: string | null }>;
+      const rows = q.itemObservationsForCheck.all(projectId, checkId) as Array<Pick<ObservationRow, 'id' | 'check_result_id' | 'key' | 'status'> & { path: string | null; session_confirmed: number }>;
       return rows.map((row) => ({
         id: row.id,
         checkResultId: row.check_result_id,
         key: row.key,
         status: row.status as ItemObservation['status'],
         path: typeof row.path === 'string' ? row.path.replace(/^\.\//, '') : null,
+        sessionConfirmed: row.session_confirmed === 1,
       }));
     },
 
@@ -1074,6 +1081,11 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       return row ? toChat(row) : null;
     },
 
+    getEarlierChat(userId, projectId) {
+      const row = projectId === null ? q.earlierPersonalChat.get(userId) : q.earlierProjectChat.get(userId, projectId);
+      return (row as { chatId: string | null } | undefined) ?? null;
+    },
+
     listChats(userId, projectId, options) {
       const text = options?.search?.trim().toLowerCase();
       const params = { userId, search: text ? text : null, limit: listLimit(options?.limit) };
@@ -1128,10 +1140,12 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       return (q.firstTokenUseAt.get(userId, mode) as { at: string | null }).at;
     },
     listReviewModelUse(userId, mode) {
-      return (q.listReviewModelUse.all(userId, mode) as Array<{ at: string; usage: string }>).flatMap(({ at, usage }) => {
-        const parsed: ModelUsage[] | null = parseModelUsage(usage);
-        return parsed && parsed.length > 0 ? [{ at, usage: parsed }] : [];
-      });
+      const rows = q.listReviewModelUse.all(userId, mode) as Array<Omit<ReviewModelUse, 'checksRequested' | 'usage'> & { checksRequested: string; usage: string | null }>;
+      return rows.map((row) => ({
+        ...row,
+        checksRequested: JSON.parse(row.checksRequested) as CheckRef[],
+        usage: row.usage === null ? null : (parseModelUsage(row.usage) ?? 'unreadable'),
+      }));
     },
   };
 

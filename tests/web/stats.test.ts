@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { InferenceUnavailableError } from '../../src/core/errors.ts';
-import type { GitHubProvider, LabAdapter, ModelClient } from '../../src/core/ports.ts';
+import { CHECK_MODEL_SOURCE_REVIEW } from '../../src/checks/catalog.ts';
+import type { GitHubProvider, LabAdapter, ModelClient, RunPatch, TokenUseStat } from '../../src/core/ports.ts';
 import { agentNameFor, personalAgentNameFor, userContainerNameFor } from '../../src/hermes/names.ts';
 import { HOST_DOWN_TEXT, NO_AGENTS_FIXTURE_TEXT } from '../../src/stats/agent-host.ts';
 import { escapeHtml } from '../../src/web/html.ts';
-import { AGENT_NOT_MADE_YET, MEMORY_CUT_NOTE, NO_MEMORY_YET, STATS_INTRO, STORAGE_FULL_TEXT, STORAGE_NO_LIMIT, formatBytes } from '../../src/web/views/stats.ts';
+import { AGENT_NOT_MADE_YET, MEMORY_CUT_NOTE, NO_MEMORY_YET, STATS_INTRO, STORAGE_FULL_TEXT, STORAGE_NO_LIMIT, STORAGE_NOTE, STORAGE_PART_NOTE, formatBytes, renderStats } from '../../src/web/views/stats.ts';
+import { newRunInput } from '../db/helpers.ts';
 import { C1, Client, FIXTURE_BANNER, SHOP, addProject, closeWorlds, finishRun, liveConfig, makeWorld, signIn, startReview, userIdOf } from './helpers.ts';
 
 afterEach(closeWorlds);
@@ -90,8 +92,10 @@ describe('stats page, fixture mode', () => {
     const runId = await startReview(alex, projectId, C1);
     await finishRun(world, alex, runId);
     const reviews = (body: string) => /<th scope="row">Reviews<\/th>([\s\S]*?)<\/tr>/.exec(section(body, 'tokens'))?.[1] ?? '';
-    // The fixture lab asks no model, so a finished review has counted nothing.
-    expect(reviews((await alex.get('/stats')).body)).toContain('nothing asked');
+    // The fixture lab asks no model, and says so: a zero that was measured.
+    const none = reviews((await alex.get('/stats')).body);
+    expect(none).toContain('<span class="stat__number">0</span><span class="stat__detail">no answered calls</span>');
+    expect(none).not.toContain('not counted');
 
     world.services.store.updateRun(runId, {
       modelUsage: [{ model: 'example-model', contextTokens: 32_000, calls: 3, callsWithoutUsage: 1, inputTokens: 7001, outputTokens: 812, totalTokens: 7813, cachedInputTokens: null, reasoningTokens: null, largestPromptTokens: 4000, inFlight: null }],
@@ -100,7 +104,53 @@ describe('stats page, fixture mode', () => {
     expect(row).toContain('7,813');
     expect(row).toContain('7,001 in, 812 out, 3 calls');
     expect(row).toContain('1 of these calls came without token counts and is not in the sum');
+    expect(row).not.toContain('Partial sum');
     expect(reviews((await blake.get('/stats')).body)).not.toContain('7,813');
+  });
+
+  it('never shows a zero, or a sum without a word, for reviews whose use is not known', async () => {
+    const world = makeWorld();
+    const alex = await signIn(world.app);
+    const { store } = world.services;
+    const project = store.getProject(userIdOf(world, alex), await addProject(alex, SHOP.id))!;
+    const rowOf = (body: string, name: string) => new RegExp(`<th scope="row">${name}</th>([\\s\\S]*?)</tr>`).exec(section(body, 'tokens'))?.[1] ?? '';
+    const add = (patch: RunPatch) => store.updateRun(store.createRun(newRunInput(project, { checksRequested: [CHECK_MODEL_SOURCE_REVIEW] })).id, { state: 'complete', finishedAt: new Date().toISOString(), ...patch });
+
+    // Nothing but a review from before use was recorded.
+    add({});
+    const before = (await alex.get('/stats')).body;
+    for (const name of ['Reviews', 'All together']) {
+      expect(rowOf(before, name), name).toContain('<span class="stat__number">not counted</span><span class="stat__detail">1 review that could use a model but has no token counts</span>');
+      expect(rowOf(before, name), name).not.toContain('<span class="stat__number">0</span>');
+    }
+    // An agent of which no answer was counted: a zero of what was counted, not a claim that nothing was asked.
+    expect(rowOf(before, 'Personal agent')).toContain('no answers counted');
+    expect(section(before, 'tokens')).not.toContain('nothing asked');
+
+    // The same beside reviews with numbers: the sum says what is not in it, in both rows.
+    add({});
+    add({ attempt: 2, modelUsage: [{ model: 'example-model', contextTokens: 32_000, calls: 3, callsWithoutUsage: 0, inputTokens: 7001, outputTokens: 812, totalTokens: 7813, cachedInputTokens: null, reasoningTokens: null, largestPromptTokens: 4000, inFlight: null }] });
+    const mixed = (await alex.get('/stats')).body;
+    for (const name of ['Reviews', 'All together']) {
+      expect(rowOf(mixed, name), name).toContain('<span class="stat__number">7,813</span>');
+      expect(rowOf(mixed, name), name).toContain('Partial sum. Not in it:');
+      expect(rowOf(mixed, name), name).toContain('2 reviews that could use a model but have no token counts');
+      expect(rowOf(mixed, name), name).toContain('what 1 review used before it was interrupted and started again');
+    }
+    expect(rowOf(mixed, 'Personal agent')).not.toContain('Partial sum');
+  });
+
+  it('says of stored review numbers that they could not be read, and shows a sum of answers beside them as partial', () => {
+    const zero = { calls: 0, callsWithoutCounts: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+    const answers = { calls: 1, callsWithoutCounts: 0, inputTokens: 40, outputTokens: 2, totalTokens: 42 };
+    const tokens: TokenUseStat = {
+      periods: [{ id: 'all', rows: [{ source: 'reviews', ...zero }, { source: 'assistant', ...answers }], total: answers, reviewGaps: { notReported: 0, unreadable: 2, earlierAttemptsLost: 0 } }],
+      answersCountedSince: '2026-12-22T14:00:00.000Z',
+    };
+    const page = renderStats({ user: null, mode: 'live', csrfToken: null }, { cards: [{ id: 'tokens', title: 'Token use', data: { kind: 'tokens', tokens }, unavailable: null }] });
+    const line = '<span class="stat__detail">2 reviews whose stored token counts could not be read</span>';
+    expect(page).toContain(`<span class="stat__number">not counted</span>${line}`);
+    expect(page).toContain(`<span class="stat__detail">40 in, 2 out, 1 call</span><span class="stat__detail">Partial sum. Not in it:</span>${line}`);
   });
 });
 
@@ -134,6 +184,8 @@ const SECRET = 'example-manager-secret-not-real-0000000000';
 
 interface Held {
   usedKb: number;
+  /** Not all of the storage could be measured: `usedKb` is what was counted. */
+  part?: boolean;
   memory: Record<string, Record<string, { text: string; truncated: boolean }>>;
 }
 
@@ -176,7 +228,7 @@ function holding(isolation: 'profiles' | 'containers', stores: Record<string, He
       set_up: held.memory[name] !== undefined,
       memory: { 'MEMORY.md': held.memory[name]?.['MEMORY.md'] ?? null, 'USER.md': held.memory[name]?.['USER.md'] ?? null },
     }));
-    return new Response(JSON.stringify({ isolation, storage: { used_kb: held.usedKb, cap_mb: capMb, measured_at: '2026-12-22T14:00:00.000Z' }, agents }), { status: 200, headers: { 'content-type': 'application/json' } });
+    return new Response(JSON.stringify({ isolation, storage: { used_kb: held.part ? null : held.usedKb, at_least_kb: held.part ? held.usedKb : null, cap_mb: capMb, measured_at: '2026-12-22T14:00:00.000Z' }, agents }), { status: 200, headers: { 'content-type': 'application/json' } });
   };
 }
 
@@ -265,6 +317,32 @@ describe('stats page, live mode', () => {
     expect(storage).toContain('45 MB used');
     expect(storage).toContain(STORAGE_NO_LIMIT);
     expect(storage).not.toContain('<progress');
+  });
+
+  it('shows a part of the storage as the least there is: no bar below the limit, and a warning only when it is over it', async () => {
+    const stores: Record<string, Held> = {};
+    const { signInAs } = liveWorld('containers', (url) => holding('containers', stores)(url));
+    const { user, client } = signInAs(4242, 'example-user');
+    const held = { memory: { [personalAgentNameFor(user.id)]: { 'MEMORY.md': { text: 'likes tea', truncated: false } } }, part: true };
+    stores[userContainerNameFor(user.id)] = { ...held, usedKb: 46_080 };
+    const page = (await client.get('/stats')).body;
+    const storage = section(page, 'storage');
+    expect(storage).toContain('At least 45 MB used');
+    expect(storage).toContain('Your limit is 3 GB.');
+    expect(storage).toContain(STORAGE_PART_NOTE);
+    expect(storage).toContain('2026-12-22 14:00:00 UTC');
+    for (const claim of ['<progress', '45 MB of', STORAGE_NOTE, STORAGE_FULL_TEXT]) expect(storage, claim).not.toContain(claim);
+    expect(section(page, 'memory')).toContain('likes tea');
+  });
+
+  it('warns about a limit that the counted part alone is over', async () => {
+    const stores: Record<string, Held> = {};
+    const { signInAs } = liveWorld('containers', (url) => holding('containers', stores)(url));
+    const { user, client } = signInAs(4242, 'example-user');
+    stores[userContainerNameFor(user.id)] = { usedKb: 3200 * 1024, memory: {}, part: true };
+    const storage = section((await client.get('/stats')).body, 'storage');
+    expect(storage).toContain('At least 3.1 GB used');
+    expect(storage).toContain(STORAGE_FULL_TEXT);
   });
 
   it('still shows the token use when the agent host is down, with a plain sentence on the other two cards', async () => {

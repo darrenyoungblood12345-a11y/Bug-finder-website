@@ -4,7 +4,6 @@ import { CHECK_COOKIE_FLAGS_SOURCE, CHECK_INPUT_NOT_LOGGED } from '../../src/che
 import { createLabEngine } from '../../src/lab/engine.ts';
 import { createFixtureExecutor } from '../../src/lab/executors/fixture.ts';
 import { createMemoryJobStore } from '../../src/lab/job-store.ts';
-import { trafficDeadlineMs } from '../../src/lab/traffic.ts';
 import { makeJob } from '../lab-checks/helpers.ts';
 import { fakeWriters } from '../lab-checks/traffic-helpers.ts';
 import { quietLogger } from './helpers.ts';
@@ -13,7 +12,7 @@ it('models too slow for the job time limit cost only their own check; the job co
   const jobTimeoutMs = 6000;
   const { writers } = fakeWriters(['example-model-a'], () => new Promise<string>(() => {}));
   const engine = createLabEngine({
-    executor: createFixtureExecutor({ trafficWriters: writers, trafficDeadlineMs: trafficDeadlineMs(jobTimeoutMs) }),
+    executor: createFixtureExecutor({ trafficWriters: writers }),
     jobs: createMemoryJobStore(),
     workerId: 'lab-test',
     maxAttempts: 1,

@@ -96,11 +96,13 @@ export interface StoredCheckResult {
 /**
  * The fields of a stored observation the finding ledger needs (see listItemObservations).
  * `path`: the file of a source location (without a leading "./"), null for other locations.
+ * `sessionConfirmed`: whether its evidence shows that the session-cookie check confirmed the
+ * sign-in (see sessionConfirmed in src/reviews/ledger.ts); false for every other check.
  */
+export type ItemObservation = Pick<import('./types.ts').ObservationRecord, 'id' | 'checkResultId' | 'key' | 'status'> & { path: string | null; sessionConfirmed: boolean };
+
 /** A stored commit relation: `head` is `relation` of `base` (never unknown or identical). */
 export type StoredCommitRelation = [baseSha: string, headSha: string, relation: 'ahead' | 'behind' | 'diverged'];
-
-export type ItemObservation = Pick<import('./types.ts').ObservationRecord, 'id' | 'checkResultId' | 'key' | 'status'> & { path: string | null };
 
 export interface NewFindingEvent {
   findingId: string;
@@ -191,8 +193,9 @@ export interface Store {
   /** System use: the job request recorded with the run, or null for runs recorded before requests were kept. */
   getRunLabRequest(runId: string): JobRequestV1 | null;
   /**
-   * System use: removes a run that the lab never accepted (no job id, nothing stored for it).
-   * Returns false, and keeps the row, when anything else already happened to it.
+   * System use: removes a run that the lab never accepted (no job id, no attempt whose outcome
+   * is unknown, nothing stored for it). Returns false, and keeps the row, when anything else
+   * already happened to it.
    */
   deleteUnsubmittedRun(runId: string): boolean;
   updateRun(runId: string, patch: RunPatch): Run;
@@ -247,7 +250,7 @@ export interface Store {
     source: AssistantSource;
     /** Shared by a question and its answers. */
     turnId?: string | null;
-    /** The chat the message is part of: one of this user's chats of this project, or NotFoundError is thrown. */
+    /** The chat the message is part of: one of this user's chats of this project, or NotFoundError is thrown. Without one it joins the earlier conversation, or the chat of its turn's question. */
     chatId?: string | null;
   }): AssistantMessage;
   /** Oldest first. Scoped by BOTH user and project; with `chatId`, the messages of that chat only. */
@@ -267,7 +270,7 @@ export interface Store {
     source: AssistantSource;
     /** Shared by a question and its answers. */
     turnId?: string | null;
-    /** The chat the message is part of: one of this user's personal agent chats, or NotFoundError is thrown. */
+    /** The chat the message is part of: one of this user's personal agent chats, or NotFoundError is thrown. Without one it joins the earlier conversation, or the chat of its turn's question. */
     chatId?: string | null;
   }): PersonalAgentMessage;
   /** Oldest first; with a limit, the newest `limit` messages, still oldest first. Scoped by user; with `chatId`, the messages of that chat only. */
@@ -278,6 +281,11 @@ export interface Store {
   createChat(input: { userId: string; projectId: string | null; title: string }): Chat;
   /** Null when there is no such chat or it is someone else's. */
   getChat(userId: string, chatId: string): Chat | null;
+  /**
+   * The chat that holds what this user said here before chats existed. Null when nothing was
+   * said then; with `chatId` null when that chat was deleted, or may have been.
+   */
+  getEarlierChat(userId: string, projectId: string | null): { chatId: string | null } | null;
   /**
    * The user's chats with the personal agent (`projectId` null) or with one project's assistant,
    * the one with the newest message first. `search` keeps the chats whose title or whose
@@ -300,8 +308,9 @@ export interface Store {
 
   // ---- token use (src/stats) -----------------------------------------------------------
   /**
-   * Records what one answered question cost. `counts` is null when the reply came without
-   * usable counts: the call is then counted, its tokens are not. Numbers only are stored.
+   * Records what one question cost, whether or not its reply could be shown. `counts` is null when
+   * the reply came without usable counts: the call is then counted, its tokens are not. Numbers
+   * only are stored.
    */
   addTokenUse(input: {
     userId: string;
@@ -316,12 +325,17 @@ export interface Store {
   sumTokenUse(userId: string, mode: Mode, since?: string): Array<TokenSum & { source: TokenSource }>;
   /** When the user's first answer in this mode was recorded, or null when none has been. */
   firstTokenUseAt(userId: string, mode: Mode): string | null;
-  /**
-   * What the reviews of the user's projects in this mode asked of their models, one entry per
-   * review that reported any, with the time it counts under (when it finished, else started,
-   * else was asked for).
-   */
-  listReviewModelUse(userId: string, mode: Mode): Array<{ at: string; usage: ModelUsage[] }>;
+  /** What the reviews of the user's projects in this mode asked of their models, one entry per review. */
+  listReviewModelUse(userId: string, mode: Mode): ReviewModelUse[];
+}
+
+/** What one review asked of its models, and what tells whether it could have asked any. */
+export interface ReviewModelUse extends Pick<Run, 'state' | 'attempt' | 'checksRequested'> {
+  /** The time it counts under: when it finished, else started, else was asked for. */
+  at: string;
+  failureCode: string | null;
+  /** Empty when the lab reported that no model was asked. Null when it reported nothing. `unreadable` when what is stored cannot be read. */
+  usage: ModelUsage[] | null | 'unreadable';
 }
 
 // =======================================================================================
@@ -522,6 +536,12 @@ export interface AgentDirectory {
   personalClientFor(userId: string): Promise<AgentClient>;
   /** As `readiness`, for the user's personal agent. Never creates anything and never throws. */
   personalReadiness?(userId: string): Promise<AgentReadiness>;
+  /**
+   * For when the site starts, before the first question: stops and cleans up the runs that an
+   * earlier process of the site left on the agent host. Only for the one site that serves the
+   * database (src/startup.ts): it takes every recorded run for abandoned.
+   */
+  recover?(): void;
   /**
    * For when the site stops: turns every waiting and later question away, gives up on the one
    * being answered, and resolves when its run is stopped and cleaned up. The caller bounds the wait.
@@ -796,9 +816,22 @@ export type StatsPeriodId = '7d' | '30d' | 'all';
 /** Who used the tokens: the reviews' checks, or the answers of the personal agent or of the projects' assistants. */
 export type TokenUseSource = 'reviews' | TokenSource;
 
+/**
+ * The reviews of a period whose tokens are not, or not all, in its sums. A review is counted once
+ * at most, and only when it asked for a check that uses a model.
+ */
+export interface ReviewGaps {
+  /** The lab reported no numbers: an older worker, or a review from before they were recorded. */
+  notReported: number;
+  /** Their stored numbers cannot be read. */
+  unreadable: number;
+  /** Interrupted and started again: only the numbers of the latest attempt are kept. */
+  earlierAttemptsLost: number;
+}
+
 /** The user's token use, per period and per source. Every period lists every source, in the same order. */
 export interface TokenUseStat {
-  periods: Array<{ id: StatsPeriodId; rows: Array<TokenSum & { source: TokenUseSource }>; total: TokenSum }>;
+  periods: Array<{ id: StatsPeriodId; rows: Array<TokenSum & { source: TokenUseSource }>; total: TokenSum; reviewGaps: ReviewGaps }>;
   /** When the first answer of an agent or assistant was counted. Null: none has been, so only reviews are in the numbers. */
   answersCountedSince: string | null;
 }
@@ -832,6 +865,8 @@ export interface AgentMemoryStat {
 /** What the user's agents hold on the agent host. */
 export interface StorageStat {
   usedBytes: number;
+  /** False: it is not known that everything was counted, so the user holds at least `usedBytes`. */
+  complete: boolean;
   /** The most the user may hold. Null when the site sets no limit (agents kept without containers). */
   capBytes: number | null;
   measuredAt: string;

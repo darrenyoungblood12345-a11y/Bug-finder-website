@@ -5,6 +5,7 @@
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { DEFAULT_INSTANCE, INSTANCE_NAME } from './hermes/install.ts';
 import type { Mode } from './lab/contract.ts';
 
 export interface AppConfig {
@@ -121,7 +122,7 @@ export interface AgentManagerConfig {
 /** What the agent manager needs to run one container per user (src/hermes/containers.ts). */
 export interface AgentContainersConfig {
   dockerBin: string;
-  /** Names this install's door and labels what it starts. */
+  /** Names what this install starts, apart from another install's on the same Docker. */
   instance: string;
   /** Where every user's storage is kept, one folder per user. */
   dataDir: string;
@@ -276,7 +277,7 @@ function githubUrl(env: Env, key: string): string | null {
 }
 
 /** Where a path really leads: links are followed, also a link to something that does not exist yet. */
-function realTarget(target: string, linksLeft = 40): string {
+export function realTarget(target: string, linksLeft = 40): string {
   const absolute = path.resolve(target);
   try {
     return fs.realpathSync(absolute);
@@ -676,9 +677,11 @@ function loadAgentContainersConfig(env: Env, keySecret: string | null): AgentCon
   };
   const cpus = Number(str(env, 'AGENT_CPUS') ?? '1');
   if (!Number.isFinite(cpus) || cpus < 0.1 || cpus > 64) throw new ConfigError('AGENT_CPUS must be a number between 0.1 and 64');
+  const instance = str(env, 'AGENT_INSTANCE') ?? DEFAULT_INSTANCE;
+  if (!INSTANCE_NAME.test(instance)) throw new ConfigError('AGENT_INSTANCE must be at most 31 lowercase letters, digits and dashes, starting with a letter');
   return {
     dockerBin: str(env, 'DOCKER_BIN') ?? 'docker',
-    instance: 'bugfinder',
+    instance,
     dataDir: path.resolve(required(env, 'AGENT_DATA_DIR', why)),
     agentImage: image('AGENT_IMAGE', 'bugfinder-agent:0.19.0'),
     doorImage: image('AGENT_DOOR_IMAGE', 'bugfinder-door:1'),

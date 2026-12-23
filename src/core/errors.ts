@@ -1,3 +1,5 @@
+import type { ModelChatResponse } from './ports.ts';
+
 /**
  * Errors that cross module boundaries. The web layer maps them to responses:
  *   NotFoundError            -> 404 (also used when the record exists but belongs to someone else)
@@ -70,6 +72,19 @@ export class LabRejectedError extends AppError {
 export class InferenceUnavailableError extends AppError {
   constructor(message = 'Local inference is unavailable', options?: { cause?: unknown }) {
     super('inference_unavailable', message, options);
+  }
+}
+/**
+ * There is no answer to show, but what was asked did its work and said what that used: a run of an
+ * agent that failed, or that ended with nothing or with half an answer. Only the counts come
+ * along, for the user's stats; what came back in place of an answer does not. Handled like any
+ * other InferenceUnavailableError.
+ */
+export class UnusableReplyError extends InferenceUnavailableError {
+  readonly usage: NonNullable<ModelChatResponse['usage']>;
+  constructor(message: string, usage: NonNullable<ModelChatResponse['usage']>) {
+    super(message);
+    this.usage = usage;
   }
 }
 /**

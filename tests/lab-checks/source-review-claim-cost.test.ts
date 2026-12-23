@@ -86,4 +86,13 @@ describe('model source review: cost of claims', () => {
     expect(result.coverage?.indeterminate).toBe(true);
     expect(JSON.stringify(result.observations)).not.toMatch(/v\d{4}/);
   });
+
+  it('handles 25 claims about one line of 240 KB with 24,000 literals quickly', async () => {
+    const line = `f('ab1cd2', "x9y8");`.repeat(12_000);
+    const findings = Array.from({ length: 25 }, (_, i) => claim(line.slice(0, 200), 1, `concern-${i}`));
+    const { result, ms } = await review(line, findings);
+    expect(ms).toBeLessThan(1500);
+    expect(result.observations).toHaveLength(25);
+    expect(JSON.stringify(result.observations)).not.toMatch(/ab1cd2|x9y8/);
+  });
 });
