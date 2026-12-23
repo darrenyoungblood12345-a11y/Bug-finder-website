@@ -211,6 +211,71 @@ describe('stats from the agent host', () => {
     expect(stat.projectsNotShown).toBe(40 - (STATS_MAX_AGENTS - 1));
   });
 
+  describe('with agents as profiles and more projects than one read covers', () => {
+    const many = Array.from({ length: 70 }, (_, i) => project(`prj_${String(i).padStart(8, '0')}`, ALICE.id, `alice/repo-${i}`));
+    const everyone = [personalAgentNameFor(ALICE.id), ...many.map((p) => agentNameFor(ALICE.id, p.id))];
+    const asked = (seen: Seen[]) => seen.map((call) => call.url.searchParams.getAll('agent'));
+    /** A manager whose homes hold 1 KB each, except for the last project's. */
+    const holding = (names: string[]) => names.length + (names.includes(everyone.at(-1)!) ? 5000 : 0);
+
+    it('adds up the homes of all of them, and still shows the memory of only so many', async () => {
+      const { seen, memory, storage } = setup({
+        isolation: 'profiles',
+        projects: { [ALICE.id]: many },
+        answer: ({ url }) => {
+          const names = url.searchParams.getAll('agent');
+          return json(reply('profiles', names.map((name) => agent(name, null)), { used_kb: holding(names) }));
+        },
+      });
+      const [m, s] = await Promise.all([memory(ALICE), storage(ALICE)]);
+      expect(s).toMatchObject({ usedBytes: (71 + 5000) * 1024, complete: true, capBytes: null });
+      // Each agent once, and never more in one request than any manager takes.
+      expect(asked(seen).map((names) => names.length)).toEqual([STATS_MAX_AGENTS, STATS_MAX_AGENTS, 71 - 2 * STATS_MAX_AGENTS]);
+      expect(asked(seen).flat()).toEqual(everyone);
+      expect(seen.every((call) => call.url.pathname === '/v1/stats' && call.init.redirect === 'error')).toBe(true);
+      expect(m.agents).toHaveLength(STATS_MAX_AGENTS);
+      expect(m.projectsNotShown).toBe(70 - (STATS_MAX_AGENTS - 1));
+    });
+
+    it('says "at least" when some of the homes could not be measured, and shows the memory all the same', async () => {
+      for (const [what, second] of [
+        ['refused', () => json({ error: { code: 'read_failed' } }, 503)],
+        ['a part', () => json(reply('profiles', [], { used_kb: null, at_least_kb: 7 }))],
+        ['nothing measured', () => json(reply('profiles', [], { used_kb: null, at_least_kb: null }))],
+        ['an older manager', () => json(reply('profiles', [], { used_kb: 7, at_least_kb: undefined }))],
+      ] as Array<[string, () => Response]>) {
+        const { seen, memory, storage } = setup({ isolation: 'profiles', projects: { [ALICE.id]: many.slice(0, 40) }, answer: () => (seen.length === 1 ? json(reply('profiles', [], { used_kb: 100 })) : second()) });
+        const [m, s] = await Promise.all([memory(ALICE), storage(ALICE)]);
+        expect(seen, what).toHaveLength(2);
+        expect([s.complete, s.usedBytes / 1024], what).toEqual([false, ['a part', 'an older manager'].includes(what) ? 107 : 100]);
+        expect(m.agents, what).toHaveLength(STATS_MAX_AGENTS);
+      }
+    });
+
+    it('does not let the memory wait for the rest of the homes, and gives all of it one deadline', async () => {
+      const { seen, memory, storage } = setup({
+        isolation: 'profiles',
+        projects: { [ALICE.id]: many },
+        timeoutMs: 60,
+        answer: ({ init }) =>
+          seen.length === 1 ? json(reply('profiles', [], { used_kb: 100 })) : new Promise<Response>((_resolve, reject) => init.signal!.addEventListener('abort', () => reject(new Error('aborted')))),
+      });
+      const size = storage(ALICE);
+      expect((await memory(ALICE)).agents).toHaveLength(STATS_MAX_AGENTS);
+      expect(seen[0]!.init.signal!.aborted).toBe(false);
+      expect(await size).toMatchObject({ usedBytes: 100 * 1024, complete: false });
+      // The time was up during the second request, so the third was not sent.
+      expect(seen).toHaveLength(2);
+      expect(seen[1]!.init.signal).toBe(seen[0]!.init.signal);
+    });
+
+    it('asks once with containers, where the size is that of the whole storage already', async () => {
+      const { seen, storage } = setup({ projects: { [ALICE.id]: many } });
+      expect(await storage(ALICE)).toMatchObject({ usedBytes: 2048 * 1024, complete: true });
+      expect(seen).toHaveLength(1);
+    });
+  });
+
   it('says there is nothing to show in fixture mode or without an agent host, and asks nobody', async () => {
     const fixture = setup({ mode: 'fixture' });
     expect(await unavailable(fixture.memory(ALICE))).toBe(NO_AGENTS_FIXTURE_TEXT);

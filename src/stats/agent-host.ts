@@ -47,6 +47,8 @@ export interface AgentHostDeps {
 
 interface HostRead {
   reply: StatsReply;
+  /** What the agents hold that `reply` does not cover. Apart from it, so that the memory does not wait for it. Never rejects. */
+  rest: Promise<{ usedKb: number; complete: boolean }>;
   /** The projects whose agents were asked about, in the order of the names sent after the personal agent's. */
   projects: Project[];
   projectsNotShown: number;
@@ -71,18 +73,15 @@ export function createAgentHostStats(deps: AgentHostDeps): { memory: StatSource;
   /** The last read of each user. `endedAt` is null while it is under way. */
   const shared = new Map<string, { endedAt: number | null; read: Promise<HostRead> }>();
 
-  async function ask(user: User): Promise<HostRead> {
-    const all = store.listProjects(user.id, mode);
-    // One read covers so many agents. The personal agent is always one of them.
-    const projects = all.slice(0, STATS_MAX_AGENTS - 1);
-    const names = [personalAgentNameFor(user.id), ...projects.map((project) => agentNameFor(user.id, project.id))];
+  /** One request to the manager, for at most STATS_MAX_AGENTS agents. */
+  async function request(user: User, names: string[], signal: AbortSignal): Promise<StatsReply> {
     const route = containers ? MANAGER_ROUTES.userStats(userContainerNameFor(user.id), names) : MANAGER_ROUTES.stats(names);
     let response: Response;
     try {
       response = await doFetch(`${hermes.managerUrl}${route}`, {
         method: 'GET',
         headers: { accept: 'application/json', authorization: `Bearer ${hermes.managerSecret}` },
-        signal: AbortSignal.timeout(deps.timeoutMs ?? READ_TIMEOUT_MS),
+        signal,
         redirect: 'error',
       });
     } catch {
@@ -94,14 +93,43 @@ export function createAgentHostStats(deps: AgentHostDeps): { memory: StatSource;
       deps.logger?.warn(`stats: the agent manager answered a stats read with status ${response.status}`);
       throw new StatUnavailableError(HOST_DOWN_TEXT);
     }
-    let reply: StatsReply;
     try {
-      reply = statsReplySchema.parse(await readJson(response, MAX_ANSWER_BYTES));
+      return statsReplySchema.parse(await readJson(response, MAX_ANSWER_BYTES));
     } catch {
       deps.logger?.warn('stats: the answer of the agent manager to a stats read could not be read');
       throw new StatUnavailableError(HOST_DOWN_TEXT);
     }
-    return { reply, projects, projectsNotShown: all.length - projects.length };
+  }
+
+  /** The size of the homes of any number of agents, asked for in as many requests as it takes: any manager with this route takes those. */
+  async function sizeOf(user: User, names: string[], signal: AbortSignal): Promise<{ usedKb: number; complete: boolean }> {
+    let usedKb = 0;
+    let complete = true;
+    for (let at = 0; at < names.length; at += STATS_MAX_AGENTS) {
+      try {
+        const size = sizeRead((await request(user, names.slice(at, at + STATS_MAX_AGENTS), signal)).storage);
+        usedKb += size.usedKb ?? 0;
+        complete &&= size.complete;
+      } catch {
+        // The next one would most likely fail as well. What was counted so far is the least there is.
+        return { usedKb, complete: false };
+      }
+    }
+    return { usedKb, complete };
+  }
+
+  async function ask(user: User): Promise<HostRead> {
+    const all = store.listProjects(user.id, mode);
+    const names = [personalAgentNameFor(user.id), ...all.map((project) => agentNameFor(user.id, project.id))];
+    // The memory shown is that of the first request's agents. The personal agent is always one of them.
+    const projects = all.slice(0, STATS_MAX_AGENTS - 1);
+    // One time limit for all of it.
+    const signal = AbortSignal.timeout(deps.timeoutMs ?? READ_TIMEOUT_MS);
+    const reply = await request(user, names.slice(0, STATS_MAX_AGENTS), signal);
+    // With containers that answer has the size of the user's whole storage. With profiles it is
+    // that of the homes named, and the user's other agents hold storage as well.
+    const rest = sizeOf(user, containers ? [] : names.slice(STATS_MAX_AGENTS), signal);
+    return { reply, rest, projects, projectsNotShown: all.length - projects.length };
   }
 
   /** One read per user and page load, whichever card asks first. A failed read is not kept. */
@@ -112,7 +140,7 @@ export function createAgentHostStats(deps: AgentHostDeps): { memory: StatSource;
     if (kept) return kept.read;
     const fresh: { endedAt: number | null; read: Promise<HostRead> } = { endedAt: null, read: ask(user) };
     shared.set(user.id, fresh);
-    fresh.read.then(
+    fresh.read.then(({ rest }) => rest).then(
       () => (fresh.endedAt = now()),
       () => shared.delete(user.id),
     );
@@ -137,11 +165,12 @@ export function createAgentHostStats(deps: AgentHostDeps): { memory: StatSource;
   }
 
   async function storage(user: User): Promise<StorageStat> {
-    const { reply } = await read(user);
+    const { reply, rest } = await read(user);
     const { cap_mb: capMb, measured_at: measuredAt } = reply.storage;
-    const { usedKb, complete } = sizeRead(reply.storage);
-    if (usedKb === null) throw new StatUnavailableError(STORAGE_NOT_MEASURED_TEXT);
-    return { usedBytes: usedKb * 1024, complete, capBytes: capMb === null ? null : capMb * 1024 * 1024, measuredAt };
+    const first = sizeRead(reply.storage);
+    const others = await rest;
+    if (first.usedKb === null && others.usedKb === 0) throw new StatUnavailableError(STORAGE_NOT_MEASURED_TEXT);
+    return { usedBytes: ((first.usedKb ?? 0) + others.usedKb) * 1024, complete: first.complete && others.complete, capBytes: capMb === null ? null : capMb * 1024 * 1024, measuredAt };
   }
 
   return {

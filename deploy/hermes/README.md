@@ -330,7 +330,9 @@ they hold. The agent manager answers both with one read, and that is all the two
 
 Both need the manager's secret, take up to 32 agent names of the usual shapes, and answer 409
 when asked the way this manager does not keep its agents. The website derives every name from
-the signed-in user; no text from a browser reaches a command.
+the signed-in user; no text from a browser reaches a command. With agents as profiles and more
+projects than one read takes, it asks several times and adds the sizes up. When one of these
+reads fails, the sum is shown as "at least" so much.
 
 With containers, the manager's account cannot read a user's files, so the read runs
 `read_stats.py` from the agent image: inside the user's container when it is running, and
@@ -343,6 +345,8 @@ A read has 10 seconds, waiting included, which is less than the website waits fo
 short-lived containers run one at a time, and a question never waits for them. Whoever asks for
 the same while a read waits or runs gets that read's answer. One whose page is gone or whose
 time is nearly up is dropped before it starts anything, and more than 16 at a time are refused.
+With agents as profiles the manager adds up the homes itself: in between its other work, and
+only for as long as a page waits.
 
 The size and the memory are read apart, and one can be missing while the other is shown. A size
 that is not known to be all of it (a folder that could not be read, for example) travels under a

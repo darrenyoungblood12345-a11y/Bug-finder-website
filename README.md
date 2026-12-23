@@ -266,7 +266,7 @@ no form and no other route, so nothing on it can be changed from the site.
 | Card | What it shows | Where it comes from |
 |---|---|---|
 | Agent memory | What the personal agent and each project's agent have written down to remember, entry by entry, and how full each memory file is (Hermes allows 2,200 characters of notes and 1,375 about the user). | Read from the agent host by the agent manager, on request. |
-| Storage | How much the user's agents hold on the agent host, against `AGENT_STORAGE_CAP_MB` when agents run in containers. With agents as profiles there is no limit, and the size is that of the user's agent homes. | Measured by the agent manager when the page is opened (kept for a few seconds while a container runs, for some minutes while it is stopped). |
+| Storage | How much the user's agents hold on the agent host, against `AGENT_STORAGE_CAP_MB` when agents run in containers. With agents as profiles there is no limit, and the size is that of all of the user's agent homes, also of the projects whose memory is not shown. | Measured by the agent manager when the page is opened (kept for a few seconds while a container runs, for some minutes while it is stopped). |
 | Token use | Input, output and total tokens over the last 7 days, the last 30 days and all time, for reviews, the personal agent and the project assistants. | Reviews: added up from each run's stored model use. Answers: one row of numbers per answer in the table `token_use`, written when a model or an agent answered. |
 
 - Each card loads on its own. When the agent host does not answer, the two cards that need it
