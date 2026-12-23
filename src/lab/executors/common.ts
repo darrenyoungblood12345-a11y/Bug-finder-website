@@ -56,7 +56,7 @@ export async function waitAtMost(promise: Promise<unknown>, ms: number): Promise
  * it stops listening, drops its connections, and is then left to finish whatever it still has
  * scheduled. A Node process ends by itself when nothing is left to run; the preload marks that
  * end with DRAINED_EXIT_CODE, but only when it can account for everything that could still have
- * printed (see DRAIN_PRELOAD). Output read to its end after such an exit is complete. An app
+ * printed (see drainPreload). Output read to its end after such an exit is complete. An app
  * that does not get there within DRAIN_WAIT_MS, or less when the check has less time left (a
  * repeating timer, a long batch), crashes, ends itself with process.exit(), or leaves anything
  * behind may have had more to print, so its output is not complete.
@@ -80,11 +80,12 @@ export const DRAIN_WAIT_MS = 10_000;
  *   thread, no native library loaded since the start, and no active handle (socket, pipe, child
  *   process, file watcher, message port, signal handler) besides those every process has. Its
  *   timer handles say nothing: Node and V8 use some themselves, so timers are tracked here;
- * - no child process is alive, also one that was handed over by a child that ended. In a
- *   container the app is process 1, and every other process ends with it;
+ * - no child process is alive. With `ownContainer` that is every process but the app and those
+ *   that started it, so also one that a child left behind when it ended: all of them end with
+ *   the container, and so with the app;
  * - nothing written to stdout or stderr is still waiting there.
  */
-const DRAIN_PRELOAD = `
+const drainPreload = (ownContainer: boolean) => `
 import { createHook } from 'node:async_hooks';
 import { readdirSync, readFileSync } from 'node:fs';
 import net from 'node:net';
@@ -145,8 +146,9 @@ if (isMainThread) {
 
   const childAlive = () => {
     if (process.platform !== 'linux') return false;
+    const parents = new Map();
     for (const name of readdirSync('/proc')) {
-      if (!/^[0-9]+$/.test(name) || Number(name) === process.pid) continue;
+      if (!/^[0-9]+$/.test(name)) continue;
       let stat;
       try {
         stat = readFileSync('/proc/' + name + '/stat', 'utf8');
@@ -155,9 +157,15 @@ if (isMainThread) {
         throw err;
       }
       const [state, parent] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-      if (state !== 'Z' && state !== 'X' && (process.pid === 1 || Number(parent) === process.pid)) return true;
+      if (state !== 'Z' && state !== 'X') parents.set(Number(name), Number(parent));
     }
-    return false;
+    if (!${ownContainer}) return [...parents.values()].includes(process.pid);
+    for (let pid = process.pid; parents.has(pid);) {
+      const parent = parents.get(pid);
+      parents.delete(pid);
+      pid = parent;
+    }
+    return parents.size > 0;
   };
   const passive = new Set(['loop', 'check', 'idle', 'prepare', 'timer', 'async']);
   const nothingLeft = () => {
@@ -211,8 +219,11 @@ if (isMainThread) {
 }
 `;
 
+const drainNodeArgs = (ownContainer: boolean): readonly string[] => ['--import', `data:text/javascript,${encodeURIComponent(drainPreload(ownContainer))}`];
 /** Arguments for `node`, before the app's script, that let the app be drained. */
-export const DRAIN_NODE_ARGS: readonly string[] = ['--import', `data:text/javascript,${encodeURIComponent(DRAIN_PRELOAD)}`];
+export const DRAIN_NODE_ARGS = drainNodeArgs(false);
+/** The same for an app that has a container to itself. The runtime image, or Docker, may put an init process before it. */
+export const CONTAINER_DRAIN_NODE_ARGS = drainNodeArgs(true);
 
 /** How long an app's output must stay the same before the input-logging check asks the app to finish. */
 export const OUTPUT_QUIET_MS = 500;

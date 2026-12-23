@@ -25,7 +25,7 @@ import { createModelMeter } from '../model-meter.ts';
 import type { ModelMeter } from '../model-meter.ts';
 import { meteredWriters, trafficDeadlineMs } from '../traffic.ts';
 import type { TrafficWriter } from '../traffic.ts';
-import { ALL_LAB_CHECKS, DRAINED_EXIT_CODE, DRAIN_NODE_ARGS, DRAIN_SIGNAL, DRAIN_WAIT_MS, OUTPUT_WAIT_MAX_MS, abortError, readWhenQuiet, runChecksInOrder, untilAborted, waitAtMost } from './common.ts';
+import { ALL_LAB_CHECKS, CONTAINER_DRAIN_NODE_ARGS, DRAINED_EXIT_CODE, DRAIN_SIGNAL, DRAIN_WAIT_MS, OUTPUT_WAIT_MAX_MS, abortError, readWhenQuiet, runChecksInOrder, untilAborted, waitAtMost } from './common.ts';
 import type { CheckHandler } from './common.ts';
 
 export interface DockerRunResult {
@@ -949,7 +949,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
           '-e', `LAB_SYNTHETIC_PASSWORD=${password}`,
           '-e', 'NODE_ENV=production',
           docker.runtimeImage,
-          'node', ...DRAIN_NODE_ARGS, 'server.js',
+          'node', ...CONTAINER_DRAIN_NODE_ARGS, 'server.js',
         ],
         signal,
       );
