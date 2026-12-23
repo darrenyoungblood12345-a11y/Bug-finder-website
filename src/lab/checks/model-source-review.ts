@@ -197,6 +197,8 @@ interface ReviewedFile {
   scrub: Scrubber | null;
   /** The same for the file's own lines: only values long enough not to be ordinary code. */
   scrubLine: Scrubber | null;
+  /** The scrubbers of citedValueScrubber by line: many claims can cite one long line. */
+  cited: Map<number, Scrubber>;
 }
 
 const MIN_LINE_SCRUB = 8;
@@ -251,11 +253,15 @@ const NEARBY_LINES = 10;
  * it, and of parts of a literal, only what has a digit in it is taken out: words are left alone.
  */
 function citedValueScrubber(file: ReviewedFile, line: number): Scrubber {
+  const known = file.cited.get(line);
+  if (known) return known;
   const mode = modeForFile(file.path);
   const cited = hideLiterals(file.lines[line - 1] ?? '', mode).hidden;
   const nearby = file.lines.slice(Math.max(0, line - 1 - NEARBY_LINES), line + NEARBY_LINES).flatMap((text) => hideLiterals(text, mode).hidden);
   const parts = nearby.flatMap((value) => [value, ...value.split(/[\s:;,=@&|/?'"`()<>{}[\]]+/)]).filter((part) => /[0-9]/.test(part) && !isHarmlessLiteral(part));
-  return valueScrubber([...cited, ...parts]);
+  const scrubber = valueScrubber([...cited, ...parts]);
+  file.cited.set(line, scrubber);
+  return scrubber;
 }
 
 /**
@@ -480,7 +486,7 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
       if (input.signal.aborted) return cancelled();
       if (claims === null) return fail('The model source review did not produce a result.', truncated ? REASON_TRUNCATED : REASON_UNREADABLE);
 
-      const fileLines = new Map<string, ReviewedFile>(included.map((f) => [f.path, { path: f.path, lines: f.lines, normalized: null, scrub: null, scrubLine: null }] as const));
+      const fileLines = new Map<string, ReviewedFile>(included.map((f) => [f.path, { path: f.path, lines: f.lines, normalized: null, scrub: null, scrubLine: null, cited: new Map() }] as const));
       const observations: ObservationV1[] = [];
       // Whether each key seen so far matched the source. Claims with one key share a file and a
       // normalized quote, so they match or fail alike: each key is looked up once. The reply has
