@@ -1,4 +1,4 @@
-import type { ArchiveFileState, GitHubProvider, RepoRef, Store } from '../core/ports.ts';
+import type { ArchiveFileRecord, ArchiveFileState, GitHubProvider, RepoRef, Store } from '../core/ports.ts';
 import type { CommitRelation, Project, Run } from '../core/types.ts';
 import { evidenceReader, hasVerdict, problemFrontier, projectFinding, relationLookup } from './ledger.ts';
 import type { Projection, Relation } from './ledger.ts';
@@ -215,14 +215,22 @@ export function createRelationResolver(deps: { store: Store; github: GitHubProvi
     return { pairs, later };
   }
 
+  /** The run that settles each finding of a project now; null for an open one. */
+  function resolversOf(projectId: string): Map<string, string | null> {
+    return new Map(store.listFindingsForProject(projectId).map((f) => [f.id, f.status === 'open' ? null : f.resolvedRunId]));
+  }
+
   /**
    * The files whose absence from a review's report closed a source finding, and about which GitHub
-   * was not asked yet whether the archive had them. `closedBefore`: findings to leave out.
-   * `every`: about every review that could close them, not only the one that does.
+   * was not asked yet whether the archive had them. `before`: leaves out the findings that the same
+   * run settled then. `every`: about every review that could close them, not only the one that does.
    */
-  function unaskedFiles(projectId: string, options: { closedBefore?: ReadonlySet<string>; every?: boolean } = {}): FileQuestion[] {
+  function unaskedFiles(projectId: string, options: { before?: ReadonlyMap<string, string | null>; every?: boolean } = {}): FileQuestion[] {
     if (!github.filesInArchive) return [];
-    const findings = store.listFindingsForProject(projectId).filter((f) => f.kind === 'source_suspicion' && f.status !== 'open' && !options.closedBefore?.has(f.id));
+    const { before } = options;
+    const findings = store
+      .listFindingsForProject(projectId)
+      .filter((f) => f.kind === 'source_suspicion' && f.status !== 'open' && (f.resolvedRunId === null || before?.get(f.id) !== f.resolvedRunId));
     if (findings.length === 0) return [];
     const reader = evidenceReader(store, projectId);
     const relation = relationLookup(store, projectId);
@@ -242,11 +250,11 @@ export function createRelationResolver(deps: { store: Store; github: GitHubProvi
     return [...files.values()];
   }
 
-  /** Asks GitHub about files and stores what it says. Without a repository to ask about, or an answer, a file is stored as unknown. */
-  async function fetchFiles(userId: string, projectId: string, repo: RepoRef | null, files: FileQuestion[]): Promise<void> {
+  /** What GitHub says about files. Without a repository to ask about, or an answer, a file is unknown. */
+  async function fetchFiles(userId: string, repo: RepoRef | null, files: FileQuestion[]): Promise<ArchiveFileRecord[]> {
     const byCommit = new Map<string, string[]>();
     for (const { commitSha, path } of files) byCommit.set(commitSha, [...(byCommit.get(commitSha) ?? []), path]);
-    await Promise.all(
+    const answered = await Promise.all(
       [...byCommit].map(async ([commitSha, paths]) => {
         let answers: Map<string, ArchiveFileState> | null = null;
         try {
@@ -254,9 +262,10 @@ export function createRelationResolver(deps: { store: Store; github: GitHubProvi
         } catch (err) {
           logger.warn(`reviews: the files of a commit could not be looked up: ${errorLabel(err)}`);
         }
-        for (const path of paths) store.putArchiveFile(projectId, { commitSha, path, state: answers?.get(path) ?? 'unknown' });
+        return paths.map((path): ArchiveFileRecord => ({ commitSha, path, state: answers?.get(path) ?? 'unknown' }));
       }),
     );
+    return answered.flat();
   }
 
   /** The repository to ask about, once per round of questions; null when it cannot be asked about now. */
@@ -284,18 +293,20 @@ export function createRelationResolver(deps: { store: Store; github: GitHubProvi
    * evidence this run's result has to be compared with; they could not ask about this run either,
    * whose results were not stored yet. So one transaction finds that there is nothing left to
    * ask and reconciles: whichever of two runs is stored second has seen the other. `reconcile` is
-   * undone when it closes a finding on a file nobody asked about yet (see unaskedFiles), and
-   * done again with the answer. Every question is asked at most once and the budget covers all
-   * rounds, so this ends. A failed lookup never stops the reconciliation: what stays unknown keeps
-   * findings open, and is asked again later.
+   * undone when a finding then rests on a file nobody asked about yet (see unaskedFiles), and did
+   * not before, and done again with the answer. Every question is asked at most once and the
+   * budget covers all rounds, so this ends. A failed lookup never stops the reconciliation: what
+   * stays unknown keeps findings open, and is asked again later.
    */
   async function reconcileWithRelations<T>(run: Run, reconcile: () => T): Promise<T> {
     const owner = { id: run.projectId, userId: run.userId };
     const asked = new Set<string>();
+    // As it is now: what another process or a poll settles while GitHub is asked counts as new, too.
+    const before = resolversOf(run.projectId);
     /** Undefined until it is needed for the first time. */
     let repo: RepoRef | null | undefined;
     for (;;) {
-      const step = attempt(run, asked, repo !== null, reconcile);
+      const step = attempt(run, asked, before, repo !== null, reconcile);
       if ('done' in step) {
         if (step.later) catchUpLater(owner);
         return step.done;
@@ -308,12 +319,25 @@ export function createRelationResolver(deps: { store: Store; github: GitHubProvi
       for (const { commitSha, path } of step.files) asked.add(fileKey(commitSha, path));
       const known = repo;
       if (known) await Promise.all(step.pairs.map(([base, head]) => fetchRelation(run.userId, run.projectId, known, base, head)));
-      await fetchFiles(run.userId, run.projectId, step.giveUp ? null : known, step.files);
+      for (const file of await fetchFiles(run.userId, step.giveUp ? null : known, step.files)) store.putArchiveFile(run.projectId, file);
     }
   }
 
+  /**
+   * Does `work`, which works findings out again. Throws MoreToAsk, which undoes it with the
+   * caller's transaction, when it settles a finding by another run than `before`, and by a review
+   * nobody asked GitHub about yet: the history would name runs that settled nothing. `giveUp`:
+   * nothing more can be asked, so the questions are about every review that could take the place.
+   */
+  function withoutMoreToAsk<T>(projectId: string, before: ReadonlyMap<string, string | null>, giveUp: boolean, work: () => T): T {
+    const done = work();
+    const files = unaskedFiles(projectId, { before, every: giveUp });
+    if (files.length > 0) throw new MoreToAsk(files, giveUp);
+    return done;
+  }
+
   /** One transaction of reconcileWithRelations: what is left to ask, or, when that is nothing, what `reconcile` returned. */
-  function attempt<T>(run: Run, asked: ReadonlySet<string>, canAsk: boolean, reconcile: () => T): { pairs: Array<[string, string]>; files: FileQuestion[]; giveUp: boolean } | { done: T; later: boolean } {
+  function attempt<T>(run: Run, asked: ReadonlySet<string>, before: ReadonlyMap<string, string | null>, canAsk: boolean, reconcile: () => T): { pairs: Array<[string, string]>; files: FileQuestion[]; giveUp: boolean } | { done: T; later: boolean } {
     try {
       return store.transaction(
         () => {
@@ -324,11 +348,8 @@ export function createRelationResolver(deps: { store: Store; github: GitHubProvi
             logger.warn(`reviews: could not look up commit relations before reconciling: ${errorLabel(err)}`);
           }
           if (missing.pairs.length > 0) return { pairs: missing.pairs, files: [], giveUp: false };
-          const closedBefore = new Set(store.listFindingsForProject(run.projectId).filter((f) => f.status !== 'open').map((f) => f.id));
-          const done = reconcile();
           const giveUp = !canAsk || asked.size >= MAX_RELATION_FETCHES;
-          const files = unaskedFiles(run.projectId, { closedBefore, every: giveUp });
-          if (files.length > 0) throw new MoreToAsk(files, giveUp);
+          const done = withoutMoreToAsk(run.projectId, before, giveUp, reconcile);
           return { done, later: missing.later || store.listArchiveFiles(run.projectId).some((f) => f.state === 'unknown') };
         },
         { immediate: true },
@@ -362,6 +383,7 @@ export function createRelationResolver(deps: { store: Store; github: GitHubProvi
     // Whatever goes wrong from here on, the project has had its turn.
     waiting.set(projectId, { owner, at: now() + delay, delay: Math.min(delay * 2, LONGEST_RETRY_MS) });
     const asked = new Set<string>();
+    const before = resolversOf(projectId);
     let repo: RepoRef | null | undefined;
     let open = false;
     while (asked.size < MAX_RELATION_FETCHES) {
@@ -377,10 +399,33 @@ export function createRelationResolver(deps: { store: Store; github: GitHubProvi
       for (const [base, head] of pairs) asked.add(pairKey('', base, head));
       for (const { commitSha, path } of files) asked.add(fileKey(commitSha, path));
       await Promise.all(pairs.map(([base, head]) => fetchRelation(owner.userId, projectId, known, base, head)));
-      if (github.filesInArchive) await fetchFiles(owner.userId, projectId, known, files);
-      settle(owner);
+      const answers = github.filesInArchive ? await fetchFiles(owner.userId, known, files) : [];
+      for (;;) {
+        const more = settleWith(owner, answers, before, asked.size >= MAX_RELATION_FETCHES, settle);
+        if (more === null) break;
+        const next = more.giveUp ? more.files : more.files.slice(0, MAX_RELATION_FETCHES - asked.size);
+        for (const { commitSha, path } of next) asked.add(fileKey(commitSha, path));
+        answers.push(...(await fetchFiles(owner.userId, more.giveUp ? null : known, next)));
+      }
     }
     if (!open && asked.size < MAX_RELATION_FETCHES && !store.listArchiveFiles(projectId).some((f) => f.state === 'unknown')) waiting.delete(projectId);
+  }
+
+  /** One transaction of catchUp: stores the answers and settles, unless there is something to ask before that. */
+  function settleWith(owner: Owner, answers: ArchiveFileRecord[], before: ReadonlyMap<string, string | null>, giveUp: boolean, settle: (owner: Owner) => void): MoreToAsk | null {
+    try {
+      store.transaction(
+        () => {
+          for (const file of answers) store.putArchiveFile(owner.id, file);
+          withoutMoreToAsk(owner.id, before, giveUp, () => settle(owner));
+        },
+        { immediate: true },
+      );
+      return null;
+    } catch (err) {
+      if (err instanceof MoreToAsk) return err;
+      throw err;
+    }
   }
 
   return { relationsFor, resolveForRun, reconcileWithRelations, catchUpLater, catchUp };
@@ -398,13 +443,13 @@ function fileKey(commitSha: string, path: string): string {
   return `${commitSha} ${path}`;
 }
 
-/** Undoes a reconciliation that rests on files nobody asked about yet. */
+/** Undoes what rests on files nobody asked about yet. */
 class MoreToAsk extends Error {
   readonly files: FileQuestion[];
   readonly giveUp: boolean;
 
   constructor(files: FileQuestion[], giveUp: boolean) {
-    super('more to ask before the run can be reconciled');
+    super('more to ask before findings can be settled');
     this.files = files;
     this.giveUp = giveUp;
   }

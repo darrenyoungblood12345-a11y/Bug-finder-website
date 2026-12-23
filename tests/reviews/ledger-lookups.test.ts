@@ -201,6 +201,62 @@ describe('a source review that does not mention a file its archive may not have 
     expect(events(source()).at(-1)).toMatchObject({ type: 'resolution_withdrawn', runId: silent.id, detail: expect.stringContaining('may have been made without server.js') });
   });
 
+  it.each<[string, ArchiveFileState | (() => Promise<never>), string]>([
+    ['left the file out', 'left_out', 'may have been made without server.js'],
+    ['cannot be asked about', async () => { throw new Error('rate limit'); }, 'GitHub could not say yet'],
+  ])('is not named for a fix in the place of another one whose archive %s, before the same was asked about it', async (_name, state, why) => {
+    const { w, reviews, review, source, events, asked } = withArchive(state);
+    const ask = w.github.filesInArchive;
+    delete w.github.filesInArchive;
+    await review(C1, sourceResult('flagged'));
+    const first = await review(C2, complete);
+    for (const sha of [C3, C3, C3]) await review(sha, complete);
+    w.github.filesInArchive = ask;
+    await reviews.catchUp!();
+    expect(asked.map((a) => a.sha)).toEqual([C2, C3]);
+    expect(source()).toMatchObject({ status: 'open', resolvedRunId: null });
+    expect(events(source()).map((e) => e.type)).toEqual(['opened', 'no_longer_flagged', 'resolution_withdrawn']);
+    expect(events(source()).at(-1)).toMatchObject({ runId: first.id, detail: expect.stringContaining(why) });
+  });
+
+  it('is asked about when a late result of an older commit makes it the one that would settle the finding', async () => {
+    const { w, review, source, events, asked } = withArchive('in_archive');
+    const ask = w.github.filesInArchive!;
+    w.github.filesInArchive = async (userId, repo, sha, paths) => (await ask(userId, repo, sha, paths), new Map(paths.map((p) => [p, sha === C3 ? 'left_out' : 'in_archive'])));
+    const side = 'd'.repeat(40); // C3 merged it, C2 does not have it
+    w.github.getCommit = async (_userId, _repo, sha) => ({ sha, summary: 'x', authorName: 'x', committedAt: w.clock.now().toISOString() });
+    for (const [pair, relation] of [[`${side}>${C3}`, 'ahead'], [`${C3}>${side}`, 'behind'], [`${side}>${C2}`, 'diverged'], [`${C2}>${side}`, 'diverged'], [`${side}>${C1}`, 'diverged'], [`${C1}>${side}`, 'diverged']] as const) {
+      w.github.relationOverrides.set(pair, relation);
+    }
+    await review(C1, sourceResult('flagged'));
+    const closed = await review(C2, complete);
+    await review(C3, complete);
+    expect(source()).toMatchObject({ status: 'no_longer_flagged', resolvedRunId: closed.id });
+    expect(asked.map((a) => a.sha)).toEqual([C2]);
+    await review(side, sourceResult('flagged'));
+    expect(asked.map((a) => a.sha)).toEqual([C2, C3]);
+    expect(source()).toMatchObject({ status: 'open', resolvedRunId: null });
+    expect(events(source()).map((e) => e.type)).toEqual(['opened', 'no_longer_flagged', 'reopened']);
+  });
+
+  it('is asked about although the finding was closed by a poll while the review was being recorded', async () => {
+    const { w, lab, reviews, review, source, asked } = withArchive('left_out');
+    await review(C1, sourceResult('flagged'));
+    w.github.failCompare = true;
+    await review(C2, complete);
+    lab.nextResults = [sourceResult('skipped')];
+    const { run } = await reviews.startReview(w.alex, w.shop.id, { commitSha: C3, checks: [SOURCE], requestToken: token() });
+    w.github.failCompare = false;
+    const put = w.store.putCommitRelation;
+    w.store.putCommitRelation = (...relation) => {
+      put(...relation);
+      reviews.settleFindings!();
+    };
+    await reviews.syncRun(w.alex.id, run.id);
+    expect(asked.map((a) => a.sha)).toEqual([C2]);
+    expect(source()).toMatchObject({ status: 'open', resolvedRunId: null });
+  });
+
   it('closes nothing when the repository cannot be asked about any more', async () => {
     const { w, lab, reviews, review, source } = withArchive('in_archive');
     await review(C1, sourceResult('flagged'));
