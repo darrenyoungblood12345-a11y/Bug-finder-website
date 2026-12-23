@@ -7,31 +7,34 @@ import { checkRefKey } from '../contract.ts';
 import type { CheckRef, CheckResultV1, JobRequestV1 } from '../contract.ts';
 import { JobFailure } from '../ports.ts';
 import type { ExecutionContext, JobExecutor } from '../ports.ts';
-import { runInputProbe, runSignInProbe } from '../../../lab-probe/probe.mjs';
+import { probeTimeMs, runInputProbe, runSignInProbe } from '../../../lab-probe/probe.mjs';
+import type { InputProbePlan } from '../../../lab-probe/probe.mjs';
+import { stepTimeMs } from '../check-time.ts';
+import type { CheckTime } from '../check-time.ts';
 import { clipTail, elapsedMs, noVerdictResult } from '../checks/common.ts';
 import { cookieFlagsSourceResult } from '../checks/cookie-flags-source.ts';
 import { inputLoggingResult, planInputLogging } from '../checks/input-logging.ts';
 import { createModelMeter } from '../model-meter.ts';
-import { meteredWriters } from '../traffic.ts';
+import { meteredWriters, trafficDeadlineMs } from '../traffic.ts';
 import type { TrafficWriter } from '../traffic.ts';
 import { sessionCookieResult } from '../checks/session-cookie.ts';
 import { detectStack } from '../checks/stack.ts';
 import { readSourceFiles } from '../snapshots.ts';
 import type { SourceReadResult } from '../snapshots.ts';
-import { ALL_LAB_CHECKS, DRAINED_EXIT_CODE, DRAIN_NODE_ARGS, DRAIN_SIGNAL, DRAIN_WAIT_MS, abortError, readWhenQuiet, runChecksInOrder, untilAborted } from './common.ts';
+import { ALL_LAB_CHECKS, DRAINED_EXIT_CODE, DRAIN_NODE_ARGS, DRAIN_SIGNAL, DRAIN_WAIT_MS, OUTPUT_WAIT_MAX_MS, abortError, readWhenQuiet, runChecksInOrder, untilAborted } from './common.ts';
 import type { CheckHandler } from './common.ts';
 
 export interface FixtureExecutorOptions {
   startupTimeoutMs?: number;
   /** Local models for the input-logging check. None, and that check is skipped. */
   trafficWriters?: readonly TrafficWriter[];
-  /** The most the models may take to write that check's input, all together. See trafficDeadlineMs. */
-  trafficDeadlineMs?: number;
 }
 
 const REQUEST_TIMEOUT_MS = 3_000;
 const STDERR_KEEP = 4 * 1024;
 const OUTPUT_KEEP = 256 * 1024;
+/** How long what a stopped app had printed may take to arrive. */
+const PIPE_WAIT_MS = 1_000;
 
 function reservePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -92,11 +95,11 @@ interface FixtureApp {
    * Asks the app to finish and waits for it. True only when it ended with nothing left to run
    * (see DRAIN_SIGNAL) and its output was read to the end. Otherwise it is stopped.
    */
-  drain(): Promise<boolean>;
+  drain(time: CheckTime): Promise<boolean>;
   stop(): Promise<void>;
 }
 
-/** Whether `promise` settles within `ms`. Rejects when the job is stopped. */
+/** Whether `promise` settles within `ms`. Rejects when `signal` aborts. */
 async function endsWithin(promise: Promise<void>, ms: number, signal: AbortSignal): Promise<boolean> {
   let timer: NodeJS.Timeout | undefined;
   const late = new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), ms)));
@@ -158,14 +161,14 @@ async function startFixtureApp(dir: string, signal: AbortSignal): Promise<Fixtur
     exitCode: () => (exited ? exitCode : null),
     stderrTail: () => stderr,
     output: () => kept.output(),
-    async drain() {
+    async drain(time) {
       // An app that ended before it was asked to did not drain, whatever its exit code.
       const asked = !exited && child.kill(DRAIN_SIGNAL);
-      const ended = await endsWithin(outputEnded, DRAIN_WAIT_MS, signal);
+      const ended = await endsWithin(outputEnded, stepTimeMs(DRAIN_WAIT_MS, time.leftMs(), PIPE_WAIT_MS), signal);
       if (ended) return asked && exitCode === DRAINED_EXIT_CODE;
       if (!exited) child.kill('SIGKILL');
       // What it had printed can still be in the pipe. A process it started may hold that open.
-      await endsWithin(outputEnded, 1000, signal);
+      await endsWithin(outputEnded, stepTimeMs(PIPE_WAIT_MS, time.leftMs(), 0), signal);
       return false;
     },
     async stop() {
@@ -176,7 +179,13 @@ async function startFixtureApp(dir: string, signal: AbortSignal): Promise<Fixtur
   };
 }
 
-async function runFixtureApp(dir: string, startupTimeoutMs: number, signal: AbortSignal): Promise<CheckResultV1> {
+/** When a probe started now has to be done, with `laterMs` for what the check does after it. */
+function probeEndsAt(inputs: InputProbePlan | null, startupTimeoutMs: number, laterMs: number, time: CheckTime): number {
+  return Date.now() + stepTimeMs(probeTimeMs({ startupTimeoutMs, requestTimeoutMs: REQUEST_TIMEOUT_MS, inputs }), time.leftMs(), laterMs);
+}
+
+async function runFixtureApp(dir: string, startupTimeoutMs: number, time: CheckTime): Promise<CheckResultV1> {
+  const { signal } = time;
   const started = performance.now();
   const app = await startFixtureApp(dir, signal);
   try {
@@ -186,6 +195,7 @@ async function runFixtureApp(dir: string, startupTimeoutMs: number, signal: Abor
       password: app.password,
       startupTimeoutMs,
       requestTimeoutMs: REQUEST_TIMEOUT_MS,
+      endsAt: probeEndsAt(null, startupTimeoutMs, 0, time),
       signal: app.stopWaiting,
     });
     if (signal.aborted) throw abortError(signal);
@@ -208,38 +218,51 @@ export async function runFixtureInputs(
   dir: string,
   writers: readonly TrafficWriter[],
   startupTimeoutMs: number,
-  signal: AbortSignal,
-  trafficDeadlineMs?: number,
+  time: CheckTime,
+  /** The most the models may take to write the input, all together. See trafficDeadlineMs. */
+  writingMs?: number,
 ): Promise<CheckResultV1> {
+  const { signal } = time;
   const started = performance.now();
-  const planned = await planInputLogging(dir, writers, signal, started, trafficDeadlineMs);
+  const planned = await planInputLogging(dir, writers, signal, started, writingMs);
   if ('result' in planned) return planned.result;
   const { plan } = planned;
 
   const app = await startFixtureApp(dir, signal);
   try {
     let startupOutput: string | null = null;
-    const probe = await runInputProbe({
+    const inputs = { signIn: plan.manifest.signIn, submissions: plan.submissions };
+    const asked = await runInputProbe({
       baseUrl: app.baseUrl,
       username: app.username,
       password: app.password,
-      signIn: plan.manifest.signIn,
-      submissions: plan.submissions,
+      ...inputs,
       startupTimeoutMs,
       requestTimeoutMs: REQUEST_TIMEOUT_MS,
+      endsAt: probeEndsAt(inputs, startupTimeoutMs, OUTPUT_WAIT_MAX_MS + DRAIN_WAIT_MS + PIPE_WAIT_MS, time),
       signal: app.stopWaiting,
       onSignIn: () => {
         startupOutput = app.output().text;
       },
     });
-    if (signal.aborted) throw abortError(signal);
-    // Output written while handling the last requests can arrive after their responses: the app
-    // gets until its output stops growing, then is asked to finish, and is read again.
+    // Stopped by the end of this check's time, it could not say so itself.
+    const probe = time.isUp() ? { ...asked, outOfTime: true as const } : asked;
     const exitCode = app.exitCode();
     let drained = false;
-    if (probe.reachable) {
-      const quiet = await readWhenQuiet(async () => app.output(), (read) => read.text.length, signal, { stop: (read) => !read.complete });
-      if (quiet.complete) drained = await app.drain();
+    try {
+      if (signal.aborted) throw abortError(signal);
+      // Output written while handling the last requests can arrive after their responses: the app
+      // gets until its output stops growing, then is asked to finish, and is read again.
+      if (probe.reachable) {
+        const quiet = await readWhenQuiet(async () => app.output(), (read) => read.text.length, signal, {
+          maxMs: stepTimeMs(OUTPUT_WAIT_MAX_MS, time.leftMs(), DRAIN_WAIT_MS + PIPE_WAIT_MS),
+          stop: (read) => !read.complete,
+        });
+        if (quiet.complete) drained = await app.drain(time);
+      }
+    } catch (err) {
+      // Out of time: what the app printed so far still counts, but not as all of it.
+      if (!time.isUp()) throw err;
     }
     const output = app.output();
     return inputLoggingResult({
@@ -247,7 +270,8 @@ export async function runFixtureInputs(
       probe,
       output: output.text,
       outputComplete: drained && output.complete,
-      startupOutput,
+      // Without a sign-in, all of it was printed before one.
+      startupOutput: startupOutput ?? output.text,
       password: app.password,
       startupTimeoutMs,
       exitCode,
@@ -277,6 +301,7 @@ export function createFixtureExecutor(options: FixtureExecutorOptions = {}): Job
       }
       ctx.onProgress({ phase: 'preparing', checks_done: 0, checks_total: job.checks.length });
       const writers = meteredWriters(trafficWriters, createModelMeter((usage) => ctx.onModelUsage?.(usage)));
+      const jobMs = ctx.timeLeftMs?.() ?? Number.POSITIVE_INFINITY;
 
       const dir = resolved.dir;
       let sources: Promise<SourceReadResult> | null = null;
@@ -285,21 +310,21 @@ export function createFixtureExecutor(options: FixtureExecutorOptions = {}): Job
       const handlers = new Map<string, CheckHandler>([
         [
           checkRefKey(CHECK_SESSION_COOKIE_HTTPONLY),
-          async (check) => {
+          async (check, time) => {
             const started = performance.now();
             const stack = await detectStack(dir);
             if (!stack.supported) {
               return noVerdictResult(check, 'assertion', 'unsupported', 'The app was not started because its stack is not supported.', stack.reason, elapsedMs(started));
             }
-            return runFixtureApp(dir, startupTimeoutMs, ctx.signal);
+            return runFixtureApp(dir, startupTimeoutMs, time);
           },
         ],
-        [checkRefKey(CHECK_INPUT_NOT_LOGGED), async () => runFixtureInputs(dir, writers, startupTimeoutMs, ctx.signal, options.trafficDeadlineMs)],
+        [checkRefKey(CHECK_INPUT_NOT_LOGGED), async (_check, time) => runFixtureInputs(dir, writers, startupTimeoutMs, time, trafficDeadlineMs(jobMs, time.leftMs()))],
         [
           checkRefKey(CHECK_COOKIE_FLAGS_SOURCE),
-          async () => {
-            const read = await readSources();
-            return cookieFlagsSourceResult(read.files, { signal: ctx.signal, omitted: read.omitted });
+          async (_check, { signal }) => {
+            const read = await untilAborted(readSources(), signal);
+            return cookieFlagsSourceResult(read.files, { signal, omitted: read.omitted });
           },
         ],
         [

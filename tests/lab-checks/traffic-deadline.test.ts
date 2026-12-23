@@ -48,13 +48,19 @@ describe('writing traffic has its own deadline', () => {
     expect(trafficDeadlineMs(1000)).toBe(1000);
   });
 
+  it('leaves half of what its own check has left for running the app', () => {
+    expect(trafficDeadlineMs(900_000, 705_000)).toBe(DEFAULT_TRAFFIC_DEADLINE_MS);
+    expect(trafficDeadlineMs(6000, 3000)).toBe(1500);
+    expect(trafficDeadlineMs(1000, 0)).toBe(1);
+  });
+
   it('ends only this check: the job finishes and the other checks keep their results', async () => {
     const { writers } = fakeWriters(['example-model-a'], () => new Promise<string>(() => {}));
-    const executor = createFixtureExecutor({ startupTimeoutMs: 5000, trafficWriters: writers, trafficDeadlineMs: 150 });
+    const executor = createFixtureExecutor({ startupTimeoutMs: 5000, trafficWriters: writers });
     const repo = FIXTURE_REPOS.find((r) => r.commits.some((c) => c.revisionDir === 'team-notes/rev-1-logs-input'))!;
     const commit = repo.commits.find((c) => c.revisionDir === 'team-notes/rev-1-logs-input')!;
     const job = makeJob({ repository: repo.fullName, commitSha: commit.sha, snapshotId: fixtureSnapshotId(repo.fullName, commit.sha), checks: [CHECK_INPUT_NOT_LOGGED, CHECK_COOKIE_FLAGS_SOURCE] });
-    const [input, source] = await executor.execute(job, makeContext().ctx);
+    const [input, source] = await executor.execute(job, { ...makeContext().ctx, timeLeftMs: () => 3000 });
     expectValidResult(input!);
     expect(input?.outcome).toBe('error');
     expect(input?.summary).toBe('The local models took too long to write the input, so the check did not run.');

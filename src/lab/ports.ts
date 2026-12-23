@@ -42,6 +42,8 @@ export interface ExecutionContext {
   /** Aborted when the engine stops or the job times out. Executors must clean up and reject. */
   signal: AbortSignal;
   onProgress(progress: JobProgress): void;
+  /** Milliseconds until the engine ends the job and drops its results. Absent: no limit is known. */
+  timeLeftMs?(): number;
   /** The whole list each time, empty when no model was asked yet. Never called: nothing is known. */
   onModelUsage?(usage: ModelUsageV1[]): void;
 }

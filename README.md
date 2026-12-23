@@ -386,7 +386,8 @@ print the same words on its own: they never count as a leak, and the entry is no
 What the app printed counts even when the sign-in was refused: a password or marker found then
 is still reported, and nothing else is evaluated.
 A password found in what the app printed before the lab sent the sign-in is reported as a
-secret the app printed from its environment at start-up, not as a logged sign-in. Log lines
+secret the app printed from its environment at start-up, not as a logged sign-in. When the lab
+cannot tell when it was printed, the result says so. Log lines
 kept as evidence have the markers and the password removed, and cookie values and tokens
 where the lab can recognise them: after a `cookie` or `authorization` label, after the name
 of a cookie the sign-in set, or in a known token format.
@@ -433,6 +434,11 @@ Every request carries `Authorization: Bearer <shared secret>`.
 - **Worker interruption**: jobs are kept on disk. A job that was running when the worker
   stopped is retried up to `LAB_MAX_ATTEMPTS`, then fails as `worker_interrupted`. The website
   shows such a run as incomplete, with no result for any check.
+- **Time**: a job has one time limit (`LAB_JOB_TIMEOUT_MS`), and each check gets a part of what
+  is left of it, so that the checks after it can still run and what it started can be removed.
+  A check that uses up its part ends with no verdict of its own and the job keeps its other
+  results. Within a short part the lab asks the app less than usual: what it did not get to is
+  not evaluated, and a leak that it did see still counts.
 - **Health**: `ok` is `false`, with a `detail`, while the worker cannot safely take a job: a
   timed-out job has not stopped, a job's result could not be saved to disk yet, or the executor
   reports that it is not ready. Queued jobs wait meanwhile. A job's state only becomes
@@ -570,7 +576,8 @@ Every value in `.env.example` is a placeholder.
 | `LAB_REQUEST_TIMEOUT_MS`, `LAB_POLL_INTERVAL_MS` | website | Talking to the lab |
 | `LAB_HOST`, `LAB_PORT`, `LAB_WORKER_ID` | worker | Listen address and name |
 | `LAB_JOBS_DIR`, `LAB_WORK_DIR` | worker | Job records and scratch space |
-| `LAB_MAX_ATTEMPTS`, `LAB_JOB_TIMEOUT_MS` | worker | Retry and time limits |
+| `LAB_MAX_ATTEMPTS` | worker | How often a job may be started in all, when the worker keeps being stopped in the middle of it. Default 2 |
+| `LAB_JOB_TIMEOUT_MS` | worker | Time limit of a whole job, shared by its checks. Default 900,000 (15 minutes). Much less than that leaves slow models or apps without a verdict |
 | `LAB_DOCKER_BIN`, `LAB_RUNTIME_IMAGE` | worker | Docker command and the image apps run in |
 | `LAB_APP_MEMORY`, `LAB_APP_CPUS`, `LAB_APP_PIDS`, `LAB_APP_STARTUP_TIMEOUT_MS` | worker | Limits for the app under test |
 | `MODEL_BASE_URL`, `MODEL_API_KEY`, `MODEL_NAME` | both | Optional local model, OpenAI-compatible, ending in `/v1` |
