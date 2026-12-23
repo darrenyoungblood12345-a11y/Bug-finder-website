@@ -3,10 +3,12 @@ import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { create } from 'tar';
 import { afterEach, describe, expect, it } from 'vitest';
-import { CHECK_COOKIE_FLAGS_SOURCE } from '../../src/checks/catalog.ts';
+import { CHECK_COOKIE_FLAGS_SOURCE, CHECK_MODEL_SOURCE_REVIEW } from '../../src/checks/catalog.ts';
 import { cookieFlagsSourceResult } from '../../src/lab/checks/cookie-flags-source.ts';
+import { createModelSourceReviewer } from '../../src/lab/checks/model-source-review.ts';
 import { createDockerExecutor } from '../../src/lab/executors/docker.ts';
 import { readSourceFiles } from '../../src/lab/snapshots.ts';
+import { fakeModel } from '../assistant/helpers.ts';
 import { makeTempDirs, stateDocker, TEST_DOCKER, writeProbeDir } from './docker-fakes.ts';
 import { expectValidResult, makeContext, makeJob } from './helpers.ts';
 
@@ -63,5 +65,41 @@ describe('symbolic links left out of an unpacked snapshot', () => {
     expect(direct.coverage).toEqual(coverage);
     expect(docker.coverage).toEqual(coverage);
     expect(docker.summary).toBe(direct.summary);
+  });
+});
+
+// Regression: GitHub's archives leave out files marked export-ignore in .gitattributes, so a
+// file that gained the mark was gone from the snapshot while the coverage said it was complete.
+describe('files the repository keeps out of its archives', () => {
+  const COMPLETE = { complete: true, unreviewed_paths: [], indeterminate: false };
+  const UNKNOWN = { complete: false, unreviewed_paths: [], indeterminate: true };
+  it.each([
+    ['one source file by its path', '/src/login.js export-ignore', { complete: false, unreviewed_paths: ['src/login.js'], indeterminate: false }],
+    ['a name that counts in every directory', 'login.js export-ignore', UNKNOWN],
+    ['a directory', '/tests export-ignore', UNKNOWN],
+    ['a pattern', 'src/*.js text export-ignore', UNKNOWN],
+    ['a quoted pattern', '"src/my file.js" export-ignore', UNKNOWN],
+    ['a macro', '[attr]private export-ignore\nsrc/login.js private', UNKNOWN],
+    ["git's own files", '.gitattributes export-ignore\r\n/.gitignore export-ignore', COMPLETE],
+    ['other attributes, a comment and a mark that is not set', '*.js text eol=lf\n# /src export-ignore\n/src -export-ignore', COMPLETE],
+  ])('%s', async (_, attributes, coverage) => {
+    const result = await throughDocker(tree({ '.gitattributes': `${attributes}\n` }));
+    expect(result.coverage).toEqual(coverage);
+    expect(result.summary.includes('export-ignore')).toBe(coverage !== COMPLETE);
+    expect(result.summary).not.toContain('were left out when the snapshot was read');
+  });
+
+  it('a .gitattributes in a directory speaks for that directory', async () => {
+    const result = await throughDocker(tree({ 'web/.gitattributes': 'src/login.ts export-ignore\n' }));
+    expect(result.coverage).toEqual({ complete: false, unreviewed_paths: ['web/src/login.ts'], indeterminate: false });
+  });
+
+  it('the model review says so too, and does not count a pattern as a file', async () => {
+    const read = await readSourceFiles(tree({ '.gitattributes': '/tests export-ignore\n' }));
+    const model = fakeModel({ reply: () => JSON.stringify({ findings: [] }) });
+    const result = await createModelSourceReviewer({ model })({ check: CHECK_MODEL_SOURCE_REVIEW, ...read, signal: new AbortController().signal });
+    expectValidResult(result);
+    expect(result.coverage).toEqual(UNKNOWN);
+    expect(result.summary).toContain('0 files were left out of the review. The repository\'s .gitattributes keeps some files out');
   });
 });

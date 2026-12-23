@@ -642,6 +642,11 @@ Every value in `.env.example` is a placeholder.
 - The source rule check is a heuristic. It reads one line at a time with a small look-around,
   so it can miss cookies built in unusual ways, and in code written without semicolons a
   nearby statement that mentions `HttpOnly` can suppress a flag. It says so in every result.
+- A source finding is only shown as no longer flagged when the review read its file in full. A
+  symbolic link that may lead to a directory, and files that `.gitattributes` keeps out of
+  GitHub's archives (`export-ignore`), can hide any file, so in a repository with them source
+  findings stay open unless the pattern names one source file. A `.gitattributes` that also keeps
+  itself out of the archive cannot be noticed: files it hides then look deleted.
 - A finding that has been observed on more than about 60 different commits can no longer be
   resolved automatically, because commit relations are only computed for a bounded set.
 - Old snapshots are not cleaned up yet.

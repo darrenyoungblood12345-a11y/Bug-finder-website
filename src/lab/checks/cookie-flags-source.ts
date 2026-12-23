@@ -3,7 +3,7 @@ import { CHECK_COOKIE_FLAGS_SOURCE } from '../../checks/catalog.ts';
 import type { CheckResultV1, ObservationV1 } from '../contract.ts';
 import type { SourceFile } from '../ports.ts';
 import { redactText, redactWindow } from '../redact.ts';
-import { clipText, elapsedMs, noVerdictResult, omittedCoverage, plainText, sourceCoverage } from './common.ts';
+import { clipText, elapsedMs, EXPORT_IGNORE_NOTE, isExportIgnore, noVerdictResult, omittedCoverage, plainText, sourceCoverage } from './common.ts';
 
 const KIND = 'source_review' as const;
 const SOURCE_EXTENSIONS = ['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.jsx', '.tsx'];
@@ -587,7 +587,7 @@ export async function cookieFlagsSourceResult(files: readonly SourceFile[], opti
   throwIfAborted();
   const sources = files.filter((file) => isSourceCodePath(file.path));
   const omitted = options.omitted ?? [];
-  const omittedSources = omitted.filter((entry) => isSourceCodePath(entry.path)).length;
+  const omittedSources = omitted.filter((entry) => isSourceCodePath(entry.path) && !isExportIgnore(entry)).length;
   const sourceBudgetReached = omitted.some((entry) => entry.reason?.startsWith('source budget reached'));
   if (sources.length === 0) {
     const none = omittedSources === 0;
@@ -660,6 +660,7 @@ export async function cookieFlagsSourceResult(files: readonly SourceFile[], opti
     limits.push(`${omittedSources} JavaScript/TypeScript file(s) were left out when the snapshot was read (for example because they are too large) and were not reviewed.`);
   }
   if (sourceBudgetReached) limits.push('The snapshot is larger than the source budget, so some of its files were not read.');
+  if (omitted.some(isExportIgnore)) limits.push(EXPORT_IGNORE_NOTE);
   const limitNote = limits.length > 0 ? ` ${limits.join(' ')}` : '';
 
   if (hits.length === 0) {

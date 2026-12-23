@@ -7,7 +7,7 @@ import type { CheckRef, CheckResultV1, ObservationV1, Severity } from '../contra
 import type { SourceFile, SourceReviewer, SourceReviewInput } from '../ports.ts';
 import { modeForFile, redactText, redactWindow, valueScrubber } from '../redact.ts';
 import type { Scrubber } from '../redact.ts';
-import { clipText, elapsedMs, noVerdictResult, omittedCoverage, sourceCoverage } from './common.ts';
+import { clipText, elapsedMs, EXPORT_IGNORE_NOTE, isExportIgnore, noVerdictResult, omittedCoverage, sourceCoverage } from './common.ts';
 
 const KIND = 'source_review' as const;
 const MAX_OBSERVATIONS = 25;
@@ -500,7 +500,7 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
         else observations.push(buildObservation(matched));
       }
 
-      const omittedTotal = input.omitted.length + ownOmitted;
+      const omittedTotal = input.omitted.filter((entry) => !isExportIgnore(entry)).length + ownOmitted;
       // Every file the reader passed in is in scope: unreadable, or dropped to fit the prompt, it
       // was not reviewed. So is every file the reader left out, except binary assets named as
       // such. A cut-off reply, or verified suspicions over the report cap, leave a gap that no
@@ -521,6 +521,7 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
             ? [`${plural(unchecked, 'further model claim was', 'further model claims were')} not checked because a review checks at most ${MAX_CLAIM_LOOKUPS} distinct claims.`]
             : []),
           `${plural(omittedTotal, 'file was', 'files were')} left out of the review.`,
+          ...(input.omitted.some(isExportIgnore) ? [EXPORT_IGNORE_NOTE] : []),
           ...(truncated ? ["The model's reply was cut off, so it may not cover every file it was given."] : []),
           'These are suspicions to confirm, not observed failures.',
         ].join(' '),
