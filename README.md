@@ -85,7 +85,7 @@ npm run typecheck
 4. Compare the two runs from the project page: the change labels are "Verified fixed",
    "No longer flagged" and "Not evaluated (not a pass, not a fix)" for the skipped model review.
 5. Start a review of commit `c3d5e7f` ("Load settings from a config file"). The app does not
-   start, so the assertion ends as **Error (no verdict)** with the app's last output, and no
+   start, so the assertion ends as **Error (no verdict)** with the errors the app printed, and no
    finding changes.
 6. Add `fixture-lab/demo-notes` (a Python app) and review it: both runnable checks end as
    **Unsupported (did not run)**.
@@ -664,11 +664,14 @@ Every value in `.env.example` is a placeholder.
   (a startup log tail, logged lines) and source lines kept by a check go through one shared
   redactor (`src/lab/redact.ts`) that removes values after secret-like names, credentials in
   URLs, authorization values, cookie values, tokens in known formats, long token-like strings
-  and email addresses. A line cited by a source check also loses every quoted text that is not a
-  name, a route, a plain address, a version or a fixed word, and the model's text about it loses
-  the same values. It is conservative but pattern based: a secret in an unusual shape (an
-  ordinary word after "password", an unquoted value in a comment) can still get through, so
-  checks prefer a file and line or a count to raw text.
+  and email addresses. A line cited by the cookie rules keeps only the shape of the call: names in
+  the code, the cookie's name, its options and attributes. A line cited by the model review loses
+  every quoted text that is not a name, a route, a plain address, a version or a fixed word, and
+  the model's text about it loses the same values. Of an app that did not start, only the lines
+  that read as an error are kept, and every kept line of output loses its quoted texts and the
+  words with digits in them. Except for the cookie rules this is pattern based: a secret in an
+  unusual shape (an ordinary word after "password", an unquoted value in a comment) can still get
+  through, so checks prefer a file and line or a count to raw text.
 - A project agent or personal agent is named by the website from ids it has already
   authorized, never from anything a user sent. The agent manager can only create a home with such a name from the
   operator's template; neither the browser nor an agent can choose a path, a command, a

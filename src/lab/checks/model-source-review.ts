@@ -8,6 +8,9 @@ import type { SourceFile, SourceReviewer, SourceReviewInput } from '../ports.ts'
 import { hideLiterals, isHarmlessLiteral, modeForFile, redactText, redactWindow, valueScrubber } from '../redact.ts';
 import type { Scrubber } from '../redact.ts';
 import { clipText, elapsedMs, EXPORT_IGNORE_NOTE, isExportIgnore, noVerdictResult, omittedCoverage, sourceCoverage } from './common.ts';
+import { isSourceCodePath } from './cookie-flags-source.ts';
+import { linesInsideText } from './cookie-line.ts';
+import { hideOutputValues } from './output-lines.ts';
 
 const KIND = 'source_review' as const;
 const MAX_OBSERVATIONS = 25;
@@ -197,6 +200,8 @@ interface ReviewedFile {
   scrub: Scrubber | null;
   /** The same for the file's own lines: only values long enough not to be ordinary code. */
   scrubLine: Scrubber | null;
+  /** Lines that begin inside a text opened further up, in a file whose code can be read. Found once, on first use. */
+  insideText: ReadonlySet<number> | null;
   /** The scrubbers of citedValueScrubber by line: many claims can cite one long line. */
   cited: Map<number, Scrubber>;
 }
@@ -220,8 +225,20 @@ function prepareScrubbers(file: ReviewedFile): { prose: Scrubber; line: Scrubber
   return { prose: file.scrub, line: file.scrubLine };
 }
 
-/** One line of the file as kept in a result. */
-function safeLine(text: string, file: ReviewedFile): { text: string; redactions: string[] } {
+/**
+ * `hideLiterals` for a line (1-based) of the file. A line in the middle of a text over several lines
+ * has no quotes that say so: there every word that may be a value is hidden, and the words around it stay.
+ */
+function hideInLine(text: string, file: ReviewedFile, line: number): { text: string; hidden: string[] } {
+  file.insideText ??= isSourceCodePath(file.path) ? linesInsideText(file.lines) : new Set();
+  if (!file.insideText.has(line)) return hideLiterals(text, modeForFile(file.path));
+  const shown = hideOutputValues(text);
+  const kept = new Set(shown.split(VALUE_ENDS));
+  return { text: shown, hidden: text.split(VALUE_ENDS).filter((word) => word !== '' && !kept.has(word)) };
+}
+
+/** One line (1-based) of the file as kept in a result. */
+function safeLine(text: string, file: ReviewedFile, line: number): { text: string; redactions: string[] } {
   const scrub = prepareScrubbers(file).line;
   const mode = modeForFile(file.path);
   let scrubbed = 0;
@@ -231,7 +248,7 @@ function safeLine(text: string, file: ReviewedFile): { text: string; redactions:
     const clean = scrub(redacted.text);
     scrubbed = clean.count;
     // The line was cited as a problem: a literal still in it may be a secret in a shape the redactor does not know.
-    const rest = hideLiterals(clean.text, mode);
+    const rest = hideInLine(clean.text, file, line);
     hidden = rest.hidden.length;
     return { ...redacted, text: rest.text };
   });
@@ -245,6 +262,9 @@ function safeLine(text: string, file: ReviewedFile): { text: string; redactions:
   };
 }
 
+/** What stands between the values of a line. */
+const VALUE_ENDS = /[\s:;,=@&|/?'"`()<>{}[\]]+/;
+
 /** A cited call or object often goes on over a few lines, and the model may name a value on any of them. */
 const NEARBY_LINES = 10;
 
@@ -255,10 +275,10 @@ const NEARBY_LINES = 10;
 function citedValueScrubber(file: ReviewedFile, line: number): Scrubber {
   const known = file.cited.get(line);
   if (known) return known;
-  const mode = modeForFile(file.path);
-  const cited = hideLiterals(file.lines[line - 1] ?? '', mode).hidden;
-  const nearby = file.lines.slice(Math.max(0, line - 1 - NEARBY_LINES), line + NEARBY_LINES).flatMap((text) => hideLiterals(text, mode).hidden);
-  const parts = nearby.flatMap((value) => [value, ...value.split(/[\s:;,=@&|/?'"`()<>{}[\]]+/)]).filter((part) => /[0-9]/.test(part) && !isHarmlessLiteral(part));
+  const cited = hideInLine(file.lines[line - 1] ?? '', file, line).hidden;
+  const first = Math.max(0, line - 1 - NEARBY_LINES);
+  const nearby = file.lines.slice(first, line + NEARBY_LINES).flatMap((text, i) => hideInLine(text, file, first + i + 1).hidden);
+  const parts = nearby.flatMap((value) => [value, ...value.split(VALUE_ENDS)]).filter((part) => /[0-9]/.test(part) && !isHarmlessLiteral(part));
   const scrubber = valueScrubber([...cited, ...parts]);
   file.cited.set(line, scrubber);
   return scrubber;
@@ -358,7 +378,7 @@ function buildObservation({ claim, file, key, line: best }: MatchedClaim): Obser
   const { lines } = file;
   // The cited line is repository text and the rest is model text about it: both may repeat a
   // value hard-coded in the file, so both go through the shared redactor before they are kept.
-  const line = safeLine(lines[best - 1] ?? '', file);
+  const line = safeLine(lines[best - 1] ?? '', file, best);
   const cited = citedValueScrubber(file, best);
   let proseChanged = false;
   const prose = (text: string, max: number): string => {
@@ -486,7 +506,7 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
       if (input.signal.aborted) return cancelled();
       if (claims === null) return fail('The model source review did not produce a result.', truncated ? REASON_TRUNCATED : REASON_UNREADABLE);
 
-      const fileLines = new Map<string, ReviewedFile>(included.map((f) => [f.path, { path: f.path, lines: f.lines, normalized: null, scrub: null, scrubLine: null, cited: new Map() }] as const));
+      const fileLines = new Map<string, ReviewedFile>(included.map((f) => [f.path, { path: f.path, lines: f.lines, normalized: null, scrub: null, scrubLine: null, insideText: null, cited: new Map() }] as const));
       const observations: ObservationV1[] = [];
       // Whether each key seen so far matched the source. Claims with one key share a file and a
       // normalized quote, so they match or fail alike: each key is looked up once. The reply has

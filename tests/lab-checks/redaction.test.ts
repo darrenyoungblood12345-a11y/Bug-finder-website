@@ -79,7 +79,7 @@ describe('checks keep no secret from app output or source', () => {
     expectValidResult(result);
     expect(result.outcome).toBe('error');
     expect(result.reason).toContain('config/settings.json');
-    expect(result.reason).toContain('DB_PASSWORD=[redacted]');
+    expect(result.reason).toContain('3 other lines not shown');
     expectNoSecret(result);
   });
 

@@ -4,8 +4,9 @@ import type { CheckResultV1, EvidenceV1, ObservationV1 } from '../contract.ts';
 import { wrongPasswordFor, type InputProbeResult } from '../../../lab-probe/probe.mjs';
 import { DEFAULT_TRAFFIC_DEADLINE_MS, submissionsFrom, writeTraffic, type Submission, type TrafficWriter, type Writing } from '../traffic.ts';
 import { redactClipped, redactText } from '../redact.ts';
-import { clipTail, clipText, elapsedMs, noVerdictResult, plainText } from './common.ts';
+import { clipText, elapsedMs, noVerdictResult, plainText } from './common.ts';
 import { readInputManifest, type DeclaredSignIn, type InputManifest } from './input-manifest.ts';
+import { hideOutputValues, startupDiagnostics, withoutTerminalCodes } from './output-lines.ts';
 import { outOfTimeSchema, sessionEstablished, wrongPasswordAnswered, wrongPasswordSchema } from './session-cookie.ts';
 import { detectStack } from './stack.ts';
 
@@ -276,7 +277,7 @@ function describeSignInProblem(
   signIn: DeclaredSignIn,
   manifest: InputManifest,
   probe: InputProbeResult,
-  mask: (text: string, max?: number) => string,
+  mask: (text: string, max: number) => string,
 ): { summary: string; reason: string } | null {
   const where = `POST ${signIn.path}`;
   if (!probe.signIn) {
@@ -346,9 +347,9 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
   /**
    * Output as shown in reports: markers and the password replaced, then anything that looks like
    * a secret the app printed (a token, a credential in a URL, a value after a secret-like name)
-   * removed by the shared redactor, as plain text.
+   * removed by the shared redactor.
    */
-  const mask = (text: string, max?: number): string => {
+  const redacted = (text: string, max?: number): string => {
     // Any case, and any piece of a marker an app that shortens its lines left behind.
     let masked = text.replace(ANY_MARKER, '[marker]');
     if (password) masked = masked.replace(passwordPattern!, '[password]');
@@ -365,10 +366,11 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     }
     if (cookieValues > 0) removedKinds.add('cookie values');
     // A line can be 256 KB: it is clipped first and only the part that is kept is redacted.
-    const redacted = max === undefined ? redactText(masked, 'output') : redactClipped(masked.trim(), max, 'output');
-    for (const kind of redacted.redactions) removedKinds.add(kind.replace(/^\d+ /, ''));
-    return plainText(redacted.text);
+    const result = max === undefined ? redactText(masked, 'output') : redactClipped(masked.trim(), max, 'output');
+    for (const kind of result.redactions) removedKinds.add(kind.replace(/^\d+ /, ''));
+    return result.text;
   };
+  const mask = (text: string, max: number): string => plainText(redacted(text, max));
 
   if (probe.invalidPlan) {
     return noVerdictResult(
@@ -392,10 +394,9 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     let reason = outOfTime ? `The time for this check ran out before the app had the ${seconds} seconds it may take to start` : `The app did not start within ${seconds} seconds`;
     if (typeof input.exitCode === 'number') reason += ` (it exited with code ${input.exitCode})`;
     reason += '.';
-    // Only the end is shown, but all of it is redacted first: a secret such as a private key is
+    // Only some lines are shown, but all of it is redacted first: a secret such as a private key is
     // recognized by its first line, which may be far above.
-    const tail = clipTail(mask(input.output).trim(), 500);
-    if (tail) reason += ` Last output (secret-like values removed): ${tail}`;
+    reason += startupDiagnostics(redacted(withoutTerminalCodes(input.output)));
     const summary = outOfTime ? 'The time for this check ran out before the app answered, so it has no verdict.' : 'The app could not be started, so the check did not run.';
     return noVerdictResult(check, KIND, 'error', summary, clipText(reason, 1000), durationMs);
   }
@@ -515,7 +516,12 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
         return needles.some((needle) => lower.includes(needle));
       })
       .slice(0, MAX_LOG_LINES)
-      .map((line) => clipText(mask(line, MAX_LOG_LINE).trim(), MAX_LOG_LINE));
+      .map((line) => {
+        const masked = mask(withoutTerminalCodes(line), MAX_LOG_LINE).trim();
+        const shown = hideOutputValues(masked);
+        if (shown !== masked) removedKinds.add('other texts and numbers in these lines');
+        return clipText(shown, MAX_LOG_LINE);
+      });
 
   const logEvidence = (needles: string[], what: string, redactions: string[]): EvidenceV1 => {
     removedKinds.clear();

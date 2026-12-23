@@ -68,20 +68,19 @@ describe('output of an app that did not start', () => {
     const output = `loading settings\n${key.text}\n${CRASH}`;
     for (const reason of [await dockerReason(output), inputReason(output)]) {
       expectNoPiece(reason, key.lines);
-      expect(reason).toContain('loading settings\n[redacted private key]\nTypeError'.replaceAll('\n', '\ufffd'));
-      expect(reason).toContain('/app/server.js:12:9');
+      expect(reason).toContain('TypeError: x is not a function | at Object.<anonymous> (/app/server.js:12:9) (2 other lines not shown)');
     }
   });
 
-  it('shows the last lines of a long output', async () => {
+  it('shows what went wrong at the end of a long output', async () => {
     const reason = await dockerReason(`${Array.from({ length: 2000 }, (_, i) => `step ${i} done`).join('\n')}\n${CRASH}`);
-    expect(reason).toContain('step 1999 done');
+    expect(reason).not.toContain('step 1999 done');
     expect(reason).toContain('/app/server.js:12:9');
     expect(reason.length).toBeLessThan(700);
   });
 
   it('shows nothing as the last output when the read was cut off before it', async () => {
-    expect(await dockerReason('step 1 done', { code: 1, cutOff: true })).not.toContain('Last output');
+    expect(await dockerReason('step 1 done', { code: 1, cutOff: true })).toBe('The app did not start within 4 seconds (it exited with code 1).');
   });
 });
 

@@ -176,7 +176,7 @@ describe('input-logging result', () => {
   it('has no verdict when the app did not start, and masks the password in its last output', async () => {
     const plan = await planFor();
     const result = inputLoggingResult(
-      input(plan, { probe: { reachable: false, signIn: null, submissions: [], error: 'no HTTP response within 5000 ms' }, output: `config ${PASSWORD}\nError: Cannot find module './lib/note-store'\n`, exitCode: 1 }),
+      input(plan, { probe: { reachable: false, signIn: null, submissions: [], error: 'no HTTP response within 5000 ms' }, output: `unknown config ${PASSWORD}\nError: Cannot find module './lib/note-store'\n`, exitCode: 1 }),
     );
     expectValidResult(result);
     expect(result.outcome).toBe('error');
