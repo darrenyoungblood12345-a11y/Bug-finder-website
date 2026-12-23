@@ -46,7 +46,7 @@ describe('runs keep their exact job request', () => {
     store.close();
   });
 
-  it('stores the request with a new run, and only removes a run the lab never took', () => {
+  it('stores the request with a new run', () => {
     const { store } = memoryStore();
     const user = store.ensureFixtureUser({ login: 'alice', displayName: 'Alice' });
     const project = store.createProject({ userId: user.id, mode: 'fixture', repoId: 1, repoFullName: 'demo/shop', installationId: null, defaultBranch: 'main' });
@@ -62,19 +62,55 @@ describe('runs keep their exact job request', () => {
     };
     const run = store.createRun({ ...input, labRequest });
     expect(store.getRunLabRequest(run.id)).toEqual(labRequest);
+  });
+});
 
-    const linked = store.createRun(newRunInput(project));
-    store.updateRun(linked.id, { labJobId: 'job_abcdefgh12345678' });
-    expect(store.deleteUnsubmittedRun(linked.id)).toBe(false);
-    expect(store.getRunUnscoped(linked.id)).not.toBeNull();
+describe('a recorded run is never removed', () => {
+  /** The statement with which earlier versions removed a run whose first submission the lab turned away, word for word. */
+  const EARLIER_DELETE = `DELETE FROM runs WHERE id = ? AND lab_job_id IS NULL AND lab_unreachable_since IS NULL AND state = 'queued' AND reconciled = 0
+         AND NOT EXISTS (SELECT 1 FROM check_results c WHERE c.run_id = runs.id)
+         AND NOT EXISTS (SELECT 1 FROM finding_events e WHERE e.run_id = runs.id)`;
 
-    // Another process has sent it too and does not know whether the lab took it.
-    const waiting = store.createRun(newRunInput(project));
-    store.updateRun(waiting.id, { labUnreachableSince: '2026-12-19T12:00:00.000Z' });
-    expect(store.deleteUnsubmittedRun(waiting.id)).toBe(false);
-    expect(store.getRunUnscoped(waiting.id)).not.toBeNull();
+  it('also not by a site of an earlier version that still runs on the upgraded database', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bug-finder-db-'));
+    dirs.push(dir);
+    const path = join(dir, 'store.sqlite');
+    const store = openStore({ path });
+    const user = store.ensureFixtureUser({ login: 'alice', displayName: 'Alice' });
+    const project = store.createProject({ userId: user.id, mode: 'fixture', repoId: 1, repoFullName: 'demo/shop', installationId: null, defaultBranch: 'main' });
+    const run = store.createRun(newRunInput(project));
 
-    expect(store.deleteUnsubmittedRun(run.id)).toBe(true);
+    const earlier = new Database(path);
+    earlier.pragma('foreign_keys = ON');
+    // That site takes "nothing removed" for a run another process works on, and keeps it.
+    expect(earlier.prepare(EARLIER_DELETE).run(run.id).changes).toBe(0);
+    expect(store.getRunUnscoped(run.id)).toEqual(run);
+
+    // Removing a whole account still takes its runs along.
+    store.beginSubmission(run.id);
+    earlier.prepare('DELETE FROM users WHERE id = ?').run(user.id);
     expect(store.getRunUnscoped(run.id)).toBeNull();
+    expect(store.listRunsBeingSubmitted()).toEqual([]);
+    earlier.close();
+    store.close();
+  });
+
+  it('an attempt stays on record until it is ended, and a lost answer marks the others', () => {
+    const { store } = memoryStore();
+    const user = store.ensureFixtureUser({ login: 'alice', displayName: 'Alice' });
+    const project = store.createProject({ userId: user.id, mode: 'fixture', repoId: 1, repoFullName: 'demo/shop', installationId: null, defaultBranch: 'main' });
+    const [run, other] = [store.createRun(newRunInput(project)), store.createRun(newRunInput(project))];
+    const first = store.beginSubmission(run.id, '2026-12-19T11:59:00.000Z');
+    const second = store.beginSubmission(run.id);
+    const unrelated = store.beginSubmission(other.id);
+    expect(store.listRunsBeingSubmitted().map((r) => r.id)).toEqual([run.id, other.id]);
+    expect(store.listSubmissions(run.id).map((s) => [s.id, s.inconclusive])).toEqual([[first, false], [second, false]]);
+
+    store.endSubmission(first, { answerLost: true });
+    store.endSubmission(first, { answerLost: true });
+    expect(store.listSubmissions(run.id)).toEqual([{ id: second, sentAt: '2026-12-19T12:00:00.000Z', inconclusive: true }]);
+    expect(store.listSubmissions(other.id)).toEqual([{ id: unrelated, sentAt: '2026-12-19T12:00:00.000Z', inconclusive: false }]);
+    store.endSubmissions(run.id);
+    expect(store.listRunsBeingSubmitted().map((r) => r.id)).toEqual([other.id]);
   });
 });

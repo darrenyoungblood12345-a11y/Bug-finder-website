@@ -475,12 +475,14 @@ Every request carries `Authorization: Bearer <shared secret>`.
   snapshot, checks in order, and each result's kind). Anything else fails the run as
   `lab_mismatch` and stores nothing.
 - The website records a run, with its exact job, before it calls the lab, then links the job
-  id the lab answers with. If that answer is lost (a timeout, a restart), the next sync sends
+  id the lab answers with. A recorded run is never removed: when the lab refuses the job, the
+  person who started the review is told at once, and the run stays in the list as incomplete
+  (`lab_refused`). If the answer is lost (a timeout, a restart), the next sync sends
   the same job again with the same key and links the job the lab already has. Only a refusal
-  fails such a run (`lab_refused`); a linked job the lab no longer knows fails as
+  fails such a run; a linked job the lab no longer knows fails as
   `lab_lost_job`. A refusal speaks only for the attempt it answers: when two website
-  processes overlap (an update, for example) and the other one linked the job, or is waiting to
-  hear about its own attempt, the run is kept and followed.
+  processes overlap (an update, for example) and the other one linked the job, or its attempt
+  has no answer yet or lost it, the run is kept and followed.
 
 ## Live mode
 

@@ -198,11 +198,12 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
          NULL, NULL, 0, @createdAt, NULL, NULL, @labRequest)`,
     ),
     runLabRequest: db.prepare('SELECT lab_request FROM runs WHERE id = ?'),
-    deleteUnsubmittedRun: db.prepare(
-      `DELETE FROM runs WHERE id = ? AND lab_job_id IS NULL AND lab_unreachable_since IS NULL AND state = 'queued' AND reconciled = 0
-         AND NOT EXISTS (SELECT 1 FROM check_results c WHERE c.run_id = runs.id)
-         AND NOT EXISTS (SELECT 1 FROM finding_events e WHERE e.run_id = runs.id)`,
-    ),
+    insertSubmission: db.prepare('INSERT INTO run_submissions (id, run_id, sent_at) VALUES (?, ?, ?)'),
+    submissionsForRun: db.prepare('SELECT id, sent_at, inconclusive FROM run_submissions WHERE run_id = ? ORDER BY sent_at, rowid'),
+    setInconclusive: db.prepare('UPDATE run_submissions SET inconclusive = 1 WHERE run_id = (SELECT run_id FROM run_submissions WHERE id = ?)'),
+    deleteSubmission: db.prepare('DELETE FROM run_submissions WHERE id = ?'),
+    deleteSubmissionsForRun: db.prepare('DELETE FROM run_submissions WHERE run_id = ?'),
+    runsWithSubmissions: db.prepare('SELECT * FROM runs WHERE id IN (SELECT run_id FROM run_submissions) ORDER BY created_at, rowid'),
     runById: db.prepare('SELECT * FROM runs WHERE id = ?'),
     runByIdempotencyKey: db.prepare('SELECT * FROM runs WHERE idempotency_key = ?'),
     runOwned: db.prepare(
@@ -760,8 +761,30 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       return row?.lab_request ? (JSON.parse(row.lab_request) as JobRequestV1) : null;
     },
 
-    deleteUnsubmittedRun(runId) {
-      return q.deleteUnsubmittedRun.run(runId).changes > 0;
+    beginSubmission(runId, sentAt) {
+      const id = randomUUID();
+      q.insertSubmission.run(id, runId, sentAt ?? now());
+      return id;
+    },
+
+    listSubmissions(runId) {
+      const rows = q.submissionsForRun.all(runId) as Array<{ id: string; sent_at: string; inconclusive: number }>;
+      return rows.map((row) => ({ id: row.id, sentAt: row.sent_at, inconclusive: row.inconclusive === 1 }));
+    },
+
+    endSubmission(submissionId, options) {
+      tx(() => {
+        if (options?.answerLost) q.setInconclusive.run(submissionId);
+        q.deleteSubmission.run(submissionId);
+      });
+    },
+
+    endSubmissions(runId) {
+      q.deleteSubmissionsForRun.run(runId);
+    },
+
+    listRunsBeingSubmitted() {
+      return (q.runsWithSubmissions.all() as RunRow[]).map(toRun);
     },
 
     updateRun(runId, patch: RunPatch) {

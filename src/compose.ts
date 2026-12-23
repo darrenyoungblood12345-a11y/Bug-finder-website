@@ -61,7 +61,8 @@ export interface Services {
   labEngine: LabEngine | null;
   /**
    * Takes up what an earlier process of the site left unfinished: its runs on the agent host are
-   * stopped and cleaned up, and the in-process lab runs its interrupted jobs again. Not done by
+   * stopped and cleaned up, reviews it was submitting are submitted again with the next sync, and
+   * the in-process lab runs its interrupted jobs again. Not done by
    * composing the services, because done beside another site that still runs it would hit that
    * one's live work. src/startup.ts calls it once that is ruled out, before the first request.
    */
@@ -202,6 +203,7 @@ export function composeServices(config: AppConfig, overrides: ServiceOverrides =
     labEngine,
     start() {
       agents?.recover?.();
+      reviews.recover?.();
       labEngine?.start();
     },
     startPolling() {

@@ -104,16 +104,22 @@ describe('a resubmission turned away by a lab that cannot be used right now keep
 
 describe('the first submission of a review', () => {
   it.each(['invalid_request', 'check_not_allowed', 'mode_not_supported', 'idempotency_conflict', 'unauthorized', 'not_found', 'unsupported_contract_version'])(
-    '%s: the lab did not take the new job, so the user is told and nothing is recorded',
+    '%s: the lab did not take the new job, so the user is told and the run says that it was refused',
     async (code) => {
       const w = world();
       const lab = scriptedLab();
       lab.submit = async () => {
         throw new LabRejectedError(code, 'No.');
       };
-      await expect(service(w, lab).startReview(w.alex, w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() })).rejects.toBeInstanceOf(LabRejectedError);
-      expect(w.store.listRuns(w.alex.id, w.shop.id)).toEqual([]);
+      const reviews = service(w, lab);
+      const input = { commitSha: C1, checks: [COOKIE], requestToken: token() };
+      await expect(reviews.startReview(w.alex, w.shop.id, input)).rejects.toBeInstanceOf(LabRejectedError);
+      const [run, ...others] = w.store.listRuns(w.alex.id, w.shop.id);
+      expect(others).toEqual([]);
+      expect(run).toMatchObject({ state: 'failed', labJobId: null, failure: { code: 'lab_refused', message: expect.stringContaining(code) } });
       expect(w.github.discarded).toEqual([SNAPSHOT_C1]);
+      // The same form again names the same run, and does not start another attempt.
+      expect(await reviews.startReview(w.alex, w.shop.id, input)).toEqual({ run, created: false });
     },
   );
 
@@ -239,6 +245,7 @@ describe('a run recorded before requests were kept, on a renamed repository', ()
     // The repository was renamed on GitHub after the run was recorded.
     w.store.createProject({ mode: 'fixture', installationId: null, defaultBranch: 'main', userId: w.alex.id, repoId: SHOP.id, repoFullName: 'example/renamed-shop' });
 
+    w.clock.advance(3_600_000);
     await reviews.syncActiveRuns();
     const synced = w.store.getRunUnscoped(legacy.id)!;
     expect(synced.state).toBe('failed');
@@ -271,7 +278,7 @@ describe('a repeated request while the lab has not answered the first one', () =
     return { w, lab, reviews, input, outcome, first, gate, row: row! };
   }
 
-  it.each(['check_not_allowed', 'unauthorized'])('%s: gets the same refusal, never the id of a run that is then removed', async (code) => {
+  it.each(['check_not_allowed', 'unauthorized'])('%s: gets the same refusal, and the run stays on record as refused', async (code) => {
     const ctx = await heldAtLab();
     let answered = false;
     const second = ctx.outcome(ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, ctx.input)).finally(() => {
@@ -283,7 +290,7 @@ describe('a repeated request while the lab has not answered the first one', () =
     ctx.gate.resolve(refusal);
     expect(await ctx.first).toEqual({ value: null, error: refusal });
     expect(await second).toEqual({ value: null, error: refusal });
-    expect(ctx.w.store.getRunUnscoped(ctx.row.id)).toBeNull();
+    expect(ctx.w.store.getRunUnscoped(ctx.row.id)).toMatchObject({ state: 'failed', failure: { code: 'lab_refused' } });
   });
 
   it('gets the run with its job once the lab accepted it', async () => {
@@ -327,12 +334,15 @@ describe('a repeated request while the lab has not answered the first one', () =
     expect(ctx.w.github.discarded).toEqual([SNAPSHOT_C1]);
   });
 
-  it('the background poller alone does not keep a refused run', async () => {
+  it.each(['check_not_allowed', 'unauthorized'])('%s: a run whose id got out in a way the service does not see stays on record too', async (code) => {
     const ctx = await heldAtLab();
-    await ctx.reviews.syncActiveRuns();
-    ctx.gate.resolve(new LabRejectedError('check_not_allowed', 'No.'));
-    await ctx.first;
-    expect(ctx.w.store.getRunUnscoped(ctx.row.id)).toBeNull();
+    // The project page, the API, an export and another website process read the stored runs directly.
+    const listed = ctx.w.store.listRuns(ctx.w.alex.id, ctx.w.shop.id).map((run) => run.id);
+    const elsewhere = await service(ctx.w, ctx.lab).startReview(ctx.w.alex, ctx.w.shop.id, ctx.input);
+    ctx.gate.resolve(new LabRejectedError(code, 'No.'));
+    expect((await ctx.first).error).toBeInstanceOf(LabRejectedError);
+    expect(listed).toEqual([elsewhere.run.id]);
+    expect(ctx.w.store.getRun(ctx.w.alex.id, elsewhere.run.id)).toMatchObject({ state: 'failed', failure: { code: 'lab_refused' } });
   });
 
   it('after a restart, a run handed to a repeated request stays readable when the lab then refuses it', async () => {
@@ -343,6 +353,7 @@ describe('a repeated request while the lab has not answered the first one', () =
       throw new LabRejectedError('check_not_allowed', 'No.');
     };
     const restarted = service(ctx.w, lab);
+    restarted.recover!();
     const replayed = await restarted.startReview(ctx.w.alex, ctx.w.shop.id, ctx.input);
     expect(replayed).toMatchObject({ created: false, run: { id: ctx.row.id } });
     await restarted.syncActiveRuns();
@@ -359,14 +370,16 @@ describe('a refusal of one attempt while another website process works on the sa
     const w = world();
     const lab = scriptedLab();
     const accept = lab.submit.bind(lab);
-    const gate = deferred<Error>();
+    const gate = deferred<Error | null>();
     const submitting = deferred();
     const state = { calls: 0, answer: accept as LabAdapter['submit'] };
     lab.submit = async (request) => {
       state.calls += 1;
       if (state.calls > 1) return state.answer(request);
       submitting.resolve();
-      throw await gate.promise;
+      const refusal = await gate.promise;
+      if (refusal === null) return accept(request);
+      throw refusal;
     };
     const first = service(w, lab);
     const second = service(w, lab);
@@ -375,7 +388,7 @@ describe('a refusal of one attempt while another website process works on the sa
     await submitting.promise;
     const [row] = w.store.listActiveRuns();
     if (options.opened) expect((await first.syncRun(w.alex.id, row!.id))?.labJobId).toBeNull();
-    return { w, lab, state, accept, first, second, input, outcome, refuse: (code: string) => gate.resolve(new LabRejectedError(code, 'No.')), runId: row!.id };
+    return { w, lab, state, accept, first, second, input, outcome, refuse: (code: string) => gate.resolve(new LabRejectedError(code, 'No.')), accepted: () => gate.resolve(null), runId: row!.id };
   }
 
   it.each([...REFUSED, ...UNUSABLE].flatMap((code) => [[code, true] as const, [code, false] as const]))(
@@ -399,20 +412,19 @@ describe('a refusal of one attempt while another website process works on the sa
     },
   );
 
-  it.each(UNUSABLE)('%s: an opened run waits for the next sync, which links the job the lab takes', async (code) => {
-    const ctx = await overlapping({ opened: true });
-    const repeated = ctx.first.startReview(ctx.w.alex, ctx.w.shop.id, ctx.input);
-    ctx.refuse(code);
-    const { value, error } = await ctx.outcome;
-    expect(error).toBeNull();
-    expect(value).toMatchObject({ created: true, run: { id: ctx.runId, state: 'queued', failure: null, labJobId: null } });
-    expect(value!.run.labUnreachableSince).not.toBeNull();
-    expect(await repeated).toEqual({ created: false, run: value!.run });
-    expect(ctx.w.github.discarded).toEqual([]);
-
-    ctx.lab.nextResults = [cookieResult('pass')];
-    await ctx.first.syncActiveRuns();
-    expect(ctx.w.store.getRunUnscoped(ctx.runId)).toMatchObject({ state: 'complete', labUnreachableSince: null });
+  it.each(UNUSABLE)('%s: the first attempt ends the run in the same way whether or not somebody has opened it', async (code) => {
+    for (const opened of [true, false]) {
+      const ctx = await overlapping({ opened });
+      const repeated = ctx.first.startReview(ctx.w.alex, ctx.w.shop.id, ctx.input).catch((error: unknown) => error);
+      ctx.refuse(code);
+      const { error } = await ctx.outcome;
+      expect(error).toMatchObject({ labCode: code });
+      expect(await repeated).toBe(error);
+      expect(ctx.w.store.getRunUnscoped(ctx.runId)).toMatchObject({ state: 'failed', failure: { code: 'lab_refused', message: expect.stringContaining(code) } });
+      // It was said not to run, so it is not sent again behind the user's back.
+      await ctx.first.syncActiveRuns();
+      expect(ctx.state.calls).toBe(1);
+    }
   });
 
   it.each([...REFUSED, ...UNUSABLE].flatMap((code) => [[code, true] as const, [code, false] as const]))(
@@ -453,16 +465,53 @@ describe('a refusal of one attempt while another website process works on the sa
     expect(ctx.w.github.discarded).toEqual([SNAPSHOT_C1]);
   });
 
-  it('a run the other process already ended as refused is reported as refused', async () => {
+  it('when every attempt is refused, the last refusal ends the run, and the user is told', async () => {
     const ctx = await overlapping({ opened: false });
     ctx.state.answer = async () => {
       throw new LabRejectedError('check_not_allowed', 'No.');
     };
-    const ended = (await ctx.second.syncRun(ctx.w.alex.id, ctx.runId))!;
-    expect(ended.failure?.code).toBe('lab_refused');
+    // The first attempt has no answer yet, so this refusal does not speak for it.
+    expect(await ctx.second.syncRun(ctx.w.alex.id, ctx.runId)).toMatchObject({ state: 'queued', failure: null });
+    expect(ctx.w.github.discarded).toEqual([]);
     ctx.refuse('check_not_allowed');
     expect((await ctx.outcome).error).toBeInstanceOf(LabRejectedError);
-    expect(ctx.w.store.getRunUnscoped(ctx.runId)).toEqual(ended);
+    expect(ctx.w.store.getRunUnscoped(ctx.runId)).toMatchObject({ state: 'failed', failure: { code: 'lab_refused' } });
+    expect(ctx.w.github.discarded).toEqual([SNAPSHOT_C1]);
+  });
+
+  it.each([...REFUSED, ...UNUSABLE])('%s: neither order of a refusal and a slow acceptance loses the job', async (code) => {
+    for (const refusedFirst of ['the submission', 'the resubmission']) {
+      const ctx = await overlapping({ opened: false });
+      const slow = deferred();
+      const sent = deferred();
+      ctx.lab.nextResults = [cookieResult('fail')];
+      if (refusedFirst === 'the submission') {
+        ctx.state.answer = async (request) => {
+          sent.resolve();
+          await slow.promise;
+          return ctx.accept(request);
+        };
+        const other = ctx.second.syncRun(ctx.w.alex.id, ctx.runId);
+        await sent.promise;
+        ctx.refuse(code);
+        expect(await ctx.outcome).toMatchObject({ value: { run: { id: ctx.runId, state: 'queued', failure: null } }, error: null });
+        expect(ctx.w.github.discarded).toEqual([]);
+        slow.resolve();
+        await other;
+      } else {
+        ctx.state.answer = async () => {
+          throw new LabRejectedError(code, 'No.');
+        };
+        await ctx.second.syncRun(ctx.w.alex.id, ctx.runId);
+        expect(ctx.w.store.getRunUnscoped(ctx.runId)).toMatchObject({ state: 'queued', failure: null });
+        expect(ctx.w.github.discarded).toEqual([]);
+        ctx.state.answer = ctx.accept;
+        ctx.accepted();
+        expect((await ctx.outcome).value?.run.labJobId).toMatch(/^job_/);
+      }
+      await ctx.second.syncActiveRuns();
+      expect(ctx.w.store.getRunReport(ctx.w.alex.id, ctx.runId)).toMatchObject({ run: { state: 'complete' }, checks: [{ outcome: 'fail' }] });
+    }
   });
 
   /** A run waiting for a second submission, which the first process has sent and which is refused only later. */
@@ -494,6 +543,121 @@ describe('a refusal of one attempt while another website process works on the sa
     ctx.refuse();
     expect(await ctx.refused).toMatchObject({ state: 'running', labJobId: linked.labJobId, failure: null });
     expect(ctx.w.github.discarded).toEqual([]);
+  });
+});
+
+describe('attempts that overlap on a run which already waits for the lab', () => {
+  /** A waiting run, and two website processes on it whose attempts are answered one by one. */
+  async function twoResubmissions() {
+    const w = world();
+    const lab = scriptedLab();
+    const accept = lab.submit.bind(lab);
+    lab.submit = async () => {
+      throw new LabUnavailableError();
+    };
+    const first = service(w, lab);
+    const { run } = await first.startReview(w.alex, w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() });
+    expect(run.labUnreachableSince).not.toBeNull();
+    const answers = [deferred<Error>(), deferred<Error>()] as const;
+    let calls = 0;
+    lab.submit = async () => {
+      throw await answers[calls++]!.promise;
+    };
+    const second = service(w, lab);
+    const a = first.syncRun(w.alex.id, run.id);
+    await settle();
+    const b = second.syncRun(w.alex.id, run.id);
+    await settle();
+    expect(calls).toBe(2);
+    return { w, lab, accept, run, second, answers, a, b };
+  }
+
+  it('a refusal does not end it when the answer to the other attempt was lost meanwhile', async () => {
+    const ctx = await twoResubmissions();
+    ctx.answers[1].resolve(new LabUnavailableError());
+    await ctx.b;
+    ctx.answers[0].resolve(new LabRejectedError('check_not_allowed', 'No.'));
+    expect(await ctx.a).toMatchObject({ state: 'queued', failure: null });
+    expect(ctx.w.github.discarded).toEqual([]);
+
+    // Asked again with nothing else under way, the refusal is final.
+    ctx.lab.submit = async () => {
+      throw new LabRejectedError('check_not_allowed', 'No.');
+    };
+    expect(await ctx.second.syncRun(ctx.w.alex.id, ctx.run.id)).toMatchObject({ state: 'failed', failure: { code: 'lab_refused' } });
+  });
+
+  it('a refusal does not end it while the other attempt has no answer, and an attempt that never gets one does not hold it for ever', async () => {
+    const ctx = await twoResubmissions();
+    ctx.answers[0].resolve(new LabRejectedError('check_not_allowed', 'No.'));
+    expect(await ctx.a).toMatchObject({ state: 'queued', failure: null });
+
+    // The other process has gone away without a word.
+    ctx.lab.submit = async () => {
+      throw new LabRejectedError('check_not_allowed', 'No.');
+    };
+    const third = service(ctx.w, ctx.lab);
+    ctx.w.clock.advance(60_000);
+    expect(await third.syncRun(ctx.w.alex.id, ctx.run.id)).toMatchObject({ state: 'queued', failure: null });
+    ctx.w.clock.advance(121_000);
+    expect(await third.syncRun(ctx.w.alex.id, ctx.run.id)).toMatchObject({ state: 'failed', failure: { code: 'lab_refused' } });
+    expect(ctx.w.store.listSubmissions(ctx.run.id)).toEqual([]);
+  });
+});
+
+describe('a run that a website of an earlier version may still be submitting', () => {
+  /** The row as that version makes it: its attempt is recorded nowhere else. */
+  function runOfEarlierVersion() {
+    const w = world();
+    const idempotencyKey = idempotencyKeyFor(w.alex.id, w.shop.id, token());
+    const run = w.store.createRun({
+      projectId: w.shop.id,
+      userId: w.alex.id,
+      mode: 'fixture',
+      commitSha: C1,
+      commitSummary: 'x',
+      commitCommittedAt: null,
+      checksRequested: [COOKIE],
+      idempotencyKey,
+      snapshotId: SNAPSHOT_C1,
+      commitRelations: {},
+      labRequest: {
+        contract_version: CONTRACT_VERSION,
+        idempotency_key: idempotencyKey,
+        mode: 'fixture',
+        subject: { user_ref: w.alex.id, project_ref: w.shop.id },
+        source: { repository: SHOP.fullName, commit_sha: C1, snapshot_id: SNAPSHOT_C1 },
+        checks: [COOKIE],
+        submitted_at: '2026-12-19T12:00:00.000Z',
+      },
+    });
+    const lab = scriptedLab();
+    lab.submit = async () => {
+      throw new LabRejectedError('check_not_allowed', 'No.');
+    };
+    return { w, lab, run };
+  }
+
+  it('is not ended by a refusal while that website can still get its answer', async () => {
+    const ctx = runOfEarlierVersion();
+    const reviews = service(ctx.w, ctx.lab);
+    await reviews.syncActiveRuns();
+    const waiting = ctx.w.store.getRunUnscoped(ctx.run.id)!;
+    expect(waiting).toMatchObject({ state: 'queued', failure: null });
+    // What that version looks at before it removes or fails a run after a refusal.
+    expect(waiting.labUnreachableSince).not.toBeNull();
+    expect(ctx.w.github.discarded).toEqual([]);
+
+    ctx.w.clock.advance(181_000);
+    await reviews.syncActiveRuns();
+    expect(ctx.w.store.getRunUnscoped(ctx.run.id)).toMatchObject({ state: 'failed', failure: { code: 'lab_refused' } });
+  });
+
+  it('is ended by the first refusal when it was made long ago', async () => {
+    const ctx = runOfEarlierVersion();
+    ctx.w.clock.advance(3_600_000);
+    await service(ctx.w, ctx.lab).syncActiveRuns();
+    expect(ctx.w.store.getRunUnscoped(ctx.run.id)).toMatchObject({ state: 'failed', failure: { code: 'lab_refused' } });
   });
 });
 

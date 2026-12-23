@@ -462,6 +462,31 @@ export const MIGRATIONS: readonly string[] = [
       WHERE id = (SELECT chat_id FROM assistant_messages WHERE id = NEW.id);
   END;
   `,
+
+  // The submission of a review, kept so that nothing said about it is taken back or lost.
+  // run_submissions holds each attempt to hand a run to the lab that has no answer yet, so that a
+  // refusal of one attempt does not end a run the lab may have taken with another. An attempt is
+  // inconclusive when the answer to another one was lost while it was under way.
+  // A recorded run is never removed, whatever the lab answers. A site of an earlier version can
+  // still be running on the database, and it removes a run whose first attempt is refused: the
+  // trigger keeps the row, and that site then goes on as for any run it still has to submit.
+  // Removing a whole project (or user) still removes its runs.
+  `
+  CREATE TABLE run_submissions (
+    id           TEXT PRIMARY KEY,
+    run_id       TEXT NOT NULL REFERENCES runs (id) ON DELETE CASCADE,
+    sent_at      TEXT NOT NULL,
+    inconclusive INTEGER NOT NULL DEFAULT 0 CHECK (inconclusive IN (0, 1))
+  );
+  CREATE INDEX run_submissions_run ON run_submissions (run_id);
+
+  CREATE TRIGGER runs_stay_recorded
+  BEFORE DELETE ON runs
+  WHEN OLD.lab_job_id IS NULL AND OLD.state = 'queued' AND EXISTS (SELECT 1 FROM projects WHERE id = OLD.project_id)
+  BEGIN
+    SELECT RAISE(IGNORE);
+  END;
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

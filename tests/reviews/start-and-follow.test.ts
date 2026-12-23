@@ -330,13 +330,13 @@ describe('accepted-review-can-lose-its-job-link: the run is recorded before the 
     expect(ctx.w.github.discarded).toEqual([]);
   });
 
-  it('a refusal at the start records nothing and releases the snapshot', async () => {
+  it('a refusal at the start is recorded as how the review ended, and releases the snapshot', async () => {
     const ctx = setup();
     ctx.lab.submit = async () => {
       throw new LabRejectedError('check_not_allowed', 'Not on the allowlist.');
     };
     await expect(ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() })).rejects.toBeInstanceOf(LabRejectedError);
-    expect(ctx.w.store.listRuns(ctx.w.alex.id, ctx.w.shop.id)).toEqual([]);
+    expect(ctx.w.store.listRuns(ctx.w.alex.id, ctx.w.shop.id)).toMatchObject([{ state: 'failed', failure: { code: 'lab_refused' } }]);
     expect(ctx.w.github.discarded).toEqual([SNAPSHOT_C1]);
   });
 
