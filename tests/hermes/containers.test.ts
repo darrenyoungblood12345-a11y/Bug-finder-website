@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ContainerError, QUIET_MS, createContainerProvisioner } from '../../src/hermes/containers.ts';
-import type { ContainerProvisionerOptions, ContainerSettings } from '../../src/hermes/containers.ts';
+import type { ContainerProvisionerOptions, ContainerSettings, DockerRun } from '../../src/hermes/containers.ts';
 import { agentNameFor, containerKeyFor, containerModelTokenFor, doorAccessKeyFor, doorControlKeyFor, personalAgentNameFor, userContainerNameFor } from '../../src/hermes/names.ts';
 import { fakeDocker } from './fake-docker.ts';
 import type { FakeDocker } from './fake-docker.ts';
@@ -51,7 +51,7 @@ function setup(overrides: Partial<ContainerSettings> = {}, options: Pick<Contain
     ...overrides,
   };
   const log: string[] = [];
-  const build = (changed: Partial<ContainerSettings> = {}) =>
+  const build = (changed: Partial<ContainerSettings> = {}, more: Pick<Partial<ContainerProvisionerOptions>, 'run' | 'sleep'> = {}) =>
     createContainerProvisioner({
       settings: { ...settings, ...changed },
       run: (args, options) => docker.run(args, options),
@@ -64,6 +64,7 @@ function setup(overrides: Partial<ContainerSettings> = {}, options: Pick<Contain
       },
       sweepTimer: false,
       ...options,
+      ...more,
     });
   return { docker, settings, dataDir, time, log, build, containers: build() };
 }
@@ -1277,13 +1278,44 @@ describe('container manager: the image of the door', () => {
     expect(docker.commands.filter((command) => command.startsWith('image inspect'))).toEqual([]);
   });
 
+  it('regression: is ready right after its start, on the new image, when an answer has only just ended', async () => {
+    const { docker, containers, build, time } = setup();
+    await containers.start();
+    await containers.ensure(ALICE, ALICE_OWN);
+    rebuild(docker);
+    // The site stopped an answer when it was stopped itself, a moment before this manager starts.
+    docker.asked.set(ALICE, time.t);
+    const before = time.t;
+    const next = build();
+    await next.start();
+    expect(await next.health()).toEqual({ ok: true, problem: null, doorImage: 'sha256:rebuilt' });
+    expect(time.t - before).toBeLessThanOrEqual(QUIET_MS + 1000);
+  });
+
+  it('regression: does not go on saying what was seen of the door before', async () => {
+    const { docker, containers, build, time } = setup();
+    await containers.start();
+    rebuild(docker);
+    const run: DockerRun = async (args, extra) => {
+      // Somebody asks for the health while the door is being replaced.
+      if (args[0] === 'run' && args.includes(DOOR)) expect((await asked.health()).ok).toBe(false);
+      return docker.run(args, extra);
+    };
+    const asked = build({}, { run });
+    expect((await asked.health()).ok).toBe(false);
+    time.t += QUIET_MS;
+    await asked.sweep();
+    expect(await asked.health()).toEqual({ ok: true, problem: null, doorImage: 'sha256:rebuilt' });
+  });
+
   it('does not end an answer in progress at its start for a newer image either', async () => {
     const { docker, containers, build, time } = setup();
     await containers.start();
     await containers.ensure(ALICE, ALICE_OWN);
     rebuild(docker);
     docker.asked.set(ALICE, time.t);
-    const next = build();
+    // Whoever waits for an answer goes on asking for it.
+    const next = build({}, { sleep: async (ms) => void docker.asked.set(ALICE, (time.t += ms)) });
     await next.start();
     expect(next.running()).toEqual([ALICE]);
     expect((await next.health()).ok).toBe(false);

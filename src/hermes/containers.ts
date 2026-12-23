@@ -236,6 +236,8 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
   let healthSeen: { at: number; answer: Health } | null = null;
   /** The door that runs is made from an older image, or it could not be told: looked at again until it is not. */
   let doorDue = false;
+  /** How many doors were started so far: a health check can tell by it that what it saw was the one before. */
+  let doorStarts = 0;
   let closing = false;
 
   /** Runs one piece of work after the ones before it: containers are only ever changed one at a time. */
@@ -386,6 +388,16 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     const asked = await doorActivity(at);
     if (asked === null) return null;
     return [...asked.values(), ...[...running.values()].map((state) => state.usedAt)].every((last) => now() - last >= QUIET_MS);
+  }
+
+  /** The same, waiting for it at most so long. */
+  async function quietWithin(ms: number): Promise<boolean | null> {
+    const until = now() + ms;
+    for (;;) {
+      const seen = await quiet();
+      if (seen !== false || closing || now() >= until) return seen;
+      await sleep(1000);
+    }
   }
 
   /**
@@ -662,7 +674,8 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     if (running.size > 0) log?.info(`took over ${running.size} running user container(s)`);
   }
 
-  async function startDoor(): Promise<void> {
+  /** `patience`: how long it may wait for the moment to replace a door that is made from an older image. */
+  async function startDoor(patience = 0): Promise<void> {
     let found = await claim();
     const wanted = doorConfig();
     const built = await imageBuilt(settings.doorImage);
@@ -673,7 +686,7 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
       if (built === null) log?.warn(`the image ${settings.doorImage} could not be looked up: the agent door that runs is kept, and compared with it as soon as that is possible`);
       // Replacing the door ends what is under way behind it. When the door cannot tell, only the
       // start of the manager, before it has answered anybody, is the moment for it.
-      const replace = old && ((await quiet()) ?? running.size === 0);
+      const replace = old && ((await quietWithin(patience)) ?? running.size === 0);
       if (replace) log?.info(`the image ${settings.doorImage} was built again since the agent door was started: the door is replaced`);
       else if (old) log?.warn(`the image ${settings.doorImage} was built again since the agent door was started: the door is replaced as soon as nothing is under way behind it`);
       if (!replace && (await doorAnswers())) return adopt(found);
@@ -716,6 +729,8 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
       await sleep(250);
     }
     doorDue = false;
+    doorStarts += 1;
+    healthSeen = null;
     log?.info(`agent door started, published on 127.0.0.1:${settings.doorPort}`);
   }
 
@@ -1208,7 +1223,10 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
         requireStorage();
         await must(['version', '--format', '{{.Server.Version}}'], 'docker_unavailable', 'Reaching Docker', { timeoutMs: 15_000 });
         await reportLimits();
-        await startDoor();
+        // A site that was stopped just before has only now ended its last answer. No question is let
+        // in before the start is over, so unless another site still waits for one, this is short.
+        // Going on with the old door would take longer, and the manager is not ready with that.
+        await startDoor(QUIET_MS + 1000);
         fs.mkdirSync(homesDir, { recursive: true, mode: 0o700 });
         fs.mkdirSync(indexDir, { recursive: true, mode: 0o700 });
         if (options.sweepTimer !== false && timer === null) {
@@ -1230,8 +1248,9 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
 
     async health() {
       if (healthSeen && now() - healthSeen.at < HEALTH_CACHE_MS) return healthSeen.answer;
+      const before = doorStarts;
       const answer = await healthNow();
-      healthSeen = { at: now(), answer };
+      if (doorStarts === before) healthSeen = { at: now(), answer };
       return answer;
     },
 

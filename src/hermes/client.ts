@@ -74,6 +74,9 @@ const RUN_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const startedSchema = z.object({ run_id: z.string().regex(RUN_ID) });
 /** Every run is stored as a session with the run's id. */
 const sessionsSchema = z.object({ data: z.array(z.object({ id: z.string() })), has_more: z.boolean().optional() });
+/** Hermes lists at most so many sessions at a time, and 50 when it is not told. More than all pages together are not read. */
+const SESSIONS_PER_PAGE = 200;
+const SESSION_PAGES = 20;
 /** What Hermes begins the ids of runs with. A session without it is somebody's who used the agent by hand. */
 const RUN_ID_PREFIX = 'run_';
 /**
@@ -301,14 +304,20 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
 
   /** The ids of the sessions Hermes has stored for this agent; null when they could not all be read this time. */
   async function storedSessions(): Promise<string[] | null> {
+    const ids: string[] = [];
     try {
-      const response = await control('GET', '/api/sessions');
-      if (!response.ok) {
-        await discard(response);
-        return null;
+      for (let page = 0; page < SESSION_PAGES; page++) {
+        const response = await control('GET', `/api/sessions?limit=${SESSIONS_PER_PAGE}&offset=${ids.length}`);
+        if (!response.ok) {
+          await discard(response);
+          return null;
+        }
+        const parsed = sessionsSchema.safeParse(await readJson(response, RUN_ANSWER_BYTES));
+        if (!parsed.success) return null;
+        ids.push(...parsed.data.data.map((s) => s.id));
+        if (!parsed.data.has_more) return ids;
       }
-      const parsed = sessionsSchema.safeParse(await readJson(response, RUN_ANSWER_BYTES));
-      return parsed.success && !parsed.data.has_more ? parsed.data.data.map((s) => s.id) : null;
+      return null;
     } catch {
       return null;
     }
@@ -323,6 +332,8 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
   async function settleUnnamed(run: AgentRun, how: CleanUp): Promise<boolean> {
     const begun = now();
     const wouldShowBy = Math.min(Date.parse(run.startedAt), begun) + settleMs;
+    /** Sessions of no run: somebody used the agent by hand. Asked after once, there may be many. */
+    const byHand = new Set<string>();
     let wait = POLL_FIRST_MS;
     for (;;) {
       const stored = await storedSessions();
@@ -332,12 +343,13 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
       let found = false;
       if (stored !== null && others !== null) {
         for (const id of stored) {
-          if (others.has(id) || !RUN_ID.test(id)) continue;
+          if (others.has(id) || byHand.has(id) || !RUN_ID.test(id)) continue;
           const status = await readStatus(id);
           if (status === null) sure = false;
           else if (status === 'gone') {
             // Hermes has restarted since: nothing runs, but what was sent is still stored.
             if (id.startsWith(RUN_ID_PREFIX)) await forget(id);
+            else byHand.add(id);
           } else {
             // One that had already ended may be from before, so the search goes on after it.
             const going = !ENDED.has(status.status);

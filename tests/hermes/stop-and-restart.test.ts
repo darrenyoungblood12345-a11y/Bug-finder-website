@@ -199,6 +199,52 @@ describe('starting the site after it was killed', () => {
     expect(store.listAgentRuns()).toEqual([]);
     store.close();
   });
+
+  it('regression: finds the lost run when Hermes has more sessions than it lists at a time', async () => {
+    const host = fakeHost();
+    const store = openStore({ path: ':memory:' });
+    for (let i = 0; i < 450; i++) host.storedSessions.push({ agent: NAME, id: `20261222_1015${String(i).padStart(3, '0')}_by_hand` });
+    leftBehind(host, store, null);
+    host.storedSessions.push({ agent: NAME, id: 'run_lost0001' });
+    const { agents } = site(host, store, { client: { settleMs: 60 } });
+    expect((await (await agents.clientFor('usr_alice', 'prj_shop')).chat(CHAT)).content).toBe(`answer from ${NAME}`);
+    await agents.stop!();
+    expect(host.deletedSessions).toEqual(['run_lost0001', 'run_test0001']);
+    expect(store.listAgentRuns()).toEqual([]);
+    // Each of the sessions that are no run's was asked after once, however often the list was read.
+    const asked = host.calls.map((c) => c.path).filter((path) => path.includes('_by_hand'));
+    expect(asked).toHaveLength(450);
+    store.close();
+  });
+
+  it('regression: keeps a user from their agent no longer than an answer can go on, and costs their questions no time after that', async () => {
+    const host = fakeHost();
+    const began = Date.now();
+    // A clock a hundred times as fast. The run was begun 250 seconds ago, by it.
+    const now = () => began + (Date.now() - began) * 100;
+    const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms / 100));
+    const store = openStore({ path: ':memory:', clock: { now: () => new Date(began - 250_000) } });
+    leftBehind(host, store, null);
+    host.sessionListFails = 500; // it can never be told what became of it
+    const { agents } = site(host, store, { model: { ...MODEL_LIMITS, timeoutMs: 200_000 }, client: { now, sleep } });
+    const client = await agents.clientFor('usr_alice', 'prj_shop');
+    const ask = () => client.chat(CHAT).then(() => 'answered', (error: unknown) => (error instanceof AgentBusyError ? 'busy' : String(error)));
+
+    // An answer goes on for 200 seconds at most, and is given 120 more to stop.
+    let turnedAway = 0;
+    while ((await ask()) === 'busy') turnedAway += 1;
+    expect(turnedAway).toBeGreaterThan(0);
+    expect(now() - began).toBeGreaterThan(70_000);
+    expect(now() - began).toBeLessThan(160_000);
+    for (let i = 0; i < 3; i++) {
+      const asked = now();
+      expect(await ask()).toBe('answered');
+      expect(now() - asked).toBeLessThan(60_000);
+    }
+    await agents.stop!();
+    expect(store.listAgentRuns()).toHaveLength(1);
+    store.close();
+  });
 });
 
 describe('a run whose start or end the site did not see', () => {

@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs, { mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -314,6 +314,29 @@ describe('worker lock', () => {
     writeFileSync(path.join(dir, 'worker.lock.guard'), 'somebody wrote this');
     expect(() => acquireWorkerLock(dir, probe(100, { 100: '5000' }))).toThrow(/worker\.lock\.guard cannot be locked.*delete it and start again/);
     expect(readdirSync(dir)).toEqual(['worker.lock.guard']);
+  });
+
+  it.skipIf(process.platform === 'win32')('regression: does not take a guard it may only read for one it has', () => {
+    const dir = tempDir();
+    const guard = path.join(dir, 'worker.lock.guard');
+    writeFileSync(guard, '', { mode: 0o400 });
+    const program = `
+      import { acquireWorkerLock } from ${JSON.stringify(path.resolve(import.meta.dirname, '../../src/lab/worker-lock.ts'))};
+      try { console.log('held', acquireWorkerLock(${JSON.stringify(dir)}).held()); } catch (error) { console.log(error.name, error.message); }`;
+    // Root may write to it all the same, so there it takes a process of another account.
+    const account = process.getuid?.() === 0 ? { uid: 65534, gid: 65534 } : {};
+    if (account.uid !== undefined) for (const file of [dir, guard]) fs.chownSync(file, account.uid, account.gid);
+    const { stdout, stderr } = spawnSync(process.execPath, ['--input-type=module', '-e', program], { ...account, encoding: 'utf8' });
+    expect(stdout, stderr).toMatch(/^ProcessLockError .*worker\.lock\.guard cannot be locked.*delete it and start again/);
+    expect(readdirSync(dir)).toEqual(['worker.lock.guard']);
+  });
+
+  it('regression: starts as a root that may not give files away', () => {
+    vi.spyOn(process, 'getuid').mockReturnValue(0);
+    vi.spyOn(fs, 'chownSync').mockImplementation(() => {
+      throw Object.assign(new Error('EPERM: operation not permitted, chown'), { code: 'EPERM' });
+    });
+    expect(acquireWorkerLock(tempDir(), probe(100, { 100: '5000' })).held()).toBe(true);
   });
 
   it('knows from its identity whether a holder is gone, and does not guess', () => {

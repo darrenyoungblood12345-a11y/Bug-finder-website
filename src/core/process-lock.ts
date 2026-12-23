@@ -186,11 +186,23 @@ function lockGuard(guardPath: string, waitMs: number): Guard {
       // Made by root, for example by a command run by hand: the account the directory belongs to needs it next.
       if (process.getuid?.() === 0) {
         const { uid, gid } = fs.statSync(path.dirname(guardPath));
-        fs.chownSync(guardPath, uid, gid);
+        try {
+          fs.chownSync(guardPath, uid, gid);
+        } catch {
+          // A root that may not give files away, as in a container without that right. It can lock its own.
+        }
       }
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err; // Another starter made it.
     }
+  }
+  const notOurs = () => new ProcessLockError(`The file ${guardPath} cannot be locked: it is another account's, or read-only, or something was written to it. It must be an empty file of the account that runs this. If nothing runs here, delete it and start again.`);
+  try {
+    // SQLite opens a file it may only read as well, and then takes a lock that several can have.
+    fs.accessSync(guardPath, fs.constants.W_OK);
+  } catch (err) {
+    if (['EACCES', 'EPERM', 'EROFS'].includes((err as NodeJS.ErrnoException).code ?? '')) throw notOurs();
+    throw err;
   }
   let db: Database.Database | null = null;
   try {
@@ -205,7 +217,7 @@ function lockGuard(guardPath: string, waitMs: number): Guard {
     const code = err instanceof Database.SqliteError ? err.code : '';
     if (code.startsWith('SQLITE_BUSY')) return { state: 'busy' };
     if (/^SQLITE_(CANTOPEN|READONLY|NOTADB|CORRUPT)/.test(code)) {
-      throw new ProcessLockError(`The file ${guardPath} cannot be locked: it is another account's, or something was written to it. It must be an empty file of the account that runs this. If nothing runs here, delete it and start again.`);
+      throw notOurs();
     }
     return { state: 'unusable', reason: (err instanceof Error ? err.message : String(err)).split('\n')[0] ?? '' };
   }

@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SCHEMA_VERSION, openStore } from '../../src/db/index.ts';
 import { oldDatabase } from './old-database.ts';
 
@@ -83,6 +83,31 @@ describe('whether the database has no other user', () => {
     await gone;
     expect(store.soleUser()).toBe(true);
     usable(path, store);
+    store.close();
+  });
+
+  it('regression: does not wait for somebody who begins to read just then, and does not leave the database changed', async () => {
+    const path = databaseFile();
+    const store = openStore({ path });
+    store.beginAgentRun('bf-a');
+    const reader = new Database(path, { readonly: true });
+    const pragma = Database.prototype.pragma;
+    vi.spyOn(Database.prototype, 'pragma').mockImplementation(function (this: Database.Database, ...args) {
+      const answer = pragma.apply(this, args);
+      if (args[0] !== 'journal_mode = DELETE') return answer;
+      reader.exec('BEGIN');
+      reader.prepare('SELECT count(*) FROM agent_runs').get();
+      return answer;
+    });
+    const asked = performance.now();
+    expect(store.soleUser()).toBe(true); // nobody had it open in the moment before
+    vi.restoreAllMocks();
+    expect(performance.now() - asked).toBeLessThan(1000);
+    expect(store.soleUser()).toBe(false);
+
+    reader.exec('COMMIT');
+    reader.close();
+    await vi.waitFor(() => usable(path, store), { timeout: 4000, interval: 50 });
     store.close();
   });
 
