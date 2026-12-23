@@ -73,7 +73,7 @@ const newFrame = (open: Frame['open'], outer: Frame, change: Partial<Frame> = {}
 /** The lines of a file by number (1-based), each as the shape that may be stored. */
 export function cookieLineShapes(content: string, wanted: ReadonlySet<number>): Map<number, LineShape> {
   const shapes = new Map<number, LineShape>();
-  readLines(content.split(/\r\n|\r|\n/), Math.max(0, ...wanted), (n, shape) => {
+  readLines(content.split(/\r\n|\r|\n/), Math.max(0, ...wanted), wanted, (n, shape) => {
     if (wanted.has(n)) shapes.set(n, shape);
   });
   return shapes;
@@ -82,14 +82,17 @@ export function cookieLineShapes(content: string, wanted: ReadonlySet<number>): 
 /** The lines (1-based) of a JavaScript or TypeScript file that begin inside a quoted text or a template. */
 export function linesInsideText(lines: readonly string[]): Set<number> {
   const inside = new Set<number>();
-  readLines(lines, lines.length, (n, _shape, insideText) => {
+  readLines(lines, lines.length, new Set(), (n, _shape, insideText) => {
     if (insideText) inside.add(n);
   });
   return inside;
 }
 
-/** Reads the first `last` lines, and hands on each with whether it begins inside a quoted text or a template. */
-function readLines(lines: readonly string[], last: number, visit: (n: number, shape: LineShape, insideText: boolean) => void): void {
+/**
+ * Reads the first `last` lines, and hands on each with whether it begins inside a quoted text or
+ * a template. Only the `shaped` ones get the text of their shape: writing it takes the most time.
+ */
+function readLines(lines: readonly string[], last: number, shaped: ReadonlySet<number>, visit: (n: number, shape: LineShape, insideText: boolean) => void): void {
   /** What stands outside every bracket. */
   const file: Frame = { open: '{', setsCookie: false, argument: 0, key: '', inValue: false, inTime: false, pairs: true, fresh: false };
   const stack: Frame[] = [];
@@ -100,8 +103,9 @@ function readLines(lines: readonly string[], last: number, visit: (n: number, sh
   for (let n = 1; n <= Math.min(last, lines.length); n++) {
     const line = lines[n - 1] as string;
     const shape: LineShape = { text: '', cookieValues: 0, others: 0, comments: 0 };
+    const written = shaped.has(n);
     const show = (text: string) => {
-      shape.text += text;
+      if (written) shape.text += text;
     };
     const hide = (kind: 'cookieValues' | 'others' = 'others'): string => {
       shape[kind]++;
@@ -112,6 +116,7 @@ function readLines(lines: readonly string[], last: number, visit: (n: number, sh
      * text, and does not go on after a placeholder or a `+`. `ends`: nothing of it follows.
      */
     const shown = (text: string, frame: Frame, starts: boolean, ends: boolean): string => {
+      if (!written) return '';
       const inner = text.trim();
       if (inner === '' || (starts && ends && SAFE_TEXT.test(inner))) return text;
       if (frame.setsCookie && frame.argument === 0) return COOKIE_NAME.test(inner) ? text : hide();

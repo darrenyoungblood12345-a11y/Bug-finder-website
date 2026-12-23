@@ -2,6 +2,7 @@ import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 import { Worker } from 'node:worker_threads';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { MIGRATIONS, migrate } from '../../src/db/schema.ts';
@@ -139,7 +140,7 @@ describe('findings migration', () => {
     } finally { db.close(); }
   });
   it('rereads the version under the write lock when another connection migrates', async () => {
-    const dir = mkdtempSync(join(process.env.TMPDIR!, 'migration-race-'));
+    const dir = mkdtempSync(join(tmpdir(), 'migration-race-'));
     const path = join(dir, 'db.sqlite');
     const db = new Database(path);
     for (const sql of MIGRATIONS.slice(0, 11)) db.exec(sql);

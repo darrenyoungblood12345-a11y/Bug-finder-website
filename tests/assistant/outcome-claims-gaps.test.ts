@@ -3,6 +3,7 @@ import { NEUTRAL_WORDS } from '../../src/assistant/claim-words.ts';
 import { checkOutcomeClaims, markUnverified, withoutUnverifiedNote } from '../../src/assistant/citations.ts';
 import { CONTRADICTED_TEXT, createAssistantService } from '../../src/assistant/index.ts';
 import type { CheckResultV1 } from '../../src/lab/contract.ts';
+import { NEW_CHAT } from '../../src/chats/index.ts';
 import { ASSERTION, SHA_1, SHA_2, SHA_3, SOURCE, addRun, fakeModel, fakeReviews, failResult, openFinding, passResult, world } from './helpers.ts';
 
 const INPUT = { id: 'input-not-logged', version: '3' };
@@ -142,7 +143,7 @@ function threeRuns() {
   /** How the assistant stores a reply: without a note, with the note, or replaced by the records. */
   const outcome = async (text: string, question = 'How is the project doing?'): Promise<Expected> => {
     reply = fill(text);
-    const [answer] = await assistant.ask(w.alice, w.project.id, fill(question));
+    const [answer] = await assistant.ask(w.alice, w.project.id, fill(question), NEW_CHAT); // thousands of them in one chat take a minute
     if (answer!.source === 'records') return 'contradicted';
     if (answer!.content === reply) return 'checked';
     expect(answer!.content.startsWith(`${reply}\n\n(Not checked against the records: `)).toBe(true);
