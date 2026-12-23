@@ -257,6 +257,31 @@ describe('a source review that does not mention a file its archive may not have 
     expect(source()).toMatchObject({ status: 'open', resolvedRunId: null });
   });
 
+  it('is asked about in turn when there are many, without longer waits as long as GitHub answers', async () => {
+    const { w, reviews, review, asked } = withArchive('in_archive');
+    const ask = w.github.filesInArchive;
+    delete w.github.filesInArchive;
+    const many = sourceResult('flagged');
+    many.observations = Array.from({ length: 330 }, (_, i) => ({ ...many.observations[0]!, key: `f${i}.js:1:cookie`, location: { type: 'source' as const, path: `f${i}.js`, line_start: 1, line_end: null } }));
+    await review(C1, many);
+    await review(C2, complete);
+    w.github.filesInArchive = ask;
+    const waits: number[] = [];
+    let waited = 0;
+    for (let minute = 0; minute <= 60; minute++) {
+      const before = asked.length;
+      await reviews.catchUp!();
+      if (asked.length > before) {
+        waits.push(waited);
+        waited = 0;
+      }
+      w.clock.advance(MINUTE);
+      waited += 1;
+    }
+    expect(waits).toEqual([0, 5, 5, 5, 5, 5]);
+    expect(new Set(asked.flatMap((a) => a.paths)).size).toBe(330);
+  });
+
   it('closes nothing when the repository cannot be asked about any more', async () => {
     const { w, lab, reviews, review, source } = withArchive('in_archive');
     await review(C1, sourceResult('flagged'));

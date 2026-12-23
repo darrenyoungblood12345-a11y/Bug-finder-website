@@ -369,7 +369,8 @@ export function createRelationResolver(deps: { store: Store; github: GitHubProvi
    * the archives held the files that closed findings rest on. A question can be open because
    * GitHub did not answer when a run was reconciled, because there were too many at once, or
    * because an earlier version of the site did not ask. `settle` then works the project's findings
-   * out again. Questions without an answer are asked again after longer and longer waits.
+   * out again. Questions without an answer are asked again after longer and longer waits; those
+   * that were only too many at once do not wait longer.
    */
   async function catchUp(settle: (owner: Owner) => void): Promise<void> {
     const next = [...waiting.values()].filter(({ at }) => at <= now()).sort((a, b) => a.at - b.at)[0];
@@ -386,6 +387,7 @@ export function createRelationResolver(deps: { store: Store; github: GitHubProvi
     const before = resolversOf(projectId);
     let repo: RepoRef | null | undefined;
     let open = false;
+    let answered = false;
     while (asked.size < MAX_RELATION_FETCHES) {
       const { pairs, later } = missingPairs(projectId, null, asked);
       const files = [...unaskedFiles(projectId), ...store.listArchiveFiles(projectId).filter((f) => f.state === 'unknown')]
@@ -398,7 +400,7 @@ export function createRelationResolver(deps: { store: Store; github: GitHubProvi
       const known = repo;
       for (const [base, head] of pairs) asked.add(pairKey('', base, head));
       for (const { commitSha, path } of files) asked.add(fileKey(commitSha, path));
-      await Promise.all(pairs.map(([base, head]) => fetchRelation(owner.userId, projectId, known, base, head)));
+      const relations = await Promise.all(pairs.map(([base, head]) => fetchRelation(owner.userId, projectId, known, base, head)));
       const answers = github.filesInArchive ? await fetchFiles(owner.userId, known, files) : [];
       for (;;) {
         const more = settleWith(owner, answers, before, asked.size >= MAX_RELATION_FETCHES, settle);
@@ -407,7 +409,9 @@ export function createRelationResolver(deps: { store: Store; github: GitHubProvi
         for (const { commitSha, path } of next) asked.add(fileKey(commitSha, path));
         answers.push(...(await fetchFiles(owner.userId, more.giveUp ? null : known, next)));
       }
+      answered ||= relations.some((relation) => relation !== 'unknown') || answers.some((file) => file.state !== 'unknown');
     }
+    if (answered && asked.size >= MAX_RELATION_FETCHES) waiting.set(projectId, { owner, at: now() + FIRST_RETRY_MS, delay: FIRST_RETRY_MS });
     if (!open && asked.size < MAX_RELATION_FETCHES && !store.listArchiveFiles(projectId).some((f) => f.state === 'unknown')) waiting.delete(projectId);
   }
 
