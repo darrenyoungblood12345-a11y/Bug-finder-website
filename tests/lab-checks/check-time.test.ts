@@ -223,6 +223,25 @@ describe('a check that runs out of time costs the job no other result', () => {
     expect(status.results?.[0]?.observations.find((o) => o.key === 'sign-in-password')).toMatchObject({ status: 'violated', title: 'Synthetic password written to the logs' });
   }, 15_000);
 
+  it('regression: the source rules keep what they found when their time runs out between two files', async () => {
+    const dir = path.join(temps.make(), 'rev');
+    mkdirSync(dir);
+    for (const name of ['a.js', 'b.js', 'c.js']) writeFileSync(path.join(dir, name), "res.cookie('sid', id);\n");
+    const { executor, job } = await setup([CHECK_COOKIE_FLAGS_SOURCE], {}, path.relative(FIXTURE_REPOS_DIR, dir));
+    // The job goes on; only the part of this check is used up, once the first file has been read.
+    let reading = false;
+    let asked = 0;
+    const ctx = makeContext().ctx;
+    const results = await executor.execute(job, {
+      ...ctx,
+      onProgress: (p) => void (reading = p.phase === 'running cookie-flags-source'),
+      timeLeftMs: () => (reading && ++asked > 3 ? 0 : 60_000),
+    });
+    results.forEach(expectValidResult);
+    expect(results[0]).toMatchObject({ outcome: 'flagged', coverage: { complete: false, unreviewed_paths: ['b.js', 'c.js'] } });
+    expect(results[0]!.observations).toHaveLength(1);
+  });
+
   /** A model that answers after `ms`, or stops when it is told to, as the real client does. */
   const slowModel = (ms: number, content: string): ModelClient => ({
     describe: () => ({ configured: true, model: 'example-model', contextTokens: 100_000, maxOutputTokens: null, replyReserveTokens: 1000 }),

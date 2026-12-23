@@ -565,8 +565,13 @@ function toObservation(hit: CookieRuleHit, key: string): ObservationV1 {
 }
 
 export interface CookieFlagsSourceOptions {
-  /** Stops the review: the returned promise rejects with the signal's reason. */
+  /** The job was stopped: the returned promise rejects with the signal's reason. */
   signal?: AbortSignal;
+  /**
+   * Milliseconds this check has left. At 0 it reads no further file and reports what it found in
+   * the ones it did read, with the others named as not reviewed.
+   */
+  leftMs?: () => number;
   /** Paths the snapshot reader left out (too large, binary, over the source budget). */
   omitted?: ReadonlyArray<{ path: string; reason?: string }>;
   /** Characters of call arguments that may be read across all files. Default: see CALL_SCAN_BASE_CHARS. */
@@ -584,6 +589,7 @@ export async function cookieFlagsSourceResult(files: readonly SourceFile[], opti
   const throwIfAborted = () => {
     if (signal?.aborted) throw signal.reason ?? new DOMException('The review was aborted.', 'AbortError');
   };
+  const timeIsUp = () => (options.leftMs?.() ?? 1) <= 0;
   throwIfAborted();
   const sources = files.filter((file) => isSourceCodePath(file.path));
   const omitted = options.omitted ?? [];
@@ -612,6 +618,7 @@ export async function cookieFlagsSourceResult(files: readonly SourceFile[], opti
   let filesWithCallsNotRead = 0;
   let filesRead = 0;
   let outOfBudget = false;
+  let outOfTime = false;
   let pausedAt = 0;
   /** Files not read, or read only in part (a skipped long line, a call too long to read, a stop inside the file). */
   const unreviewed: string[] = [];
@@ -624,6 +631,11 @@ export async function cookieFlagsSourceResult(files: readonly SourceFile[], opti
       pausedAt = budget.work;
       await pause();
       throwIfAborted();
+    }
+    // Asked here and not learned from a timer, which cannot fire while files are being read.
+    if (timeIsUp()) {
+      outOfTime = true;
+      break;
     }
     const scan = scanCookieRules(file, MAX_OBSERVATIONS - hits.length, budget);
     hits.push(...scan.hits);
@@ -664,6 +676,17 @@ export async function cookieFlagsSourceResult(files: readonly SourceFile[], opti
   const limitNote = limits.length > 0 ? ` ${limits.join(' ')}` : '';
 
   if (hits.length === 0) {
+    if (outOfTime) {
+      return noVerdictResult(
+        check,
+        KIND,
+        'error',
+        'The time for this check ran out, so it has no verdict.',
+        `${notFullyRead} of ${sources.length} JavaScript/TypeScript file(s) were not read in the time this check had, so no conclusion was drawn. ` +
+          'The operator of the lab can give jobs more time with LAB_JOB_TIMEOUT_MS.',
+        elapsedMs(started),
+      );
+    }
     if (outOfBudget) {
       // No suspicion and an unfinished read is not "nothing flagged".
       return noVerdictResult(
@@ -700,12 +723,14 @@ export async function cookieFlagsSourceResult(files: readonly SourceFile[], opti
     observations.push(toObservation(hit, key));
   }
   const stopped = hits.length >= MAX_OBSERVATIONS;
-  const count = stopped || outOfBudget ? `at least ${hits.length}` : String(hits.length);
+  const count = stopped || outOfBudget || outOfTime ? `at least ${hits.length}` : String(hits.length);
   let shown = '';
   if (stopped) {
     shown = ` (the review stopped after the first ${MAX_OBSERVATIONS}${notFullyRead > 0 ? `, and ${notFullyRead} file(s) were not read` : ''})`;
   } else if (outOfBudget) {
     shown = ` (the review stopped early because the source needed more reading than this check allows; ${notFullyRead} of ${sources.length} file(s) were not fully read)`;
+  } else if (outOfTime) {
+    shown = ` (the time for this check ran out, and ${notFullyRead} of ${sources.length} file(s) were not read)`;
   }
   return {
     check: { id: check.id, version: check.version },

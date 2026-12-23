@@ -952,7 +952,8 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
           [checkRefKey(CHECK_INPUT_NOT_LOGGED), appCheck(guarded('assertion', (check, time) => inputLoggingCheck(check, writers, appDir, probeMount, time, trafficDeadlineMs(jobMs, time.leftMs()))))],
           [checkRefKey(CHECK_COOKIE_FLAGS_SOURCE), guarded('source_review', async (_check, time) => {
             const read = await untilAborted(readSources(), time.signal);
-            return cookieFlagsSourceResult(read.files, { signal: time.signal, omitted: read.omitted });
+            // The job's signal: at the end of this check's own time, what it found by then counts.
+            return cookieFlagsSourceResult(read.files, { signal, leftMs: time.leftMs, omitted: read.omitted });
           })],
           [checkRefKey(CHECK_MODEL_SOURCE_REVIEW), guarded('source_review', async (check, time) => modelReview(check, await untilAborted(readSources(), time.signal), meter, time.signal))],
         ]);
