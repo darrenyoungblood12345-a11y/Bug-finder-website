@@ -852,7 +852,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
         const appDir = path.join(jobDir, 'src');
         await mkdir(appDir, { mode: 0o755 });
         await chmod(appDir, 0o755);
-        await extractSnapshot({ snapshotDir, snapshotId: job.source.snapshot_id, destDir: appDir, signal });
+        const extracted = await extractSnapshot({ snapshotDir, snapshotId: job.source.snapshot_id, destDir: appDir, signal });
         if (signal.aborted) throw abortError(signal);
         // The probe container runs as an unprivileged user that is not the worker's. It gets
         // its own world-readable copy, so the modes of the worker's checkout do not matter.
@@ -868,7 +868,8 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
           }
         }
         let sources: ReturnType<typeof readSourceFiles> | null = null;
-        const readSources = () => (sources ??= readSourcesUntilAborted(appDir, undefined, signal));
+        const readSources = () =>
+          (sources ??= readSourcesUntilAborted(appDir, undefined, signal).then((read) => ({ ...read, omitted: [...read.omitted, ...extracted.omitted] })));
 
         /** An ordinary error inside one check becomes that check's error result; an abort still rejects. */
         const guarded =

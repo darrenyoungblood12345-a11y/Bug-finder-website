@@ -65,6 +65,8 @@ const LOCK_FILES = new Set([
   'pipfile.lock',
   'go.sum',
 ]);
+const REASON_LINK = 'symbolic link (not followed)';
+const REASON_NOT_A_FILE = 'not a regular file';
 const BINARY_SNIFF_BYTES = 8 * 1024;
 
 function isLockFile(name: string): boolean {
@@ -99,7 +101,7 @@ async function readSourceFilesUnguarded(dir: string, limits: SourceReadLimits, s
       const abs = path.join(absDir, name);
       const info = await lstat(abs);
       if (info.isSymbolicLink()) {
-        omitted.push({ path: rel, reason: 'symbolic link (not followed)' });
+        omitted.push({ path: rel, reason: REASON_LINK });
         continue;
       }
       if (info.isDirectory()) {
@@ -111,7 +113,7 @@ async function readSourceFilesUnguarded(dir: string, limits: SourceReadLimits, s
         continue;
       }
       if (!info.isFile()) {
-        omitted.push({ path: rel, reason: 'not a regular file' });
+        omitted.push({ path: rel, reason: REASON_NOT_A_FILE });
         continue;
       }
       if (isLockFile(name)) {
@@ -177,6 +179,12 @@ export interface ExtractSummary {
   directories: number;
   skipped: number;
   bytes: number;
+  /**
+   * The skipped entries, as readSourceFiles would have reported them had they been written: the
+   * extracted copy no longer shows that a symbolic link was there, so whoever reads its source
+   * must add these to what the reader left out.
+   */
+  omitted: SourceReadResult['omitted'];
 }
 
 const SNAPSHOT_ID = /^[0-9a-f]{64}$/;
@@ -264,7 +272,14 @@ async function extractSnapshotUnguarded(options: ExtractOptions): Promise<Extrac
     const root = await realpath(destDir);
     if ((await readdir(root)).length > 0) throw new Error('extraction directory is not empty');
 
-    const summary: ExtractSummary = { entries: 0, files: 0, directories: 0, skipped: 0, bytes: 0 };
+    const summary: ExtractSummary = { entries: 0, files: 0, directories: 0, skipped: 0, bytes: 0, omitted: [] };
+    const skip = (entry: { path: string; type: string }) => {
+      summary.skipped++;
+      const parts = safeParts(entry.path) ?? [entry.path];
+      // The reader never looks inside these directories either.
+      if (parts.slice(0, -1).some((part) => SKIPPED_DIRS.has(part))) return;
+      summary.omitted.push({ path: parts.join('/'), reason: entry.type === 'SymbolicLink' ? REASON_LINK : REASON_NOT_A_FILE });
+    };
     const madeDirs = new Set<string>([root]);
     const ensureDir = async (dir: string) => {
       await mkdir(dir, { recursive: true, mode: DIR_MODE });
@@ -280,12 +295,14 @@ async function extractSnapshotUnguarded(options: ExtractOptions): Promise<Extrac
         const isDir = entry.type === 'Directory';
         const parts = isFile || isDir ? safeParts(entry.path) : null;
         if (!parts) {
-          summary.skipped++;
+          // The archive's own top-level directory has no name left, and a directory holds no text itself.
+          if (isDir) summary.skipped++;
+          else skip(entry);
           continue;
         }
         const target = path.join(root, ...parts);
         if (!target.startsWith(root + path.sep)) {
-          summary.skipped++;
+          skip(entry);
           continue;
         }
         if (isDir) {
@@ -297,7 +314,7 @@ async function extractSnapshotUnguarded(options: ExtractOptions): Promise<Extrac
         await ensureDir(path.dirname(target));
         const existing = await lstat(target).catch(() => null);
         if (existing && !existing.isFile()) {
-          summary.skipped++;
+          skip(entry);
           continue;
         }
         const out = await open(target, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | fsConstants.O_NOFOLLOW, FILE_MODE);
