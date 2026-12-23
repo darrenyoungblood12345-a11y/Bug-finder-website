@@ -74,10 +74,10 @@ describe('whatChanged', () => {
           check: ASSERTION,
           title: 'Session cookie is HttpOnly',
           base: { outcome: 'fail', summary: 'failed', reason: null },
-          head: { outcome: 'pass', summary: 'passed', reason: null },
+          head: { outcome: 'fail', summary: 'another item failed', reason: null },
           observations: [
             obs('k-fixed', 'Fixed thing', 'fixed', finding.id),
-            obs('k-pnn', 'Not newer thing', 'passed_not_newer'),
+            { ...obs('k-pnn', 'Not newer thing', 'passed_not_newer'), explanation: 'This commit descends from the base, but not every recorded problem is known to precede it.' },
             obs('k-ne', 'Unevaluated thing', 'not_evaluated'),
             obs('k-ok', 'Fine thing', 'unchanged_ok'),
           ],
@@ -124,7 +124,11 @@ describe('whatChanged', () => {
       expect(line(title).text).toContain('does not count as a fix');
       expect(line(title).text).not.toMatch(/verified fixed|is fixed/i);
     }
-    expect(line('Not newer thing').text).toContain('not a descendant');
+    expect(line('Not newer thing').text).toContain('not every recorded problem is known to precede it');
+    expect(line('Not newer thing').text).not.toContain('not a descendant');
+    expect(line('Not newer thing').text).toContain('same item was satisfied');
+    expect(line('Not newer thing').text).not.toContain('the check passed');
+    expect(line('Other suspicion').text).toContain('Explained by the review service.');
     expect(line('Unevaluated thing').text).toContain('Explained by the review service.');
     expect(line('Suspicious cookie').text).toContain('no longer flagged');
     expect(line('Still there').text).toContain('still flagged');

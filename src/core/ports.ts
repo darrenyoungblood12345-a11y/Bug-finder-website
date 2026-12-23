@@ -573,11 +573,19 @@ export type ObservationChange =
  */
 export type ComparisonSideState = 'not_requested' | 'pending' | 'incomplete' | 'missing' | 'result';
 
+export interface ComparisonResult {
+  outcome: CheckOutcome;
+  summary: string;
+  reason: string | null;
+  reliability?: 'normal' | 'unreliable_legacy_pass' | 'unreliable_legacy_negative_evidence';
+  reliabilityWarning?: string | null;
+}
+
 export interface CheckComparison {
   check: CheckRef;
   title: string;
-  base: { outcome: CheckOutcome; summary: string; reason: string | null } | null; // null: not part of that run
-  head: { outcome: CheckOutcome; summary: string; reason: string | null } | null;
+  base: ComparisonResult | null; // null: not part of that run
+  head: ComparisonResult | null;
   /** Set by the review service; tells apart the reasons a side has no result. */
   baseState?: ComparisonSideState;
   headState?: ComparisonSideState;
@@ -585,8 +593,8 @@ export interface CheckComparison {
     key: string;
     title: string;
     change: ObservationChange;
-    base: ObservationWithEvidence | null;
-    head: ObservationWithEvidence | null;
+    base: (ObservationWithEvidence & { reliable: boolean }) | null;
+    head: (ObservationWithEvidence & { reliable: boolean }) | null;
     findingId: string | null;
     /** The stored status of that finding now, apart from what these two runs show. */
     findingStatus?: FindingStatus | null;
@@ -723,6 +731,7 @@ export interface PersonalAgentProject {
   project: Project;
   latestRun: Run | null;
   openFindings: number;
+  verificationRequired: number;
 }
 
 export interface PersonalAgentWaiting {

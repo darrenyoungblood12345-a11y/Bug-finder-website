@@ -5,7 +5,7 @@ import { html, jsonBlock } from '../html.ts';
 import type { SafeHtml } from '../html.ts';
 import {
   CHECK_KIND_LABELS,
-  FINDING_EVENT_LABELS,
+  findingEventLabel,
   INCOMPLETE_LABEL,
   describeLocation,
   formatCount,
@@ -22,7 +22,7 @@ import type { PageContext } from '../layout.ts';
 export interface RunView {
   report: RunReport;
   syncFailed: boolean;
-  events: Array<{ event: FindingEvent; findingTitle: string }>;
+  events: Array<{ event: FindingEvent; findingTitle: string; relatedEvents?: FindingEvent[] }>;
   previousRunId: string | null;
 }
 
@@ -77,9 +77,10 @@ export function evidenceBlock(e: EvidenceRecord): SafeHtml {
   </div>`;
 }
 
-export function observationBlock(o: ObservationWithEvidence): SafeHtml {
+export function observationBlock(o: ObservationWithEvidence, legacyInput = false): SafeHtml {
   return html`<div class="observation observation--${o.status}">
     <h4>${o.title}</h4>
+    ${legacyInput && o.status === 'satisfied' ? html`<p class="notice notice--warning">Unreliable negative evidence: this historical satisfied observation cannot establish that input was absent from captured output.</p>` : ''}
     <dl class="facts">
       <dt>Status</dt><dd>${o.status}</dd>
       <dt>Severity</dt><dd>${o.severity}</dd>
@@ -92,7 +93,7 @@ export function observationBlock(o: ObservationWithEvidence): SafeHtml {
   </div>`;
 }
 
-/** Shown with every input-logging result, older stored ones included, whatever their own words say. */
+/** Interpret current input-logging results independently of their stored wording. */
 const INPUT_MARKER_NOTE =
   'This check submits generated test entries and looks for them, and for the synthetic password, in the output the lab captured. Not finding them is evidence about those entries, not proof about all user input.';
 
@@ -109,9 +110,13 @@ function checkBlock(title: string, kindLabel: string, result: CheckResultWithObs
     <p class="muted">${kindLabel} &middot; ${formatDuration(result.durationMs)}</p>
     <p>${outcomeBadge(result.outcome)}</p>
     <p>${result.summary}</p>
-    ${result.checkId === CHECK_INPUT_NOT_LOGGED.id ? html`<p class="muted">${INPUT_MARKER_NOTE}</p>` : ''}
+    ${result.checkId === CHECK_INPUT_NOT_LOGGED.id
+      ? ['1', '2'].includes(result.checkVersion)
+        ? html`<p class="notice notice--warning"><strong>Historical warning:</strong> Input-logging check versions 1 and 2 have unreliable negative evidence. Their passes and satisfied observations cannot establish that generated input or the synthetic password was absent from captured output. Observed violations remain valid. The original result is shown above unchanged; run the current check to verify.</p>`
+        : html`<p class="muted">${INPUT_MARKER_NOTE}</p>`
+      : ''}
     ${result.reason ? html`<p><strong>Reason:</strong> ${result.reason}</p>` : ''}
-    ${result.observations.map(observationBlock)}
+    ${result.observations.map((observation) => observationBlock(observation, result.checkId === CHECK_INPUT_NOT_LOGGED.id && ['1', '2'].includes(result.checkVersion)))}
   </article>`;
 }
 
@@ -203,7 +208,7 @@ export function renderRun(ctx: PageContext, view: RunView): string {
 
   const events = view.events.length
     ? html`<ul class="events">${view.events.map(
-        ({ event, findingTitle }) => html`<li><a href="/findings/${event.findingId}">${findingTitle}</a>: ${FINDING_EVENT_LABELS[event.type]}. ${event.detail}</li>`,
+        ({ event, findingTitle, relatedEvents }) => html`<li><a href="/findings/${event.findingId}">${findingTitle}</a>: ${findingEventLabel(event, relatedEvents ?? [event])}. ${event.detail}</li>`,
       )}</ul>`
     : html`<p class="muted">${finished ? 'This run did not change any findings.' : 'Findings are updated when the run finishes.'}</p>`;
 

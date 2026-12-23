@@ -112,6 +112,7 @@ async function projectsView(services: Services, user: User, message: Message | n
       project,
       lastRun: services.store.listRuns(user.id, project.id, { limit: 1 })[0] ?? null,
       openFindings: services.store.listFindings(user.id, project.id, { status: 'open' }).length,
+      verificationRequired: services.store.listFindings(user.id, project.id, { status: 'verification_required' }).length,
     };
   });
   return { projects, repos, message };
@@ -438,7 +439,8 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
     const titles = new Map<string, string>();
     const events = store.listFindingEventsForRun(user.id, runId).map((event) => {
       if (!titles.has(event.findingId)) titles.set(event.findingId, store.getFinding(user.id, event.findingId)?.finding.title ?? 'Finding');
-      return { event, findingTitle: titles.get(event.findingId) as string };
+      const relatedEvents = store.getFinding(user.id, event.findingId)?.events ?? [];
+      return { event, findingTitle: titles.get(event.findingId) as string, relatedEvents };
     });
     const previousRunId = store.getPreviousRun(user.id, runId)?.id ?? null;
     return sendHtml(reply, renderRun(pageContext(services, request), { report, syncFailed, events, previousRunId }));
@@ -472,6 +474,7 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
     const { user } = requireAuth(services, request);
     const finding = store.getFinding(user.id, idParam(params(request)['findingId'], 'fnd'));
     if (!finding) throw new NotFoundError();
+    ownedProject(services, user.id, finding.finding.projectId);
     return sendHtml(reply, renderFinding(pageContext(services, request), finding));
   });
 

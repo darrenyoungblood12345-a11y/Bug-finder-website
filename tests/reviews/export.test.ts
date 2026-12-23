@@ -116,7 +116,56 @@ function outsideFences(text: string): string[] {
 }
 const headings = (text: string) => outsideFences(text).filter((line) => line.startsWith('#'));
 
+describe('withdrawn historical verification', () => {
+  it('does not count the withdrawn event as a fix, even after a later resolution', async () => {
+    const ctx = setup();
+    await review(ctx, C1, [cookieResult('fail')]);
+    const fixedRun = await review(ctx, C2, [cookieResult('pass')]);
+    const data = dataOf(ctx, fixedRun);
+    const record = data.findings[0]!;
+    const fixed = record.events.find((e) => e.type === 'verified_fixed')!;
+    record.events.push({ ...fixed, id: 'fev_withdrawn', type: 'verification_withdrawn', detail: `Audit withdrawal of verification event ${fixed.id}: Audit withdrew verification.` });
+    record.finding.status = 'verified_fixed';
+    record.finding.resolvedRunId = 'run_later';
+    const text = runExportMarkdown(data, SITE);
+    expect(text).toContain('0 verified fixed, 0 no longer flagged');
+    expect(text).toContain('Verified fixed (invalidated)');
+    expect(text).toContain('Audit withdrew verification');
+    const project = collectProjectExport(ctx.w.store, ctx.w.alex.id, ctx.w.shop.id, NOW)!;
+    project.findings[0]!.events = record.events;
+    project.findings[0]!.finding = { ...record.finding, status: 'verification_required', resolvedRunId: null };
+    const projectText = projectExportMarkdown(project, SITE);
+    expect(projectText).toContain('1 verification required, 0 verified fixed');
+    expect(projectText).toContain('Verified fixed (invalidated)');
+    expect(projectText).toContain('Verification withdrawn (not a new failure)');
+  });
+});
+
 describe('the export of a run', () => {
+  it.each(['1', '2', '3'])('discloses input pass reliability for version %s without a finding', async (version) => {
+    const ctx = setup();
+    const data = dataOf(ctx, await review(ctx, C1, [cookieResult('pass')]));
+    data.report.run.checksRequested = [{ id: CHECK_INPUT_NOT_LOGGED.id, version }];
+    data.report.checks[0] = { ...data.report.checks[0]!, checkId: CHECK_INPUT_NOT_LOGGED.id, checkVersion: version, outcome: 'pass', observations: [] };
+    data.findings = [];
+    const text = runExportMarkdown(data, SITE);
+    const project = collectProjectExport(ctx.w.store, ctx.w.alex.id, ctx.w.shop.id, NOW)!;
+    project.latestFinished = data.report;
+    const projectMarkdown = projectExportMarkdown(project, SITE);
+    if (version !== '3') {
+      expect(text).toContain('**Checks without a reliable verdict:** 1 of 1');
+      expect(text).toContain('**Outcome:** Pass');
+      expect(text).toContain('unreliable historical pass');
+      expect(text).toContain('no check gave a reliable verdict');
+      expect(text).not.toContain('A pass means that the markers');
+      expect(projectMarkdown).toContain('unreliable historical pass');
+    } else {
+      expect(text).toContain('**Checks that gave no verdict:** 0 of 1');
+      expect(text).not.toContain('unreliable historical pass');
+      expect(projectMarkdown).not.toContain('unreliable historical pass');
+    }
+  });
+
   it('reads as one complete report (the whole text is in export-example.md)', async () => {
     const ctx = setup();
     await review(ctx, C1, [cookieResult('fail')]);
@@ -467,7 +516,7 @@ describe('the export of a project', () => {
     const failed = await follow(ctx, C3, { kind: 'failed', failure: { code: 'timeout', message: 'Too slow.' } }, [COOKIE]);
     const text = projectText(ctx);
     expect(text).toContain('- **Reviews:** 3');
-    expect(text).toContain('- **Findings:** 2: 1 open (1 medium), 1 verified fixed, 0 no longer flagged');
+    expect(text).toContain('- **Findings:** 2: 1 open (1 medium), 0 verification required, 1 verified fixed, 0 no longer flagged');
     expect(headings(text).filter((h) => h.startsWith('### Bug'))).toEqual(['### Bug 1: Cookie set without HttpOnly', '### Bug 2: Session cookie sid is HttpOnly']);
     expect(text).toContain('Set-Cookie header from sign-in');
     expect(text).toMatch(new RegExp(`limits of the latest finished review, run .*${C2}`));

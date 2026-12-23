@@ -195,7 +195,7 @@ function followUpTarget(base, signInPath, status, location) {
   if (status >= 300 && status <= 399 && location) {
     let url = null;
     try {
-      url = new URL(location, base);
+      url = new URL(location, new URL(signInPath, base));
     } catch {
       // An unusable Location: fall back to the root.
     }
@@ -372,11 +372,11 @@ async function postForm(base, routePath, fields, jar, requestTimeoutMs, signal) 
  * Whether a response redirects to the declared sign-in page: how many apps answer a request
  * without a valid session. Such an answer means the post was not processed.
  */
-function redirectsTo(base, signInPath, status, location) {
+function redirectsTo(base, requestPath, signInPath, status, location) {
   if (!signInPath || status < 300 || status > 399 || !location) return false;
   try {
-    const url = new URL(location, base);
-    return url.origin === base.origin && url.pathname === signInPath;
+    const url = new URL(location, new URL(requestPath, base));
+    return url.origin === base.origin && url.protocol === base.protocol && withoutEndSlashes(url.pathname) === withoutEndSlashes(signInPath);
   } catch {
     return false;
   }
@@ -389,7 +389,7 @@ async function controlPost(base, signInPath, submission, jar, requestTimeoutMs, 
   const fields = Object.fromEntries(Object.keys(submission.fields).map((name) => [name, CONTROL_VALUE]));
   try {
     const answered = await postForm(base, submission.path, fields, jar, requestTimeoutMs, signal);
-    return { status: answered.status, toSignIn: redirectsTo(base, signInPath, answered.status, answered.location) };
+    return { status: answered.status, toSignIn: redirectsTo(base, submission.path, signInPath, answered.status, answered.location) };
   } catch {
     return { status: 0, toSignIn: false };
   }
@@ -472,7 +472,7 @@ export async function runInputProbe({ baseUrl, username, password, signIn, submi
     if (signal?.aborted) break;
     try {
       const answered = await postForm(base, submission.path, submission.fields, jar, requestTimeoutMs, signal);
-      results.push({ status: answered.status, toSignIn: redirectsTo(base, signIn?.path, answered.status, answered.location) });
+      results.push({ status: answered.status, toSignIn: redirectsTo(base, submission.path, signIn?.path, answered.status, answered.location) });
     } catch (err) {
       results.push({ status: 0, toSignIn: false });
       error ??= `a submission to ${submission.path} failed: ${describeError(err)}`;

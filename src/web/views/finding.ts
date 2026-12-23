@@ -1,7 +1,7 @@
 import { catalogTitle } from '../../checks/catalog.ts';
 import type { FindingWithEvents } from '../../core/types.ts';
 import { html } from '../html.ts';
-import { FINDING_EVENT_LABELS, FINDING_KIND_LABELS, findingStatusBadge, formatTime, shortSha } from '../labels.ts';
+import { findingEventLabel, FINDING_KIND_LABELS, findingStatusBadge, formatTime, shortSha } from '../labels.ts';
 import { layout } from '../layout.ts';
 import type { PageContext } from '../layout.ts';
 
@@ -27,7 +27,7 @@ export function renderFinding(ctx: PageContext, data: FindingWithEvents): string
         <h2>History</h2>
         <ol class="events">
           ${events.map(
-            (e) => html`<li><strong>${FINDING_EVENT_LABELS[e.type]}</strong> <span class="muted">${formatTime(e.createdAt)}</span>
+            (e) => html`<li><strong>${findingEventLabel(e, events)}</strong> <span class="muted">${formatTime(e.createdAt)}</span>
               <p>${e.detail}</p>
               <p><a href="/runs/${e.runId}">Run ${e.runId}</a></p></li>`,
           )}

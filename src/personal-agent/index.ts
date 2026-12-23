@@ -1,4 +1,4 @@
-import { checkModelCitations, markUnverified, projectOfRecord, withoutCopiedNotes, withoutUnverifiedNote } from '../assistant/citations.ts';
+import { checkModelCitations, markLegacyInputLimitations, markUnverified, projectOfRecord, withoutCopiedNotes, withoutUnverifiedNote } from '../assistant/citations.ts';
 import { NAMED_RUN, completePairs, requireText, transcript } from '../assistant/index.ts';
 import { DEFAULT_PROMPT_RUNS } from '../assistant/prompt.ts';
 import { buildChangeSummary } from '../assistant/summary.ts';
@@ -282,7 +282,7 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
     const checked = checkModelCitations(store, user.id, new Set(projects.map((p) => p.id)), reply, "your projects' records");
     const claims = checkPersonalClaims(checked.content, prompt.supplied, projects, text);
     if (claims.contradicted > 0) return [fromRecords(PERSONAL_CONTRADICTED_TEXT)];
-    const marked = markUnverified(checked, claims.unverified);
+    const marked = markLegacyInputLimitations(markUnverified(checked, claims.unverified), prompt.supplied);
     return [answer(marked.content, marked.citations, 'agent')];
   }
 
@@ -330,6 +330,7 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
         project,
         latestRun: store.listRuns(userId, project.id, { limit: 1 })[0] ?? null,
         openFindings: store.listFindings(userId, project.id, { status: 'open' }).length,
+        verificationRequired: store.listFindings(userId, project.id, { status: 'verification_required' }).length,
       })),
   };
 }

@@ -6,7 +6,7 @@ import { AgentBusyError, InferenceUnavailableError, NotFoundError, ValidationErr
 import type { AgentDirectory, AssistantService, ModelChatResponse, ModelClient, ReviewService, Store } from '../core/ports.ts';
 import type { AssistantMessage, Chat, Citation, Mode, Project, RunReport, User } from '../core/types.ts';
 import { recordTokenUse } from '../stats/record.ts';
-import { checkModelCitations, checkOutcomeClaims, markUnverified, withoutCopiedNotes, withoutUnverifiedNote } from './citations.ts';
+import { checkModelCitations, checkOutcomeClaims, markLegacyInputLimitations, markUnverified, withoutCopiedNotes, withoutUnverifiedNote } from './citations.ts';
 import { buildAssistantPrompt, DEFAULT_PROMPT_RUNS, MAX_HISTORY_PAIRS } from './prompt.ts';
 import { buildChangeSummary, openFindingLine, runOutcomeLine } from './summary.ts';
 import type { SummaryLine } from './summary.ts';
@@ -125,8 +125,9 @@ export function mergeCitations(lines: SummaryLine[]): Citation[] {
 
 function findingsLines(store: Store, userId: string, projectId: string): SummaryLine[] {
   const open = store.listFindings(userId, projectId, { status: 'open' });
-  if (open.length === 0) return [{ text: 'There are no open findings for this project.', citations: [] }];
-  return [{ text: `There ${open.length === 1 ? 'is 1 open finding' : `are ${open.length} open findings`}:`, citations: [] }, ...open.map(openFindingLine)];
+  const required = store.listFindings(userId, projectId, { status: 'verification_required' });
+  const lines = open.length === 0 ? (required.length ? [] : [{ text: 'There are no open findings for this project.', citations: [] }]) : [{ text: `There ${open.length === 1 ? 'is 1 open finding' : `are ${open.length} open findings`}:`, citations: [] }, ...open.map(openFindingLine)];
+  return [...lines, ...required.map(openFindingLine)];
 }
 
 function overviewLines(store: Store, userId: string, projectId: string, changes: SummaryLine[]): SummaryLine[] {
@@ -144,7 +145,8 @@ function overviewLines(store: Store, userId: string, projectId: string, changes:
   }
   const findings = store.listFindings(userId, projectId);
   const open = findings.filter((f) => f.status === 'open').length;
-  lines.push({ text: `Findings: ${open} open, ${findings.length - open} resolved.`, citations: [] });
+  const required = findings.filter((f) => f.status === 'verification_required').length;
+  lines.push({ text: `Findings: ${open} open, ${required ? `${required} verification required, ` : ''}${findings.length - open - required} resolved.`, citations: [] });
   return [...lines, ...changes];
 }
 
@@ -294,7 +296,7 @@ export function createAssistantService(deps: {
     const checked = checkModelCitations(store, user.id, projectId, reply);
     const claims = checkOutcomeClaims(checked.content, prompt.supplied, text);
     if (claims.contradicted > 0) return [recordsInstead(agents ? AGENT_CONTRADICTED_TEXT : CONTRADICTED_TEXT)];
-    const marked = markUnverified(checked, claims.unverified);
+    const marked = markLegacyInputLimitations(markUnverified(checked, claims.unverified), prompt.supplied);
     return [addAssistant(marked.content, marked.citations, agents ? 'agent' : 'model')];
   }
 

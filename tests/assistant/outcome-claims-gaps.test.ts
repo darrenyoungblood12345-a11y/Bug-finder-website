@@ -5,7 +5,7 @@ import { CONTRADICTED_TEXT, createAssistantService } from '../../src/assistant/i
 import type { CheckResultV1 } from '../../src/lab/contract.ts';
 import { ASSERTION, SHA_1, SHA_2, SHA_3, SOURCE, addRun, fakeModel, fakeReviews, openFinding, world } from './helpers.ts';
 
-const INPUT = { id: 'input-not-logged', version: '1' };
+const INPUT = { id: 'input-not-logged', version: '3' };
 
 function result(check: { id: string; version: string }, outcome: CheckResultV1['outcome'], kind: CheckResultV1['kind'] = 'assertion'): CheckResultV1 {
   return { check, kind, outcome, summary: `${outcome}.`, reason: null, duration_ms: 1, observations: [] };

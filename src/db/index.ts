@@ -61,6 +61,7 @@ import type {
   UserRow,
 } from './rows.ts';
 import { migrate } from './schema.ts';
+import { auditInputResolutions } from './input-resolution-audit.ts';
 
 export { MIGRATIONS, SCHEMA_VERSION } from './schema.ts';
 
@@ -85,7 +86,7 @@ const RUN_PATCH_KEYS = [
 
 const FINDING_PATCH_KEYS = ['title', 'severity', 'status', 'lastSeenRunId', 'lastSeenCommitSha', 'resolvedRunId'] as const;
 
-const FINDING_ORDER = `CASE f.status WHEN 'open' THEN 0 ELSE 1 END, f.updated_at DESC, f.rowid DESC`;
+const FINDING_ORDER = `CASE WHEN f.status IN ('open', 'verification_required') THEN 0 ELSE 1 END, f.updated_at DESC, f.rowid DESC`;
 
 function applyPatch<T extends object, K extends keyof T>(current: T, patch: Partial<Pick<T, K>>, keys: readonly K[]): T {
   const next = { ...current };
@@ -1135,5 +1136,11 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     },
   };
 
+  try {
+    auditInputResolutions(db, store);
+  } catch (err) {
+    db.close();
+    throw err;
+  }
   return store;
 }

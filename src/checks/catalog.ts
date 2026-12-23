@@ -10,7 +10,14 @@ import type { CatalogEntry } from '../core/ports.ts';
 export const CHECK_SESSION_COOKIE_HTTPONLY: CheckRef = { id: 'session-cookie-httponly', version: '1' };
 export const CHECK_COOKIE_FLAGS_SOURCE: CheckRef = { id: 'cookie-flags-source', version: '1' };
 export const CHECK_MODEL_SOURCE_REVIEW: CheckRef = { id: 'model-source-review', version: '1' };
-export const CHECK_INPUT_NOT_LOGGED: CheckRef = { id: 'input-not-logged', version: '2' };
+export const CHECK_INPUT_NOT_LOGGED: CheckRef = { id: 'input-not-logged', version: '3' };
+
+/** A stored pass is retained for history, but these versions could pass without exercising input. */
+export function isUnreliableLegacyInputPass(result: { checkId: string; checkVersion: string; outcome: string }): boolean {
+  return result.checkId === CHECK_INPUT_NOT_LOGGED.id && (result.checkVersion === '1' || result.checkVersion === '2') && result.outcome === 'pass';
+}
+
+export const LEGACY_INPUT_PASS_WARNING = 'This is an unreliable historical pass: this check version could proceed after an unprocessed sign-in redirect, so a pass is not evidence that generated input was submitted or absent from captured output.';
 
 /** The scenario the session-cookie check runs. Shown in reports as the location of the observation. */
 export const SCENARIO_SYNTHETIC_SIGN_IN = 'synthetic-sign-in@1';
@@ -74,6 +81,17 @@ export const CHECK_CATALOG: readonly CatalogEntry[] = [
  */
 const RETIRED_CHECKS: readonly CatalogEntry[] = [
   {
+    ref: { id: CHECK_INPUT_NOT_LOGGED.id, version: '2' },
+    title: 'Generated input not in captured output',
+    kind: 'assertion',
+    description:
+      'Local models play four kinds of users (new, power user, messy paste, other language) and write text for every form field the repository declares in bugfinder.json. The lab starts the app, signs in with a synthetic account, submits that text with a unique marker in each entry, and then reads everything the app printed. A marker or the sign-in password found in that output fails the check; the text of an entry found without its marker leaves it without a verdict.',
+    notTested:
+      'Only the routes and fields listed in bugfinder.json were intended to be submitted, once per kind of user. Log files the app writes to disk, logs sent to other services, and what the app stores are not examined. Texts that are too short to search for, or mostly symbols, are not looked for, only their markers. Content the app logs shortened or changed can be missed. Version 2 could proceed after an unprocessed sign-in redirect, so its passes and satisfied observations are not reliable evidence of absence.',
+    supportedStacks: 'Node apps with a server.js at the repository root, no install step, and a bugfinder.json at the root.',
+    needsModel: true,
+  },
+  {
     // Its evidence proves less than version 2's; the ledger decides what it may still show.
     ref: { id: CHECK_INPUT_NOT_LOGGED.id, version: '1' },
     // The title of version 2: both versions submit generated entries, and neither proves anything about all user input.
@@ -82,7 +100,7 @@ const RETIRED_CHECKS: readonly CatalogEntry[] = [
     description:
       'Local models play four kinds of users (new, power user, messy paste, other language) and write text for every form field the repository declares in bugfinder.json. The lab starts the app, signs in with a synthetic account, submits that text with a unique marker in each entry, and then reads everything the app printed. A marker or the sign-in password found in that output fails the check.',
     notTested:
-      'Only the routes and fields listed in bugfinder.json are submitted, once per kind of user. Log files the app writes to disk, logs sent to other services, and what the app stores are not examined. A pass means that the markers of these generated entries were not found in the captured output of this commit. This version did not look for the text of an entry without its marker, so it is weaker evidence than version 2, and it is not proof about all user input.',
+      'Only the routes and fields listed in bugfinder.json were intended to be submitted, once per kind of user. Log files the app writes to disk, logs sent to other services, and what the app stores are not examined. Version 1 could proceed after an unprocessed sign-in redirect, so its passes and satisfied observations are not reliable evidence that generated input was submitted or absent from captured output. This version did not look for the text of an entry without its marker, and is not proof about all user input.',
     supportedStacks: 'Node apps with a server.js at the repository root, no install step, and a bugfinder.json at the root.',
     needsModel: true,
   },

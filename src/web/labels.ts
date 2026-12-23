@@ -1,4 +1,4 @@
-import type { CheckKind, CheckOutcome, CommitRelation, FindingEventType, FindingKind, FindingStatus, Location, RunState } from '../core/types.ts';
+import type { CheckKind, CheckOutcome, CommitRelation, FindingEvent, FindingEventType, FindingKind, FindingStatus, Location, RunState } from '../core/types.ts';
 import type { ComparisonSideState, ObservationChange } from '../core/ports.ts';
 import { html } from './html.ts';
 import type { SafeHtml } from './html.ts';
@@ -59,12 +59,13 @@ export const FINDING_KIND_LABELS: Record<FindingKind, string> = {
 
 export const FINDING_STATUS_LABELS: Record<FindingStatus, string> = {
   open: 'Open',
+  verification_required: 'Verification required',
   verified_fixed: 'Verified fixed',
   no_longer_flagged: 'No longer flagged',
 };
 
 export function findingStatusBadge(status: FindingStatus): SafeHtml {
-  const cls = status === 'open' ? 'badge--fail' : status === 'verified_fixed' ? 'badge--pass' : 'badge--neutral';
+  const cls = status === 'open' ? 'badge--fail' : status === 'verification_required' ? 'badge--noverdict' : status === 'verified_fixed' ? 'badge--pass' : 'badge--neutral';
   return html`<span class="badge ${cls}">${FINDING_STATUS_LABELS[status]}</span>`;
 }
 
@@ -74,10 +75,20 @@ export const FINDING_EVENT_LABELS: Record<FindingEventType, string> = {
   verified_fixed: 'Verified fixed',
   no_longer_flagged: 'No longer flagged',
   reopened: 'Reopened',
+  verification_withdrawn: 'Verification withdrawn (not a new failure)',
   not_evaluated: 'Not evaluated (status unchanged)',
   passed_same_commit: 'Check passed on the same commit (not counted as a fix)',
   passed_unrelated_commit: 'Check passed on a commit that is not newer (not counted as a fix)',
 };
+
+/** Only an explicitly identified historical event is superseded; a run can contain multiple fixes. */
+export function eventInvalidated(event: FindingEvent, events: readonly FindingEvent[]): boolean {
+  return event.type === 'verified_fixed' && events.some((other) => other.type === 'verification_withdrawn' && other.findingId === event.findingId && other.projectId === event.projectId && other.detail.startsWith(`Audit withdrawal of verification event ${event.id}:`));
+}
+
+export function findingEventLabel(event: FindingEvent, events: readonly FindingEvent[]): string {
+  return `${FINDING_EVENT_LABELS[event.type]}${eventInvalidated(event, events) ? ' (invalidated)' : ''}`;
+}
 
 export const CHANGE_LABELS: Record<ObservationChange, string> = {
   fixed: 'Verified fixed',

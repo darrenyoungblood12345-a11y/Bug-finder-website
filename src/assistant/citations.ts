@@ -30,6 +30,7 @@ import {
 } from './claim-words.ts';
 import { createVerifier } from './verified.ts';
 import type { Verified } from './verified.ts';
+import { hasLegacyInputSatisfaction, isLegacyInputPass, LEGACY_INPUT_SATISFIED_WARNING, LEGACY_INPUT_WARNING } from './legacy-input.ts';
 
 /** A run or finding id standing on its own: not glued to other word characters on either side. */
 const ID_SOURCE = String.raw`(?<![A-Za-z0-9_])(?:run|fnd)_[0-9a-z]{8,40}(?![A-Za-z0-9_])`;
@@ -252,6 +253,7 @@ const STATUS_SUPPORTS: Record<string, readonly Claim[]> = {
   verified_fixed: ['fixed', 'resolved', 'pass'],
   no_longer_flagged: ['resolved'],
   open: ['open', 'fail'],
+  verification_required: ['open'],
 };
 
 /** The records sent to the model with this question: the only ones an answer can rest on. */
@@ -474,7 +476,7 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
     const known = newest.get(r.run.projectId);
     if (!known || r.run.createdAt > known.run.createdAt) newest.set(r.run.projectId, r);
   }
-  const openIds = new Set(supplied.findings.filter((f) => f.status === 'open').map((f) => f.id));
+  const openIds = new Set(supplied.findings.filter((f) => f.status === 'open' || f.status === 'verification_required').map((f) => f.id));
 
   const checkIds = new Set<string>(CHECK_CATALOG.map((e) => e.ref.id));
   for (const r of supplied.reports) for (const c of r.checks) checkIds.add(c.checkId);
@@ -506,13 +508,17 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
     return new Set([...exact, ...[...checkIds].filter((id) => /\bchecks?\b/.test(others) && wordsOf(`${id} ${catalogTitle(id)}`).some((w) => !COMMON_WORDS.has(w) && left.has(stem(w))))]);
   };
 
-  const runOutcome = (report: RunReport, c: ClaimAt, subject: Set<string> | null): Verdict => {
+  const runOutcome = (report: RunReport, c: ClaimAt, subject: Set<string> | null, historical = false): Verdict => {
     let group = report.checks;
     if (subject && subject.size > 0) {
       group = report.checks.filter((check) => subject.has(check.checkId));
       // Only an assertion passes or fails: "the cookie check failed" is not about the source review.
       if (c.claim === 'pass' || c.claim === 'fail') group = group.filter((check) => check.kind === 'assertion');
       if (group.length === 0) return 'unknown';
+    }
+    // Historical legacy passes are not evidence of successful checks.
+    if (group.some(isLegacyInputPass) && ((!c.negated && (c.claim === 'pass' || c.claim === 'good')) || (c.claim === 'fail' && c.negated && c.every))) {
+      return historical && c.claim === 'pass' ? 'unknown' : 'contradicts';
     }
     if (c.claim === 'nothing_flagged') {
       // Only source reviews flag.
@@ -572,6 +578,7 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
 
   const findingOutcome = (f: SuppliedFinding, c: ClaimAt): Verdict => {
     if (c.claim === 'skipped' || c.claim === 'nothing_flagged' || c.claim === 'flagged') return 'unknown';
+    if (f.status === 'verification_required' && c.claim === 'fail') return 'unknown';
     const supports = STATUS_SUPPORTS[f.status]?.includes(c.claim) ?? false;
     if (!c.negated) return supports ? 'supports' : 'contradicts';
     // "Did not pass": an open finding's check still fails; a no-longer-flagged suspicion says nothing either way.
@@ -583,6 +590,7 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
   const findingResolution = (f: SuppliedFinding, c: ClaimAt, inRuns: string[]): Verdict => {
     const holds = STATUS_SUPPORTS[f.status]?.includes(c.claim) ?? false;
     if (c.claim === 'open') {
+      if (f.status === 'verification_required' && inRuns.length > 0) return 'unknown';
       if (holds !== c.negated) return 'supports';
       if (c.negated || inRuns.length === 0) return 'contradicts';
       // "Open in [run]", said of a finding resolved in another run: it was, if that run saw it.
@@ -747,7 +755,7 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
     return { claims, unread, cited, said, named: namedChecks(lower, said), every, elided, denied: denied !== null };
   };
 
-  const judge = (c: ClaimAt, cited: Cited[], carried: boolean, subject: Set<string> | null, said: Set<string>, before: SuppliedFinding[], certain = true): StatedClaim => {
+  const judge = (c: ClaimAt, cited: Cited[], carried: boolean, subject: Set<string> | null, said: Set<string>, before: SuppliedFinding[], certain = true, historical = false): StatedClaim => {
     if (c.unread) return { ...c, result: 'unverified', restsOn: [] };
     const aboutRuns: RunReport[] = [];
     const inRuns: string[] = [];
@@ -787,7 +795,7 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
       if (c.negated) verdicts.push('unknown');
     } else if (c.claim === 'good' || c.claim === 'bad' || c.claim === 'secure') {
       byFindings((f) => findingState(f, c, inRuns));
-      const ofRuns = aboutRuns.map((r) => runOutcome(r, c, subject));
+      const ofRuns = aboutRuns.map((r) => runOutcome(r, c, subject, historical));
       // A finding and a run cited together that say different things: which one is meant is not known.
       if (verdicts.length > 0 && ofRuns.length > 0 && verdicts.includes('contradicts') !== ofRuns.includes('contradicts')) verdicts = ['unknown'];
       verdicts.push(...ofRuns);
@@ -811,7 +819,7 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
         restsOn = inRuns;
       }
     } else if (aboutRuns.length > 0) {
-      verdicts = aboutRuns.map((r) => runOutcome(r, c, subject));
+      verdicts = aboutRuns.map((r) => runOutcome(r, c, subject, historical));
       if (unsentRuns.length > 0) verdicts.push('unknown');
       restsOn = aboutRuns.map((r) => r.run.id);
     } else {
@@ -930,7 +938,9 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
           // Within a clause with several claims, an id of the clause belongs to the nearest one;
           // a claim nearest to none is read against them all.
           const mine = owners ? cited.filter((_, n) => owners[n] === c) : cited;
-          const result = judge(c, mine.length > 0 ? mine : cited, carried, subject, facts.said, findingsBefore, oneToOne && !relative && !(cameBack && (c.claim === 'fixed' || c.claim === 'resolved')));
+          const nextLimitation = body.slice(nextSentence, nextSentence + 160).match(/^\s*(?:this|the) (?:result|pass|report) (?:is|was) (?:unreliable|untrustworthy|not reliable)\b/i) !== null;
+          const historical = /\b(?:reported|recorded|historically)\b/i.test(clause) && (/\b(?:unreliable|untrustworthy|not reliable|cannot (?:prove|establish)|does not (?:prove|establish))\b/i.test(sentence) || nextLimitation) && !/\b(?:proves?|establishes?|demonstrates?|reliable evidence)\b/i.test(clause);
+          const result = judge(c, mine.length > 0 ? mine : cited, carried, subject, facts.said, findingsBefore, oneToOne && !relative && !(cameBack && (c.claim === 'fixed' || c.claim === 'resolved')), historical);
           // "[run_...] passed, unlike [run_...]" also says that the other one did not.
           const others = facts.cited.filter((x) => x.unlike).map((x): Cited => ({ ...x, role: 'about' }));
           const otherwise = others.every((x) => judge(c, [x], false, subject, facts.said, findingsBefore).result === 'contradicted');
@@ -999,4 +1009,22 @@ export function markUnverified(checked: { content: string; citations: Citation[]
   const content = body ? `${body}\n\n${NOTE}` : NOTE;
   const kept = new Set(idsIn(content));
   return { content, citations: checked.citations.filter((c) => kept.has(c.id)) };
+}
+
+/** Disclose legacy limitations independently of whatever the model says about cited runs. */
+export function markLegacyInputLimitations(checked: { content: string; citations: Citation[] }, supplied: SuppliedRecords): { content: string; citations: Citation[] } {
+  const cited = new Set(checked.citations.filter((c) => c.type === 'run').map((c) => c.id));
+  const warnings = supplied.reports.filter((r) => cited.has(r.run.id)).flatMap((r) => {
+    const pass = r.checks.some(isLegacyInputPass);
+    const satisfied = r.checks.some(hasLegacyInputSatisfaction);
+    return pass || satisfied ? [`Input-not-logged [${r.run.id}]: ${pass ? LEGACY_INPUT_WARNING : ''}${pass && satisfied ? ' ' : ''}${satisfied ? LEGACY_INPUT_SATISFIED_WARNING : ''}`] : [];
+  });
+  if (!warnings.length) return checked;
+  const note = warnings.join('\n');
+  // With many cited runs, a common warning covers all of them without losing any limitation.
+  const suffix = note.length <= MAX_REPLY_CHARS / 2 ? note : `Cited input-not-logged v1/v2 results: ${LEGACY_INPUT_WARNING} ${LEGACY_INPUT_SATISFIED_WARNING}`;
+  const body = clip(checked.content, MAX_REPLY_CHARS - suffix.length - 2);
+  const content = body ? `${body}\n\n${suffix}` : suffix;
+  const ids = new Set(idsIn(content));
+  return { content, citations: checked.citations.filter((c) => ids.has(c.id)) };
 }

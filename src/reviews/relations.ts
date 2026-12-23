@@ -1,6 +1,6 @@
 import type { GitHubProvider, RepoRef, Store } from '../core/ports.ts';
 import type { CommitRelation, Run } from '../core/types.ts';
-import { evidenceReader, hasVerdict, problemFrontier, project, relationLookup } from './ledger.ts';
+import { evidenceReader, hasVerdict, problemFrontier, projectFinding, relationLookup } from './ledger.ts';
 import type { Projection, Relation } from './ledger.ts';
 
 /** GitHub comparisons asked for at most, before one run is reconciled. The rest wait for a later run. */
@@ -127,24 +127,18 @@ export function createRelationResolver(deps: { store: Store; github: GitHubProvi
       if (base === head || pairs.length >= budget) return;
       const key = pairKey('', base, head);
       if (seen.has(key) || asked.has(key)) return;
-      seen.add(key);
-      if (relation(base, head) === 'unknown' && !recentlyUnanswered(run.projectId, base, head)) pairs.push([base, head]);
+      if (relation(base, head) === 'unknown' && !recentlyUnanswered(run.projectId, base, head)) {
+        seen.add(key);
+        pairs.push([base, head]);
+      }
     };
     const checkIds = [...new Set(run.checksRequested.map((c) => c.id))];
     const findings = store.listFindingsForProject(run.projectId).filter((f) => checkIds.includes(f.checkId));
     const full = (): boolean => pairs.length >= budget;
     // Whether `head` may still turn out to descend from `sha`: confirmed, or not asked recently.
-    const descent = new Map<string, Map<string, boolean>>();
     const mayDescend = (sha: string, head: string): boolean => {
-      let byHead = descent.get(sha);
-      if (!byHead) descent.set(sha, (byHead = new Map()));
-      let ok = byHead.get(head);
-      if (ok === undefined) {
-        const r = relation(sha, head);
-        ok = r === 'ahead' || (r === 'unknown' && !recentlyUnanswered(run.projectId, sha, head));
-        byHead.set(head, ok);
-      }
-      return ok;
+      const r = relation(sha, head);
+      return r === 'ahead' || (r === 'unknown' && !recentlyUnanswered(run.projectId, sha, head));
     };
     // Projections and viable candidates are worked out only while there is room for more pairs.
     const projected = findings.map((f) => {
@@ -152,13 +146,13 @@ export function createRelationResolver(deps: { store: Store; github: GitHubProvi
       let viable: string[] | null = null;
       const projection = () => {
         if (!cached) {
-          const p = project(reader.samples(f.checkId, f.key), relation);
+          const p = projectFinding(store, reader, f, relation);
           cached = { projection: p, problems: problemFrontier(p, relation).reverse() }; // newest frontier commit first
         }
         return cached;
       };
       return {
-        open: f.status === 'open',
+        open: f.status === 'open' || f.status === 'verification_required',
         projection,
         viable(): string[] {
           if (viable) return viable;
@@ -185,7 +179,12 @@ export function createRelationResolver(deps: { store: Store; github: GitHubProvi
     for (const f of projected) {
       if (full()) return pairs;
       if (!f.open || f.projection().projection.resolved) continue;
-      for (const head of f.viable()) for (const sha of f.projection().problems) add(sha, head);
+      for (const head of f.viable()) {
+        for (const sha of f.projection().problems) {
+          add(sha, head);
+          if (full()) return pairs;
+        }
+      }
     }
     for (const f of projected) {
       if (full()) return pairs;
