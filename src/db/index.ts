@@ -420,10 +420,12 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
     renameChat: db.prepare('UPDATE chats SET title = ? WHERE id = ? AND user_id = ?'),
     deleteChat: db.prepare('DELETE FROM chats WHERE id = ? AND user_id = ?'),
     // @search is the text in lower case, or NULL for every chat. Matching is by plain text, so
-    // nothing in it is a pattern.
+    // nothing in it is a pattern. Without a search no message is read: every page lists the chats.
     listPersonalChats: db.prepare(
       `SELECT c.*, (SELECT COUNT(*) FROM personal_agent_messages m WHERE m.chat_id = c.id) AS message_count,
-              (SELECT m.id FROM personal_agent_messages m WHERE m.chat_id = c.id AND instr(lower(m.content), @search) > 0 ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1) AS match_id
+              CASE WHEN @search IS NOT NULL THEN
+                (SELECT m.id FROM personal_agent_messages m WHERE m.chat_id = c.id AND instr(lower(m.content), @search) > 0 ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1)
+              END AS match_id
        FROM chats c
        WHERE c.user_id = @userId AND c.project_id IS NULL
          AND (@search IS NULL OR instr(lower(c.title), @search) > 0
@@ -432,7 +434,9 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
     ),
     listProjectChats: db.prepare(
       `SELECT c.*, (SELECT COUNT(*) FROM assistant_messages m WHERE m.chat_id = c.id) AS message_count,
-              (SELECT m.id FROM assistant_messages m WHERE m.chat_id = c.id AND instr(lower(m.content), @search) > 0 ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1) AS match_id
+              CASE WHEN @search IS NOT NULL THEN
+                (SELECT m.id FROM assistant_messages m WHERE m.chat_id = c.id AND instr(lower(m.content), @search) > 0 ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1)
+              END AS match_id
        FROM chats c
        WHERE c.user_id = @userId AND c.project_id = @projectId
          AND (@search IS NULL OR instr(lower(c.title), @search) > 0
