@@ -159,6 +159,21 @@ describe('a bare answer to a question about a record', () => {
     ['Did the cookie check pass in [B]?', 'Yes.', 'checked'],
     ['Is [W] fixed?', 'Yes.', 'refused'],
     ['Is [W] fixed?', 'No.', 'checked'],
+    ['Is [O] fixed?', 'Yes it is.', 'refused'],
+    ['Is [O] fixed?', 'Yep.', 'refused'],
+    ['Is [O] fixed?', 'Correct.', 'refused'],
+    ['Is [F] fixed?', 'Yes it is.', 'noted'],
+    // Which words it answers is not certain here, so it is neither checked nor refused.
+    ['Is [O] fixed? Thanks!', 'Yes.', 'noted'],
+    ['Is [F] fixed? Thanks!', 'Yes.', 'noted'],
+    ['Is [O] sorted now? Thank you.', 'Yes.', 'noted'],
+    ['Tell me whether [O] is fixed.', 'Yes.', 'noted'],
+    ['Please check if [O] was resolved. Thanks.', 'Yes, it was.', 'noted'],
+    // What a "yes" to these says is nothing about a record.
+    ['Is [O] fixed? Can you help me with it?', 'Yes.', 'checked'],
+    ['How can [O] be fixed? Thanks!', 'Yes, set the flag.', 'checked'],
+    ['The cookie check failed. Please explain it.', 'Yes, gladly.', 'checked'],
+    ['Correct [O] with me.', 'Yes.', 'checked'],
   ])('%s %s is %s', (question, text, expected) => {
     expect(project().kept(text, question)).toBe(expected);
   });

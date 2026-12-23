@@ -3,10 +3,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
+import { createAssistantService } from '../../src/assistant/index.ts';
 import { EARLIER_CHAT_TITLE } from '../../src/chats/index.ts';
 import { isId } from '../../src/core/ids.ts';
 import type { Store } from '../../src/core/ports.ts';
 import { openStore } from '../../src/db/index.ts';
+import { createPersonalAgentService } from '../../src/personal-agent/index.ts';
+import { fakeModel, fakeReviews } from '../assistant/helpers.ts';
 import { world } from './helpers.ts';
 import { BEFORE_CHATS, FIRST_WITH_CHATS, FIRST_WITH_LATE_MESSAGES, addOldChat, addOldProject, addOldUser, migrateTo, oldDatabase, oldWriter } from './old-database.ts';
 import type { OldMessage } from './old-database.ts';
@@ -205,6 +208,26 @@ describe('messages stored without a chat by a site of the version before chats',
     expect(again.map((c) => c.messageCount)).toEqual([1]);
     expect(again[0]!.id).not.toBe(late[0]!.id);
     expect(store.getEarlierChat(ALEX, null)).toEqual({ chatId: null });
+  });
+
+  it('does not show a late answer to a deleted question under another one', () => {
+    const { path, old } = beforeChats();
+    const write = oldWriter(old);
+    write.personal(message(ALEX, 'user', 'deleted', 1, null));
+    write.inProject(SHOP, message(ALEX, 'user', 'deleted', 1, null));
+    const store = opened(path);
+    for (const projectId of [null, SHOP]) store.deleteChat(ALEX, store.getEarlierChat(ALEX, projectId)!.chatId!);
+    // The question between the two would stand after an exchange of theirs.
+    for (const late of [message(ALEX, 'user', 'late question', 3, null), message(ALEX, 'user', 'another', 4, 't4'), message(ALEX, 'assistant', 'answer to the deleted one', 5, null)]) {
+      write.personal(late);
+      write.inProject(SHOP, { ...late, id: `${late.id}s` });
+    }
+    const deps = { store, reviews: fakeReviews(store), agents: null, mode: 'fixture' as const };
+    const shown = [
+      createPersonalAgentService(deps).page(ALEX, store.listChats(ALEX, null)[0]!.id),
+      createAssistantService({ ...deps, model: fakeModel() }).page(ALEX, SHOP, store.listChats(ALEX, SHOP)[0]!.id),
+    ];
+    for (const page of shown) expect(page.messages.map((m) => m.content)).toEqual(['late question', 'another', 'answer to the deleted one']);
   });
 
   it('takes the place of the deleted conversation back from a chat that an earlier version gave it', () => {

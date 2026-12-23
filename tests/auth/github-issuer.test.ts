@@ -174,6 +174,22 @@ describe('accounts from before the instance was recorded', () => {
     store.close();
   });
 
+  it('are not opened by a site that still runs with the wrong address when the right one is confirmed', async () => {
+    const { file } = existingDatabase({ recorded: null });
+    const wrong = started(file, PUBLIC);
+    const operator = openStore({ path: file, clock: fixedClock() });
+    expect(operator.confirmGitHubIssuer(ENTERPRISE)).toBe(1);
+    operator.close();
+    await expect(wrong.signIn(4242, 'somebody-else')).rejects.toThrow(AccountNotConfirmedError);
+    await expect(wrong.signIn(7, 'somebody-else')).rejects.toThrow(AccountNotConfirmedError);
+    expect(wrong.store.getUser(USER)).toMatchObject({ login: 'example-dev' });
+    wrong.store.close();
+    // Nobody of the wrong instance was stored as one of the right one.
+    const { store, signIn } = started(file, ENTERPRISE);
+    expect((await signIn(4242, 'example-dev')).id).toBe(USER);
+    store.close();
+  });
+
   it('are confirmed by the operator all at once, also after a first start with a wrong address', async () => {
     const { file } = existingDatabase({ recorded: null });
     started(file, PUBLIC).store.close();
