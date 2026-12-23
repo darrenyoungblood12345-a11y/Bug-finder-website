@@ -247,7 +247,7 @@ export interface Store {
     source: AssistantSource;
     /** Shared by a question and its answers. */
     turnId?: string | null;
-    /** The chat the message is part of: one of this user's chats of this project, or NotFoundError is thrown. */
+    /** The chat the message is part of: one of this user's chats of this project, or NotFoundError is thrown. Without one it joins the earlier conversation, or the chat of its turn's question. */
     chatId?: string | null;
   }): AssistantMessage;
   /** Oldest first. Scoped by BOTH user and project; with `chatId`, the messages of that chat only. */
@@ -267,7 +267,7 @@ export interface Store {
     source: AssistantSource;
     /** Shared by a question and its answers. */
     turnId?: string | null;
-    /** The chat the message is part of: one of this user's personal agent chats, or NotFoundError is thrown. */
+    /** The chat the message is part of: one of this user's personal agent chats, or NotFoundError is thrown. Without one it joins the earlier conversation, or the chat of its turn's question. */
     chatId?: string | null;
   }): PersonalAgentMessage;
   /** Oldest first; with a limit, the newest `limit` messages, still oldest first. Scoped by user; with `chatId`, the messages of that chat only. */

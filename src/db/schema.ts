@@ -376,6 +376,92 @@ export const MIGRATIONS: readonly string[] = [
     SELECT user_id, project_id, MAX(CASE WHEN length(id) = 29 AND substr(id, 6) NOT GLOB '*[^0-9a-f]*' THEN id END)
     FROM chats GROUP BY user_id, project_id;
   `,
+  // Messages without a chat. A site of the version before chats can still be running when a newer
+  // one has upgraded the database, and it stores its answers without a chat, where no page and no
+  // search finds them. The rule is a trigger and not a repair by the site, because a trigger also
+  // runs when that older site writes, so there is no moment at which such a message is missing:
+  // it joins the chat of the question with the same turn id, or else the chat of what was said
+  // before chats existed, which is made when there is none.
+  // First the same for the messages that earlier upgrades left behind.
+  `
+  UPDATE personal_agent_messages SET chat_id =
+    (SELECT q.chat_id FROM personal_agent_messages q
+     WHERE q.user_id = personal_agent_messages.user_id AND q.turn_id = personal_agent_messages.turn_id AND q.role = 'user' AND q.chat_id IS NOT NULL)
+    WHERE chat_id IS NULL;
+  INSERT INTO chats (id, user_id, project_id, title, created_at, last_message_at)
+    SELECT 'chat_' || lower(hex(randomblob(12))), m.user_id, NULL, 'Earlier conversation', MIN(m.created_at), MAX(m.created_at)
+    FROM personal_agent_messages m
+    WHERE m.chat_id IS NULL AND NOT EXISTS (SELECT 1 FROM earlier_chats e WHERE e.user_id = m.user_id AND e.project_id IS NULL AND e.chat_id IS NOT NULL)
+    GROUP BY m.user_id;
+  UPDATE assistant_messages SET chat_id =
+    (SELECT q.chat_id FROM assistant_messages q
+     WHERE q.user_id = assistant_messages.user_id AND q.project_id = assistant_messages.project_id AND q.turn_id = assistant_messages.turn_id AND q.role = 'user' AND q.chat_id IS NOT NULL)
+    WHERE chat_id IS NULL;
+  INSERT INTO chats (id, user_id, project_id, title, created_at, last_message_at)
+    SELECT 'chat_' || lower(hex(randomblob(12))), m.user_id, m.project_id, 'Earlier conversation', MIN(m.created_at), MAX(m.created_at)
+    FROM assistant_messages m
+    WHERE m.chat_id IS NULL AND NOT EXISTS (SELECT 1 FROM earlier_chats e WHERE e.user_id = m.user_id AND e.project_id = m.project_id AND e.chat_id IS NOT NULL)
+    GROUP BY m.user_id, m.project_id;
+  INSERT INTO earlier_chats (user_id, project_id, chat_id)
+    SELECT c.user_id, c.project_id, c.id FROM chats c
+    WHERE length(c.id) = 29 AND substr(c.id, 6) NOT GLOB '*[^0-9a-f]*' AND NOT EXISTS (SELECT 1 FROM earlier_chats e WHERE e.chat_id = c.id)
+    ON CONFLICT (user_id, ifnull(project_id, '')) DO UPDATE SET chat_id = excluded.chat_id;
+  UPDATE personal_agent_messages SET chat_id =
+    (SELECT e.chat_id FROM earlier_chats e WHERE e.user_id = personal_agent_messages.user_id AND e.project_id IS NULL)
+    WHERE chat_id IS NULL;
+  UPDATE assistant_messages SET chat_id =
+    (SELECT e.chat_id FROM earlier_chats e WHERE e.user_id = assistant_messages.user_id AND e.project_id = assistant_messages.project_id)
+    WHERE chat_id IS NULL;
+  UPDATE chats SET last_message_at = MAX(last_message_at,
+    ifnull((SELECT MAX(m.created_at) FROM personal_agent_messages m WHERE m.chat_id = chats.id), ''),
+    ifnull((SELECT MAX(m.created_at) FROM assistant_messages m WHERE m.chat_id = chats.id), ''));
+
+  CREATE TRIGGER personal_agent_messages_without_chat
+  AFTER INSERT ON personal_agent_messages WHEN NEW.chat_id IS NULL
+  BEGIN
+    UPDATE personal_agent_messages SET chat_id =
+      (SELECT q.chat_id FROM personal_agent_messages q
+       WHERE q.user_id = NEW.user_id AND q.turn_id = NEW.turn_id AND q.role = 'user' AND q.chat_id IS NOT NULL)
+      WHERE id = NEW.id;
+    INSERT INTO chats (id, user_id, project_id, title, created_at, last_message_at)
+      SELECT 'chat_' || lower(hex(randomblob(12))), NEW.user_id, NULL, 'Earlier conversation', NEW.created_at, NEW.created_at
+      WHERE EXISTS (SELECT 1 FROM personal_agent_messages WHERE id = NEW.id AND chat_id IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM earlier_chats WHERE user_id = NEW.user_id AND project_id IS NULL AND chat_id IS NOT NULL);
+    INSERT INTO earlier_chats (user_id, project_id, chat_id)
+      SELECT NEW.user_id, NULL, c.id FROM chats c
+      WHERE c.rowid = last_insert_rowid()
+        AND EXISTS (SELECT 1 FROM personal_agent_messages WHERE id = NEW.id AND chat_id IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM earlier_chats WHERE user_id = NEW.user_id AND project_id IS NULL AND chat_id IS NOT NULL)
+      ON CONFLICT (user_id, ifnull(project_id, '')) DO UPDATE SET chat_id = excluded.chat_id;
+    UPDATE personal_agent_messages SET chat_id = (SELECT chat_id FROM earlier_chats WHERE user_id = NEW.user_id AND project_id IS NULL)
+      WHERE id = NEW.id AND chat_id IS NULL;
+    UPDATE chats SET last_message_at = MAX(last_message_at, NEW.created_at)
+      WHERE id = (SELECT chat_id FROM personal_agent_messages WHERE id = NEW.id);
+  END;
+
+  CREATE TRIGGER assistant_messages_without_chat
+  AFTER INSERT ON assistant_messages WHEN NEW.chat_id IS NULL
+  BEGIN
+    UPDATE assistant_messages SET chat_id =
+      (SELECT q.chat_id FROM assistant_messages q
+       WHERE q.user_id = NEW.user_id AND q.project_id = NEW.project_id AND q.turn_id = NEW.turn_id AND q.role = 'user' AND q.chat_id IS NOT NULL)
+      WHERE id = NEW.id;
+    INSERT INTO chats (id, user_id, project_id, title, created_at, last_message_at)
+      SELECT 'chat_' || lower(hex(randomblob(12))), NEW.user_id, NEW.project_id, 'Earlier conversation', NEW.created_at, NEW.created_at
+      WHERE EXISTS (SELECT 1 FROM assistant_messages WHERE id = NEW.id AND chat_id IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM earlier_chats WHERE user_id = NEW.user_id AND project_id = NEW.project_id AND chat_id IS NOT NULL);
+    INSERT INTO earlier_chats (user_id, project_id, chat_id)
+      SELECT NEW.user_id, NEW.project_id, c.id FROM chats c
+      WHERE c.rowid = last_insert_rowid()
+        AND EXISTS (SELECT 1 FROM assistant_messages WHERE id = NEW.id AND chat_id IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM earlier_chats WHERE user_id = NEW.user_id AND project_id = NEW.project_id AND chat_id IS NOT NULL)
+      ON CONFLICT (user_id, ifnull(project_id, '')) DO UPDATE SET chat_id = excluded.chat_id;
+    UPDATE assistant_messages SET chat_id = (SELECT chat_id FROM earlier_chats WHERE user_id = NEW.user_id AND project_id = NEW.project_id)
+      WHERE id = NEW.id AND chat_id IS NULL;
+    UPDATE chats SET last_message_at = MAX(last_message_at, NEW.created_at)
+      WHERE id = (SELECT chat_id FROM assistant_messages WHERE id = NEW.id);
+  END;
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

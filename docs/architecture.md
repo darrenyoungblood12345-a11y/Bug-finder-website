@@ -103,6 +103,11 @@ sits beside the per-project assistant (`/projects/:projectId/assistant`) and doe
   pages from before chats send to, put their question there. With no earlier conversation they
   start a chat; when the earlier chat was deleted, or may have been, they store nothing and
   answer with the typed question and the chats to choose from.
+  A site of the version before chats, still running after a newer one upgraded the database,
+  stores its messages without a chat. Two triggers in the database put each of them, as it is
+  stored, into the chat of the question with the same turn id, or else into the earlier
+  conversation, which is made when there is none. The migration that adds the triggers does the
+  same for messages left without a chat by an upgrade before it.
 - **No agent.** In fixture mode, and in live mode without an agent host, answers come straight
   from the records and the page says so. There is no fallback to the bare model, because the
   section is about the person's own agent.
