@@ -387,9 +387,9 @@ export function createManagerServer(options: {
     });
     const health = async () => {
       if (starting()) return { ok: false, isolation: 'containers' };
-      const { ok, problem } = await containers.health();
+      const { ok, problem, doorImage } = await containers.health();
       if (!ok && problem) options.onError?.(`not ready: ${problem}`);
-      return { ok, isolation: 'containers' };
+      return { ok, isolation: 'containers', door_image: doorImage };
     };
     app.get(MANAGER_ROUTES.health, health);
     app.get(MANAGER_ROUTES.personalHealth, health);

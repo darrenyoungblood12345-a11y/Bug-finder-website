@@ -150,6 +150,13 @@ export interface StatsAnswer {
   capMb: number;
 }
 
+export interface Health {
+  ok: boolean;
+  problem: string | null;
+  /** When ok: the id of the image the running door was made from, null when Docker did not say. */
+  doorImage?: string | null;
+}
+
 export interface ContainerProvisioner {
   /** Brings the door up and takes stock of containers an earlier manager left running. */
   start(): Promise<void>;
@@ -158,7 +165,7 @@ export interface ContainerProvisioner {
   /** Whether the agent was set up in this user's container before. Starts nothing. */
   isSetUp(container: string, agent: string): boolean;
   /** Whether a question could be served now: Docker answers, both images exist, the door answers. Starts nothing. */
-  health(): Promise<{ ok: boolean; problem: string | null }>;
+  health(): Promise<Health>;
   /** Stops containers nobody has used for the idle time. Runs on a timer unless that is switched off. */
   sweep(): Promise<void>;
   /**
@@ -212,7 +219,7 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
   const running = new Map<string, Running>();
   let queue: Promise<unknown> = Promise.resolve();
   let timer: ReturnType<typeof setInterval> | null = null;
-  let healthSeen: { at: number; answer: { ok: boolean; problem: string | null } } | null = null;
+  let healthSeen: { at: number; answer: Health } | null = null;
 
   /** Runs one piece of work after the ones before it: containers are only ever changed one at a time. */
   function inTurn<T>(work: () => T | Promise<T>): Promise<T> {
@@ -382,6 +389,12 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     return { running: state === 'true', image: image ?? '', config: labelIn(config), install: labelIn(install) };
   }
 
+  /** What the door image's tag stands for now: building it again under the same tag gives another id. Null when Docker does not say. */
+  async function doorImageBuilt(): Promise<string | null> {
+    const seen = await docker(['image', 'inspect', '--format', '{{.Id}}', settings.doorImage]);
+    return (seen.code === 0 && seen.stdout.trim()) || null;
+  }
+
   /** The folder a user's volume leads to. Null when there is no such volume. */
   async function volumeFolder(container: string): Promise<string | null> {
     const seen = await docker(['volume', 'inspect', '--format', '{{index .Options "device"}}', container]);
@@ -466,8 +479,15 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
   async function startDoor(): Promise<void> {
     const { door, agents, networks, volumes } = await claim();
     const wanted = doorConfig();
+    const built = await doorImageBuilt();
     requireOwned();
-    if (door !== null && door.running && door.config === wanted && (await doorAnswers())) {
+    const asSet = door !== null && door.running && door.config === wanted;
+    if (asSet && built === null) log?.warn(`the image ${settings.doorImage} could not be looked up: the agent door that runs is kept, whether or not it is made from it`);
+    // A door that only missed a few checks is not the moment to change it for a newer one: that
+    // would end what is under way behind it. The next start of the manager does.
+    const rebuilt = asSet && built !== null && door.image !== built && running.size === 0;
+    if (rebuilt) log?.info(`the image ${settings.doorImage} was built again since the agent door was started: the door is replaced`);
+    if (asSet && !rebuilt && (await doorAnswers())) {
       // The door of an earlier manager, unchanged. The containers behind it may be in the
       // middle of an answer: they are taken over as they are, and stopped once they are idle.
       const state = await docker(['ps', '--filter', `label=${ROLE_LABEL}=agent`, '--filter', `label=${mine}`, '--format', '{{.Names}}']);
@@ -870,19 +890,24 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     }
   }
 
-  async function healthNow(): Promise<{ ok: boolean; problem: string | null }> {
+  async function healthNow(): Promise<Health> {
+    const problem = await problemNow();
+    if (problem !== null) return { ok: false, problem };
+    return { ok: true, problem, doorImage: (await doorSeen().catch(() => null))?.image || null };
+  }
+
+  async function problemNow(): Promise<string | null> {
     try {
       requireStorage();
     } catch {
-      return { ok: false, problem: 'the folder in AGENT_DATA_DIR is not there (is its drive mounted?)' };
+      return 'the folder in AGENT_DATA_DIR is not there (is its drive mounted?)';
     }
-    if (options.owned?.() === false) return { ok: false, problem: 'another agent manager has taken over the folder in AGENT_DATA_DIR: stop one of the two' };
+    if (options.owned?.() === false) return 'another agent manager has taken over the folder in AGENT_DATA_DIR: stop one of the two';
     for (const image of [settings.agentImage, settings.doorImage]) {
       const seen = await docker(['image', 'inspect', '--format', '{{.Id}}', image], { timeoutMs: 10_000 });
-      if (seen.code !== 0) return { ok: false, problem: /no such image/i.test(seen.stderr) ? `the image ${image} is not built on this machine` : 'Docker does not answer' };
+      if (seen.code !== 0) return /no such image/i.test(seen.stderr) ? `the image ${image} is not built on this machine` : 'Docker does not answer';
     }
-    if (!(await doorAnswers())) return { ok: false, problem: 'the agent door does not answer' };
-    return { ok: true, problem: null };
+    return (await doorAnswers()) ? null : 'the agent door does not answer';
   }
 
   return {

@@ -858,7 +858,7 @@ describe('container manager: two installs on one Docker', () => {
     await next.start();
     expect(docker.containers.get(DOOR)).toMatchObject({ running: true, imageId: 'sha256:new' });
     expect(docker.networks.has(`${ALICE}-net`)).toBe(false);
-    expect(await next.health()).toMatchObject({ ok: true });
+    expect(await next.health()).toMatchObject({ ok: true, doorImage: 'sha256:new' });
     expect(await next.ensure(ALICE, ALICE_OWN)).toEqual({ created: false });
   });
 
@@ -899,12 +899,68 @@ describe('container manager: two installs on one Docker', () => {
   });
 });
 
+describe('container manager: the image of the door', () => {
+  const rebuild = (docker: FakeDocker) => docker.imageIds.set('bugfinder-door:test', 'sha256:rebuilt');
+
+  it('regression: replaces the door at the next start when its image was built again under the same tag', async () => {
+    const { docker, containers, build, log } = setup();
+    await containers.start();
+    await containers.ensure(ALICE, ALICE_OWN);
+    expect(await containers.health()).toMatchObject({ ok: true, doorImage: 'sha256:abc' });
+    rebuild(docker);
+
+    const next = build();
+    await next.start();
+    expect(docker.containers.get(DOOR)?.imageId).toBe('sha256:rebuilt');
+    expect(await next.health()).toMatchObject({ ok: true, doorImage: 'sha256:rebuilt' });
+    expect(log.some((line) => line.includes('was built again since the agent door was started'))).toBe(true);
+    // As for changed settings: a new door knows none of the users' networks.
+    expect(docker.containers.has(ALICE)).toBe(false);
+    expect(docker.volumes.has(ALICE)).toBe(true);
+    const door = docker.containers.get(DOOR);
+    await build().start();
+    expect(docker.containers.get(DOOR)).toBe(door);
+  });
+
+  it('keeps a door that fits otherwise when its image cannot be looked up', async () => {
+    const { docker, containers, build, log } = setup();
+    await containers.start();
+    await containers.ensure(ALICE, ALICE_OWN);
+    const door = docker.containers.get(DOOR);
+    docker.images.delete('bugfinder-door:test');
+
+    const next = build();
+    await next.start();
+    expect(docker.containers.get(DOOR)).toBe(door);
+    expect(next.running()).toEqual([ALICE]);
+    expect(log.some((line) => line.startsWith('WARN the image bugfinder-door:test could not be looked up'))).toBe(true);
+  });
+
+  it('does not end what is under way for a newer door when the old one only missed some checks', async () => {
+    const { docker, containers } = setup();
+    await containers.start();
+    await containers.ensure(ALICE, ALICE_OWN);
+    const door = docker.containers.get(DOOR);
+    rebuild(docker);
+    let misses = 3;
+    const realFetch = docker.fetch;
+    docker.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).endsWith('/_door/health') && misses-- > 0) throw new TypeError('fetch failed');
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    await containers.ensure(BOB, BOB_OWN);
+    expect(docker.containers.get(DOOR)).toBe(door);
+    expect(containers.running()).toEqual([ALICE, BOB].sort());
+  });
+});
+
 describe('container manager: health', () => {
   it('is ok when Docker, both images and the door are there, and starts nothing to find out', async () => {
     const { docker, containers } = setup();
     await containers.start();
     const before = docker.containers.size;
-    expect(await containers.health()).toEqual({ ok: true, problem: null });
+    expect(await containers.health()).toEqual({ ok: true, problem: null, doorImage: 'sha256:abc' });
     expect(docker.containers.size).toBe(before);
   });
 

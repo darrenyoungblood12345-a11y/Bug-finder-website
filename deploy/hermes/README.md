@@ -186,7 +186,8 @@ Hermes gateway of the set-up above nor a template profile is needed in this mode
    docker build -f deploy/hermes/container/Dockerfile -t bugfinder-agent:0.19.0 deploy/hermes
    docker build -f deploy/hermes/door/Dockerfile -t bugfinder-door:1 .
    ```
-   Build them again after an update that changes `deploy/hermes` or `src/hermes/door*.ts`.
+   Build them again after an update that changes `deploy/hermes` or `src/hermes/door*.ts`
+   (see [Updating the images](#updating-the-images)).
 2. Make a folder for the agents' storage that only the manager's account can enter, on a
    disk with room for `AGENT_STORAGE_CAP_MB` per user, and set it as `AGENT_DATA_DIR`. It must
    be on a filesystem that keeps Unix owners and modes (ext4, xfs and the like, not NTFS or
@@ -203,8 +204,10 @@ Hermes gateway of the set-up above nor a template profile is needed in this mode
    defaults are in the main README.
 4. Start the agent manager: `npm run start:agents`. It starts the door, says which limits this
    Docker enforces, and from then on starts and stops the users' containers. With the manager
-   secret, `GET /v1/health` answers `{"ok":true,"isolation":"containers"}` when Docker answers,
-   both images are there and the door is up; when it is not ok, the manager's log says why.
+   secret, `GET /v1/health` answers `{"ok":true,"isolation":"containers","door_image":"sha256:…"}`
+   when Docker answers, both images are there and the door is up; when it is not ok, the
+   manager's log says why. `door_image` is the image the running door was made from (null when
+   Docker did not say).
 5. On the website set `AGENT_ISOLATION=containers`, `HERMES_BASE_URL` to the door
    (`http://127.0.0.1:8643` on the same machine), `HERMES_AGENT_KEY_SECRET` to the same value
    as on the manager, and remove `HERMES_API_KEY`. `AGENT_MANAGER_URL` and
@@ -212,6 +215,16 @@ Hermes gateway of the set-up above nor a template profile is needed in this mode
 
 A website and a manager that disagree about `AGENT_ISOLATION` do not half work: the manager
 answers 409 to requests meant for the other way, and users get the outage notice.
+
+### Updating the images
+
+Build them under the same names as in step 1, then restart the agent manager. At its start it
+compares the image the running door was made from with what the name stands for now. When they
+differ it replaces the door, which stops the users' containers once; each comes back with its
+user's next question. `door_image` in the health answer is then what
+`docker image inspect --format '{{.Id}}' bugfinder-door:1` prints. A door whose image cannot be
+looked up is kept, with a warning. A user's container that runs on the older agent image is left
+to finish, and gets the new one with its next start.
 
 ### Moving the storage
 
