@@ -5,6 +5,9 @@ import { MIGRATIONS } from '../../src/db/schema.ts';
 export const BEFORE_CHATS = MIGRATIONS.findIndex((sql) => sql.includes('CREATE TABLE chats'));
 export const FIRST_WITH_CHATS = MIGRATIONS.findIndex((sql) => sql.includes('CREATE TABLE token_use')) + 1;
 
+/** The same for the first version that gave every message a chat, also one stored without it. */
+export const FIRST_WITH_LATE_MESSAGES = MIGRATIONS.findIndex((sql) => sql.includes('CREATE TRIGGER personal_agent_messages_without_chat')) + 1;
+
 /** Brings a database up to `version` only, as the site of that time left it. */
 export function migrateTo(db: Database.Database, version: number): void {
   for (let at = db.pragma('user_version', { simple: true }) as number; at < version; at++) {

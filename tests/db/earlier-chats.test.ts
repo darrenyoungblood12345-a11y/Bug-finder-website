@@ -8,7 +8,7 @@ import { isId } from '../../src/core/ids.ts';
 import type { Store } from '../../src/core/ports.ts';
 import { openStore } from '../../src/db/index.ts';
 import { world } from './helpers.ts';
-import { BEFORE_CHATS, FIRST_WITH_CHATS, addOldChat, addOldProject, addOldUser, migrateTo, oldDatabase, oldWriter } from './old-database.ts';
+import { BEFORE_CHATS, FIRST_WITH_CHATS, FIRST_WITH_LATE_MESSAGES, addOldChat, addOldProject, addOldUser, migrateTo, oldDatabase, oldWriter } from './old-database.ts';
 import type { OldMessage } from './old-database.ts';
 
 const cleanups: Array<() => void> = [];
@@ -176,17 +176,76 @@ describe('messages stored without a chat by a site of the version before chats',
     expect(store.getChat(ALEX, chatId!)).toMatchObject({ createdAt: at(1), lastMessageAt: at(9) });
   });
 
-  it('makes the earlier conversation again when it was deleted before the late message came', () => {
+  it('keeps late messages in a chat of their own when the earlier conversation was deleted, which stays deleted', () => {
     const { path, old } = beforeChats();
     const write = oldWriter(old);
     write.personal(message(ALEX, 'user', 'personal question', 1, 't1'));
+    write.inProject(SHOP, message(ALEX, 'user', 'shop question', 1, 't1'));
     const store = opened(path);
-    const gone = store.getEarlierChat(ALEX, null)!.chatId!;
-    store.deleteChat(ALEX, gone);
+    for (const projectId of [null, SHOP]) store.deleteChat(ALEX, store.getEarlierChat(ALEX, projectId)!.chatId!);
     write.personal(message(ALEX, 'user', 'late question', 3, 't2'));
-    const { chatId } = store.getEarlierChat(ALEX, null)!;
-    expect(chatId).not.toBe(gone);
-    expect(personalIn(store, chatId!)).toEqual(['late question']);
+    write.personal(message(ALEX, 'assistant', 'late answer to what was deleted', 4, 't1'));
+    write.inProject(SHOP, message(ALEX, 'user', 'late shop question', 3, 't2'));
+    write.inProject(SHOP, message(ALEX, 'assistant', 'late shop answer', 4, 't2'));
+    expect(homeless(old)).toEqual({ n: 0 });
+    const late = store.listChats(ALEX, null);
+    const lateInShop = store.listChats(ALEX, SHOP);
+    expect(late).toMatchObject([{ title: EARLIER_CHAT_TITLE, messageCount: 2, createdAt: at(3), lastMessageAt: at(4) }]);
+    expect(lateInShop).toMatchObject([{ title: EARLIER_CHAT_TITLE, messageCount: 2 }]);
+    expect(personalIn(store, late[0]!.id)).toEqual(['late question', 'late answer to what was deleted']);
+    expect(shopIn(store, lateInShop[0]!.id)).toEqual(['late shop question', 'late shop answer']);
+    // No chat takes the place of the deleted one for the pages of that time.
+    expect(store.getEarlierChat(ALEX, null)).toEqual({ chatId: null });
+    expect(store.getEarlierChat(ALEX, SHOP)).toEqual({ chatId: null });
+
+    // Nor when the chat of the late messages is deleted as well and more of them come.
+    store.deleteChat(ALEX, late[0]!.id);
+    write.personal(message(ALEX, 'user', 'later still', 5, 't3'));
+    const again = store.listChats(ALEX, null);
+    expect(again.map((c) => c.messageCount)).toEqual([1]);
+    expect(again[0]!.id).not.toBe(late[0]!.id);
+    expect(store.getEarlierChat(ALEX, null)).toEqual({ chatId: null });
+  });
+
+  it('takes the place of the deleted conversation back from a chat that an earlier version gave it', () => {
+    const { path, old } = beforeChats();
+    const write = oldWriter(old);
+    for (const user of [ALEX, BLAKE]) write.personal(message(user, 'user', 'personal question', 1, `t1${user}`));
+    write.inProject(SHOP, message(ALEX, 'user', 'shop question', 1, 't1'));
+    migrateTo(old, FIRST_WITH_LATE_MESSAGES);
+    addOldChat(old, { id: 'chat_0123456789abcdef', userId: BLAKE, projectId: null, title: 'made by the site', at: at(2) });
+    const gone = old.prepare('SELECT chat_id FROM earlier_chats WHERE user_id = ? AND project_id IS NULL').pluck().get(ALEX);
+    old.prepare('DELETE FROM chats WHERE id = ?').run(gone);
+    write.personal(message(ALEX, 'user', 'late question', 3, 't2'));
+    const replaced = old.prepare('SELECT chat_id FROM earlier_chats WHERE user_id = ? AND project_id IS NULL').pluck().get(ALEX) as string;
+    expect(replaced).toMatch(/^chat_/);
+
+    const store = opened(path);
+    expect(store.getEarlierChat(ALEX, null)).toEqual({ chatId: null });
+    expect(personalIn(store, replaced)).toEqual(['late question']);
+    // More late messages still join it, and the real earlier conversations are where they were.
+    write.personal(message(ALEX, 'assistant', 'late answer', 4, 't2'));
+    write.personal(message(ALEX, 'user', 'later question', 5, 't3'));
+    expect(personalIn(store, replaced)).toEqual(['late question', 'late answer', 'later question']);
+    const ofBlake = store.getEarlierChat(BLAKE, null)!.chatId!;
+    expect(store.listPersonalAgentMessages(BLAKE, { chatId: ofBlake }).map((m) => m.content)).toEqual(['personal question']);
+    expect(shopIn(store, store.getEarlierChat(ALEX, SHOP)!.chatId!)).toEqual(['shop question']);
+  });
+
+  it('tells such a chat by its age as well when the site had made no chat yet', () => {
+    const { path, old } = beforeChats();
+    const write = oldWriter(old);
+    for (const user of [ALEX, BLAKE]) write.personal(message(user, 'user', 'personal question', 1, `t1${user}`));
+    migrateTo(old, FIRST_WITH_LATE_MESSAGES);
+    old
+      .prepare(`INSERT INTO token_use (id, user_id, mode, source, model, created_at) VALUES ('use1', ?, 'fixture', 'personal_agent', 'm', ?)`)
+      .run(BLAKE, at(2));
+    old.prepare('DELETE FROM chats WHERE user_id = ?').run(ALEX);
+    write.personal(message(ALEX, 'user', 'late question', 3, 't2'));
+    const store = opened(path);
+    expect(store.getEarlierChat(ALEX, null)).toEqual({ chatId: null });
+    expect(store.listChats(ALEX, null)).toMatchObject([{ messageCount: 1 }]);
+    expect(store.getEarlierChat(BLAKE, null)).toEqual({ chatId: store.listChats(BLAKE, null)[0]!.id });
   });
 
   it('picks up what was left without a chat by an upgrade that happened before', () => {
@@ -208,11 +267,14 @@ describe('messages stored without a chat by a site of the version before chats',
     expect(store.listChats(ALEX, null)).toMatchObject([{ messageCount: 3, createdAt: at(1), lastMessageAt: at(6) }]);
     expect(personalIn(store, store.getEarlierChat(ALEX, null)!.chatId!)).toEqual(['personal question', 'late personal answer', 'late question']);
     // The chat the site made itself is left alone, although it has the same title.
-    const inShop = store.getEarlierChat(ALEX, SHOP)!.chatId!;
-    expect(store.listChats(ALEX, SHOP).map((c) => [c.id, c.messageCount, c.lastMessageAt])).toEqual([[mine, 0, at(8)], [inShop, 2, at(4)]]);
-    expect(shopIn(store, inShop)).toEqual(['late shop question', 'late shop answer']);
+    const [, late] = store.listChats(ALEX, SHOP);
+    expect(store.listChats(ALEX, SHOP).map((c) => [c.id, c.messageCount, c.lastMessageAt])).toEqual([[mine, 0, at(8)], [late!.id, 2, at(4)]]);
+    expect(shopIn(store, late!.id)).toEqual(['late shop question', 'late shop answer']);
+    // Whether there had been an earlier conversation, deleted since, is still not known there.
+    expect(store.getEarlierChat(ALEX, SHOP)).toEqual({ chatId: null });
     expect(store.listChats(BLAKE, null)).toMatchObject([{ title: EARLIER_CHAT_TITLE, messageCount: 1, createdAt: at(7), lastMessageAt: at(7) }]);
-    expect(store.getEarlierChat(BLAKE, null)).toEqual({ chatId: store.listChats(BLAKE, null)[0]!.id });
+    // Nor for the other user: this chat is newer than one the site made, as a replacement would be.
+    expect(store.getEarlierChat(BLAKE, null)).toEqual({ chatId: null });
   });
 
   it('puts a late answer to a question that is in another chat into that chat', () => {

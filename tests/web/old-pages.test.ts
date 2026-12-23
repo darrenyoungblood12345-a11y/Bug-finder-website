@@ -1,5 +1,5 @@
 import path from 'node:path';
-import type Database from 'better-sqlite3';
+import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { EARLIER_CHAT_TITLE } from '../../src/chats/index.ts';
 import type { AppConfig } from '../../src/config.ts';
@@ -129,6 +129,27 @@ describe.each(PLACES)('a page of the $name from before chats existed', (place) =
     const sent = await ask(alex, `${place.base}/chats/${newer}/ask`, typed);
     expect(chatOf(sent.location)).toBe(newer);
     expect(said(world, place, newer)).toEqual(['something <else> entirely', typed.trim()]);
+  });
+
+  it('asks as well when messages of a site from before chats came after the deletion', async () => {
+    const world = upgraded({ conversation: true });
+    const alex = await signIn(world.app);
+    const [earlier] = chats(world, place);
+    await alex.post(`${place.base}/chats/${earlier!.id}/delete`, { _csrf: await alex.csrf() });
+    // That site is still stopping, and stores what it was asked last.
+    const db = new Database(fixtureConfig(world.dir).databasePath);
+    const late = { id: 'msg_old000000009', userId: ALEX, role: 'user', content: 'a late question about something else', source: 'user', createdAt: new Date().toISOString(), turnId: 't9' } as const;
+    if (place.projectId === null) oldWriter(db).personal(late);
+    else oldWriter(db).inProject(place.projectId, late);
+    db.close();
+    const [kept] = chats(world, place);
+    expect(said(world, place, kept!.id)).toEqual(['a late question about something else']);
+
+    const page = await ask(alex, `${place.base}/ask`, 'and what about that?');
+    expect(page.status).toBe(409);
+    expect(page.body).toContain('Your question was not sent.');
+    expect(page.body).toContain(`formaction="${place.base}/chats/${kept!.id}/ask"`);
+    expect(chats(world, place).map((c) => [c.id, c.messageCount])).toEqual([[kept!.id, 1]]);
   });
 
   it('asks as well when chats exist and it is not known whether an earlier one was deleted', async () => {
