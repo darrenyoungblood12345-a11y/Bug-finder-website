@@ -459,6 +459,11 @@ export interface GitHubProvider {
   discardSnapshot(snapshotId: string): Promise<void>;
   /** The snapshots this website prepared and has not removed. Absent when none are written. */
   listSnapshots?(): string[];
+  /**
+   * Opens a snapshot that was written before SNAPSHOT_SHARED_GROUP was turned on to the worker's
+   * group. Does nothing without the setting, or when the snapshot is shared already or gone.
+   */
+  shareSnapshot?(snapshotId: string): Promise<void>;
 }
 
 // =======================================================================================

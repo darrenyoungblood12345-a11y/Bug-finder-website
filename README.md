@@ -537,12 +537,14 @@ Every request carries `Authorization: Bearer <shared secret>`.
      The same goes for the directory in which missing parents are created.
 
    If the website's own account made `SNAPSHOT_DIR` before the setting was turned on, the
-   website opens it to the directory's group with the next snapshot; that group must be the
-   shared one, so run the `install` line for an existing directory too. Archives written before
-   the setting was turned on keep their private mode, so a worker under another account still
-   cannot read them: a review already queued on one fails, and starting a new review of that
-   commit writes the archive again, readable by the group. Restart both services after changing
-   group membership. On a shared mount the two accounts must see the same group id.
+   website opens it to the directory's group; that group must be the shared one, so run the
+   `install` line for an existing directory too. When it starts with the setting on, the website
+   also opens the archives of reviews that are still waiting or running, and no others. So turn
+   the setting on and restart the website before the worker starts under its own account: a worker
+   that takes a job it cannot read the archive of fails it as `snapshot_invalid`. If
+   `SNAPSHOT_DIR` changes too, move its archives along or let those reviews finish first. Restart
+   both services after changing group membership. On a shared mount the two accounts must see the
+   same group id.
 
 6. Optional: Hermes agents (project agents and personal agents). Follow
    [deploy/hermes/README.md](deploy/hermes/README.md) on the agent host, then set the

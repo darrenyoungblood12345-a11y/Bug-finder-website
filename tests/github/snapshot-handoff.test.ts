@@ -152,3 +152,67 @@ describe('snapshot download redirects', () => {
     await expect(provider.prepareSnapshot(user.id, REPO, SHA1)).resolves.toMatchObject({ snapshotId: expect.any(String) });
   });
 });
+
+describe('archives written before SNAPSHOT_SHARED_GROUP was turned on', () => {
+  const ID = 'b'.repeat(64);
+  const mode = (file: string) => fs.lstatSync(file).mode & 0o7777;
+
+  /** A private snapshot directory with one archive, and a provider with the setting on. */
+  function turnedOn() {
+    const snapshotDir = path.join(tempDir('bf-snap'), 'snapshots');
+    fs.mkdirSync(snapshotDir, { mode: 0o700 });
+    const file = path.join(snapshotDir, `${ID}.tar.gz`);
+    fs.writeFileSync(file, 'queued archive', { mode: 0o600 });
+    return { ...setup(direct, { sharedGroup: true, snapshotDir }), file };
+  }
+
+  it('are opened to the group of the directory, and so is the directory', async () => {
+    const { provider, snapshotDir, file } = turnedOn();
+    // Only root may hand a directory to any group; the other groups of this account do as well.
+    const group = process.getuid?.() === 0 ? 54_321 : (process.getgroups?.().find((gid) => gid !== process.getgid?.()) ?? process.getgid!());
+    fs.chownSync(snapshotDir, process.getuid!(), group);
+    await provider.shareSnapshot!(ID);
+    expect(mode(snapshotDir)).toBe(0o2750);
+    expect(mode(file)).toBe(0o640);
+    expect(fs.statSync(file).gid).toBe(group);
+    expect(fs.readFileSync(file, 'utf8')).toBe('queued archive');
+    await provider.shareSnapshot!(ID);
+    expect(mode(file)).toBe(0o640);
+  });
+
+  it('stay private without the setting', async () => {
+    const { snapshotDir, file } = turnedOn();
+    await setup(direct, { snapshotDir }).provider.shareSnapshot!(ID);
+    expect([mode(snapshotDir), mode(file)]).toEqual([0o700, 0o600]);
+  });
+
+  it('are left to the lab to report when they are gone, and nothing is created', async () => {
+    const snapshotDir = path.join(tempDir('bf-snap'), 'snapshots');
+    const { provider } = setup(direct, { sharedGroup: true, snapshotDir });
+    await expect(provider.shareSnapshot!(ID)).resolves.toBeUndefined();
+    await expect(provider.shareSnapshot!('../../etc/passwd')).resolves.toBeUndefined();
+    expect(fs.existsSync(snapshotDir)).toBe(false);
+  });
+
+  it.each([
+    ['a link to another file', (file: string, other: string) => fs.symlinkSync(other, file)],
+    ['a second name of another file', (file: string, other: string) => fs.linkSync(other, file)],
+    ['a directory', (file: string) => fs.mkdirSync(file, { mode: 0o700 })],
+  ])('are not opened when the name is %s', async (_name, plant) => {
+    const { provider, snapshotDir, file } = turnedOn();
+    const other = path.join(path.dirname(snapshotDir), 'private');
+    fs.writeFileSync(other, 'private', { mode: 0o600 });
+    fs.rmSync(file);
+    plant(file, other);
+    const before = [mode(other), mode(file), mode(snapshotDir)];
+    await expect(provider.shareSnapshot!(ID)).rejects.toThrow();
+    expect([mode(other), mode(file), mode(snapshotDir)]).toEqual(before);
+  });
+
+  it.runIf(process.getuid?.() === 0)('are not opened when they belong to another account', async () => {
+    const { provider, file } = turnedOn();
+    fs.chownSync(file, 54_321, 54_321);
+    await expect(provider.shareSnapshot!(ID)).rejects.toThrow();
+    expect(mode(file)).toBe(0o600);
+  });
+});

@@ -154,6 +154,32 @@ async function openToGroup(dir: string, config: AppConfig, wanted: (mode: number
 }
 
 /**
+ * Lets the group of the snapshot directory read an archive that was written while the hand-off was
+ * private. Only a plain file of the website's own, with no second name, is changed, and through the
+ * open file: whatever else lies under the name keeps its mode. An archive that is gone is left to
+ * the lab to report.
+ */
+async function openArchiveToGroup(file: string, config: AppConfig): Promise<void> {
+  // Not blocking, in case the name leads to a pipe.
+  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  });
+  if (handle === null) return;
+  try {
+    const opened = await handle.stat();
+    if (!opened.isFile() || opened.nlink !== 1 || opened.uid !== process.getuid?.()) throw new Error('The snapshot is not a file of the website\'s own');
+    await ensureSnapshotDir(config);
+    // The group first: the archive may still have the website's own one, which is not to read it.
+    const { gid } = await fs.stat(config.snapshotDir);
+    if (opened.gid !== gid) await handle.chown(opened.uid, gid);
+    if ((opened.mode & 0o040) === 0) await handle.chmod((opened.mode & 0o777) | 0o040);
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
  * An empty gzip member (RFC 1952) with a comment that nobody else has. A gzip file may have several
  * members, so at the end of an archive it changes nothing about the contents, and gives the file a
  * digest of its own.
@@ -561,5 +587,10 @@ export function createRealGitHubProvider(deps: { config: AppConfig; store: Store
     },
 
     listSnapshots: () => deps.store.listSnapshotArchives(),
+
+    async shareSnapshot(snapshotId) {
+      if (config.snapshotSharedGroup !== true || !SNAPSHOT_ID_PATTERN.test(snapshotId)) return;
+      await openArchiveToGroup(archivePath(snapshotId), config);
+    },
   };
 }

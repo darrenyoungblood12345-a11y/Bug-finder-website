@@ -242,6 +242,15 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     return task;
   }
 
+  /** The worker may have been given an account of its own after the snapshot was written. */
+  async function shareSnapshot(snapshotId: string): Promise<void> {
+    try {
+      await github.shareSnapshot?.(snapshotId);
+    } catch (err) {
+      logger.warn(`reviews: a snapshot could not be opened to the lab worker's group, so a worker under another account cannot read it: ${errorLabel(err)}`);
+    }
+  }
+
   /**
    * The commits a new run needs relations for: the most recent distinct run commits, plus
    * the commits on which a currently open finding was observed since it was last resolved,
@@ -537,6 +546,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       return failed ?? store.getRunUnscoped(stored.id) ?? stored;
     }
     const { request, rebuilt, otherNames } = found;
+    await shareSnapshot(stored.snapshotId);
     const { run, submission } = beginResubmission(stored);
     let accepted: JobAcceptedV1;
     try {
@@ -828,6 +838,8 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       // What a crash left behind: the snapshot of a review that ended, or that was never recorded.
       // Those that active runs still need are kept.
       for (const snapshotId of github.listSnapshots?.() ?? []) void discardSnapshot(snapshotId);
+      // The lab may start a job it has queued at any moment, and then reads the snapshot.
+      for (const snapshotId of new Set(store.listActiveRuns().map((run) => run.snapshotId))) void shareSnapshot(snapshotId);
     },
 
     async syncRun(userId: string, runId: string): Promise<Run | null> {
