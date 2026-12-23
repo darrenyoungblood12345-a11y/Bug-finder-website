@@ -472,12 +472,12 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
 
   /**
    * The request recorded with the run; runs recorded before requests were kept get theirs
-   * rebuilt from the row (`rebuilt`), which only matches the original while the project's
-   * repository name is unchanged.
+   * rebuilt from the row (`rebuilt`). That matches the original only with the name the repository
+   * had then: `otherNames` are the ones it may have had instead of its present one.
    */
-  function labRequestFor(run: Run): { request: JobRequestV1; rebuilt: boolean } | null {
+  function labRequestFor(run: Run): { request: JobRequestV1; rebuilt: boolean; otherNames: string[] } | null {
     const stored = store.getRunLabRequest(run.id);
-    if (stored) return { request: stored, rebuilt: false };
+    if (stored) return { request: stored, rebuilt: false, otherNames: [] };
     const project = store.getProject(run.userId, run.projectId);
     if (!project) return null;
     const request: JobRequestV1 = {
@@ -489,7 +489,26 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       checks: run.checksRequested,
       submitted_at: run.createdAt,
     };
-    return { request, rebuilt: true };
+    return { request, rebuilt: true, otherNames: store.listRepoNames(project.id).filter((name) => name !== project.repoFullName) };
+  }
+
+  /**
+   * Submits a request that may have been submitted before. A conflict means that the lab has a job
+   * under the key, for a request that differs. For a rebuilt one that is the repository's name, so
+   * the other names are tried until the lab recognises its job. That cannot start a second one:
+   * under this key the lab takes nothing else.
+   */
+  async function submitAgain(request: JobRequestV1, otherNames: string[]): Promise<JobAcceptedV1> {
+    const names = [...otherNames];
+    for (;;) {
+      try {
+        return await lab.submit(request);
+      } catch (err) {
+        const name = err instanceof LabRejectedError && err.labCode === 'idempotency_conflict' ? names.shift() : undefined;
+        if (name === undefined) throw err;
+        request = { ...request, source: { ...request.source, repository: name } };
+      }
+    }
   }
 
   /**
@@ -506,20 +525,21 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       if (failed) await discardSnapshot(failed.snapshotId);
       return failed ?? store.getRunUnscoped(stored.id) ?? stored;
     }
-    const { request, rebuilt } = found;
+    const { request, rebuilt, otherNames } = found;
     const { run, submission } = beginResubmission(stored);
     let accepted: JobAcceptedV1;
     try {
-      accepted = await lab.submit(request);
+      accepted = await submitAgain(request, otherNames);
     } catch (err) {
       if (err instanceof LabRejectedError && submitErrorKind(err) === 'refused') {
-        // The lab compares everything but the submission time for a repeated key: a rebuilt
-        // request that conflicts is one that can no longer be rebuilt as it was first sent.
+        // The lab has the job, and names it only to the request it was first sent with: nothing on
+        // record says what that was, and nothing later will.
         const failure =
           rebuilt && err.labCode === 'idempotency_conflict'
             ? {
                 code: 'lab_request_not_kept',
-                message: 'This review was recorded before its request was kept, and the request could not be rebuilt as it was first sent (the repository may have been renamed), so the lab could not be asked about it again.',
+                message:
+                  'The lab has a job for this review, but its result cannot be fetched: the review was recorded before its request was kept, and the request could not be rebuilt as it was first sent (the repository may have been renamed). What the job found is not known here. Start a new review of this commit.',
               }
             : { code: 'lab_refused', message: refusedMessage(err.labCode) };
         const failed = endRefused(run, submission, failure);

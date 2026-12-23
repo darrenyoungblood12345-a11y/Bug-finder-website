@@ -482,7 +482,10 @@ Every request carries `Authorization: Bearer <shared secret>`.
   fails such a run; a linked job the lab no longer knows fails as
   `lab_lost_job`. A refusal speaks only for the attempt it answers: when two website
   processes overlap (an update, for example) and the other one linked the job, or its attempt
-  has no answer yet or lost it, the run is kept and followed.
+  has no answer yet or lost it, the run is kept and followed. A run from the release that did not
+  keep the exact job yet can only be linked with the name its repository had then; if the
+  repository was renamed since and no record holds the old name, the run fails as
+  `lab_request_not_kept`, and the review has to be started again.
 
 ## Live mode
 

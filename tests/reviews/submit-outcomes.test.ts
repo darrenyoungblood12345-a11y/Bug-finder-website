@@ -11,7 +11,7 @@ import type { LabEngine } from '../../src/lab/ports.ts';
 import { RequestTokenConflictError, idempotencyKeyFor } from '../../src/reviews/index.ts';
 import { fixtureSnapshotId } from '../../fixtures/manifest.ts';
 import { ALL_CHECKS, C1, C2, COOKIE, SHOP, cookieResult, quietLogger, scriptedLab, service, token, world } from './helpers.ts';
-import type { Script } from './helpers.ts';
+import type { Script, World } from './helpers.ts';
 
 function deferred<T = void>() {
   let resolve!: (value: T) => void;
@@ -215,22 +215,24 @@ describe('page reloads during a slow sync join it', () => {
 });
 
 describe('a run recorded before requests were kept, on a renamed repository', () => {
-  it('fails as a request that could not be rebuilt, not as a lab refusal', async () => {
+  /** A run without a request on record whose job the lab took under the name the repository had then. */
+  function legacyRun(firstName = SHOP.fullName) {
     const w = world();
     const engine = fixtureEngine();
-    const reviews = service(w, createInProcessLabAdapter(engine));
+    const inner = createInProcessLabAdapter(engine);
+    const sent: string[] = [];
+    const lab: LabAdapter = { ...inner, submit: (request) => (sent.push(request.source.repository), inner.submit(request)) };
     const idempotencyKey = idempotencyKeyFor(w.alex.id, w.shop.id, token());
-    const request: JobRequestV1 = {
+    const accepted = engine.submit({
       contract_version: CONTRACT_VERSION,
       idempotency_key: idempotencyKey,
       mode: 'fixture',
       subject: { user_ref: w.alex.id, project_ref: w.shop.id },
-      source: { repository: SHOP.fullName, commit_sha: C1, snapshot_id: SNAPSHOT_C1 },
+      source: { repository: firstName, commit_sha: C1, snapshot_id: SNAPSHOT_C1 },
       checks: ALL_CHECKS,
       submitted_at: '2026-12-19T11:59:59.000Z',
-    };
-    engine.submit(request);
-    const legacy = w.store.createRun({
+    } satisfies JobRequestV1);
+    const run = w.store.createRun({
       projectId: w.shop.id,
       userId: w.alex.id,
       mode: 'fixture',
@@ -242,15 +244,82 @@ describe('a run recorded before requests were kept, on a renamed repository', ()
       snapshotId: SNAPSHOT_C1,
       commitRelations: {},
     });
-    // The repository was renamed on GitHub after the run was recorded.
-    w.store.createProject({ mode: 'fixture', installationId: null, defaultBranch: 'main', userId: w.alex.id, repoId: SHOP.id, repoFullName: 'example/renamed-shop' });
-
     w.clock.advance(3_600_000);
+    const rename = (repoFullName: string) => w.store.createProject({ mode: 'fixture', installationId: null, defaultBranch: 'main', userId: w.alex.id, repoId: SHOP.id, repoFullName });
+    return { w, engine, reviews: service(w, lab), sent, accepted, run, rename };
+  }
+
+  it('is linked to its job with the name the repository had, however often it was renamed since', async () => {
+    const ctx = legacyRun();
+    ctx.rename('example/renamed-shop');
+    ctx.rename('example/renamed-again');
+    await ctx.engine.idle();
+    await ctx.reviews.syncActiveRuns();
+    expect(ctx.w.store.getRunUnscoped(ctx.run.id)).toMatchObject({ state: 'complete', labJobId: ctx.accepted.job_id, failure: null });
+    expect(ctx.w.store.getRunReport(ctx.w.alex.id, ctx.run.id)?.checks).toHaveLength(ALL_CHECKS.length);
+    expect(ctx.sent[0]).toBe('example/renamed-again');
+    expect(ctx.sent.at(-1)).toBe(SHOP.fullName);
+  });
+
+  it.each([
+    ["another user's project of the same repository", (w: World) => w.store.createProject({ mode: 'fixture', installationId: null, defaultBranch: 'main', userId: w.blake.id, repoId: SHOP.id, repoFullName: 'example/first-name' })],
+    [
+      'the request of a later run',
+      (w: World) => {
+        const idempotencyKey = idempotencyKeyFor(w.alex.id, w.shop.id, token());
+        const labRequest: JobRequestV1 = {
+          contract_version: CONTRACT_VERSION,
+          idempotency_key: idempotencyKey,
+          mode: 'fixture',
+          subject: { user_ref: w.alex.id, project_ref: w.shop.id },
+          source: { repository: 'example/first-name', commit_sha: C2, snapshot_id: SNAPSHOT_C1 },
+          checks: [COOKIE],
+          submitted_at: '2026-12-19T12:00:00.000Z',
+        };
+        const later = w.store.createRun({ projectId: w.shop.id, userId: w.alex.id, mode: 'fixture', commitSha: C2, commitSummary: 'x', commitCommittedAt: null, checksRequested: [COOKIE], idempotencyKey, snapshotId: SNAPSHOT_C1, commitRelations: {}, labRequest });
+        w.store.updateRun(later.id, { state: 'complete', reconciled: true });
+      },
+    ],
+    ["the operator's approval", (w: World) => w.store.bindApprovedRepo('https://api.github.com', 'example/first-name', SHOP.id)],
+  ])('finds the name in %s when the project itself never had it on record', async (_where, record) => {
+    const ctx = legacyRun('example/first-name');
+    record(ctx.w);
+    await ctx.engine.idle();
+    await ctx.reviews.syncActiveRuns();
+    expect(ctx.w.store.getRunUnscoped(ctx.run.id)).toMatchObject({ state: 'complete', labJobId: ctx.accepted.job_id });
+  });
+
+  it('says that the lab has a job when no name on record fits, and starts no second one', async () => {
+    const ctx = legacyRun('example/name-nobody-recorded');
+    ctx.rename('example/renamed-shop');
+    await ctx.reviews.syncActiveRuns();
+    const ended = ctx.w.store.getRunUnscoped(ctx.run.id)!;
+    expect(ended).toMatchObject({ state: 'failed', labJobId: null, failure: { code: 'lab_request_not_kept' } });
+    expect(ended.failure?.message).toMatch(/^The lab has a job for this review, but its result cannot be fetched/);
+    expect(ctx.sent).toEqual(['example/renamed-shop', SHOP.fullName]);
+    await ctx.engine.idle();
+    expect(ctx.engine.health()).toMatchObject({ queued: 0, running: 0 });
+  });
+
+  it('goes on waiting when the lab stops answering in the middle, and finds the job later', async () => {
+    const ctx = legacyRun();
+    ctx.rename('example/renamed-shop');
+    const lab = createInProcessLabAdapter(ctx.engine);
+    let calls = 0;
+    const failing: LabAdapter = {
+      ...lab,
+      async submit(request) {
+        calls += 1;
+        if (calls === 2) throw new LabUnavailableError();
+        return lab.submit(request);
+      },
+    };
+    const reviews = service(ctx.w, failing);
     await reviews.syncActiveRuns();
-    const synced = w.store.getRunUnscoped(legacy.id)!;
-    expect(synced.state).toBe('failed');
-    expect(synced.failure?.code).toBe('lab_request_not_kept');
-    expect(synced.failure?.message).toMatch(/could not be rebuilt/);
+    expect(ctx.w.store.getRunUnscoped(ctx.run.id)).toMatchObject({ state: 'queued', failure: null });
+    await ctx.engine.idle();
+    await reviews.syncActiveRuns();
+    expect(ctx.w.store.getRunUnscoped(ctx.run.id)).toMatchObject({ state: 'complete', labJobId: ctx.accepted.job_id });
   });
 });
 

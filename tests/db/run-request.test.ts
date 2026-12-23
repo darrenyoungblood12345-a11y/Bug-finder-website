@@ -114,3 +114,25 @@ describe('a recorded run is never removed', () => {
     expect(store.listRunsBeingSubmitted().map((r) => r.id)).toEqual([other.id]);
   });
 });
+
+describe('the names a repository has had', () => {
+  it('are kept when it is renamed, also by a site of an earlier version, and are not those of another repository', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bug-finder-db-'));
+    dirs.push(dir);
+    const path = join(dir, 'store.sqlite');
+    const store = openStore({ path });
+    const user = store.ensureFixtureUser({ login: 'alice', displayName: 'Alice' });
+    const shop = { userId: user.id, mode: 'fixture' as const, repoId: 1, installationId: null, defaultBranch: 'main' };
+    const project = store.createProject({ ...shop, repoFullName: 'demo/first' });
+    store.createProject({ ...shop, repoId: 2, repoFullName: 'demo/unrelated' });
+    expect(store.listRepoNames(project.id)).toEqual(['demo/first']);
+
+    store.updateProjectRepo(project.id, { repoFullName: 'demo/second', defaultBranch: 'main', installationId: null });
+    const earlier = new Database(path);
+    earlier.prepare('UPDATE projects SET repo_full_name = ?, default_branch = ?, installation_id = ? WHERE id = ?').run('demo/third', 'main', null, project.id);
+    earlier.close();
+    store.createProject({ ...shop, repoFullName: 'demo/fourth' });
+    expect(store.listRepoNames(project.id)).toEqual(['demo/third', 'demo/second', 'demo/first', 'demo/fourth']);
+    store.close();
+  });
+});

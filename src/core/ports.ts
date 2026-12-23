@@ -193,6 +193,11 @@ export interface Store {
   /** System use: the job request recorded with the run, or null for runs recorded before requests were kept. */
   getRunLabRequest(runId: string): JobRequestV1 | null;
   /**
+   * System use: the names this project's repository is known to have or to have had, the present
+   * one included, the most likely ones for an old request first.
+   */
+  listRepoNames(projectId: string): string[];
+  /**
    * System use: records that the run's request is about to be sent to the lab, and returns the id
    * of this attempt. It stays on record until it is ended, also across a crash.
    * `sentAt` (default: now) is for an attempt that was made without being recorded.

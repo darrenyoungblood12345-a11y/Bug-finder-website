@@ -204,6 +204,21 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     deleteSubmission: db.prepare('DELETE FROM run_submissions WHERE id = ?'),
     deleteSubmissionsForRun: db.prepare('DELETE FROM run_submissions WHERE run_id = ?'),
     runsWithSubmissions: db.prepare('SELECT * FROM runs WHERE id IN (SELECT run_id FROM run_submissions) ORDER BY created_at, rowid'),
+    // Everywhere a name of the project's repository can be on record: renames, the projects of other
+    // users, the requests of other runs, and the operator's approvals (which are in lower case).
+    repoNames: db
+      .prepare(
+        `WITH same AS (SELECT o.id, o.repo_id, o.repo_full_name FROM projects p JOIN projects o ON o.mode = p.mode AND o.repo_id = p.repo_id WHERE p.id = ?)
+         SELECT name FROM (
+           SELECT 1 AS place, f.rowid AS at, f.full_name AS name FROM project_former_names f WHERE f.project_id IN (SELECT id FROM same)
+           UNION ALL SELECT 2, 0, repo_full_name FROM same
+           UNION ALL SELECT 3, r.rowid, CASE WHEN json_valid(r.lab_request) THEN json_extract(r.lab_request, '$.source.repository') END
+             FROM runs r WHERE r.project_id IN (SELECT id FROM same) AND r.lab_request IS NOT NULL
+           UNION ALL SELECT 4, b.rowid, b.full_name FROM approved_repo_bindings b WHERE b.repo_id IN (SELECT repo_id FROM same)
+         ) WHERE name IS NOT NULL
+         GROUP BY name ORDER BY MIN(place), MAX(at) DESC LIMIT 20`,
+      )
+      .pluck(),
     runById: db.prepare('SELECT * FROM runs WHERE id = ?'),
     runByIdempotencyKey: db.prepare('SELECT * FROM runs WHERE idempotency_key = ?'),
     runOwned: db.prepare(
@@ -759,6 +774,10 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     getRunLabRequest(runId) {
       const row = q.runLabRequest.get(runId) as { lab_request: string | null } | undefined;
       return row?.lab_request ? (JSON.parse(row.lab_request) as JobRequestV1) : null;
+    },
+
+    listRepoNames(projectId) {
+      return q.repoNames.all(projectId) as string[];
     },
 
     beginSubmission(runId, sentAt) {
