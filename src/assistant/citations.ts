@@ -185,8 +185,10 @@ const UNTIL = /\b(?:until|till|before)\b/i;
 const NEGATION = /\b(?:not|no|never|neither|nor|without|cannot|nothing|none)\b|n't\b|\bunless\b|\bif\b/i;
 /** An answer word opening a clause ("No, it is still open."): it answers a question, it negates nothing. */
 const ANSWER_WORD = /^\s*(?:yes|no|nope|partly|partially)\s*[,.:;!-]/i;
-/** A whole "yes" or "no" to the question before it. */
-const YES_NO = /^\W*(yes|no|nope)\s*(?:[,.:;!-]|$)/i;
+/** The word that opens an answer to a yes-or-no question. */
+export const OPENING_ANSWER = /^\W*(yes|yep|yeah|correct|no|nope)\b/i;
+/** A whole "yes" or "no" to the question before it, or "Yes it is". */
+const YES_NO = new RegExp(`${OPENING_ANSWER.source}(?:\\s*(?:[,.:;!-]|$)|\\s+(?:it|that|this|they|both)\\s+(?:is|are|was|were|has|have|did|does|do)\\W*$)`, 'i');
 /** Questions a "yes" to which states no outcome: "Can it be fixed?", "How was it fixed?". */
 const NOT_ABOUT_STATE = /\b(?:can|could|should|would|will|may|might|must|how|why|what|which|when|who|if)\b/i;
 /** A clause that repeats the claim before it about something else: "the input check did too", "and so did X". */
@@ -855,9 +857,16 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
     const state = sentence.replace(/^.*\b(?:if|whether)\s/i, '');
     return NOT_ABOUT_STATE.test(state) ? null : read(state);
   };
+  // "Is [fnd_...] fixed? Thanks!" and "Tell me whether [fnd_...] is fixed." can be answered with
+  // "yes" too, but what that answers is not certain enough to check it.
+  const askedEarlier = (sentences: string[]) => {
+    const asking = sentences.findLast((s) => QUESTION.test(s) || /\b(?:if|whether)\b/i.test(s));
+    const about = asking === undefined ? null : askedBy(asking);
+    return about && { ...about, unread: true };
+  };
   const userAsked = collapseSpace(question).trim();
   const lastAsked = userAsked.split(SENTENCE_BREAK).at(-1) ?? '';
-  let asked = /[.!][*_"')\]]{0,3}$/.test(lastAsked) ? null : askedBy(lastAsked); // people leave out the question mark
+  let asked = /[.!][*_"')\]]{0,3}$/.test(lastAsked) ? askedEarlier(userAsked.split(SENTENCE_BREAK)) : askedBy(lastAsked); // people leave out the question mark
   // The same question for the verifier, which reads it only when it is all the user wrote.
   let verifiable: string | undefined = QUESTION.test(userAsked) && !SENTENCE_BREAK.test(userAsked) ? userAsked : undefined;
   let carryIntoList: Cited[] = [];
@@ -910,7 +919,7 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
         const yesNo = answering && facts.claims.length === 0 && (answering.claims.length > 0 || answering.cited.length > 0) ? YES_NO.exec(clause) : null;
         if (yesNo && answering) {
           const about = answering;
-          const no = yesNo[1]!.toLowerCase() !== 'yes';
+          const no = /^no/i.test(yesNo[1]!);
           // It rests on the records cited beside it, else on those of the question, else on those
           // of the sentence after it ("Yes. [fnd_...] was fixed."), which can support it only.
           let restOn = own.length > 0 ? own : about.cited;

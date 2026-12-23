@@ -1,4 +1,4 @@
-import { collapseSpace, readStatements } from '../assistant/citations.ts';
+import { OPENING_ANSWER, collapseSpace, readStatements } from '../assistant/citations.ts';
 import type { ClaimCheck, Statement } from '../assistant/citations.ts';
 import type { Project } from '../core/types.ts';
 import { mentionsIn } from './names.ts';
@@ -49,7 +49,7 @@ function readNeutral(text: string, mentions: readonly Mention[], supplied: Perso
 
 /** Whether a statement is the "yes" or "no" a reply opens with, so that it is about what the question names. */
 function answersQuestion(body: string, s: Statement): boolean {
-  return body.slice(0, s.from).trim() === '' && /^\W*(?:yes|no|nope)\b/i.test(body.slice(s.from, s.to));
+  return body.slice(0, s.from).trim() === '' && OPENING_ANSWER.test(body.slice(s.from, s.to));
 }
 
 /**
