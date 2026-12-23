@@ -24,6 +24,10 @@ export const STATS_READ_MS = 10_000;
 const MARKER = '.bug-finder-agent';
 /** Most entries of the agent homes that are looked at to add up their size. With more, only a part is known. */
 const MAX_ENTRIES = 500_000;
+/** After so many entries the manager gets to do its other work: setting an agent up never waits for a page. */
+const ENTRIES_AT_ONCE = 100;
+/** Adding up ends this long (ms) before a read must be over, so that the memory is answered in any case. */
+const ANSWER_MS = 1000;
 
 export interface MemoryFileRead {
   text: string;
@@ -141,14 +145,15 @@ function readPlainFile(file: string): MemoryFileRead | null {
   }
 }
 
-/** Kilobytes on disk under some folders, links counted as links and never followed. Not complete when a part could not be looked at. */
-function diskKb(roots: readonly string[]): { usedKb: number; complete: boolean } {
+/** Kilobytes on disk under some folders, links counted as links and never followed. Not complete when a part could not be looked at, or when `stop` said to end before that. */
+async function diskKb(roots: readonly string[], stop: () => boolean): Promise<{ usedKb: number; complete: boolean }> {
   let blocks = 0;
   let left = MAX_ENTRIES;
   let complete = true;
   const pending = [...roots];
   while (pending.length > 0) {
-    if (left === 0) {
+    if (left % ENTRIES_AT_ONCE === 0) await new Promise((resolve) => setImmediate(resolve));
+    if (left === 0 || stop()) {
       complete = false;
       break;
     }
@@ -181,12 +186,13 @@ function readProfileAgent(profilesDir: string, name: string): AgentStatsRead {
 /**
  * Without containers: the homes of the agents named, read by the agent manager's own account.
  * `profilesDir` is the manager's; the names must have been checked (`statsAgentNames`).
+ * `caller` aborts when nobody waits for the answer any more.
  */
-export function readProfileStats(profilesDir: string, names: readonly string[]): HostStatsRead {
+export async function readProfileStats(profilesDir: string, names: readonly string[], caller?: AbortSignal, now: () => number = Date.now): Promise<HostStatsRead> {
+  const until = now() + STATS_READ_MS - ANSWER_MS;
   // The template every agent is made from is in it as well, so a folder that is not there means
   // a home that is not mounted or not set up, not a user without agents.
   if (fs.statSync(profilesDir, { throwIfNoEntry: false })?.isDirectory() !== true) throw new Error('the folder of the agent homes is not there');
-  const size = diskKb(names.filter((name) => agentKindOf(name) !== null).map((name) => path.join(profilesDir, name)).filter(isRealDir));
   let agents: AgentStatsRead[] | null;
   try {
     agents = names.map((name) => readProfileAgent(profilesDir, name));
@@ -194,7 +200,8 @@ export function readProfileStats(profilesDir: string, names: readonly string[]):
     // Something is there that cannot be read. That is not an agent without a memory.
     agents = null;
   }
-  return { ...size, agents };
+  const homes = names.filter((name) => agentKindOf(name) !== null).map((name) => path.join(profilesDir, name)).filter(isRealDir);
+  return { ...(await diskKb(homes, () => caller?.aborted === true || now() >= until)), agents };
 }
 
 /** How a read goes over the wire from the agent manager to the website. */

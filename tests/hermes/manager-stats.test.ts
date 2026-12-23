@@ -118,13 +118,45 @@ describe('agent manager: the stats read for agents kept as profiles', () => {
   it('says so, and nothing about the host, when the homes cannot be read', async () => {
     const { app, profiles, errors } = profilesManager({ [OWN]: {} });
     // More entries than a read looks at.
-    const provisioner = { templatePresent: () => true, ensure: async () => ({ created: false }), reconcileAll: async () => ({ checked: 0, updated: 0, failed: 0 }), readStats: () => { throw new Error(`EACCES: ${profiles}`); } };
+    const provisioner = { templatePresent: () => true, ensure: async () => ({ created: false }), reconcileAll: async () => ({ checked: 0, updated: 0, failed: 0 }), readStats: async () => { throw new Error(`EACCES: ${profiles}`); } };
     const broken = createManagerServer({ provisioner, sharedSecret: MANAGER_SECRET, onError: (m) => errors.push(m) });
     const res = await broken.inject({ method: 'GET', url: MANAGER_ROUTES.stats([OWN]), headers: auth });
     expect([res.statusCode, res.json()]).toEqual([503, { error: { code: 'read_failed', message: 'The agent homes could not be read.' } }]);
     expect(res.body).not.toContain(profiles);
     expect(errors).toEqual([`stats: the agent homes could not be read: EACCES: ${profiles}`]);
     await app.close();
+  });
+
+  it('hands the read a signal that its caller is gone, and does not log one that was given up as incomplete', async () => {
+    const errors: string[] = [];
+    let left: () => void = () => undefined;
+    let arrived: () => void = () => undefined;
+    const provisioner = {
+      templatePresent: () => true,
+      ensure: async () => ({ created: false }),
+      reconcileAll: async () => ({ checked: 0, updated: 0, failed: 0 }),
+      readStats: async (names: string[], caller?: AbortSignal) => {
+        arrived();
+        await new Promise<void>((resolve) => caller!.addEventListener('abort', () => resolve()));
+        setImmediate(() => left());
+        return { ...emptyStats(names), complete: false };
+      },
+    };
+    const app = createManagerServer({ provisioner, sharedSecret: MANAGER_SECRET, onError: (m) => errors.push(m) });
+    const base = await app.listen({ host: '127.0.0.1', port: 0 });
+    try {
+      const page = new AbortController();
+      const under = new Promise<void>((resolve) => (arrived = resolve));
+      const over = new Promise<void>((resolve) => (left = resolve));
+      const waiting = fetch(`${base}${MANAGER_ROUTES.stats([OWN])}`, { headers: auth, signal: page.signal }).catch(() => 'gave up');
+      await under;
+      page.abort();
+      expect(await waiting).toBe('gave up');
+      await over;
+      expect(errors).toEqual([]);
+    } finally {
+      await app.close();
+    }
   });
 
   it('refuses the read of a user container: this manager keeps agents the other way', async () => {

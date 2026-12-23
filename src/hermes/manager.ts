@@ -104,8 +104,8 @@ export interface AgentProvisioner {
    * `failed` counts homes that could not be: each is logged, and its files are as they were.
    */
   reconcileAll(): Promise<{ checked: number; updated: number; failed: number }>;
-  /** For the stats page: the size of the homes of the agents named, and their memory. Only reads; a name without a home reads as not set up. */
-  readStats(names: string[]): HostStatsRead;
+  /** For the stats page: the size of the homes of the agents named, and their memory. Only reads; a name without a home reads as not set up. `caller` aborts when nobody waits for it any more. */
+  readStats(names: string[], caller?: AbortSignal): Promise<HostStatsRead>;
 }
 
 /** The only variables the `hermes` command gets: none of the manager's own secrets. */
@@ -318,7 +318,7 @@ export function createAgentProvisioner(options: ProvisionerOptions): AgentProvis
       return inTurn(() => ensureNow(name, kind));
     },
     reconcileAll: () => inTurn(reconcileAllNow),
-    readStats: (names) => readProfileStats(profilesDir, names),
+    readStats: (names, caller) => readProfileStats(profilesDir, names, caller),
   };
 }
 
@@ -434,9 +434,10 @@ export function createManagerServer(options: { provisioner?: AgentProvisioner; c
   app.get<{ Querystring: { agent?: unknown } }>('/v1/stats', async (request, reply) => {
     const names = statsAgentNames(request.query.agent);
     if (names === null) return sendError(reply, 400, 'invalid_name', 'Not the names of agents.');
+    const caller = whenGone(reply);
     try {
-      const read = profiles.readStats(names);
-      if (!read.complete) options.onError?.('stats: not all of the agent homes asked about could be measured');
+      const read = await profiles.readStats(names, caller);
+      if (!read.complete && !caller.aborted) options.onError?.('stats: not all of the agent homes asked about could be measured');
       if (read.agents === null) options.onError?.('stats: the memory of the agents asked about could not be read');
       return statsReply('profiles', read, null, new Date().toISOString());
     } catch (err) {
