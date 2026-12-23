@@ -5,7 +5,7 @@ import type { ModelClient } from '../../core/ports.ts';
 import { checkResultSchema, SEVERITIES } from '../contract.ts';
 import type { CheckRef, CheckResultV1, ObservationV1, Severity } from '../contract.ts';
 import type { SourceFile, SourceReviewer, SourceReviewInput } from '../ports.ts';
-import { hideLiterals, modeForFile, redactText, redactWindow, valueScrubber } from '../redact.ts';
+import { hideLiterals, isHarmlessLiteral, modeForFile, redactText, redactWindow, valueScrubber } from '../redact.ts';
 import type { Scrubber } from '../redact.ts';
 import { clipText, elapsedMs, EXPORT_IGNORE_NOTE, isExportIgnore, noVerdictResult, omittedCoverage, sourceCoverage } from './common.ts';
 
@@ -254,7 +254,7 @@ function citedValueScrubber(file: ReviewedFile, line: number): Scrubber {
   const mode = modeForFile(file.path);
   const cited = hideLiterals(file.lines[line - 1] ?? '', mode).hidden;
   const nearby = file.lines.slice(Math.max(0, line - 1 - NEARBY_LINES), line + NEARBY_LINES).flatMap((text) => hideLiterals(text, mode).hidden);
-  const parts = nearby.flatMap((value) => [value, ...value.split(/[\s:;,=@&|/?'"`()<>{}[\]]+/)]).filter((part) => /[0-9]/.test(part));
+  const parts = nearby.flatMap((value) => [value, ...value.split(/[\s:;,=@&|/?'"`()<>{}[\]]+/)]).filter((part) => /[0-9]/.test(part) && !isHarmlessLiteral(part));
   return valueScrubber([...cited, ...parts]);
 }
 

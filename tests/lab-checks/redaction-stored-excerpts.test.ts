@@ -138,10 +138,35 @@ describe('model source review keeps no secret of the file it cites', () => {
     ['server.js', "el.innerHTML = '<b>' + location.hash + '</b>';"],
     ['config.json', '"allowOrigins": "*", "debug": true'],
     ['compose.yml', '    privileged: true'],
+    // Regression: what these findings are about was hidden, in the line and in the explanation.
+    ['package.json', '    "lodash": "^4.17.4",'],
+    ['Gemfile', "ruby '2.7.1'"],
+    ['compose.yml', '      - "5432:5432"'],
+    ['compose.yml', '    image: postgres:9.6-alpine'],
+    ['deploy.yaml', '          image: "registry.example.com/shop:v1.2"'],
+    ['ci.yml', '      - uses: some/action@v35'],
+    ['main.tf', '  cidr_blocks = ["0.0.0.0/0", "10.0.0.0/8"]'],
+    ['main.tf', '  acl           = "public-read"'],
+    ['server.js', "tls.createServer({ minVersion: 'TLSv1.1', ciphers: 'RC4-SHA' });"],
+    ['server.js', "jwt.sign(payload, key, { expiresIn: '365d' }); app.use(json({ limit: '500mb' }));"],
+    ['server.js', "fetch('http://pay.example.com:8080/v1/charge'); connect('db.internal');"],
+    ['server.js', "res.sendFile(path.join(__dirname, 'uploads', req.params.name));"],
+    ['server.js', "window.addEventListener('message', run); if (process.env.NODE_ENV !== 'production') debug();"],
+    ['users.ts', "@Get('users/:id') find(id: string) { return this.users.find(id); }"],
   ])('keeps names, routes and fixed words: %s: %s', async (path, line) => {
-    const result = await review(path, line, line);
+    const result = await review(path, line, line, { explanation: `This is a problem: ${line.trim()}` });
     expect(result.observations[0]!.evidence[0]!.data.text).toBe(line);
     expect(result.observations[0]!.evidence[0]!.redactions).toEqual([]);
+    expect(result.observations[0]!.observed).toBe(`This is a problem: ${line.trim()}`);
+  });
+
+  it.each([
+    ["notify('https://hooks.example.com/services/T02AB3CDE/B04FGH5JK/a1b2c3d4e5f6a7b8');", 'a1b2c3d4e5f6a7b8'],
+    ["fetch('https://api.example.com/v1/users?key=abc123xyz');", 'abc123xyz'],
+    ["unlock('471199');", '471199'],
+    ["login('root', '4.17-hunter2');", '4.17-hunter2'],
+  ])('hides a value that only starts like an address or a version: %s', async (line, value) => {
+    expect(JSON.stringify(await review('server.js', line, line, { explanation: `The value ${value} is in the file.` }))).not.toContain(value);
   });
 
   it('removes a value of several words whole', () => {

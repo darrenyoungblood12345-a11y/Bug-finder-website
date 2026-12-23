@@ -665,7 +665,7 @@ Every value in `.env.example` is a placeholder.
   redactor (`src/lab/redact.ts`) that removes values after secret-like names, credentials in
   URLs, authorization values, cookie values, tokens in known formats, long token-like strings
   and email addresses. A line cited by a source check also loses every quoted text that is not a
-  name, a route or a fixed word, and the model's text about it loses the same values. It is
+  name, a route, a plain address, a version or a fixed word, and the model's text about it loses the same values. It is
   conservative but pattern based: a secret in an unusual shape (an ordinary word after
   "password", an unquoted value in a comment) can still get through, so checks prefer a file
   and line or a count to raw text.
