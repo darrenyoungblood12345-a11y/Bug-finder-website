@@ -10,6 +10,7 @@ import type { AssistantMessage, Chat, Citation, Mode, Project, RunReport, User }
 import { recordTokenUse, recordUnansweredUse } from '../stats/record.ts';
 import { checkModelCitations, checkOutcomeClaims, markUnverified, withoutCopiedNotes, withoutUnverifiedNote } from './citations.ts';
 import { buildAssistantPrompt, DEFAULT_PROMPT_RUNS, MAX_HISTORY_PAIRS } from './prompt.ts';
+import { countWeaklyResolved } from './shown.ts';
 import { buildChangeSummary, openFindingLine, runOutcomeLine } from './summary.ts';
 import type { SummaryLine } from './summary.ts';
 import { shortSha } from './wording.ts';
@@ -93,7 +94,9 @@ function overviewLines(store: Store, userId: string, projectId: string, changes:
   }
   const findings = store.listFindings(userId, projectId);
   const open = findings.filter((f) => f.status === 'open').length;
-  lines.push({ text: `Findings: ${open} open, ${findings.length - open} resolved.`, citations: [] });
+  const weak = countWeaklyResolved(store, userId, findings);
+  const doubt = weak === 0 ? '' : ` ${weak} of the resolved ${weak === 1 ? 'rests' : 'rest'} on a result from an earlier version of a check that no longer counts as evidence of a fix.`;
+  lines.push({ text: `Findings: ${open} open, ${findings.length - open} resolved.${doubt}`, citations: [] });
   return [...lines, ...changes];
 }
 

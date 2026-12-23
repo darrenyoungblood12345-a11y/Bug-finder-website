@@ -29,8 +29,8 @@ function project() {
   const ids = { A: A.id, U: U.id, B: B.id, F: F.id, O: O.id, V: V.id };
   const reports = [B, A].map((r) => w.store.getRunReport(w.alice.id, r.id)!);
   const findings = [F, O].map((x) => {
-    const f = w.store.getFinding(w.alice.id, x.id)!.finding;
-    return { id: f.id, status: f.status, resolvedRunId: f.resolvedRunId, check: f.checkId, title: f.title, firstRunId: f.firstRunId, lastSeenRunId: f.lastSeenRunId };
+    const { finding: f, events } = w.store.getFinding(w.alice.id, x.id)!;
+    return { id: f.id, status: f.status, resolvedRunId: f.resolvedRunId, check: f.checkId, title: f.title, firstRunId: f.firstRunId, lastSeenRunId: f.lastSeenRunId, events };
   });
   return { w, ids, supplied: { reports, findings } };
 }
@@ -151,8 +151,8 @@ function threeRuns() {
   /** The same, without the service around the check, for tests of many thousands of replies. */
   const reports = [B, Z, A].map((r) => w.store.getRunReport(w.alice.id, r.id)!);
   const findings = [F, O].map((x) => {
-    const f = w.store.getFinding(w.alice.id, x.id)!.finding;
-    return { id: f.id, status: f.status, resolvedRunId: f.resolvedRunId, check: f.checkId, title: f.title, firstRunId: f.firstRunId, lastSeenRunId: f.lastSeenRunId };
+    const { finding: f, events } = w.store.getFinding(w.alice.id, x.id)!;
+    return { id: f.id, status: f.status, resolvedRunId: f.resolvedRunId, check: f.checkId, title: f.title, firstRunId: f.firstRunId, lastSeenRunId: f.lastSeenRunId, events };
   });
   const direct = (text: string): Expected => {
     const c = checkOutcomeClaims(fill(text), { reports, findings });

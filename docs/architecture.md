@@ -92,8 +92,11 @@ sits beside the per-project assistant (`/projects/:projectId/assistant`) and doe
   (`src/personal-agent/claims.ts`): a statement that names a project, or follows the mention of
   one, and rests on another project's record is kept with the "not checked" note. So is
   every reply that cites a record and holds a sentence not positively checked
-  (`src/assistant/verified.ts`). To make the binding visible either way, each link
-  names its record's project, looked up in the user's stored records when the page is rendered.
+  (`src/assistant/verified.ts`). What a stored result shows is decided in one place,
+  `src/assistant/shown.ts`, by the ledger's rule for evidence: a pass that is not evidence is
+  "unconfirmed" in the site's own answers, in the records sent to a model and in this check. To
+  make the binding visible either way, each link names its record's project, looked up in the
+  user's stored records when the page is rendered.
 - **Storage.** Messages are stored per user in `personal_agent_messages`, each in one chat.
 - **Chats.** Table `chats` holds the chats of both places: a personal chat has no project, an
   assistant chat has one. Every message row names its chat, and deleting a chat deletes its

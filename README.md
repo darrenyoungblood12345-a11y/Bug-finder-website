@@ -221,6 +221,8 @@ change a result.
   doubt: a statement that names a project (or follows the mention of one) and rests on another
   project's record is kept with the "not checked" note. So is every reply that cites a record and
   holds a sentence the records were not found to support, in the assistant and here alike.
+  A pass stored by an earlier version of a check that could report one without proving it is
+  called unconfirmed in both places, and supports no statement that something passed or was fixed.
 - Both places keep separate chats. The past chats are listed beside the open one, newest
   first, each with its title, the time of its last message and its number of messages. "+ New
   chat" starts an empty one, which is stored with its first question and named after it. A chat

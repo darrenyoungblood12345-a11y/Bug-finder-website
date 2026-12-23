@@ -28,8 +28,9 @@ import {
   NEUTRAL_WORDS,
   neutralInTitle,
 } from './claim-words.ts';
-import { createVerifier } from './verified.ts';
-import type { Verified } from './verified.ts';
+import { eitherWay, shownOutcome } from './shown.ts';
+import { createVerifier, everResolved } from './verified.ts';
+import type { VerifiableFinding, Verified } from './verified.ts';
 
 /** A run or finding id standing on its own: not glued to other word characters on either side. */
 const ID_SOURCE = String.raw`(?<![A-Za-z0-9_])(?:run|fnd)_[0-9a-z]{8,40}(?![A-Za-z0-9_])`;
@@ -259,7 +260,7 @@ export interface SuppliedRecords {
   /** Newest first. */
   reports: RunReport[];
   /** `projectId` is needed only when the records are of more than one project. */
-  findings: Array<{ id: string; status: string; resolvedRunId: string | null; check?: string; title?: string; projectId?: string; firstRunId?: string; lastSeenRunId?: string }>;
+  findings: Array<VerifiableFinding & { projectId?: string }>;
 }
 
 type SuppliedFinding = SuppliedRecords['findings'][number];
@@ -483,10 +484,10 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
   for (const id of checkIds) names.add(id.toLowerCase()).add(catalogTitle(id).toLowerCase());
   for (const f of supplied.findings) if (f.title) names.add(f.title.toLowerCase());
   const nameList = [...names].filter((n) => n.length >= 4);
-  const problemWords = new Map<SuppliedFinding, Set<string>>();
+  const problemWords = new Map<string, Set<string>>();
   for (const f of supplied.findings) {
     const words = wordsOf(`${f.title ?? ''} ${f.check ?? ''} ${f.check ? catalogTitle(f.check) : ''}`).filter((w) => w.length > 1 && !PROBLEM_COMMON.has(w));
-    problemWords.set(f, new Set(words.map(stem)));
+    problemWords.set(f.id, new Set(words.map(stem)));
   }
 
   const titleWords = new Set<string>();
@@ -507,6 +508,12 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
   };
 
   const runOutcome = (report: RunReport, c: ClaimAt, subject: Set<string> | null): Verdict => {
+    // A pass that proves nothing contradicts only what would be wrong of a check without a verdict too.
+    const unconfirmed = new Set(report.checks.filter((check) => shownOutcome(check) === 'unconfirmed'));
+    if (unconfirmed.size > 0) {
+      const as = (outcome: 'pass' | 'skipped') => ({ ...report, checks: report.checks.map((check) => (unconfirmed.has(check) ? { ...check, outcome, observations: [] } : check)) });
+      return eitherWay<Verdict>(runOutcome(as('pass'), c, subject), runOutcome(as('skipped'), c, subject), 'unknown');
+    }
     let group = report.checks;
     if (subject && subject.size > 0) {
       group = report.checks.filter((check) => subject.has(check.checkId));
@@ -562,6 +569,12 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
     return c.every ? 'contradicts' : 'unknown';
   };
 
+  /** A finding whose resolution rests on no evidence settles only what holds of it as resolved and as open alike. */
+  const heldAgainst = (f: SuppliedFinding, decide: (f: SuppliedFinding) => Verdict): Verdict => {
+    if (!f.weakResult) return decide(f);
+    return eitherWay<Verdict>(decide(f), decide({ ...f, status: 'open', resolvedRunId: null }), 'unknown');
+  };
+
   /** What a finding's status says of "fine", "safe" or "still a problem". */
   const findingState = (f: SuppliedFinding, c: ClaimAt, inRuns: string[]): Verdict => {
     const well: Verdict = f.status === 'open' ? 'contradicts' : f.status === 'verified_fixed' ? 'supports' : 'unknown';
@@ -590,20 +603,30 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
       return f.resolvedRunId !== null && inRuns.includes(f.resolvedRunId) ? 'contradicts' : 'unknown';
     }
     const inRun = inRuns.length === 0 || (f.resolvedRunId !== null && inRuns.includes(f.resolvedRunId));
-    if (!c.negated) return holds && inRun ? 'supports' : 'contradicts';
-    return holds && inRun ? 'contradicts' : 'supports';
+    // "Was fixed in [run]" and "has not been fixed" can be about what was so before it is what it
+    // is now: a finding is opened again, and resolved by another run.
+    const before = everResolved(f, inRuns) === true;
+    if (!c.negated) return holds && inRun ? 'supports' : before && inRuns.length > 0 ? 'unknown' : 'contradicts';
+    return holds && inRun ? 'contradicts' : before ? 'unknown' : 'supports';
   };
 
   /** A finding of another check cannot support a claim about the check named, unless its title shares the words. */
   const ofNamedCheck = (f: SuppliedFinding, subject: Set<string> | null, said: Set<string>): boolean =>
-    !subject || subject.size === 0 || !f.check || subject.has(f.check) || [...problemWords.get(f)!].some((w) => said.has(w));
+    !subject || subject.size === 0 || !f.check || subject.has(f.check) || [...problemWords.get(f.id)!].some((w) => said.has(w));
 
-  const runResolution = (report: RunReport, c: ClaimAt, said: Set<string>, before: SuppliedFinding[]): Verdict => {
+  const runResolution = (report: RunReport, c: ClaimAt, said: Set<string>, before: SuppliedFinding[], findingsNow = supplied.findings): Verdict => {
+    if (findingsNow.some((f) => f.weakResult)) {
+      const as = (change: Partial<SuppliedFinding>) => {
+        const changed = new Map(findingsNow.map((f) => [f, f.weakResult ? { ...f, weakResult: undefined, ...change } : f] as const));
+        return runResolution(report, c, said, before.map((f) => changed.get(f) ?? f), [...changed.values()]);
+      };
+      return eitherWay<Verdict>(as({}), as({ status: 'open', resolvedRunId: null }), 'unknown');
+    }
     // Findings of another project say nothing about what this run resolved.
-    const ofProject = supplied.findings.filter((f) => f.projectId === undefined || f.projectId === report.run.projectId);
+    const ofProject = findingsNow.filter((f) => f.projectId === undefined || f.projectId === report.run.projectId);
     const here = ofProject.filter((f) => f.resolvedRunId === report.run.id && STATUS_SUPPORTS[f.status]?.includes(c.claim));
-    if (here.length === 0) return 'contradicts';
-    const named = ofProject.filter((f) => [...problemWords.get(f)!].some((w) => said.has(w)));
+    if (here.length === 0) return ofProject.some((f) => everResolved(f, [report.run.id])) ? 'unknown' : 'contradicts';
+    const named = ofProject.filter((f) => [...problemWords.get(f.id)!].some((w) => said.has(w)));
     if (named.length > 0) return named.some((f) => here.includes(f)) ? 'supports' : 'unknown';
     // "Every finding was fixed in [run]": so must every finding sent be.
     if (c.every) return ofProject.every((f) => here.includes(f)) ? 'supports' : ofProject.some((f) => f.status === 'open') ? 'contradicts' : 'unknown';
@@ -774,7 +797,7 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
     let restsOn: string[] = [];
     const byFindings = (verdict: (f: SuppliedFinding) => Verdict) => {
       verdicts = aboutFindings.map((f) => {
-        const v = verdict(f);
+        const v = heldAgainst(f, verdict);
         return !ofNamedCheck(f, subject, said) ? 'unknown' : v;
       });
       if (unsentFinding) verdicts.push('unknown');
@@ -840,9 +863,14 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
 
   const findingsOf = (cited: Cited[]) => cited.map((x) => findings.get(x.id)).filter((f): f is SuppliedFinding => f !== undefined);
   // The question a bare "yes" or "no" would answer: at first the user's own, then the reply's.
-  const askedBy = (sentence: string) => (QUESTION.test(sentence) && !NOT_ABOUT_STATE.test(sentence) ? read(sentence) : null);
+  const askedBy = (sentence: string) => {
+    // "Do you know whether [fnd_...] is fixed?" asks what follows.
+    const state = sentence.replace(/^.*\b(?:if|whether)\s/i, '');
+    return NOT_ABOUT_STATE.test(state) ? null : read(state);
+  };
   const userAsked = collapseSpace(question).trim();
-  let asked = askedBy(userAsked.split(SENTENCE_BREAK).at(-1) ?? '');
+  const lastAsked = userAsked.split(SENTENCE_BREAK).at(-1) ?? '';
+  let asked = /[.!][*_"')\]]{0,3}$/.test(lastAsked) ? null : askedBy(lastAsked); // people leave out the question mark
   // The same question for the verifier, which reads it only when it is all the user wrote.
   let verifiable: string | undefined = QUESTION.test(userAsked) && !SENTENCE_BREAK.test(userAsked) ? userAsked : undefined;
   let carryIntoList: Cited[] = [];
@@ -891,8 +919,9 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
         let subject: Set<string> | null = facts.named.size > 0 ? facts.named : null;
         if (!subject && ownFindings.some((f) => f.check)) subject = new Set(ownFindings.flatMap((f) => (f.check ? [f.check] : [])));
         if (!subject && !facts.every) subject = subjectBefore;
-        const yesNo = answering && facts.claims.length === 0 ? YES_NO.exec(clause) : null;
-        if (yesNo && answering && answering.claims.length > 0) {
+        // A question that names a record asks for a claim, also one whose words are not read here.
+        const yesNo = answering && facts.claims.length === 0 && (answering.claims.length > 0 || answering.cited.length > 0) ? YES_NO.exec(clause) : null;
+        if (yesNo && answering) {
           const about = answering;
           const no = yesNo[1]!.toLowerCase() !== 'yes';
           // It rests on the records cited beside it, else on those of the question, else on those
@@ -902,7 +931,8 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
           if (fromNext) restOn = citedIn(body.slice(nextSentence, nextSentence + MAX_NEXT_SENTENCE).trimStart().split(SENTENCE_BREAK)[0]!);
           const plain = about.claims.length === 1 && !about.claims[0]!.negated && !about.unread && !facts.unread;
           const shownBy = i === 0 && wasAsked !== undefined && clauses.length === 1 && new RegExp(`^\\W*${yesNo[1]!}\\W*$`, 'i').test(clause) ? verifier.answer(wasAsked, !no) : null;
-          const stated = about.claims.map((c): StatedClaim => {
+          const unread: ClaimAt = { claim: 'pass', negated: false, every: false, at: 0, unread: true };
+          const stated = (about.claims.length > 0 ? about.claims : [unread]).map((c): StatedClaim => {
             const said = { ...c, negated: c.negated !== no, at: 0 };
             const judged: StatedClaim = plain ? judge(said, restOn, fromNext, about.named.size > 0 ? about.named : subject, about.said, findingsBefore) : { ...said, result: 'unverified', restsOn: [] };
             return judged.result === 'contradicted' ? judged : shownBy ? { ...judged, result: 'checked', restsOn: shownBy.restsOn } : { ...judged, result: 'unverified' };
