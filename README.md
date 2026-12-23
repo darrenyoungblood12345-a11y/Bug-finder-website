@@ -267,7 +267,7 @@ no form and no other route, so nothing on it can be changed from the site.
 |---|---|---|
 | Agent memory | What the personal agent and each project's agent have written down to remember, entry by entry, and how full each memory file is (Hermes allows 2,200 characters of notes and 1,375 about the user). | Read from the agent host by the agent manager, on request. |
 | Storage | How much the user's agents hold on the agent host, against `AGENT_STORAGE_CAP_MB` when agents run in containers. With agents as profiles there is no limit, and the size is that of the user's agent homes. | Measured by the agent manager when the page is opened (kept for a few seconds while a container runs, for some minutes while it is stopped). |
-| Token use | Input, output and total tokens over the last 7 days, the last 30 days and all time, for reviews, the personal agent and the project assistants. | Reviews: added up from each run's stored model use. Answers: one row of numbers per answer in the table `token_use`, written when a model or an agent answered. |
+| Token use | Input, output and total tokens over the last 7 days, the last 30 days and all time, for reviews, the personal agent and the project assistants. | Reviews: added up from each run's stored model use. Answers: one row of numbers per answer in the table `token_use`, written when a model or an agent answered, also when the answer could not be shown. |
 
 - Each card loads on its own. When the agent host does not answer, the two cards that need it
   say so and the token card is still shown. In fixture mode there are no agents, and those two
@@ -283,6 +283,16 @@ no form and no other route, so nothing on it can be changed from the site.
   counted, and the page says since when it counts. The table holds numbers only (no question or
   answer text) and stays when a chat is deleted. An answer that came without counts is listed as
   not counted instead of as zero.
+- An agent's run that ended without a usable answer (empty, cut short or failed) is counted when
+  the agent host reports what it used, even if that comes after the site gave up on the run.
+  Hermes 0.19.0 reports it for runs that completed, not for ones that failed or were stopped:
+  those, most timeouts among them, are not in the numbers. A reply of the local model without any
+  text counts too when the model server sent its token counts along.
+- A review adds the numbers the lab reported for its latest attempt. A review that asked for a
+  check that uses a model but has no numbers (it ran before they were recorded, or on an older
+  lab worker), whose stored numbers cannot be read, or that was interrupted and started again
+  makes the sum of its period, and the "All together" sum, partial. The card then says how many
+  such reviews there are, and shows "not counted" instead of a zero when there is no sum at all.
 - The page reads the personal agent and the first 31 projects' agents, and says so when a user
   has more.
 - A further stat is a new source in `src/stats/` (see `StatSource` in `src/stats/index.ts`), a

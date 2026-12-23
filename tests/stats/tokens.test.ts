@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import { CHECK_COOKIE_FLAGS_SOURCE, CHECK_INPUT_NOT_LOGGED, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../../src/checks/catalog.ts';
+import type { RunPatch } from '../../src/core/ports.ts';
 import type { ModelUsage } from '../../src/core/types.ts';
+import type { CheckRef } from '../../src/lab/contract.ts';
 import { TOKEN_SOURCES, tokenUse } from '../../src/stats/tokens.ts';
 import { newRunInput, world } from '../db/helpers.ts';
 import type { World } from '../db/helpers.ts';
@@ -86,5 +89,69 @@ describe('token use stat', () => {
     expect(period(w, 'all').total.calls).toBe(0);
     expect(stat(w).answersCountedSince).toBeNull();
     expect(period(w, 'all', w.bob.id).total).toMatchObject({ calls: 3, totalTokens: 434 });
+  });
+});
+
+describe('reviews whose model use is not in the sums', () => {
+  const MODEL = [CHECK_SESSION_COOKIE_HTTPONLY, CHECK_MODEL_SOURCE_REVIEW];
+  const NO_GAPS = { notReported: 0, unreadable: 0, earlierAttemptsLost: 0 };
+  const DONE: RunPatch = { state: 'complete', startedAt: '2026-12-19T11:00:00.000Z', finishedAt: '2026-12-19T11:30:00.000Z' };
+  const add = (w: World, checksRequested: CheckRef[], patch: RunPatch) => w.store.updateRun(w.store.createRun(newRunInput(w.aliceProject, { checksRequested })).id, patch);
+  const gaps = (w: World, id = 'all') => period(w, id).reviewGaps;
+
+  it('has none when the lab reported numbers, or that no model was asked', () => {
+    const w = world();
+    add(w, MODEL, { ...DONE, modelUsage: [] });
+    add(w, MODEL, { ...DONE, modelUsage: [usage()] });
+    expect(gaps(w)).toEqual(NO_GAPS);
+    expect(row(w, 'all', 'reviews')).toMatchObject({ calls: 2, totalTokens: 350 });
+  });
+
+  it('counts a review the lab reported nothing for, in the periods it falls in only', () => {
+    const w = world();
+    const now = w.clock.now().getTime();
+    const ago = (days: number) => new Date(now - days * DAY).toISOString();
+    add(w, MODEL, { ...DONE, finishedAt: ago(40) });
+    add(w, [CHECK_INPUT_NOT_LOGGED], { ...DONE, state: 'failed', failure: { code: 'timeout', message: 'Too slow.' }, finishedAt: ago(10), modelUsage: null });
+    add(w, MODEL, { ...DONE, finishedAt: ago(1), modelUsage: [usage()] });
+    expect(gaps(w, '7d')).toEqual(NO_GAPS);
+    expect(gaps(w, '30d')).toEqual({ ...NO_GAPS, notReported: 1 });
+    expect(gaps(w, 'all')).toEqual({ ...NO_GAPS, notReported: 2 });
+    expect(row(w, 'all', 'reviews')).toMatchObject({ calls: 2, totalTokens: 350 });
+  });
+
+  it('leaves out a review that could not have asked a model', () => {
+    const w = world();
+    add(w, [CHECK_SESSION_COOKIE_HTTPONLY, CHECK_COOKIE_FLAGS_SOURCE], DONE);
+    add(w, [CHECK_COOKIE_FLAGS_SOURCE], { ...DONE, attempt: 2 });
+    // Not started yet, and turned away by the lab: no check of these ran.
+    add(w, MODEL, { state: 'queued' });
+    add(w, MODEL, { state: 'failed', finishedAt: DONE.finishedAt, failure: { code: 'lab_refused', message: 'The lab refused this review, so it did not run.' } });
+    expect(gaps(w)).toEqual(NO_GAPS);
+  });
+
+  it('counts a running review the lab has said nothing about, and one with an earlier or an unknown version of a check', () => {
+    const w = world();
+    add(w, MODEL, { state: 'running', startedAt: DONE.startedAt });
+    add(w, [{ id: CHECK_INPUT_NOT_LOGGED.id, version: '1' }], DONE);
+    add(w, [{ id: 'some-later-check', version: '1' }], DONE);
+    expect(gaps(w)).toEqual({ ...NO_GAPS, notReported: 3 });
+  });
+
+  it('counts a review that was started again: what its earlier attempts used is not kept', () => {
+    const w = world();
+    add(w, MODEL, { ...DONE, attempt: 2, modelUsage: [usage()] });
+    add(w, MODEL, { ...DONE, attempt: 3, modelUsage: [] });
+    add(w, MODEL, { state: 'queued', attempt: 2 });
+    expect(gaps(w)).toEqual({ ...NO_GAPS, earlierAttemptsLost: 3 });
+    // Without any numbers it is counted once, as not reported.
+    add(w, MODEL, { ...DONE, attempt: 2 });
+    expect(gaps(w)).toEqual({ ...NO_GAPS, notReported: 1, earlierAttemptsLost: 3 });
+  });
+
+  it("counts nobody else's reviews", () => {
+    const w = world();
+    w.store.updateRun(w.store.createRun(newRunInput(w.bobProject, { checksRequested: MODEL })).id, DONE);
+    expect(gaps(w)).toEqual(NO_GAPS);
   });
 });

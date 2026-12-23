@@ -301,8 +301,9 @@ export interface Store {
 
   // ---- token use (src/stats) -----------------------------------------------------------
   /**
-   * Records what one answered question cost. `counts` is null when the reply came without
-   * usable counts: the call is then counted, its tokens are not. Numbers only are stored.
+   * Records what one question cost, whether or not its reply could be shown. `counts` is null when
+   * the reply came without usable counts: the call is then counted, its tokens are not. Numbers
+   * only are stored.
    */
   addTokenUse(input: {
     userId: string;
@@ -317,12 +318,17 @@ export interface Store {
   sumTokenUse(userId: string, mode: Mode, since?: string): Array<TokenSum & { source: TokenSource }>;
   /** When the user's first answer in this mode was recorded, or null when none has been. */
   firstTokenUseAt(userId: string, mode: Mode): string | null;
-  /**
-   * What the reviews of the user's projects in this mode asked of their models, one entry per
-   * review that reported any, with the time it counts under (when it finished, else started,
-   * else was asked for).
-   */
-  listReviewModelUse(userId: string, mode: Mode): Array<{ at: string; usage: ModelUsage[] }>;
+  /** What the reviews of the user's projects in this mode asked of their models, one entry per review. */
+  listReviewModelUse(userId: string, mode: Mode): ReviewModelUse[];
+}
+
+/** What one review asked of its models, and what tells whether it could have asked any. */
+export interface ReviewModelUse extends Pick<Run, 'state' | 'attempt' | 'checksRequested'> {
+  /** The time it counts under: when it finished, else started, else was asked for. */
+  at: string;
+  failureCode: string | null;
+  /** Empty when the lab reported that no model was asked. Null when it reported nothing. `unreadable` when what is stored cannot be read. */
+  usage: ModelUsage[] | null | 'unreadable';
 }
 
 // =======================================================================================
@@ -797,9 +803,22 @@ export type StatsPeriodId = '7d' | '30d' | 'all';
 /** Who used the tokens: the reviews' checks, or the answers of the personal agent or of the projects' assistants. */
 export type TokenUseSource = 'reviews' | TokenSource;
 
+/**
+ * The reviews of a period whose tokens are not, or not all, in its sums. A review is counted once
+ * at most, and only when it asked for a check that uses a model.
+ */
+export interface ReviewGaps {
+  /** The lab reported no numbers: an older worker, or a review from before they were recorded. */
+  notReported: number;
+  /** Their stored numbers cannot be read. */
+  unreadable: number;
+  /** Interrupted and started again: only the numbers of the latest attempt are kept. */
+  earlierAttemptsLost: number;
+}
+
 /** The user's token use, per period and per source. Every period lists every source, in the same order. */
 export interface TokenUseStat {
-  periods: Array<{ id: StatsPeriodId; rows: Array<TokenSum & { source: TokenUseSource }>; total: TokenSum }>;
+  periods: Array<{ id: StatsPeriodId; rows: Array<TokenSum & { source: TokenUseSource }>; total: TokenSum; reviewGaps: ReviewGaps }>;
   /** When the first answer of an agent or assistant was counted. Null: none has been, so only reviews are in the numbers. */
   answersCountedSince: string | null;
 }

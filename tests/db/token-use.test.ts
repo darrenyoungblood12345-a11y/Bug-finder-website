@@ -3,9 +3,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
+import type { RunPatch } from '../../src/core/ports.ts';
 import type { ModelUsage } from '../../src/core/types.ts';
 import { SCHEMA_VERSION, openStore } from '../../src/db/index.ts';
 import { MIGRATIONS } from '../../src/db/schema.ts';
+import { tokenUse } from '../../src/stats/tokens.ts';
 import { newRunInput, world } from './helpers.ts';
 import type { World } from './helpers.ts';
 
@@ -87,25 +89,64 @@ describe('token use of answers', () => {
 });
 
 describe("model use of a user's reviews", () => {
-  it('lists every review that reported any, under the time it finished, for its owner and mode only', () => {
+  it("lists the user's reviews of this mode under the time they finished, with what the lab reported of each", () => {
     const w = world();
-    const finished = w.store.createRun(newRunInput(w.aliceProject));
-    w.store.updateRun(finished.id, { state: 'complete', startedAt: '2026-12-19T12:01:00.000Z', finishedAt: '2026-12-19T12:05:00.000Z', modelUsage: [usage()] });
-    const running = w.store.createRun(newRunInput(w.aliceOtherProject));
-    w.store.updateRun(running.id, { state: 'running', startedAt: '2026-12-19T12:07:00.000Z', modelUsage: [usage({ calls: 1, inputTokens: 5, outputTokens: 5, totalTokens: 10 })] });
-    // Reported nothing, reported an empty list, and someone else's: none of them is listed.
-    w.store.createRun(newRunInput(w.aliceProject));
-    const empty = w.store.createRun(newRunInput(w.aliceProject));
-    w.store.updateRun(empty.id, { state: 'complete', modelUsage: [] });
-    const bobs = w.store.createRun(newRunInput(w.bobProject));
-    w.store.updateRun(bobs.id, { state: 'complete', modelUsage: [usage({ totalTokens: 999_999 })] });
+    const checksRequested = [{ id: 'model-source-review', version: '1' }];
+    const add = (patch: RunPatch, project = w.aliceProject) => w.store.updateRun(w.store.createRun(newRunInput(project, { checksRequested })).id, patch);
+    add({ state: 'complete', startedAt: '2026-12-19T12:01:00.000Z', finishedAt: '2026-12-19T12:05:00.000Z', modelUsage: [usage()] });
+    add({ state: 'running', attempt: 2, startedAt: '2026-12-19T12:07:00.000Z', modelUsage: [usage({ calls: 1, inputTokens: 5, outputTokens: 5, totalTokens: 10 })] }, w.aliceOtherProject);
+    // No model was asked, and nothing was reported: two different things.
+    add({ state: 'complete', finishedAt: '2026-12-19T12:08:00.000Z', modelUsage: [] });
+    add({ state: 'failed', failure: { code: 'timeout', message: 'Too slow.' }, finishedAt: '2026-12-19T12:09:00.000Z', modelUsage: null });
+    add({ state: 'complete', modelUsage: [usage({ totalTokens: 999_999 })] }, w.bobProject);
 
+    const common = { state: 'complete', attempt: 1, failureCode: null, checksRequested };
     expect(w.store.listReviewModelUse(w.alice.id, 'fixture')).toEqual([
-      { at: '2026-12-19T12:05:00.000Z', usage: [usage()] },
-      { at: '2026-12-19T12:07:00.000Z', usage: [usage({ calls: 1, inputTokens: 5, outputTokens: 5, totalTokens: 10 })] },
+      { ...common, at: '2026-12-19T12:05:00.000Z', usage: [usage()] },
+      { ...common, at: '2026-12-19T12:07:00.000Z', state: 'running', attempt: 2, usage: [usage({ calls: 1, inputTokens: 5, outputTokens: 5, totalTokens: 10 })] },
+      { ...common, at: '2026-12-19T12:08:00.000Z', usage: [] },
+      { ...common, at: '2026-12-19T12:09:00.000Z', state: 'failed', failureCode: 'timeout', usage: null },
     ]);
     expect(w.store.listReviewModelUse(w.alice.id, 'live')).toEqual([]);
     expect(w.store.listReviewModelUse(w.bob.id, 'fixture')).toHaveLength(1);
+  });
+
+  it('tells stored numbers that cannot be read from none, and from a review of before they were kept', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bf-token-use-'));
+    dirs.push(dir);
+    const file = join(dir, 'app.db');
+    const before = MIGRATIONS.findIndex((sql) => sql.includes('ADD COLUMN model_usage'));
+    expect(before).toBeGreaterThan(0);
+    const old = new Database(file);
+    for (const sql of MIGRATIONS.slice(0, before)) old.exec(sql);
+    old.pragma(`user_version = ${before}`);
+    old.prepare("INSERT INTO users (id, github_user_id, login, display_name, is_fixture, created_at) VALUES ('usr_old000000', NULL, 'old', 'Old', 1, '2026-12-01T00:00:00.000Z')").run();
+    old
+      .prepare(
+        `INSERT INTO projects (id, user_id, mode, repo_id, repo_full_name, installation_id, default_branch, access_state, access_checked_at, created_at)
+         VALUES ('prj_old000000', 'usr_old000000', 'live', 1, 'demo/shop', NULL, 'main', 'ok', NULL, '2026-12-01T00:00:00.000Z')`,
+      )
+      .run();
+    const review = old.prepare(
+      `INSERT INTO runs (id, project_id, user_id, mode, commit_sha, commit_summary, checks_requested, idempotency_key, snapshot_id, state, attempt, commit_relations, reconciled, created_at, finished_at)
+       VALUES (@id, 'prj_old000000', 'usr_old000000', 'live', 'abc', 'A commit', '[{"id":"model-source-review","version":"1"}]', @id, 'snapshot', 'complete', 1, '{}', 1, @at, @at)`,
+    );
+    for (const [id, at] of [['run_old1', '2026-12-02T00:00:00.000Z'], ['run_old2', '2026-12-03T00:00:00.000Z'], ['run_old3', '2026-12-04T00:00:00.000Z']]) review.run({ id, at });
+    old.close();
+
+    openStore({ path: file }).close();
+    const damaged = new Database(file);
+    damaged.prepare("UPDATE runs SET model_usage = 'not json' WHERE id = 'run_old2'").run();
+    damaged.prepare("UPDATE runs SET model_usage = '[{\"model\":\"m\",\"calls\":-1}]' WHERE id = 'run_old3'").run();
+    damaged.close();
+    const store = openStore({ path: file });
+    expect(store.listReviewModelUse('usr_old000000', 'live').map((r) => [r.at, r.usage])).toEqual([
+      ['2026-12-02T00:00:00.000Z', null],
+      ['2026-12-03T00:00:00.000Z', 'unreadable'],
+      ['2026-12-04T00:00:00.000Z', 'unreadable'],
+    ]);
+    expect(tokenUse({ store, mode: 'live' }, 'usr_old000000').periods.at(-1)?.reviewGaps).toEqual({ notReported: 1, unreadable: 2, earlierAttemptsLost: 0 });
+    store.close();
   });
 });
 
