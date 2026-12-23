@@ -20,7 +20,7 @@ async function planFor(manifest: InputManifest = MANIFEST) {
 
 function allAccepted(count: number, signIn: InputProbeResult['signIn'] = { status: 302, cookieCount: 1 }): InputProbeResult {
   // With a sign-in, the probe also confirmed the session it set (see input-sign-in-confirmed.test.ts).
-  const session = signIn ? { session: { target: 'redirect' as const, withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 } } : {};
+  const session = signIn ? { session: { target: 'redirect' as const, withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, signedInAgain: { status: 302, page: 200 } } : {};
   return { reachable: true, signIn, ...session, submissions: Array.from({ length: count }, () => ({ status: 303 })), error: null };
 }
 

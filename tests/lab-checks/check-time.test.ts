@@ -113,8 +113,8 @@ async function setup(checks: CheckRef[], fake: Fake, revision = 'team-notes/rev-
     values = plan.submissions.flatMap((s) => Object.values(s.fields));
     seen.submissions = plan.submissions.length;
     if (fake.probe) return fake.probe;
-    const { session, wrongPassword } = JSON.parse(PROBE_PASS_LINE);
-    return ok(JSON.stringify({ reachable: true, signIn: { status: 302, cookieCount: 1 }, signInSentAt: 1, session, wrongPassword, submissions: plan.submissions.map(() => ({ status: 303, toSignIn: false })), error: null }));
+    const { session, wrongPassword, signedInAgain } = JSON.parse(PROBE_PASS_LINE);
+    return ok(JSON.stringify({ reachable: true, signIn: { status: 302, cookieCount: 1 }, signInSentAt: 1, session, wrongPassword, signedInAgain, submissions: plan.submissions.map(() => ({ status: 303, toSignIn: false })), error: null }));
   });
   const snapshotDir = temps.make();
   const snapshotId = await writeSnapshot(snapshotDir, revision);

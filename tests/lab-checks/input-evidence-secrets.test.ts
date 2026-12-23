@@ -78,7 +78,7 @@ describe('input-logging: stored log lines keep no cookie value or token', () => 
       probe: {
         reachable: true,
         signIn: { status: 302, cookieCount: 2, cookieNames: ['sid', 'connect.sid'] },
-        session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 },
+        session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, signedInAgain: { status: 302, page: 200 },
         submissions: submissions.map(() => ({ status: 201 })),
         error: null,
       },

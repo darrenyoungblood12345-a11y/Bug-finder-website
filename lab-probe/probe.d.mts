@@ -32,7 +32,7 @@ export interface ProbeSession {
 }
 
 /**
- * The control for a sign-in: the same sign-in once more, last, with a wrong password. Absent from
+ * The control for a sign-in: the same sign-in once more, with a wrong password. Absent from
  * a probe that made none; the lab then confirms no session.
  */
 export interface ProbeWrongPassword {
@@ -48,6 +48,19 @@ export interface ProbeWrongPassword {
   post?: { status: number; toSignIn: boolean };
 }
 
+/**
+ * The control for the refusal: the right password once more, after the wrong one. Absent when the
+ * wrong one got no answer, and from a probe that made none; the lab then confirms no session.
+ */
+export interface ProbeSignedInAgain {
+  /** What the sign-in answered. 0 means no response, or no time to ask. */
+  status: number;
+  /** The page of `session`, requested with the cookies of this sign-in, when it set any. */
+  page?: number;
+  /** Input probe only: the first declared route, posted with those cookies (as `control`). */
+  post?: { status: number; toSignIn: boolean };
+}
+
 export interface ProbeResult {
   reachable: boolean;
   signIn: ProbeSignIn | null;
@@ -58,6 +71,7 @@ export interface ProbeResult {
   session?: ProbeSession;
   /** Present when `session` is, unless the probe is older than this control. */
   wrongPassword?: ProbeWrongPassword;
+  signedInAgain?: ProbeSignedInAgain;
   error: string | null;
   outOfTime?: OutOfTime;
 }
@@ -111,8 +125,11 @@ export interface InputProbeResult {
    * fixed value and no marker. `toSignIn`: answered with a redirect to the declared sign-in path.
    */
   control?: { status: number; toSignIn: boolean };
-  /** After the submissions: the control for the sign-in itself. */
+  /** After the submissions: the same post with the cookies. */
+  controlSignedIn?: { status: number; toSignIn: boolean };
+  /** After that: the controls for the sign-in itself. */
   wrongPassword?: ProbeWrongPassword;
+  signedInAgain?: ProbeSignedInAgain;
   /**
    * One entry per submission made, in order. Status 0 means no response. `toSignIn`: answered
    * with a redirect to the declared sign-in path. Empty when the sign-in failed or set no cookie.
@@ -158,7 +175,7 @@ export function inputPlanProblem(plan: unknown): string | null;
 
 export function runInputProbe(options: InputProbeOptions): Promise<InputProbeResult>;
 
-/** A password of the same length that is certainly not `password`, even to an app that ignores case. */
+/** Another password of the same length and kinds of characters, certainly not `password` even to an app that ignores case. */
 export function wrongPasswordFor(password: string): string;
 
 export function describeSetCookie(header: string): ProbeCookie;

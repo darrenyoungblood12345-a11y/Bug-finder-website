@@ -7,7 +7,7 @@ import { redactClipped, redactText } from '../redact.ts';
 import { clipText, elapsedMs, noVerdictResult, plainText } from './common.ts';
 import { readInputManifest, type DeclaredSignIn, type InputManifest } from './input-manifest.ts';
 import { hideOutputValues, startupDiagnostics, withoutTerminalCodes } from './output-lines.ts';
-import { outOfTimeSchema, sessionEstablished, wrongPasswordAnswered, wrongPasswordSchema } from './session-cookie.ts';
+import { outOfTimeSchema, sessionEstablished, signedInAgainSchema, wrongPasswordAnswered, wrongPasswordSchema } from './session-cookie.ts';
 import { detectStack } from './stack.ts';
 
 export type { InputProbeResult } from '../../../lab-probe/probe.mjs';
@@ -25,7 +25,9 @@ export const inputProbeResultSchema = z.strictObject({
     .nullable(),
   session: z.strictObject({ target: z.enum(['redirect', 'root']), withCookies: httpStatus, withoutCookies: httpStatus }).optional(),
   control: z.strictObject({ status: httpStatus, toSignIn: z.boolean() }).optional(),
+  controlSignedIn: z.strictObject({ status: httpStatus, toSignIn: z.boolean() }).optional(),
   wrongPassword: wrongPasswordSchema,
+  signedInAgain: signedInAgainSchema,
   submissions: z.array(z.strictObject({ status: httpStatus, toSignIn: z.boolean().optional() })).max(100),
   error: z.string().max(1000).nullable(),
   outOfTime: outOfTimeSchema,
@@ -184,23 +186,24 @@ function processed(answer: ProbeAnswer): boolean {
 }
 
 /**
- * Whether the sign-in's cookies carry a session: the page it led to accepts them and turns away a
- * request without them or with those of a wrong password (as the session-cookie check confirms a
- * session), or the first declared route turns both of those away: with a redirect to the sign-in,
- * a client error other than "too many requests" (401 and 403, and also the 400, 404, 405 or 422
- * some apps answer a stranger with), or a redirect where the same post with the cookies got a
- * success status. The cookies of the right password made the difference in each case. The second
- * way only counts together with the posts made with the cookies being processed, which the caller
- * requires.
+ * Whether the sign-in's cookies carry a session. Either the page it led to shows it (as the
+ * session-cookie check confirms a session), or the first declared route does: it takes a post with
+ * the cookies of the sign-in, and later one with those of a second sign-in with the right password,
+ * and turns the same post away without cookies and with those of a wrong password. To turn away is a
+ * redirect to the sign-in, a client error other than "too many requests" (401 and 403, and also the
+ * 400, 404, 405 or 422 some apps answer a stranger with), or a redirect where the post with the
+ * cookies got a success status. The posts are the same but for a number, so what is refused is the
+ * sender and not the text: an app that refuses the text refuses it to everyone.
  */
 function sessionConfirmed(probe: InputProbeResult): boolean {
-  if (sessionEstablished(probe.session, probe.wrongPassword)) return true;
-  const withCookies = probe.submissions[0];
-  const turnedAway = (post: InputProbeResult['control']): boolean => {
+  if (sessionEstablished(probe.session, probe.wrongPassword, probe.signedInAgain)) return true;
+  const own = probe.controlSignedIn;
+  if (!own || !processed(own) || !processed(probe.signedInAgain?.post)) return false;
+  const turnedAway = (post: ProbeAnswer): boolean => {
     if (post === undefined) return false;
     if (post.toSignIn) return true;
     if (post.status >= 400 && post.status < 500 && post.status !== 429) return true;
-    return post.status >= 300 && post.status < 400 && withCookies !== undefined && withCookies.status >= 200 && withCookies.status < 300;
+    return post.status >= 300 && post.status < 400 && own.status >= 200 && own.status < 300;
   };
   return turnedAway(probe.control) && wrongPasswordAnswered(probe.wrongPassword) && turnedAway(probe.wrongPassword.post);
 }
@@ -272,6 +275,13 @@ export async function planInputLogging(
   return { plan: { manifest: reading.manifest, writings: written.writings, submissions: submissionsFrom(written.writings) } };
 }
 
+function describeAnswer(answer: ProbeAnswer, probe: InputProbeResult, manifest: InputManifest): string {
+  if (answer === undefined && probe.outOfTime) return 'was not made';
+  if (answer === undefined || answer.status === 0) return 'got no response';
+  if (answer.toSignIn && manifest.signIn) return `answered HTTP ${answer.status} with a redirect to the sign-in (${manifest.signIn.path})`;
+  return `answered HTTP ${answer.status}`;
+}
+
 /** Why the declared sign-in gives the lab no session to judge the submissions by, or null when it does. */
 function describeSignInProblem(
   signIn: DeclaredSignIn,
@@ -319,11 +329,20 @@ function describeSignInProblem(
       };
     }
     const first = manifest.inputs[0]?.path ?? '/';
+    if (probe.submissions.length > 0 && !probe.submissions.some(processed)) {
+      return {
+        summary: 'The app did not accept every declared input, so the check has no verdict.',
+        reason:
+          `The sign-in declared in bugfinder.json (${where}) set a cookie, but no post made with it was accepted: POST ${first} ${describeAnswer(probe.submissions[0], probe, manifest)}. ` +
+          'So nothing showed that the sign-in succeeded either.',
+      };
+    }
     return {
       summary: 'The lab could not confirm the declared sign-in, so the check did not run.',
       reason:
         `The sign-in declared in bugfinder.json (${where}) set a cookie, but nothing showed that it signed the lab in: neither the page it led to nor a post to ${first} ` +
-        `turned away (with a client error such as HTTP 401 or 403, or a redirect to ${signIn.path}) both a request without the cookie and one with the cookies of a sign-in with a wrong password. ` +
+        `turned away (with a client error such as HTTP 401 or 403, or a redirect to ${signIn.path}) both a request without the cookie and one with the cookies of a sign-in with a wrong password, ` +
+        'while it took the same request with the cookies of the right password, before and after that. ' +
         'Without a confirmed session the posts may never have been processed.',
     };
   }
@@ -457,18 +476,12 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
   const rejected = submissions
     .map((submission, index) => ({ path: submission.path, answer: probe.submissions[index] }))
     .filter((s) => !processed(s.answer));
-  const describeAnswer = (answer: ProbeAnswer): string => {
-    if (answer === undefined && probe.outOfTime) return 'was not made';
-    if (answer === undefined || answer.status === 0) return 'got no response';
-    if (answer.toSignIn && manifest.signIn) return `answered HTTP ${answer.status} with a redirect to the sign-in (${manifest.signIn.path})`;
-    return `answered HTTP ${answer.status}`;
-  };
 
   if (found.size === 0 && !passwordFound) {
     if (rejected.length > 0) {
       const listed = rejected
         .slice(0, 3)
-        .map((s) => `POST ${s.path} ${describeAnswer(s.answer)}`)
+        .map((s) => `POST ${s.path} ${describeAnswer(s.answer, probe, manifest)}`)
         .join('; ');
       const detail = probe.error ? ` (${mask(probe.error, 200)})` : '';
       // Without an answer, nothing says that the app would not have accepted them.
@@ -508,20 +521,19 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
   }
 
   /** Lines of output holding any of `needles` (lowercase), masked and clipped. */
-  const linesWith = (needles: string[]): string[] =>
-    input.output
-      .split('\n')
-      .filter((line) => {
-        const lower = line.toLowerCase();
-        return needles.some((needle) => lower.includes(needle));
-      })
-      .slice(0, MAX_LOG_LINES)
-      .map((line) => {
-        const masked = mask(withoutTerminalCodes(line), MAX_LOG_LINE).trim();
-        const shown = hideOutputValues(masked);
-        if (shown !== masked) removedKinds.add('other texts and numbers in these lines');
-        return clipText(shown, MAX_LOG_LINE);
-      });
+  const linesWith = (needles: string[]): string[] => {
+    const lines = input.output.split('\n').filter((line) => {
+      const lower = line.toLowerCase();
+      return needles.some((needle) => lower.includes(needle));
+    });
+    // The lab signs in with the same password twice, so an app that prints it may do so in two equal lines.
+    return [...new Set(lines)].slice(0, MAX_LOG_LINES).map((line) => {
+      const masked = mask(withoutTerminalCodes(line), MAX_LOG_LINE).trim();
+      const shown = hideOutputValues(masked);
+      if (shown !== masked) removedKinds.add('other texts and numbers in these lines');
+      return clipText(shown, MAX_LOG_LINE);
+    });
+  };
 
   const logEvidence = (needles: string[], what: string, redactions: string[]): EvidenceV1 => {
     removedKinds.clear();

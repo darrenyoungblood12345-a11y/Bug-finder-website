@@ -342,7 +342,7 @@ report as one block of Markdown to paste into a chat, an issue or a document.
 
 | Id | Kind | What it does |
 |---|---|---|
-| `session-cookie-httponly@1` | assertion (runs the app) | Starts the app from the snapshot, signs in with a synthetic account (`POST /login`), and checks that every cookie set by the sign-in response carries `HttpOnly`. It gives a verdict only when the sign-in is confirmed: the page the sign-in redirects to (else `/`) must accept the request with those cookies and turn it away (redirect, 401 or 403) without them, and also with the cookies of a second sign-in made with a wrong password. Otherwise the result is an error, never a pass. Cookie values are never stored. |
+| `session-cookie-httponly@1` | assertion (runs the app) | Starts the app from the snapshot, signs in with a synthetic account (`POST /login`), and checks that every cookie set by the sign-in response carries `HttpOnly`. It gives a verdict only when the sign-in is confirmed: the page the sign-in redirects to (else `/`) must accept the request with those cookies and turn it away (redirect, 401 or 403) without them, and also with the cookies of a second sign-in made with a wrong password. After that the right password must open the page once more, so that a locked account is not read as a refused password. Otherwise the result is an error, never a pass. Cookie values are never stored. |
 | `input-not-logged@2` | assertion (runs the app, needs local models) | Local models play four kinds of users (new user, power user, messy paste, other language) and write text for every form field declared in `bugfinder.json`. The lab signs in with a synthetic account, posts that text with a unique marker in each entry, and fails the check if a marker or the sign-in password appears in the app's stdout or stderr. The text of an entry found without its marker gives no verdict. A pass is evidence about these entries only, not proof about all user input. |
 | `cookie-flags-source@1` | source review (rule based) | Reads JavaScript and TypeScript files and flags places where a cookie appears to be set without `HttpOnly`. |
 | `model-source-review@1` | source review (local model) | Asks the local model for concerns, and keeps only those whose file and line match the real source. |
@@ -387,11 +387,13 @@ unsupported.
   account it gets in `LAB_SYNTHETIC_USER` and `LAB_SYNTHETIC_PASSWORD`, set a session cookie,
   and let the lab confirm that the cookie signs it in: either the page the sign-in leads to
   accepts the cookie and turns a request without it away (a redirect, 401 or 403), or the first
-  declared route turns away a post without it (a redirect to the sign-in path, a client error
-  such as 401, 403, 404 or 422, or a redirect where the signed-in post got a success status).
-  The lab always sends one such post, with the text `lab control request` in every field; a
-  route that takes posts from anyone will store it. Otherwise the check has no verdict, since
-  the posts may never have been processed.
+  declared route accepts a post with it and turns away the same post without it (a redirect to
+  the sign-in path, a client error such as 401, 403, 404 or 422, or a redirect where the
+  signed-in post got a success status). After the inputs the lab signs in with a wrong password,
+  which must be turned away in the same way, and with the right one again, which must be accepted.
+  Up to four of these posts are made, with the text `lab control request` and a number in every
+  field; a route stores those it accepts. Otherwise the check has no verdict, since the posts may
+  never have been processed.
 - Paths are same-origin paths such as `/notes`: no host, query, `.` or `..`. At most 5 inputs
   and 8 fields in all. Field names `__proto__`, `constructor` and `prototype` are refused.
   Every input is posted as a form (`application/x-www-form-urlencoded`) with the session
@@ -704,7 +706,8 @@ Every value in `.env.example` is a placeholder.
 - Only one application stack is supported by the assertion checks.
 - The session-cookie check gives a verdict only when the page the sign-in leads to (its
   redirect target, else `/`) accepts the request with the sign-in's cookies and turns it away
-  without them. An app that signs in without such a page gets no verdict.
+  without them. An app that signs in without such a page gets no verdict, and neither does one
+  that locks the account, or refuses further sign-ins, after a single wrong password.
 - The input-logging check reads only what the app prints to stdout and stderr, at most 256 KB.
   Log files written to disk, logs sent to other services and stored data are not examined, and
   an app that prints more than that ends with no verdict unless an entry was already found.
@@ -712,12 +715,12 @@ Every value in `.env.example` is a placeholder.
   encoding (base64, for example) of what users type, or only a piece of it that holds neither
   marker and is shorter than 24 characters. Such an app passes: a pass says that the markers were
   not in the captured output, not that user content is never logged.
-- The input-logging check gives no verdict for an app with a declared sign-in whose first
-  declared route takes posts from anyone and whose landing page is public, or which sends a
-  stranger to a page other than the declared sign-in path with the same kind of redirect a
-  signed-in post gets. A route that always redirects to the sign-in path (a sign-up form, for
-  example) counts as not accepted. Without a declared sign-in nothing is confirmed: a post
-  that is answered with a success or a redirect counts as processed.
+- The input-logging check gives no verdict for an app with a declared sign-in and a public
+  landing page whose first declared route takes posts from anyone, refuses the lab's short fixed
+  text, or sends a stranger to a page other than the declared sign-in path with the same kind of
+  redirect a signed-in post gets. A route that always redirects to the sign-in path (a sign-up
+  form, for example) counts as not accepted. Without a declared sign-in nothing is confirmed: a
+  post that is answered with a success or a redirect counts as processed.
 - The input-logging check passes an app only when the app finished on its own: after the last
   response the lab makes it stop listening and gives it ten seconds to complete whatever it
   still has scheduled. An app that has not finished by then (one with a repeating timer or a

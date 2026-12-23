@@ -91,7 +91,7 @@ describe('a session-cookie pass that does not show a confirmed session', () => {
           reachable: true,
           signIn: { status: 302, cookieCount: 1, withoutHttpOnly: httpOnly ? 0 : 1, cookies: [{ name: 'sid', valueLength: 43, attributes: ['Path=/'], unknownAttributes: 0, httpOnly, secure: false, sameSite: null }] },
           session: { target: 'redirect', withCookies: 200, withoutCookies: 302 },
-          wrongPassword: { status: 401, sameCookies: false, page: 302 },
+          wrongPassword: { status: 401, sameCookies: false, page: 302 }, signedInAgain: { status: 302, page: 200 },
           error: null,
         },
         startupTimeoutMs: 1000,

@@ -38,7 +38,7 @@ async function runCheck(logs: (args: string[], plan: Plan, password: string) => 
       const line = {
         reachable: true,
         signIn: { status: 302, cookieCount: 1 },
-        session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 },
+        session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, signedInAgain: { status: 302, page: 200 },
         submissions: plan.submissions.map(() => ({ status: 303, toSignIn: false })),
         error: null,
         ...probeExtra,

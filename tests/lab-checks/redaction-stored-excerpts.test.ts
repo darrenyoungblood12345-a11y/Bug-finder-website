@@ -234,7 +234,7 @@ describe('text the app chose', () => {
   it('session-cookie: names and attributes are redacted', () => {
     const cookie = { name: TOKEN, valueLength: 3, attributes: [`Path=/${TOKEN}`], unknownAttributes: 0, httpOnly: false, secure: false, sameSite: TOKEN };
     const result = sessionCookieResult({
-      probe: { reachable: true, signIn: { status: 302, cookieCount: 1, withoutHttpOnly: 1, cookies: [cookie] }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, error: null },
+      probe: { reachable: true, signIn: { status: 302, cookieCount: 1, withoutHttpOnly: 1, cookies: [cookie] }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, signedInAgain: { status: 302, page: 200 }, error: null },
       startupTimeoutMs: 1000,
       durationMs: 1,
     });
