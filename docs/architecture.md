@@ -128,10 +128,12 @@ sits beside the per-project assistant (`/projects/:projectId/assistant`) and doe
   unanswered ones from the records with the reason, and stops the run on the agent host before
   the database closes (`stopAnswering` in `src/compose.ts`, at most 15 seconds). A run is recorded
   in `agent_runs` from before it is started until it is over and its session is deleted. Rows
-  found at a start are runs left behind: they are stopped and their sessions deleted before their
-  agent is asked anything else. The rows do not say whose run it is, so only the one website that
-  holds the lock next to the database and has its port does this (`src/startup.ts`); the same goes
-  for the interrupted jobs of the in-process lab. No question is ever asked again by the site itself.
+  whose process is gone are runs left behind: they are stopped and their sessions deleted before
+  their agent is asked anything else. A row names the process that recorded it. For one that does
+  not (from before that was recorded), the process counts as gone once nobody else has the
+  database open. Only the one website that holds the lock next to the database and has its port
+  does this (`src/startup.ts`); the same goes for the interrupted jobs of the in-process lab. No
+  question is ever asked again by the site itself.
 - **No reply.** When the agent cannot be reached or set up, does not pass the checks made
   before a question, or its run fails, times out or ends without an answer, the user gets an
   outage notice followed by an answer from the records.

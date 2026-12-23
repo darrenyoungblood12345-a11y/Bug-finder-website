@@ -9,7 +9,7 @@ import { startWorker } from '../../src/lab/worker-startup.ts';
 import type { RunningWorker } from '../../src/lab/worker-startup.ts';
 import { systemProbe } from '../../src/core/process-lock.ts';
 import type { LockProbe } from '../../src/core/process-lock.ts';
-import { acquireWorkerLock, WorkerLockError } from '../../src/lab/worker-lock.ts';
+import { WorkerLockError } from '../../src/lab/worker-lock.ts';
 import { makeJob } from '../lab-checks/helpers.ts';
 import { makeTempDirs, stateDocker, writeProbeDir, writeSnapshot } from '../lab-checks/docker-fakes.ts';
 
@@ -117,7 +117,7 @@ describe('lab worker startup', () => {
     const second = stateDocker();
     await expect(startWorker({ config: otherConfig, logger: quiet, sourceReviewer: null, trafficWriters: [], run: second.run })).rejects.toThrow(/EADDRINUSE|address already in use/);
     expect(second.calls).toEqual([]);
-    expect(readdirSync(otherConfig.jobsDir).sort()).toEqual([interrupted.name]);
+    expect(readdirSync(otherConfig.jobsDir).sort()).toEqual([interrupted.name, 'worker.lock.guard']); // which is empty, and stays
     expect(readFileSync(path.join(otherConfig.jobsDir, interrupted.name), 'utf8')).toBe(interrupted.body);
 
     expect(first.docker.containers.size).toBeGreaterThan(0);
@@ -173,13 +173,14 @@ describe('lab worker startup', () => {
     const lockPath = path.join(config.jobsDir, 'worker.lock');
     const machine = (pid: number): LockProbe => ({ pid, bootId: () => 'boot-a', procStart: (p) => (p === 100 ? null : String(p)), pidExists: (p) => p !== 100 });
     // A stale lock from process 100, which is gone, and a temp file the job store would remove as it opens.
-    acquireWorkerLock(config.jobsDir, { ...machine(100), pidExists: () => true });
+    const recordOf = (pid: number) => JSON.stringify({ pid, token: String(pid).padStart(32, '0'), bootId: 'boot-a', procStart: String(pid), startedAt: '' });
+    writeFileSync(lockPath, recordOf(100));
     const leftover = '.job_abcdefgh12.ab12.tmp';
     writeFileSync(path.join(config.jobsDir, leftover), '{}');
 
-    // As soon as this worker (A) has linked its lock into place: B, acting on its older
-    // reading of the stale lock, moves A's lock aside, C creates its own in the gap, and B
-    // cannot put A's back.
+    // B and C are workers of a version that knows the lock file only. As soon as this worker (A)
+    // has linked its lock into place: B, acting on its older reading of the stale lock, moves A's
+    // lock aside, C creates its own in the gap, and B cannot put A's back.
     const link = fs.linkSync.bind(fs);
     vi.spyOn(fs, 'linkSync').mockImplementation((from, to) => {
       link(from, to);
@@ -187,7 +188,7 @@ describe('lab worker startup', () => {
       vi.mocked(fs.linkSync).mockRestore();
       const aside = `${lockPath}.stale-bbbbbbbbbbbb`;
       fs.renameSync(lockPath, aside);
-      acquireWorkerLock(config.jobsDir, machine(400));
+      writeFileSync(lockPath, recordOf(400));
       fs.rmSync(aside);
     });
 

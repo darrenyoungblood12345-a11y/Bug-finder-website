@@ -316,6 +316,20 @@ describe('agents in one container per user: looking without asking', () => {
     expect(host.doorCalls()).toEqual([]);
   });
 
+  it('regression: does not take a healthy manager and an agent that was set up once for one that can answer', async () => {
+    const host = containerHost();
+    const { agents } = site(host);
+    await (await agents.clientFor('usr_alice', 'prj_shop')).chat(CHAT);
+    // Another process of the site knows nothing of that.
+    const { agents: fresh } = site(host);
+    expect(await fresh.readiness!('usr_alice', 'prj_shop')).toEqual({ gateway: true, agent: 'unchecked' });
+
+    host.gateway(ALICE).toolsets = () => ['memory', 'terminal'];
+    await expect((await agents.clientFor('usr_alice', 'prj_shop')).chat(CHAT)).rejects.toBeInstanceOf(InferenceUnavailableError);
+    expect(await agents.readiness!('usr_alice', 'prj_shop')).toEqual({ gateway: true, agent: 'unavailable' });
+    expect(await agents.readiness!('usr_alice', 'prj_blog')).toEqual({ gateway: true, agent: 'pending' });
+  });
+
   it('says unavailable when the manager is down or does not use containers', async () => {
     const host = containerHost();
     const { agents } = site(host);

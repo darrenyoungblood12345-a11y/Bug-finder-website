@@ -1,4 +1,4 @@
-import type { ChangeSummary } from '../../core/ports.ts';
+import type { AgentReadiness, ChangeSummary } from '../../core/ports.ts';
 import type { AssistantMessage, Citation, Project, ProjectNote } from '../../core/types.ts';
 import { html } from '../html.ts';
 import type { SafeHtml } from '../html.ts';
@@ -17,7 +17,7 @@ export interface AssistantView {
     mode: 'fixture' | 'live';
     backend?: 'agent' | 'model' | 'none';
     /** For the agent backend: whether this project's own agent can answer (see AgentDirectory.readiness). */
-    agent?: 'ready' | 'pending' | 'unavailable';
+    agent?: AgentReadiness['agent'];
     /** For the agent backend: whether the agent host's gateway is reachable and keeps agents apart. */
     gateway?: boolean;
   };
@@ -81,6 +81,9 @@ function statusLine(view: AssistantView): string {
   if (view.status.backend === 'agent') {
     if (view.status.agent === 'pending' && view.status.gateway) {
       return "Your own agent for this project will be set up when you ask your first question. It keeps its memory for this project only, and it answers from this project's records.";
+    }
+    if (view.status.agent === 'unchecked' && view.status.gateway) {
+      return "Your questions go to your own agent for this project. Whether it can answer is checked when you ask; if it cannot, the records answer. It keeps its memory for this project only, and it answers from this project's records.";
     }
     if (view.status.agent === 'unavailable' && view.status.gateway) {
       return 'The agent host is reachable, but your agent for this project is not ready, so questions are answered from the records. Reports are unaffected.';

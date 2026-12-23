@@ -34,7 +34,7 @@ describe('names of an install on its Docker', () => {
 });
 
 describe('whose the things under an install\'s name are', () => {
-  const nothing: Evidence = { ownId: null, ids: new Set(), containers: false, sameDoor: false, volumes: [], usedBefore: false };
+  const nothing: Evidence = { ownId: null, ids: new Set(), containers: false, sameDoor: false, volumes: [], madeForHere: false, bare: false, usedBefore: false };
   const old = { ...nothing, containers: true };
 
   it.each<[string, Partial<Evidence>, string | null | 'refused']>([
@@ -44,6 +44,11 @@ describe('whose the things under an install\'s name are', () => {
     ['its own id and another', { ownId: MINE, ids: new Set([MINE, THEIRS]), volumes: ['here'], usedBefore: true }, 'refused'],
     ['an id, in a folder that lost its own', { ids: new Set([THEIRS]), volumes: ['here', 'copied'], usedBefore: true }, THEIRS],
     ['an id, in a folder nothing was kept in', { ids: new Set([THEIRS]), volumes: ['here'] }, 'refused'],
+    ['an id made for this folder, whose volumes are gone', { ids: new Set([THEIRS]), madeForHere: true, containers: true, usedBefore: true }, THEIRS],
+    ['an id made for this folder, which is empty', { ids: new Set([THEIRS]), madeForHere: true, containers: true }, 'refused'],
+    ['an id made for this folder, and nothing else yet', { ids: new Set([THEIRS]), madeForHere: true, bare: true }, THEIRS],
+    ['an id made for this folder, with storage elsewhere', { ids: new Set([THEIRS]), madeForHere: true, volumes: ['here', 'elsewhere'], usedBefore: true }, 'refused'],
+    ['an id that nothing ties to this folder but the settings', { ids: new Set([THEIRS]), sameDoor: true, containers: true, usedBefore: true }, 'refused'],
     ['an id, with storage in both folders', { ids: new Set([THEIRS]), volumes: ['here', 'elsewhere'], usedBefore: true }, 'refused'],
     ['its own id, with all storage elsewhere', { ownId: MINE, ids: new Set([MINE]), volumes: ['elsewhere'], usedBefore: true }, 'refused'],
     ['its own id, with some storage elsewhere', { ownId: MINE, ids: new Set([MINE]), volumes: ['here', 'elsewhere'], usedBefore: true }, MINE],

@@ -60,6 +60,7 @@ export function personalStatusLine(status: PersonalAgentStatus): string {
   }
   if (status.agent === 'pending') return `Your own personal agent will be set up when you ask your first question. ${SCOPE}`;
   if (status.agent === 'ready') return `Your own personal agent is available. ${SCOPE}`;
+  if (status.agent === 'unchecked') return `Your questions go to your own personal agent. Whether it can answer is checked when you ask; if it cannot, the records answer. ${SCOPE}`;
   // The agent host could not say whether the agent exists yet, so neither does the page.
   return `Your questions go to your own personal agent, which is set up on the first question if it does not exist yet. ${SCOPE}`;
 }

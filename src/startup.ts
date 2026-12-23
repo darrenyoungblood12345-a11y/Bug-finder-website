@@ -13,7 +13,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
-import { composeServices } from './compose.ts';
+import { composeServices, consoleLogger } from './compose.ts';
 import type { ServiceOverrides, Services } from './compose.ts';
 import { realTarget } from './config.ts';
 import type { AppConfig } from './config.ts';
@@ -53,6 +53,7 @@ function lockDatabase(databasePath: string, probe: LockProbe | undefined): Proce
 export async function startWebsite(config: AppConfig, options: { overrides?: ServiceOverrides; lockProbe?: LockProbe } = {}): Promise<RunningWebsite> {
   fs.mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
   const lock = lockDatabase(config.databasePath, options.lockProbe);
+  if (lock.warning) (options.overrides?.logger ?? consoleLogger).warn(lock.warning);
   // A crash leaves the file behind; the next start sees that its process is gone.
   const releaseOnExit = () => lock.release();
   process.once('exit', releaseOnExit);
@@ -61,8 +62,9 @@ export async function startWebsite(config: AppConfig, options: { overrides?: Ser
     lock.release();
   };
 
-  // Another starter can take the lock over just after we took it (see breakStaleLock in
-  // src/core/process-lock.ts). Checked before each step that touches what an earlier site left.
+  // Another starter that does not know the guard can take the lock over just after we took it (see
+  // breakStaleLock in src/core/process-lock.ts). Checked before each step that touches what an
+  // earlier site left.
   const stillHeld = () => {
     if (!lock.held()) throw new WebsiteStartError(`Another website took over the lock ${lock.path} while this one was starting; this one is not starting.`);
   };
@@ -71,7 +73,7 @@ export async function startWebsite(config: AppConfig, options: { overrides?: Ser
   let app: FastifyInstance | null = null;
   try {
     stillHeld();
-    services = composeServices(config, options.overrides);
+    services = composeServices(config, options.overrides, { identity: lock.identity, probe: options.lockProbe });
     app = buildApp(services);
     const { start } = services;
     const { server } = app;

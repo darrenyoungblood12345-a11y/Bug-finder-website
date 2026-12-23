@@ -198,7 +198,7 @@ describe('the site process', () => {
 
     first.child.kill('SIGTERM');
     expect(await first.exited, first.output()).toBe(0);
-    expect(fs.readdirSync(site.dir).filter((name) => name.includes('.lock'))).toEqual([]);
+    expect(fs.readdirSync(site.dir).filter((name) => name.endsWith('.lock'))).toEqual([]);
   });
 });
 

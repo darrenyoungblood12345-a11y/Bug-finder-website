@@ -305,6 +305,12 @@ export interface Store {
   endAgentRun(id: string): void;
   /** Oldest first. */
   listAgentRuns(): AgentRun[];
+  /**
+   * Whether no other process has the database open at this moment. A site has it open for as long
+   * as it runs, so what others have recorded in it is then nobody's any more. False when that
+   * cannot be told, for example while a backup reads. Never waits.
+   */
+  soleUser(): boolean;
 
   // ---- token use (src/stats) -----------------------------------------------------------
   /**
@@ -503,6 +509,8 @@ export interface AgentRun {
   /** Hermes's name for the run and its session. Null until Hermes has said it. */
   runId: string | null;
   startedAt: string;
+  /** The process that recorded it (ProcessLock.identity). Null when that was a version that did not say, or one without a lock. */
+  owner: string | null;
 }
 
 /**
@@ -523,8 +531,10 @@ export interface AgentDirectory {
   /**
    * Whether this user's agent for this project can answer, told apart from whether the agent
    * host's gateway is reachable. Never creates anything and never throws. `agent` is "ready"
-   * when the agent is served and can be used now, "pending" when it does not exist yet but
-   * the agent manager is reachable to create it on the first question, else "unavailable".
+   * when it passed every check before its last question and nothing speaks against it now,
+   * "pending" when it does not exist yet but the agent manager is reachable to create it on the
+   * first question, "unchecked" when it exists and only a question will show whether it can
+   * answer, else "unavailable".
    */
   readiness?(userId: string, projectId: string): Promise<AgentReadiness>;
   /**
@@ -538,8 +548,8 @@ export interface AgentDirectory {
   personalReadiness?(userId: string): Promise<AgentReadiness>;
   /**
    * For when the site starts, before the first question: stops and cleans up the runs that an
-   * earlier process of the site left on the agent host. Only for the one site that serves the
-   * database (src/startup.ts): it takes every recorded run for abandoned.
+   * earlier process of the site left on the agent host. A run of a process that may still be
+   * working on it is left alone.
    */
   recover?(): void;
   /**
@@ -551,7 +561,7 @@ export interface AgentDirectory {
 
 export interface AgentReadiness {
   gateway: boolean;
-  agent: 'ready' | 'pending' | 'unavailable';
+  agent: 'ready' | 'pending' | 'unchecked' | 'unavailable';
 }
 
 // =======================================================================================

@@ -572,7 +572,11 @@ Notes from a first install on a small Linux machine:
   checks that start the app.
 - Only one worker may use a jobs directory. The worker holds `worker.lock` in `LAB_JOBS_DIR`
   while it runs and refuses to start if another live worker holds it; a lock left by a crashed
-  worker is taken over. At start-up, and every few minutes after that, the worker removes only
+  worker is taken over. The empty file `worker.lock.guard` beside it stays (the website and the
+  agent manager have such files too): the process that runs keeps it locked, which is how several
+  that start at the same moment are told apart. Delete it only when nothing runs. On a file system
+  that cannot lock files the log says so, and nothing may be started twice there.
+  At start-up, and every few minutes after that, the worker removes only
   its own leftover containers and networks (label `bug-finder-worker`), and at start-up its own
   stale scratch directories in `LAB_WORK_DIR`. Those of versions before that label may belong to
   an older worker that still runs, so they are removed once they are two hours old, longer than
@@ -584,7 +588,8 @@ Notes from a first install on a small Linux machine:
   before this lock does not hold it, so stop the old website before you start a new version. If
   the old one still has the port, the new one gives up without ending an answer or a review, but
   by then it has upgraded the database: the old one works on until it is stopped, what it still
-  stores is kept and shown, and it cannot be started on that database again.
+  stores is kept and shown, and it cannot be started on that database again. On another port both
+  run, and the new one leaves an answer that an agent is giving to the old one alone.
 - Live mode needs `ALLOWED_GITHUB_LOGINS`: the invite list, or `*` to let any GitHub account
   sign in. Read [docs/testers.md](docs/testers.md) before inviting people.
 - A live database belongs to one GitHub instance. The first live start records

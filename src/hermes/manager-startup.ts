@@ -32,14 +32,15 @@ export function lockAgentStorage(dataDir: string, probe?: LockProbe): ProcessLoc
   return acquireProcessLock(dataDir, { file: MANAGER_LOCK_FILE, holder: 'agent manager or agents:move run', guards: 'storage folder' }, probe);
 }
 
-/** Another starter can take the lock over just after we took it (see breakStaleLock in process-lock.ts). Checked before Docker is touched. */
+/** Another starter that does not know the guard can take the lock over just after we took it (see breakStaleLock in process-lock.ts). Checked before Docker is touched. */
 export function assertStillHeld(lock: ProcessLock): void {
   if (!lock.held()) throw new ProcessLockError(`Another agent manager took over the lock ${lock.path} while this one was starting; this one is not starting.`);
 }
 
 /**
  * Whether a holder that has started may go on. A lock file that was only deleted by hand is
- * nobody else's, and no reason to stop serving; one that names another process is.
+ * nobody else's, and no reason to stop serving, also where the file is all there is of the lock;
+ * one that names another process is.
  */
 export const notTakenOver = (lock: ProcessLock) => (): boolean => lock.held() || !fs.existsSync(lock.path);
 
@@ -67,6 +68,7 @@ export async function startContainerManager(options: ManagerStartOptions): Promi
   if (settings === null) throw new Error('the container settings are missing');
 
   const lock = lockAgentStorage(settings.dataDir, options.lockProbe);
+  if (lock.warning) logger.warn(lock.warning);
   // A crash leaves the file behind; the next start sees that its process is gone.
   const releaseOnExit = () => lock.release();
   process.once('exit', releaseOnExit);

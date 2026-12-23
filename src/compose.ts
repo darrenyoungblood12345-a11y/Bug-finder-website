@@ -8,6 +8,8 @@ import type { AppConfig } from './config.ts';
 import type { Clock } from './core/clock.ts';
 import { systemClock } from './core/clock.ts';
 import type { AgentDirectory, AssistantService, AuthService, GitHubProvider, LabAdapter, ModelClient, PersonalAgentService, ReviewService, StatsService, Store } from './core/ports.ts';
+import { holderGone } from './core/process-lock.ts';
+import type { LockProbe } from './core/process-lock.ts';
 import type { LabEngine } from './lab/ports.ts';
 import { openStore } from './db/index.ts';
 import { createAuthService } from './auth/index.ts';
@@ -95,12 +97,13 @@ export interface ServiceOverrides {
   trafficWriters?: TrafficWriter[];
 }
 
-export function composeServices(config: AppConfig, overrides: ServiceOverrides = {}): Services {
+/** `owner` is this process as its lock names it, and what that lock is judged by (src/startup.ts). */
+export function composeServices(config: AppConfig, overrides: ServiceOverrides = {}, owner?: { identity: string; probe?: LockProbe }): Services {
   const clock = overrides.clock ?? systemClock;
   const logger = overrides.logger ?? consoleLogger;
 
   fs.mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
-  const store = openStore({ path: config.databasePath, clock });
+  const store = openStore({ path: config.databasePath, clock, owner: owner?.identity });
 
   const auth = createAuthService({ config, store, clock, fetch: overrides.fetch });
   const github = overrides.github ?? createGitHubProvider({ config, store, clock, fetch: overrides.fetch });
@@ -136,7 +139,7 @@ export function composeServices(config: AppConfig, overrides: ServiceOverrides =
     overrides.agents !== undefined
       ? overrides.agents
       : config.mode === 'live' && config.hermes.baseUrl
-        ? createHermesAgents({ hermes: config.hermes, model: config.model, fetch: overrides.fetch, logger, runs: store })
+        ? createHermesAgents({ hermes: config.hermes, model: config.model, fetch: overrides.fetch, logger, runs: store, process: owner && { identity: owner.identity, gone: (other) => holderGone(other, owner.probe) } })
         : null;
   /** Aborted when the site stops, so that a question to the bare model does not hold that up. */
   const stopped = new AbortController();
