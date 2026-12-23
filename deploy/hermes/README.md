@@ -205,8 +205,8 @@ Hermes gateway of the set-up above nor a template profile is needed in this mode
 4. Start the agent manager: `npm run start:agents`. It starts the door, says which limits this
    Docker enforces, and from then on starts and stops the users' containers. With the manager
    secret, `GET /v1/health` answers `{"ok":true,"isolation":"containers","door_image":"sha256:…"}`
-   when Docker answers, both images are there and the door is up; when it is not ok, the
-   manager's log says why. `door_image` is the image the running door was made from (null when
+   when Docker answers, both images are there and the door is up and made from the image there
+   is now; when it is not ok, the manager's log says why. `door_image` is the image the running door was made from (null when
    Docker did not say).
 5. On the website set `AGENT_ISOLATION=containers`, `HERMES_BASE_URL` to the door
    (`http://127.0.0.1:8643` on the same machine), `HERMES_AGENT_KEY_SECRET` to the same value
@@ -218,13 +218,29 @@ answers 409 to requests meant for the other way, and users get the outage notice
 
 ### Updating the images
 
-Build them under the same names as in step 1, then restart the agent manager. At its start it
-compares the image the running door was made from with what the name stands for now. When they
-differ it replaces the door, which stops the users' containers once; each comes back with its
-user's next question. `door_image` in the health answer is then what
-`docker image inspect --format '{{.Id}}' bugfinder-door:1` prints. A door whose image cannot be
-looked up is kept, with a warning. A user's container that runs on the older agent image is left
-to finish, and gets the new one with its next start.
+Build them under the same names as in step 1, then restart the agent manager. At its start, and
+whenever its health is asked, it compares the image the running door was made from with what the
+name stands for now. When they differ it replaces the door as soon as nobody has waited for an
+answer for ten seconds, which stops the users' containers once; each comes back with its user's
+next question. Until then the health answer is not ok, and the log says that the door is an older
+one. `door_image` is afterwards what `docker image inspect --format '{{.Id}}' bugfinder-door:1`
+prints. An image that could not be looked up is compared as soon as Docker answers. A user's
+container that runs on the older agent image is left to finish, and gets the new one with its
+next start.
+
+A door that has to be started again for changed settings also waits until nobody is being answered.
+The manager answers no question meanwhile, and its log says what it waits for. It cannot tell
+when the secret is what changed: then an answer in progress ends.
+
+### Backups
+
+Back up all of `AGENT_DATA_DIR` with its owners, `install-id` among it. When a folder is put back
+without that file, the manager finds the id again by the users' volumes or by the folder's path
+on the things it made in Docker. Where neither is there (the volumes were removed, and the door is
+of a version that did not note the path), it does not start and changes nothing. Its log then
+names the id that Docker has and says whether the door there was started with this install's
+settings. If the folder is that install's, give it its id again and start the manager once more:
+`echo <id> > AGENT_DATA_DIR/install-id`.
 
 ### Moving the storage
 
@@ -238,8 +254,10 @@ in Docker (label `bugfinder.install`), so that it knows its own things again.
    on the new folder with their next question. Remove the old folder when you are satisfied.
 
 A container that was left running on the old folder is stopped when the manager starts, so that
-nothing more is written there. A user whose folder was not copied gets the outage notice and not
-an agent with an empty memory; the log names the old folder. If nothing was copied at all, or the
+nothing more is written there. The same goes for one whose folder was exchanged under the same
+path (a link that leads elsewhere now, another drive, a copy put in its place): the manager
+compares the folder itself before every question. A user whose folder was not copied, or is gone or
+empty, gets the outage notice and not an agent with an empty memory; the log names the folder. If nothing was copied at all, or the
 old folder's manager still runs, the manager does not start and changes nothing. To give a user
 an empty memory on purpose, remove their volume by hand: `docker volume rm <bfu-name>`.
 
@@ -256,6 +274,9 @@ The networks' interfaces are `bfu…` for every install, so the one firewall rul
 A manager that finds another install's id under its name, or only storage that is in other
 folders, does not start: it changes nothing, and its log says what to do. What a version without
 ids left behind is taken over when it is this install's by its settings or by where its storage is.
+The empty volume `bugfinder-install` (`staging-install`) says whose the name is, so that only one
+of two installs that start at the same moment gets it. To give a name up for another install,
+remove it as well: `docker volume rm bugfinder-install`.
 
 Before you change the name of an install that has run, stop its manager and remove its containers
 as in step 1 above. Its storage folder stays as it is: the names in it do not change.
@@ -335,7 +356,9 @@ containers' storage). Remove the old homes only when you are sure you will not g
   the lock file `manager.lock` in `AGENT_DATA_DIR` while they run (the empty `manager.lock.guard`
   beside it belongs to it and stays). A second one started on the
   same folder says who holds it and stops before it asks Docker anything; one whose port is
-  taken stops at the same point. A lock left by a crash is taken over by itself. While a
+  taken stops at the same point. A lock left by a crash is taken over by itself. A manager that
+  finds the folder taken over changes nothing more in Docker. A manager from before the lock is
+  not noticed on another port: stop it first, or both start and stop the same containers. While a
   manager starts it answers already: `GET /v1/health` says `"ok":false` and everything else
   gets 503, until it knows what Docker runs and the door is up.
 - **All containers run as the same unprivileged user id.** They are kept apart by Docker, not
