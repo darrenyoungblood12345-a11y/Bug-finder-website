@@ -1,10 +1,14 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
+import { observationReliability, resultReliability } from '../../reviews/reliability.ts';
 import type { Services } from '../../compose.ts';
 import { NotFoundError, ValidationError } from '../../core/errors.ts';
 import { isId } from '../../core/ids.ts';
 import type { StartReviewInput } from '../../core/ports.ts';
 import { CsrfError, idParam, requireAuth } from '../context.ts';
-import { ownedProject, runsCursor } from './pages.ts';
+import { findingEventWarnings, ownedProject, runsCursor } from './pages.ts';
+import { AMBIGUOUS_RESULT_NOTE, dispositionOf, resolverOf, weakResultForEvent, WEAK_RESULT_NOTE } from '../../reviews/disposition.ts';
+import { UNCONFIRMED_SESSION_WARNING } from '../../reviews/reliability.ts';
+import { eventInvalidated } from '../labels.ts';
 
 function params(request: FastifyRequest): Record<string, string | undefined> {
   return (request.params ?? {}) as Record<string, string | undefined>;
@@ -41,14 +45,19 @@ export function registerApiRoutes(app: FastifyInstance, services: Services): voi
     const { user } = requireAuth(services, request);
     const report = store.getRunReport(user.id, idParam(params(request)['runId'], 'run'));
     if (!report || report.run.mode !== services.config.mode) throw new NotFoundError();
-    return report;
+    return { ...report, checks: report.checks.map((result) => ({ ...result, ...resultReliability(result), observations: result.observations.map((observation) => observationReliability(result, observation)) })) };
   });
 
   app.get('/api/v1/findings/:findingId', async (request) => {
     const { user } = requireAuth(services, request);
     const finding = store.getFinding(user.id, idParam(params(request)['findingId'], 'fnd'));
     if (!finding) throw new NotFoundError();
-    return finding;
+    ownedProject(services, user.id, finding.finding.projectId);
+    const warnings = findingEventWarnings(store, user.id, finding);
+    const resolver = resolverOf(finding);
+    const weak = resolver ? weakResultForEvent(finding, store.getRunReport(user.id, resolver), dispositionOf(finding, resolver)?.event ?? null) : null;
+    const reliabilityWarning = weak === 'session' ? `${WEAK_RESULT_NOTE} ${UNCONFIRMED_SESSION_WARNING}` : weak === 'ambiguous' ? AMBIGUOUS_RESULT_NOTE : weak ? WEAK_RESULT_NOTE : null;
+    return { ...finding, reliabilityWarning, events: finding.events.map((event) => ({ ...event, invalidated: eventInvalidated(event, finding.events), reliabilityWarning: warnings.get(event.id) ?? null })) };
   });
 
   app.get('/api/v1/evidence/:evidenceId', async (request) => {

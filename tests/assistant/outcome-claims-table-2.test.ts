@@ -2,9 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { checkOutcomeClaims } from '../../src/assistant/citations.ts';
 import { CONTRADICTED_TEXT, createAssistantService } from '../../src/assistant/index.ts';
 import type { CheckResultV1 } from '../../src/lab/contract.ts';
-import { ASSERTION, SHA_1, SHA_2, SHA_3, SOURCE, addRun, fakeModel, fakeReviews, openFinding, world } from './helpers.ts';
+import { ASSERTION, SHA_1, SHA_2, SHA_3, SOURCE, addRun, fakeModel, fakeReviews, failResult, openFinding, passResult, world } from './helpers.ts';
 
-const INPUT = { id: 'input-not-logged', version: '1' };
+const INPUT = { id: 'input-not-logged', version: '3' };
 
 function result(check: { id: string; version: string }, outcome: CheckResultV1['outcome']): CheckResultV1 {
   return { check, kind: 'assertion', outcome, summary: `${outcome}.`, reason: null, duration_ms: 1, observations: [] };
@@ -17,10 +17,10 @@ function result(check: { id: string; version: string }, outcome: CheckResultV1['
  */
 function project() {
   const w = world();
-  const P1 = addRun(w.store, w.project, { sha: SHA_1, results: [result(ASSERTION, 'fail'), result(INPUT, 'pass')] });
-  const P2 = addRun(w.store, w.project, { sha: SHA_2, results: [result(ASSERTION, 'fail'), result(INPUT, 'fail')] });
-  const P3 = addRun(w.store, w.project, { sha: SHA_3, results: [result(ASSERTION, 'pass'), result(INPUT, 'fail')] });
-  const Fc = openFinding(w.store, w.project, P1, 'Session cookie lacks HttpOnly');
+  const P1 = addRun(w.store, w.project, { sha: SHA_1, results: [failResult(), result(INPUT, 'pass')] });
+  const P2 = addRun(w.store, w.project, { sha: SHA_2, results: [failResult(), result(INPUT, 'fail')] });
+  const P3 = addRun(w.store, w.project, { sha: SHA_3, results: [passResult(), result(INPUT, 'fail')] });
+  const Fc = openFinding(w.store, w.project, P1, 'Session cookie lacks HttpOnly', 'cookie:session:httponly');
   w.store.updateFinding(Fc.id, { status: 'verified_fixed', resolvedRunId: P3.id });
   const Fi = w.store.insertFinding({
     projectId: w.project.id,

@@ -3,6 +3,7 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { CHECK_INPUT_NOT_LOGGED } from '../../src/checks/catalog.ts';
 import { composeServices, silentLogger } from '../../src/compose.ts';
 import type { ServiceOverrides } from '../../src/compose.ts';
 import type { AppConfig } from '../../src/config.ts';
@@ -110,7 +111,7 @@ async function reviewing(start: (config: AppConfig, overrides: ServiceOverrides)
   const site = await start(fixtureConfig(dir), { trafficWriters: [writer('first')] });
   const client = await signIn(site.app);
   const repo = FIXTURE_REPOS[2]!;
-  const runId = await startReview(client, await addProject(client, repo.id), repo.commits[0]!.sha, ['input-not-logged@2']);
+  const runId = await startReview(client, await addProject(client, repo.id), repo.commits[0]!.sha, [`${CHECK_INPUT_NOT_LOGGED.id}@${CHECK_INPUT_NOT_LOGGED.version}`]);
   await until('the lab to be at work', () => asked.first > 0);
   const jobsDir = path.join(dir, 'fixture-lab-jobs');
   const jobs = () => fs.readdirSync(jobsDir).sort().map((name) => fs.readFileSync(path.join(jobsDir, name), 'utf8'));

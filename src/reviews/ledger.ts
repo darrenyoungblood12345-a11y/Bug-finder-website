@@ -85,12 +85,11 @@ export function isUnconfirmedSession(result: Pick<CheckResultRecord, 'checkId' |
 export function speaksForItem(result: CheckResultRecord, own: OwnObservation | null, path: string | null): boolean {
   if (!hasVerdict(result)) return false;
   if (own?.status === 'violated' || own?.status === 'suspected') return false;
-  // Version 1 could mark a field satisfied in a failed mixed result without proving it was
-  // absent from the full log. Ignore that negative evidence, but retain its violations.
-  // The same goes for a session cookie that was never shown to belong to a session.
-  // This does not automatically repair statuses already persisted by older versions.
+  // Versions 1 and 2 could report satisfied fields after an unprocessed sign-in redirect.
+  // Unconfirmed session-cookie results also cannot establish negative evidence.
+  // Retain violations; persisted statuses are not automatically repaired here.
   if (own?.status === 'satisfied') {
-    return !(result.checkId === CHECK_INPUT_NOT_LOGGED.id && result.checkVersion === '1' && result.outcome === 'fail') && !isUnconfirmedSession(result, own);
+    return !(result.checkId === CHECK_INPUT_NOT_LOGGED.id && (result.checkVersion === '1' || result.checkVersion === '2')) && !isUnconfirmedSession(result, own);
   }
   if (result.kind === 'assertion') return false; // it did not report on this item, whatever its outcome
   return coverageReviewed(result.coverage, path);
@@ -294,11 +293,14 @@ export interface Projection {
    * one the finding's own events record.
    */
   problems: Sample[];
-  /** Results that speak for the item for every problem (satisfied, or reviewed and not flagged), oldest first. */
+  /** Results that speak for the item for every problem, oldest first. */
   candidates: Sample[];
   resolved: boolean;
   /** The resolving result: the earliest candidate that is a proven descendant of every problem commit. */
   resolver: Sample | null;
+  /** Problem commits retained by finding history even when their observations are missing. */
+  anchorShas?: string[];
+  anchorsKnown?: boolean;
 }
 
 /** Projects the status of one item from its samples (see the rule at the top of this file). */
@@ -323,8 +325,8 @@ export function project(samples: Sample[], relation: Relation): Projection {
 }
 
 /** Distinct commits where the problem was observed, oldest first. */
-export function problemCommits(p: Pick<Projection, 'problems'>): string[] {
-  return [...new Set(p.problems.map((s) => s.run.commitSha))];
+export function problemCommits(p: Pick<Projection, 'problems' | 'anchorShas'>): string[] {
+  return [...new Set([...p.problems.map((s) => s.run.commitSha), ...(p.anchorShas ?? [])])];
 }
 
 /**
@@ -332,7 +334,7 @@ export function problemCommits(p: Pick<Projection, 'problems'>): string[] {
  * from all of them: those that are not a proven ancestor of another problem commit, oldest
  * first. On one line of history that is the newest one, however many there are.
  */
-export function problemFrontier(p: Pick<Projection, 'problems'>, relation: Relation): string[] {
+export function problemFrontier(p: Pick<Projection, 'problems' | 'anchorShas'>, relation: Relation): string[] {
   const shas = problemCommits(p);
   if (relation.frontier) return relation.frontier(shas);
   return shas.filter((sha) => !shas.some((other) => other !== sha && relation(sha, other) === 'ahead'));
@@ -351,9 +353,9 @@ export function commitsNotBehind(p: Projection, headSha: string, relation: Relat
 export function blockerFor(p: Projection, head: Sample, relation: Relation): { sha: string; relation: CommitRelation; uncoveredPath: string | null } | null {
   const identical = p.problems.find((c) => c.run.commitSha === head.run.commitSha);
   if (identical) return { sha: identical.run.commitSha, relation: 'identical', uncoveredPath: null };
-  for (const c of p.problems) {
-    const r = relation(c.run.commitSha, head.run.commitSha);
-    if (r !== 'ahead') return { sha: c.run.commitSha, relation: r, uncoveredPath: null };
+  for (const sha of problemCommits(p)) {
+    const r = relation(sha, head.run.commitSha);
+    if (r !== 'ahead') return { sha, relation: r, uncoveredPath: null };
   }
   for (const c of p.problems) {
     const path = c.observation!.path;
@@ -364,5 +366,28 @@ export function blockerFor(p: Projection, head: Sample, relation: Relation): { s
 
 /** Projects one stored finding, for comparison and the assistant. */
 export function projectFinding(store: Store, reader: EvidenceReader, finding: Finding, relation: Relation = relationLookup(store, finding.projectId)): Projection {
-  return project(reader.samples(finding.checkId, finding.key), relation);
+  const samples = reader.samples(finding.checkId, finding.key);
+  const first = store.getRunUnscoped(finding.firstRunId);
+  const last = store.getRunUnscoped(finding.lastSeenRunId);
+  const ownerRun = [first, last].find(run => run?.projectId === finding.projectId);
+  const history = ownerRun ? store.getFinding(ownerRun.userId, finding.id) : null;
+  const ids = new Set([finding.firstRunId, finding.lastSeenRunId, ...(history?.events ?? [])
+    .filter(e => e.type === 'opened' || e.type === 'observed_again' || e.type === 'reopened').map(e => e.runId)]);
+  const runs = [...ids].map(id => store.getRunUnscoped(id));
+  const anchorsKnown = !!history && runs.every(run => !!run && run.projectId === finding.projectId);
+  const anchorShas = [...new Set([finding.lastSeenCommitSha, ...runs.flatMap(run => run && run.projectId === finding.projectId ? [run.commitSha] : [])])];
+  return projectAnchored(samples, relation, [...ids], anchorShas, anchorsKnown);
+}
+
+/** Project evidence against explicit problem-run anchors, including missing observations. */
+export function projectAnchored(samples: Sample[], relation: Relation, anchorRunIds: string[], anchorShas: string[], anchorsKnown: boolean): Projection {
+  const p = project(samples, relation);
+  const observedRuns = new Set(p.problems.map(s => s.run.id));
+  const missingObservation = anchorRunIds.some(id => !observedRuns.has(id));
+  const paths = [...new Set(p.problems.map(s => s.observation!.path))];
+  if (missingObservation || paths.length === 0) paths.push(null);
+  const candidates = samples.filter(s => paths.every(path => speaksForItem(s.result, s.observation, path)));
+  const resolver = anchorsKnown ? candidates.find(s => [...new Set([...anchorShas, ...p.problems.map(problem => problem.run.commitSha)])]
+    .every(sha => relation(sha, s.run.commitSha) === 'ahead')) ?? null : null;
+  return { ...p, anchorShas, anchorsKnown, candidates, resolver, resolved: resolver !== null };
 }

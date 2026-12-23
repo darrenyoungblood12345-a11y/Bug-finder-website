@@ -1,13 +1,15 @@
 import { CHECK_INPUT_NOT_LOGGED, catalogTitle, findCatalogEntry } from '../../checks/catalog.ts';
 import type { CheckResultWithObservations, EvidenceRecord, FindingWithEvents, ModelUsage, ObservationWithEvidence, Run, RunReport } from '../../core/types.ts';
-import { WEAK_RESULT_NOTE, dispositionOf, restsOnWeakResult } from '../../reviews/disposition.ts';
+import { AMBIGUOUS_RESULT_NOTE, WEAK_RESULT_NOTE, dispositionOf, weakResultForEvent } from '../../reviews/disposition.ts';
+import { observationReliability, resultReliability, UNCONFIRMED_SESSION_WARNING } from '../../reviews/reliability.ts';
+import { RESOLVED_EVENTS } from '../../reviews/reconcile.ts';
 import { countedCalls, modelTotalsLine, modelUsageNotes, noAnswerLine, noModelUsageLine } from '../../reviews/model-use.ts';
 import { html, jsonBlock } from '../html.ts';
 import type { SafeHtml } from '../html.ts';
 import {
   CHECK_KIND_LABELS,
-  FINDING_EVENT_LABELS,
   FINDING_STATUS_LABELS,
+  findingEventLabel,
   INCOMPLETE_LABEL,
   describeLocation,
   formatCount,
@@ -80,9 +82,11 @@ export function evidenceBlock(e: EvidenceRecord): SafeHtml {
   </div>`;
 }
 
-export function observationBlock(o: ObservationWithEvidence): SafeHtml {
+export function observationBlock(o: ObservationWithEvidence, legacyInput = false, unconfirmedSession = false): SafeHtml {
   return html`<div class="observation observation--${o.status}">
     <h4>${o.title}</h4>
+    ${legacyInput && o.status === 'satisfied' ? html`<p class="notice notice--warning">Unreliable negative evidence: this historical satisfied observation cannot establish that input was absent from captured output.</p>` : ''}
+    ${unconfirmedSession ? html`<p class="notice notice--warning">${UNCONFIRMED_SESSION_WARNING}</p>` : ''}
     <dl class="facts">
       <dt>Status</dt><dd>${o.status}</dd>
       <dt>Severity</dt><dd>${o.severity}</dd>
@@ -95,7 +99,7 @@ export function observationBlock(o: ObservationWithEvidence): SafeHtml {
   </div>`;
 }
 
-/** Shown with every input-logging result, older stored ones included, whatever their own words say. */
+/** Interpret current input-logging results independently of their stored wording. */
 const INPUT_MARKER_NOTE =
   'This check submits generated test entries and looks for them, and for the synthetic password, in the output the lab captured. Not finding them is evidence about those entries, not proof about all user input.';
 
@@ -112,9 +116,14 @@ function checkBlock(title: string, kindLabel: string, result: CheckResultWithObs
     <p class="muted">${kindLabel} &middot; ${formatDuration(result.durationMs)}</p>
     <p>${outcomeBadge(result.outcome)}</p>
     <p>${result.summary}</p>
-    ${result.checkId === CHECK_INPUT_NOT_LOGGED.id ? html`<p class="muted">${INPUT_MARKER_NOTE}</p>` : ''}
+    ${resultReliability(result).reliability === 'unconfirmed_session_negative_evidence' ? html`<p class="notice notice--warning">${UNCONFIRMED_SESSION_WARNING}</p>` : ''}
+    ${result.checkId === CHECK_INPUT_NOT_LOGGED.id
+      ? ['1', '2'].includes(result.checkVersion)
+        ? html`<p class="notice notice--warning"><strong>Historical warning:</strong> Input-logging check versions 1 and 2 have unreliable negative evidence. Their passes and satisfied observations cannot establish that generated input or the synthetic password was absent from captured output. Observed violations remain valid. The original result is shown above unchanged; run the current check to verify.</p>`
+        : html`<p class="muted">${INPUT_MARKER_NOTE}</p>`
+      : ''}
     ${result.reason ? html`<p><strong>Reason:</strong> ${result.reason}</p>` : ''}
-    ${result.observations.map(observationBlock)}
+    ${result.observations.map((observation) => observationBlock(observation, result.checkId === CHECK_INPUT_NOT_LOGGED.id && ['1', '2'].includes(result.checkVersion), result.checkId !== CHECK_INPUT_NOT_LOGGED.id && !observationReliability(result, observation).reliable))}
   </article>`;
 }
 
@@ -181,11 +190,15 @@ function changeItem(record: FindingWithEvents, report: RunReport): SafeHtml {
   const disposition = dispositionOf(record, runId);
   if (!disposition) return html``;
   const { event, earlier } = disposition;
+  const warning = (e: typeof event) => {
+    const reason = weakResultForEvent(record, report, e);
+    return reason === 'ambiguous' ? AMBIGUOUS_RESULT_NOTE : reason ? WEAK_RESULT_NOTE : '';
+  };
   const by = finding.resolvedRunId !== null && finding.resolvedRunId !== runId ? html`, by <a href="/runs/${finding.resolvedRunId}">another run</a>` : '';
   return html`<li><a href="/findings/${finding.id}">${finding.title}</a>: ${
-    event ? `${FINDING_EVENT_LABELS[event.type]}. ${event.detail}` : `${FINDING_STATUS_LABELS[finding.status]}. The records name this run as the one that settled it, but not when.`
-  } ${restsOnWeakResult(record, report) ? `${WEAK_RESULT_NOTE} ` : ''}<span class="muted">${event ? `Recorded ${formatTime(event.createdAt)}. ` : ''}State now: ${FINDING_STATUS_LABELS[finding.status]}${by}.</span>${
-    earlier.length ? html` <span class="muted">Recorded before that: ${earlier.map((e) => `${formatTime(e.createdAt)}, ${FINDING_EVENT_LABELS[e.type]}`).join('; ')}.</span>` : ''
+    event ? `${findingEventLabel(event, record.events)}. ${event.detail}` : `${FINDING_STATUS_LABELS[finding.status]}. The records name this run as the one that settled it, but not when.`
+  } ${(disposition.kind === 'settled' || disposition.kind === 'settled_before') ? warning(event) : ''}<span class="muted">${event ? `Recorded ${formatTime(event.createdAt)}. ` : ''}State now: ${FINDING_STATUS_LABELS[finding.status]}${by}.</span>${
+    earlier.length ? html` <span class="muted">Recorded before that: ${earlier.map((e) => `${formatTime(e.createdAt)}, ${findingEventLabel(e, record.events)}${RESOLVED_EVENTS.has(e.type) && warning(e) ? `. ${warning(e)}` : ''}`).join('; ')}.</span>` : ''
   }</li>`;
 }
 

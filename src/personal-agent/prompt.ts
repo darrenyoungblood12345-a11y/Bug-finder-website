@@ -70,6 +70,7 @@ interface Item {
 const LEFT_OUT = {
   latestRun: ['latest run', 'latest runs'],
   openFindings: ['open finding', 'open findings'],
+  verificationRequiredFindings: ['finding requiring verification', 'findings requiring verification'],
   changeSummaryLines: ['line of the change summaries', 'lines of the change summaries'],
   olderRuns: ['older run', 'older runs'],
   resolvedFindings: ['resolved finding', 'resolved findings'],
@@ -138,11 +139,13 @@ export function buildPersonalPrompt(input: PersonalPromptInput, client: ModelCli
     const has = kept[p]!;
     const findings = s.findings.filter((_, i) => !has.findings.has(i));
     const open = findings.filter((f) => f.status === 'open').length;
+    const required = findings.filter((f) => f.status === 'verification_required').length;
     return {
       latestRun: s.runs.length > 0 && !has.runs.has(0) ? 1 : 0,
       olderRuns: s.runs.filter((_, i) => i > 0 && !has.runs.has(i)).length,
       openFindings: open,
-      resolvedFindings: findings.length - open,
+      verificationRequiredFindings: required,
+      resolvedFindings: findings.length - open - required,
       changeSummaryLines: s.changes.length - has.changes.size,
       notes: s.notes.length - has.notes.size,
     };
@@ -207,7 +210,7 @@ export function buildPersonalPrompt(input: PersonalPromptInput, client: ModelCli
     return { project, section, index, cost: client.estimateTokens(`${json},\n`.replace(/\n/g, `\n${RECORD_INDENT}`)) };
   };
   const each = (p: number, section: Section, when: (index: number) => boolean) => sources[p]![section].flatMap((_, i) => (when(i) ? [item(p, section, i)] : []));
-  const isOpen = (p: number, i: number) => sources[p]!.findings[i]!.status === 'open';
+  const isOpen = (p: number, i: number) => ['open', 'verification_required'].includes(sources[p]!.findings[i]!.status);
   const isAsked = (p: number, section: Section, i: number) => (section === 'runs' || section === 'findings') && asked.has(sources[p]![section][i]!.id);
   const currentState = (p: number) => [...each(p, 'runs', (i) => i === 0), ...each(p, 'findings', (i) => isOpen(p, i)), ...each(p, 'changes', () => true)];
 
@@ -308,7 +311,7 @@ export function buildPersonalPrompt(input: PersonalPromptInput, client: ModelCli
   // they could be taken for its current state.
   const current = sources.map((_, p) => missing(p));
   shareNamedFirst((p) => (current[p]!.latestRun ? [] : each(p, 'runs', (i) => i > 0)));
-  shareNamedFirst((p) => (current[p]!.openFindings ? [] : each(p, 'findings', (i) => !isOpen(p, i))));
+  shareNamedFirst((p) => (current[p]!.openFindings || current[p]!.verificationRequiredFindings ? [] : each(p, 'findings', (i) => !isOpen(p, i))));
   shareNamedFirst((p) => each(p, 'notes', () => true).reverse());
 
   settle();

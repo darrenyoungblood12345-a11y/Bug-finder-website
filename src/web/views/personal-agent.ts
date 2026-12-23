@@ -109,9 +109,9 @@ function projectList(view: PersonalAgentView): SafeHtml {
   return html`<p class="muted">${PROJECTS_NOTE[expectedAnswer(view.status)]}</p>
     <ul class="plain-list agent-projects">
       ${view.projects.map(
-        ({ project, latestRun, openFindings }) => html`<li class="agent-projects__item"><a href="/projects/${project.id}">${project.repoFullName}</a>:
+        ({ project, latestRun, openFindings, verificationRequired }) => html`<li class="agent-projects__item"><a href="/projects/${project.id}">${project.repoFullName}</a>:
           ${latestRun ? html`latest run <a href="/runs/${latestRun.id}">${shortSha(latestRun.commitSha)}</a> ${runStateBadge(latestRun.state)}` : html`<span class="muted">no runs yet</span>`},
-          ${openFindings === 1 ? '1 open finding' : `${openFindings} open findings`}</li>`,
+          ${openFindings === 1 ? '1 open finding' : `${openFindings} open findings`}, ${verificationRequired} verification required</li>`,
       )}
     </ul>`;
 }

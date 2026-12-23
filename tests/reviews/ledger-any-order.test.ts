@@ -157,7 +157,7 @@ describe('a run that carries two versions of the same check', () => {
   it('settles a finding opened by the second result with a fix that is already stored', () => {
     const { store, shop, alex, clock } = world();
     store.putCommitRelation(shop.id, shaOf('A'), shaOf('B'), 'ahead');
-    const versions = ['1', '2'].map((version) => ({ ...CHECK_INPUT_NOT_LOGGED, version }));
+    const versions = ['2', '3'].map((version) => ({ ...CHECK_INPUT_NOT_LOGGED, version }));
     const importRun = (commit: string, results: CheckResultV1[]): Run => {
       clock.advance(1000);
       const run = store.createRun({

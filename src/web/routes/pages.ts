@@ -16,10 +16,12 @@ import { CHAT_LIST_LIMIT, NEW_CHAT, chatOfOldPage, searchText } from '../../chat
 import type { ChatChoice } from '../../chats/index.ts';
 import { isId } from '../../core/ids.ts';
 import { checkRefKey } from '../../lab/contract.ts';
-import type { RepoRef } from '../../core/ports.ts';
-import type { Chat, ChatSummary, CheckRef, Citation, Project, Run, User } from '../../core/types.ts';
+import type { RepoRef, Store } from '../../core/ports.ts';
+import type { Chat, ChatSummary, CheckRef, Citation, FindingWithEvents, Project, Run, User } from '../../core/types.ts';
 import { GITHUB_UNAVAILABLE } from '../errors.ts';
-import { resolverOf, restsOnWeakResult } from '../../reviews/disposition.ts';
+import { AMBIGUOUS_RESULT_NOTE, WEAK_RESULT_NOTE, dispositionOf, resolverOf, weakResultForEvent } from '../../reviews/disposition.ts';
+import { RESOLVED_EVENTS } from '../../reviews/reconcile.ts';
+import { UNCONFIRMED_SESSION_WARNING } from '../../reviews/reliability.ts';
 import { collectProjectExport, collectRunExport, exportFileName, projectExportMarkdown, runExportMarkdown } from '../../reviews/export.ts';
 import { formField, idParam, newRequestToken, pageContext, requireAuth, requirePost, sendHtml, textField } from '../context.ts';
 import { formatTime, shortSha } from '../labels.ts';
@@ -36,6 +38,21 @@ import { renderProjects } from '../views/projects.ts';
 import type { ProjectsView, RepoListState } from '../views/projects.ts';
 import { renderRun } from '../views/run.ts';
 import { renderStats } from '../views/stats.ts';
+
+/** Warn only about the result and observation that actually backed each recorded fix. */
+export function findingEventWarnings(store: Store, userId: string, record: FindingWithEvents): Map<string, string> {
+  const warnings = new Map<string, string>();
+  const reports = new Map<string, ReturnType<Store['getRunReport']>>();
+  for (const event of record.events) {
+    if (!RESOLVED_EVENTS.has(event.type) || event.projectId !== record.finding.projectId) continue;
+    if (!reports.has(event.runId)) reports.set(event.runId, store.getRunReport(userId, event.runId));
+    const report = reports.get(event.runId) ?? null;
+    if (report && (report.run.projectId !== record.finding.projectId || report.project.id !== record.finding.projectId)) continue;
+    const weak = weakResultForEvent(record, report, event);
+    if (weak) warnings.set(event.id, weak === 'session' ? `${WEAK_RESULT_NOTE} ${UNCONFIRMED_SESSION_WARNING}` : weak === 'ambiguous' ? AMBIGUOUS_RESULT_NOTE : WEAK_RESULT_NOTE);
+  }
+  return warnings;
+}
 
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
 const REPO_ID_PATTERN = /^[0-9]{1,15}$/;
@@ -114,6 +131,7 @@ async function projectsView(services: Services, user: User, message: Message | n
       project,
       lastRun: services.store.listRuns(user.id, project.id, { limit: 1 })[0] ?? null,
       openFindings: services.store.listFindings(user.id, project.id, { status: 'open' }).length,
+      verificationRequired: services.store.listFindings(user.id, project.id, { status: 'verification_required' }).length,
     };
   });
   return { projects, repos, message };
@@ -459,6 +477,7 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
     // Older records can name the run that settled a finding without an event that says so.
     for (const finding of store.listFindings(user.id, report.project.id)) if (finding.resolvedRunId === runId) changed.add(finding.id);
     const events = [...changed].map((id) => store.getFinding(user.id, id)).filter((record) => record !== null);
+
     const previousRunId = store.getPreviousRun(user.id, runId)?.id ?? null;
     return sendHtml(reply, renderRun(pageContext(services, request), { report, syncFailed, events, previousRunId }));
   });
@@ -491,9 +510,13 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
     const { user } = requireAuth(services, request);
     const finding = store.getFinding(user.id, idParam(params(request)['findingId'], 'fnd'));
     if (!finding) throw new NotFoundError();
+    ownedProject(services, user.id, finding.finding.projectId);
     const resolver = resolverOf(finding);
-    const weak = resolver !== null && restsOnWeakResult(finding, store.getRunReport(user.id, resolver));
-    return sendHtml(reply, renderFinding(pageContext(services, request), finding, weak));
+    const report = resolver !== null ? store.getRunReport(user.id, resolver) : null;
+    const weak = resolver !== null ? weakResultForEvent(finding, report, dispositionOf(finding, resolver)?.event ?? null) : null;
+    const warning = weak === 'ambiguous' ? AMBIGUOUS_RESULT_NOTE : weak ? WEAK_RESULT_NOTE : false;
+    return sendHtml(reply, renderFinding(pageContext(services, request), finding, warning, findingEventWarnings(store, user.id, finding)));
+
   });
 
   app.get('/projects/:projectId/compare', async (request, reply) => {

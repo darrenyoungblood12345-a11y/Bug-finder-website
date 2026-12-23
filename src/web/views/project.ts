@@ -185,7 +185,8 @@ function reviewForm(ctx: PageContext, view: ProjectView): SafeHtml {
 export function renderProject(ctx: PageContext, view: ProjectView): string {
   const { project, runs } = view;
   const open = view.findings.filter((f) => f.status === 'open');
-  const resolved = view.findings.filter((f) => f.status !== 'open');
+  const needsVerification = view.findings.filter((f) => f.status === 'verification_required');
+  const resolved = view.findings.filter((f) => f.status === 'verified_fixed' || f.status === 'no_longer_flagged');
   const last = view.latestRun;
   const access = project.accessState === 'ok' ? 'Confirmed' : project.accessState === 'revoked' ? 'Revoked' : 'Not checked yet';
   return layout(ctx, {
@@ -208,6 +209,11 @@ export function renderProject(ctx: PageContext, view: ProjectView): string {
       <section class="card">
         <h2>Start a review</h2>
         ${reviewForm(ctx, view)}
+      </section>
+      <section class="card">
+        <h2>Verification required (${needsVerification.length})</h2>
+        <p>A prior verification was withdrawn; this does not mean a new failure was observed.</p>
+        ${needsVerification.length ? findingRows(needsVerification) : html`<p class="muted">No findings require verification.</p>`}
       </section>
       <section class="card">
         <h2>Open findings</h2>

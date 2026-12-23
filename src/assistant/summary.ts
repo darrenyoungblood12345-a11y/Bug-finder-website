@@ -3,6 +3,9 @@ import type { ChangeSummary, CheckComparison, ReviewService, Store } from '../co
 import type { Citation, Finding, Run } from '../core/types.ts';
 import { inputEvidence } from '../reviews/reconcile.ts';
 import { checkTitle, cite, describeOutcome, describeRunState, isNonVerdict, isSourceReviewCheck, relationPhrase, shortSha } from './wording.ts';
+import { hasLegacyInputSatisfaction, isLegacyInputPass, LEGACY_INPUT_SATISFIED_WARNING, LEGACY_INPUT_WARNING } from './legacy-input.ts';
+import { hasUnconfirmedSession, SESSION_WARNING } from './weak-result.ts';
+import { isUnconfirmedSession, speaksForItem } from '../reviews/ledger.ts';
 
 export type SummaryLine = ChangeSummary['lines'][number];
 
@@ -18,6 +21,10 @@ function findingCitation(id: string): Citation {
 
 export function openFindingLine(finding: Finding): SummaryLine {
   const kind = finding.kind === 'source_suspicion' ? 'source suspicion' : 'failed assertion';
+  if (finding.status === 'verification_required') return {
+    text: `Verification required for unresolved finding ${cite(finding.id)}: "${finding.title}" (${catalogTitle(finding.checkId)}, ${kind}, ${finding.severity} severity). A previous verification was withdrawn; this does not indicate a new observation. Last seen on commit ${shortSha(finding.lastSeenCommitSha)} in ${cite(finding.lastSeenRunId)}.`,
+    citations: [findingCitation(finding.id), runCitation(finding.lastSeenRunId)],
+  };
   return {
     text: `Open finding ${cite(finding.id)}: "${finding.title}" (${catalogTitle(finding.checkId)}, ${kind}, ${finding.severity} severity), last seen on commit ${shortSha(finding.lastSeenCommitSha)} in ${cite(finding.lastSeenRunId)}.`,
     citations: [findingCitation(finding.id), runCitation(finding.lastSeenRunId)],
@@ -26,8 +33,8 @@ export function openFindingLine(finding: Finding): SummaryLine {
 
 export function runOutcomeLine(store: Store, userId: string, run: Run, lead: string): SummaryLine {
   const report = store.getRunReport(userId, run.id);
-  const outcomes = (report?.checks ?? []).map((c) => `${catalogTitle(c.checkId)}: ${describeOutcome(c.outcome, c.reason)}`);
-  const results = outcomes.length > 0 ? ` Results: ${outcomes.join('; ')}.` : ' It has no stored check results.';
+  const outcomes = (report?.checks ?? []).map((c) => `${catalogTitle(c.checkId)}: ${describeOutcome(c.outcome, c.reason)}${isLegacyInputPass(c) ? ` (${LEGACY_INPUT_WARNING})` : ''}${hasLegacyInputSatisfaction(c) ? ` (${LEGACY_INPUT_SATISFIED_WARNING})` : ''}`);
+  const results = (outcomes.length > 0 ? ` Results: ${outcomes.join('; ')}.` : ' It has no stored check results.') + (report && hasUnconfirmedSession(report) ? ` ${SESSION_WARNING}` : '');
   return {
     text: `${lead} run ${cite(run.id)} on commit ${shortSha(run.commitSha)} ("${run.commitSummary}").${results}`,
     citations: [runCitation(run.id)],
@@ -40,7 +47,7 @@ function observationLine(cc: CheckComparison, o: CheckComparison['observations']
   const label = `"${o.title}" (${checkTitle(cc)})`;
   const b = cite(base.id);
   const h = cite(head.id);
-  const notDescendant = `commit ${shortSha(head.commitSha)} is not a descendant of commit ${shortSha(base.commitSha)}`;
+
   let text: string;
   switch (o.change) {
     case 'fixed':
@@ -48,12 +55,12 @@ function observationLine(cc: CheckComparison, o: CheckComparison['observations']
         ? `${label} is no longer flagged: the source check completed in ${h} on a newer commit without flagging it. A source flag is a suspicion, so this is not an observed fix.`
         : cc.check.id === CHECK_INPUT_NOT_LOGGED.id
           ? `${label} is verified fixed: it was violated in ${b}, and in ${h}, on a newer commit, ${inputEvidence(o.key, cc.check.version, shortSha(head.commitSha), o.head?.evidence ?? [])}`
-          : `${label} is verified fixed: it was violated in ${b} and the same check passed in ${h} on a newer commit.`;
+          : `${label} is verified fixed: it was violated in ${b} and the same item was satisfied in ${h} on a newer commit.`;
       break;
     case 'passed_not_newer':
       text = source
-        ? `${label} was flagged in ${b} and not flagged in ${h}, but this does not count as a fix because ${notDescendant}.`
-        : `${label} was violated in ${b} and the check passed in ${h}, but this does not count as a fix because ${notDescendant}.`;
+        ? `${label} was flagged in ${b} and not flagged in ${h}, but this does not count as a fix: ${sentence(o.explanation)}`
+        : `${label} was violated in ${b} and the same item was satisfied in ${h}, but this does not count as a fix: ${sentence(o.explanation)}`;
       break;
     case 'still_present':
       text = source ? `${label} is still flagged in both ${b} and ${h}.` : `${label} is still failing: violated in both ${b} and ${h}.`;
@@ -65,11 +72,11 @@ function observationLine(cc: CheckComparison, o: CheckComparison['observations']
       text = `${label} is no longer flagged: the source check completed in ${h} on a newer commit without flagging it. A source flag is a suspicion, so this is not an observed fix.`;
       break;
     case 'not_flagged_not_newer':
-      text = `${label} was flagged in ${b} and not flagged in ${h}, but this does not count as a fix because ${notDescendant}.`;
+      text = `${label} was flagged in ${b} and not flagged in ${h}, but this does not count as a fix: ${sentence(o.explanation)}`;
       break;
     case 'passed_finding_open':
     case 'not_flagged_finding_open':
-      text = `${label} ${o.change === 'passed_finding_open' ? `was violated in ${b} and the check passed` : `was flagged in ${b} and not flagged`} in ${h} on a newer commit, but its finding is still open, so it is not resolved: ${sentence(o.explanation)}`;
+      text = `${label} ${o.change === 'passed_finding_open' ? `was violated in ${b} and the same item was satisfied` : `was flagged in ${b} and not flagged`} in ${h} on a newer commit, but its finding remains unresolved: ${sentence(o.explanation)}`;
       break;
     case 'not_evaluated':
       text = `${label} could not be compared between ${b} and ${h}, so this does not count as a fix: ${notEvaluatedWhy(cc, o, base, head)}`;
@@ -137,8 +144,9 @@ export function buildChangeSummary(
   projectId: string,
 ): ChangeSummary {
   const runs = store.listRuns(userId, projectId, { limit: RUN_SCAN_LIMIT });
+  const required = store.listFindings(userId, projectId, { status: 'verification_required' }).map(openFindingLine);
   if (runs.length === 0) {
-    return { baseRun: null, headRun: null, lines: [{ text: 'No reviews have run yet for this project.', citations: [] }] };
+    return { baseRun: null, headRun: null, lines: [...required, { text: 'No reviews have run yet for this project.', citations: [] }] };
   }
 
   const complete = runs.filter((r) => r.state === 'complete');
@@ -153,7 +161,7 @@ export function buildChangeSummary(
     }));
 
   if (!headRun) {
-    return { baseRun: null, headRun: null, lines: [{ text: 'No review has finished yet for this project.', citations: [] }, ...unfinished] };
+    return { baseRun: null, headRun: null, lines: [...required, { text: 'No review has finished yet for this project.', citations: [] }, ...unfinished] };
   }
 
   if (!baseRun) {
@@ -161,7 +169,7 @@ export function buildChangeSummary(
     return {
       baseRun: null,
       headRun,
-      lines: [runOutcomeLine(store, userId, headRun, 'Only one review has finished so far:'), ...unfinished, ...open],
+      lines: [...required, runOutcomeLine(store, userId, headRun, 'Only one review has finished so far:'), ...unfinished, ...open],
     };
   }
 
@@ -170,24 +178,41 @@ export function buildChangeSummary(
     text: `Comparing the earlier run ${cite(baseRun.id)} on commit ${shortSha(baseRun.commitSha)} with the latest finished run ${cite(headRun.id)} on commit ${shortSha(headRun.commitSha)}: ${relationPhrase(comparison?.relation ?? 'unknown')}.`,
     citations: [runCitation(baseRun.id), runCitation(headRun.id)],
   };
+  const legacyWarnings: SummaryLine[] = [baseRun, headRun].flatMap((run) =>
+    (store.getRunReport(userId, run.id)?.checks ?? []).filter(isLegacyInputPass).map((check) => ({
+      text: `${catalogTitle(check.checkId)} historically reported pass in ${cite(run.id)}. ${LEGACY_INPUT_WARNING}`,
+      citations: [runCitation(run.id)],
+    })),
+  );
+  for (const run of [baseRun, headRun]) for (const check of store.getRunReport(userId, run.id)?.checks ?? []) {
+    if (hasLegacyInputSatisfaction(check)) legacyWarnings.push({ text: `${catalogTitle(check.checkId)} in ${cite(run.id)}: ${LEGACY_INPUT_SATISFIED_WARNING}`, citations: [runCitation(run.id)] });
+  }
   if (!comparison) {
     return {
       baseRun,
       headRun,
-      lines: [header, ...unfinished, { text: 'The two runs could not be compared.', citations: [runCitation(baseRun.id), runCitation(headRun.id)] }],
+      lines: [...required, header, ...legacyWarnings, ...unfinished, { text: 'The two runs could not be compared.', citations: [runCitation(baseRun.id), runCitation(headRun.id)] }],
     };
   }
 
   const changes: SummaryLine[] = [];
+  const headReport = store.getRunReport(userId, headRun.id);
   for (const cc of comparison.checks) {
     for (const o of cc.observations) {
       const line = observationLine(cc, o, baseRun, headRun);
-      if (line) changes.push(line);
+      if (line) {
+        const result = headReport?.checks.find((c) => c.checkId === cc.check.id);
+        const own = result?.observations.find((item) => item.key === o.key);
+        if (o.change === 'fixed' && result && own?.status === 'satisfied' && !speaksForItem(result, own, null)) {
+          line.text = `The result in ${cite(headRun.id)} reported "${o.title}" satisfied, but does not establish a fix. ${isUnconfirmedSession(result, own) ? SESSION_WARNING : LEGACY_INPUT_SATISFIED_WARNING}`;
+        }
+        changes.push(line);
+      }
     }
     changes.push(...checkLines(cc, headRun));
   }
   if (changes.length === 0) {
     changes.push({ text: 'Nothing observed changed between the two runs.', citations: [runCitation(baseRun.id), runCitation(headRun.id)] });
   }
-  return { baseRun, headRun, lines: [header, ...unfinished, ...changes] };
+  return { baseRun, headRun, lines: [...required, header, ...legacyWarnings, ...unfinished, ...changes] };
 }

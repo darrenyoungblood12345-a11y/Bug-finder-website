@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { CHECK_CATALOG } from '../../src/checks/catalog.ts';
+import { CHECK_CATALOG, CHECK_INPUT_NOT_LOGGED } from '../../src/checks/catalog.ts';
 import type { CheckRef } from '../../src/lab/contract.ts';
 import { C1, SHOP, addProject, closeWorlds, makeWorld, reviewForm, signIn } from './helpers.ts';
 
@@ -8,8 +8,8 @@ afterEach(closeWorlds);
 const COOKIE: CheckRef = { id: 'session-cookie-httponly', version: '1' };
 const SOURCE: CheckRef = { id: 'cookie-flags-source', version: '1' };
 const MODEL: CheckRef = { id: 'model-source-review', version: '1' };
-/** What a worker from before input logging version 2 accepts. */
-const OLDER_WORKER = [COOKIE, SOURCE, MODEL, { id: 'input-not-logged', version: '1' }];
+/** What a worker from before input logging version 3 accepts. */
+const OLDER_WORKER = [COOKIE, SOURCE, MODEL, { id: 'input-not-logged', version: '2' }];
 
 async function projectWithLab(checks: CheckRef[]) {
   const world = makeWorld();
@@ -39,7 +39,7 @@ describe('the review form with a worker on another release', () => {
         return { value: `${ref.id}@${ref.version}`, checked: offered, disabled: !offered };
       }),
     );
-    expect(page).toContain('the connected lab does not offer version 2 of this check');
+    expect(page).toContain(`the connected lab does not offer version ${CHECK_INPUT_NOT_LOGGED.version} of this check`);
     expect(startButton(page)).not.toContain('disabled');
 
     // What a browser sends for the page as it was opened is accepted.
@@ -50,7 +50,7 @@ describe('the review form with a worker on another release', () => {
 
   it('explains a selection the worker does not offer, from a page opened before the worker changed', async () => {
     const { alex, projectId } = await projectWithLab(OLDER_WORKER);
-    const form = await reviewForm(alex, projectId, C1, ['cookie-flags-source@1', 'input-not-logged@2']);
+    const form = await reviewForm(alex, projectId, C1, ['cookie-flags-source@1', `${CHECK_INPUT_NOT_LOGGED.id}@${CHECK_INPUT_NOT_LOGGED.version}`]);
     const res = await alex.post(`/projects/${projectId}/reviews`, { ...form });
     expect(res.status).toBe(400);
     expect(res.body).toContain('The connected lab does not offer');

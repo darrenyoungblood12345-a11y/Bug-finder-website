@@ -278,7 +278,7 @@ function followUpTarget(base, signInPath, status, location) {
   if (status >= 300 && status <= 399 && location) {
     let url = null;
     try {
-      url = new URL(location, base);
+      url = new URL(location, new URL(signInPath, base));
     } catch {
       // An unusable Location: fall back to the root.
     }
@@ -462,11 +462,11 @@ async function postForm(base, routePath, fields, jar, pace, onSend) {
  * Whether a response redirects to the declared sign-in page: how many apps answer a request
  * without a valid session. Such an answer means the post was not processed.
  */
-function redirectsTo(base, signInPath, status, location) {
+function redirectsTo(base, requestPath, signInPath, status, location) {
   if (!signInPath || status < 300 || status > 399 || !location) return false;
   try {
-    const url = new URL(location, base);
-    return url.origin === base.origin && url.pathname === signInPath;
+    const url = new URL(location, new URL(requestPath, base));
+    return url.origin === base.origin && url.protocol === base.protocol && withoutEndSlashes(url.pathname) === withoutEndSlashes(signInPath);
   } catch {
     return false;
   }
@@ -479,7 +479,7 @@ async function controlPost(base, signInPath, submission, jar, pace) {
   const fields = Object.fromEntries(Object.keys(submission.fields).map((name) => [name, CONTROL_VALUE]));
   try {
     const answered = await postForm(base, submission.path, fields, jar, pace);
-    return { status: answered.status, toSignIn: redirectsTo(base, signInPath, answered.status, answered.location) };
+    return { status: answered.status, toSignIn: redirectsTo(base, submission.path, signInPath, answered.status, answered.location) };
   } catch {
     return { status: 0, toSignIn: false };
   }
@@ -573,7 +573,7 @@ export async function runInputProbe({ baseUrl, username, password, signIn, submi
     let sent = false;
     try {
       const answered = await postForm(base, submission.path, submission.fields, jar, pace, () => (sent = true));
-      results.push({ status: answered.status, toSignIn: redirectsTo(base, signIn?.path, answered.status, answered.location) });
+      results.push({ status: answered.status, toSignIn: redirectsTo(base, submission.path, signIn?.path, answered.status, answered.location) });
     } catch (err) {
       // One entry per submission made: from here on there is no time for any.
       if (!sent) break;

@@ -15,10 +15,11 @@ function runHeader(label: string, run: Run): SafeHtml {
   </div>`;
 }
 
-function side(label: string, o: ObservationWithEvidence | null): SafeHtml {
+function side(label: string, o: (ObservationWithEvidence & { reliable: boolean }) | null): SafeHtml {
   if (!o) return html`<div class="compare__side"><h5>${label}</h5><p class="muted">Not observed in this run.</p></div>`;
   return html`<div class="compare__side">
     <h5>${label}: ${o.status}</h5>
+    <p><strong>Reliability:</strong> ${o.reliable ? 'Reliable' : 'Unreliable negative evidence'}</p>
     <p><strong>Expected:</strong> ${o.expected}</p>
     <p><strong>Observed:</strong> ${o.observed}</p>
     ${o.evidence.length ? html`<ul class="plain-list">${o.evidence.map((e) => html`<li>Evidence (${e.type}): ${e.summary}</li>`)}</ul>` : ''}
@@ -32,7 +33,7 @@ function outcomeCell(entry: CheckEntry['base'], state: CheckEntry['baseState']):
     const why = state && state !== 'result' ? state : 'not_requested';
     return html`<span class="muted">${SIDE_STATE_LABELS[why]}</span>`;
   }
-  return html`${outcomeBadge(entry.outcome)} ${entry.summary}${entry.reason ? html` <span class="muted">(${entry.reason})</span>` : ''}`;
+  return html`${outcomeBadge(entry.outcome)} ${entry.summary}${entry.reason ? html` <span class="muted">(${entry.reason})</span>` : ''}${entry.reliabilityWarning ? html`<p class="notice notice--warning"><strong>Historical warning:</strong> ${entry.reliabilityWarning}</p>` : ''}`;
 }
 
 export function renderCompare(ctx: PageContext, projectId: string, repoFullName: string, cmp: RunComparison): string {

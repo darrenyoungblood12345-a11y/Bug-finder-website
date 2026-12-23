@@ -4,7 +4,7 @@
  * records always give the same text. Nothing here is stronger than the pages: outcomes,
  * states and events use the site's own words, and what was not checked is part of the report.
  */
-import { CHECK_CATALOG, catalogTitle, findCatalogEntry } from '../checks/catalog.ts';
+import { CHECK_CATALOG, LEGACY_INPUT_PASS_WARNING, catalogTitle, findCatalogEntry, isUnreliableLegacyInputPass } from '../checks/catalog.ts';
 import type { Store } from '../core/ports.ts';
 import type {
   CheckRef,
@@ -27,7 +27,6 @@ import type {
 import { checkRefKey } from '../lab/contract.ts';
 import {
   CHECK_KIND_LABELS,
-  FINDING_EVENT_LABELS,
   FINDING_KIND_LABELS,
   FINDING_STATUS_LABELS,
   INCOMPLETE_LABEL,
@@ -35,13 +34,17 @@ import {
   OUTCOME_LABELS,
   RUN_STATE_LABELS,
   describeLocation,
+  eventInvalidated,
+  findingEventLabel,
   formatCount,
   formatDuration,
   formatShare,
   formatTime,
   shortSha,
 } from '../web/labels.ts';
-import { WEAK_RESULT_NOTE, dispositionOf, resolverOf, restsOnWeakResult } from './disposition.ts';
+import { AMBIGUOUS_RESULT_NOTE, WEAK_RESULT_NOTE, dispositionOf, resolverOf, restsOnWeakResult, weakResultForEvent } from './disposition.ts';
+import { RESOLVED_EVENTS } from './reconcile.ts';
+import { resultReliability } from './reliability.ts';
 import type { Disposition } from './disposition.ts';
 import { hasVerdict, isProblemObservation, speaksForItem } from './ledger.ts';
 import { code, fenced, inline } from './markdown.ts';
@@ -55,7 +58,7 @@ import { countedCalls, modelTotalsLine, modelUsageNotes, noAnswerLine, noModelUs
 export type RunRef = Pick<Run, 'id' | 'commitSha' | 'commitSummary' | 'createdAt'>;
 
 /** `weak`: resolved by a result that is not evidence any more (see restsOnWeakResult). */
-export type ExportedFinding = FindingWithEvents & { weak: boolean };
+export type ExportedFinding = FindingWithEvents & { weak: boolean; weakEventIds?: string[]; ambiguousEventIds?: string[]; ambiguous?: boolean };
 
 export interface RunExport {
   report: RunReport;
@@ -65,6 +68,7 @@ export interface RunExport {
   runs: ReadonlyMap<string, RunRef>;
   /** Findings of the project that are open now and that this run says nothing about. */
   otherOpenFindings: number;
+  otherVerificationRequired: number;
   /** ISO time the records were read. */
   exportedAt: string;
 }
@@ -101,7 +105,7 @@ export function collectRunExport(store: Store, userId: string, runId: string, ex
     const findings = exported(store, userId, own, reportReader(store, userId));
     const runs = new Map<string, RunRef>([[report.run.id, report.run]]);
     addRuns(store, userId, findings, runs);
-    return { report, findings, runs, otherOpenFindings: all.filter((f) => f.status === 'open' && !own.includes(f)).length, exportedAt };
+    return { report, findings, runs, otherOpenFindings: all.filter((f) => f.status === 'open' && !own.includes(f)).length, otherVerificationRequired: all.filter((f) => f.status === 'verification_required' && !own.includes(f)).length, exportedAt };
   });
 }
 
@@ -144,7 +148,11 @@ function exported(store: Store, userId: string, findings: Finding[], reportOf: (
     const record = store.getFinding(userId, id);
     if (!record) return [];
     const resolver = resolverOf(record);
-    return [{ ...record, weak: resolver !== null && restsOnWeakResult(record, reportOf(resolver)) }];
+    const reasons = record.events.filter((e) => RESOLVED_EVENTS.has(e.type)).map((e) => ({ id: e.id, reason: weakResultForEvent(record, reportOf(e.runId), e) }));
+    const weakEventIds = reasons.filter((e) => e.reason !== null).map((e) => e.id);
+    const ambiguousEventIds = reasons.filter((e) => e.reason === 'ambiguous').map((e) => e.id);
+    const ambiguous = resolver !== null && weakResultForEvent(record, reportOf(resolver), dispositionOf(record, resolver)?.event ?? null) === 'ambiguous';
+    return [{ ...record, weak: resolver !== null && restsOnWeakResult(record, reportOf(resolver)), weakEventIds, ambiguousEventIds, ambiguous }];
   });
 }
 
@@ -279,6 +287,8 @@ function checkSection({ ref, title, result }: CheckRow, index: number, run: Run)
     fact('Outcome', result ? OUTCOME_LABELS[result.outcome] : noResultWords(run)),
   ];
   if (result) {
+    if (isUnreliableLegacyInputPass(result)) lines.push(fact('Reliability', LEGACY_INPUT_PASS_WARNING));
+    if (resultReliability(result).reliability === 'unconfirmed_session_negative_evidence') lines.push(fact('Reliability', resultReliability(result).reliabilityWarning!));
     lines.push(fact('Took', formatDuration(result.durationMs)), fact('Summary', inline(result.summary)));
     if (result.reason) lines.push(fact('Reason', inline(result.reason)));
     const problems = hasVerdict(result) ? result.observations.filter(isProblemObservation).length : 0;
@@ -320,7 +330,7 @@ function compareText(a: string, b: string): number {
 function sortBugs(bugs: Bug[]): Bug[] {
   return [...bugs].sort(
     (a, b) =>
-      Number(a.status !== 'open') - Number(b.status !== 'open') ||
+      Number(a.status !== 'open' && a.status !== 'verification_required') - Number(b.status !== 'open' && b.status !== 'verification_required') ||
       SEVERITY_ORDER.indexOf(a.severity) - SEVERITY_ORDER.indexOf(b.severity) ||
       compareText(a.title, b.title) ||
       compareText(a.check.id, b.check.id) ||
@@ -337,7 +347,7 @@ function weakCount(records: ReadonlyArray<ExportedFinding>): string {
 function stateText(record: ExportedFinding | null, runs: ReadonlyMap<string, RunRef>): string {
   if (!record) return 'Not recorded: this observation has no finding in the records';
   const { status, resolvedRunId } = record.finding;
-  return `${FINDING_STATUS_LABELS[status]}${status !== 'open' && resolvedRunId ? `, by ${runText(resolvedRunId, runs)}` : ''}${record.weak ? `. ${WEAK_RESULT_NOTE}` : ''}`;
+  return `${FINDING_STATUS_LABELS[status]}${(status === 'verified_fixed' || status === 'no_longer_flagged') && resolvedRunId ? `, by ${runText(resolvedRunId, runs)}` : ''}${record.weak ? `. ${record.ambiguous ? AMBIGUOUS_RESULT_NOTE : WEAK_RESULT_NOTE}` : ''}`;
 }
 
 function scalar(value: JsonValue): value is string | number | boolean | null {
@@ -384,20 +394,20 @@ function evidenceText(e: EvidenceRecord, index: number, location: Location): str
  * One line per event. Events of the same type in a row share one line, which keeps the first and
  * the last of them: a bug seen in hundreds of reviews has hundreds that differ only in the run.
  */
-function historyLines(events: FindingEvent[]): string[] {
+function historyLines(events: FindingEvent[], weakEventIds: string[] = [], ambiguousEventIds: string[] = []): string[] {
   const groups: Array<{ first: FindingEvent; last: FindingEvent; count: number }> = [];
   for (const event of events) {
     const group = groups.at(-1);
-    if (group && group.last.type === event.type) {
+    if (group && group.last.type === event.type && eventInvalidated(group.last, events) === eventInvalidated(event, events) && weakEventIds.includes(group.last.id) === weakEventIds.includes(event.id) && ambiguousEventIds.includes(group.last.id) === ambiguousEventIds.includes(event.id)) {
       group.last = event;
       group.count += 1;
     } else {
       groups.push({ first: event, last: event, count: 1 });
     }
   }
-  const one = (e: FindingEvent) => `${sentence(inline(e.detail))} (run ${code(e.runId)})`;
+  const one = (e: FindingEvent) => `${sentence(inline(e.detail))} (run ${code(e.runId)})${RESOLVED_EVENTS.has(e.type) && weakEventIds.includes(e.id) ? ` ${ambiguousEventIds.includes(e.id) ? AMBIGUOUS_RESULT_NOTE : WEAK_RESULT_NOTE}` : ''}`;
   return groups.map(({ first, last, count }, i) => {
-    const label = FINDING_EVENT_LABELS[first.type];
+    const label = findingEventLabel(first, events);
     if (count === 1) return `${i + 1}. ${formatTime(first.createdAt)}: ${label}. ${one(first)}`;
     return `${i + 1}. ${formatTime(first.createdAt)} to ${formatTime(last.createdAt)}: ${label}, ${formatCount(count)} times in a row. First: ${one(first)} Last: ${one(last)}`;
   });
@@ -434,7 +444,7 @@ function bugSection(bug: Bug, index: number, runs: ReadonlyMap<string, RunRef>, 
       ...o.evidence.flatMap((e, i) => evidenceText(e, i, o.location)),
     );
   }
-  if (record && record.events.length > 0) blocks.push('**History**', historyLines(record.events).join('\n'));
+  if (record && record.events.length > 0) blocks.push('**History**', historyLines(record.events, record.weakEventIds, record.ambiguousEventIds).join('\n'));
   return blocks.join('\n\n');
 }
 
@@ -471,6 +481,8 @@ function limitLines(report: RunReport): string[] {
     const { ref, title, result } = row;
     const parts: string[] = [];
     if (!result) parts.push(sentence(noResultWords(run)));
+    else if (isUnreliableLegacyInputPass(result)) parts.push(LEGACY_INPUT_PASS_WARNING);
+    else if (resultReliability(result).reliability === 'unconfirmed_session_negative_evidence') parts.push(resultReliability(result).reliabilityWarning!);
     else if (!hasVerdict(result)) parts.push(`${OUTCOME_LABELS[result.outcome]}: ${sentence(inline(result.reason ?? 'no reason given'))} It says nothing about this commit.`);
     parts.push(...coverageText(row));
     const notTested = findCatalogEntry(ref)?.notTested;
@@ -531,17 +543,17 @@ function settledLine({ record, event, earlier }: Extract<Standing, { kind: 'sett
   const { finding } = record;
   const parts = [
     event
-      ? `${FINDING_EVENT_LABELS[event.type]}. ${sentence(inline(event.detail))}`
+      ? `${findingEventLabel(event, record.events)}. ${sentence(inline(event.detail))}`
       : `${FINDING_STATUS_LABELS[finding.status]}. The records name this review as the one that settled it, but not when.`,
-    ...(record.weak ? [WEAK_RESULT_NOTE] : []),
-    ...(earlier.length ? [`Recorded for this review before that: ${earlier.map((e) => `${formatTime(e.createdAt)}, ${FINDING_EVENT_LABELS[e.type]}`).join('; ')}.`] : []),
+    ...(record.weak ? [record.ambiguous ? AMBIGUOUS_RESULT_NOTE : WEAK_RESULT_NOTE] : []),
+    ...(earlier.length ? [`Recorded for this review before that: ${earlier.map((e) => `${formatTime(e.createdAt)}, ${findingEventLabel(e, record.events)}${RESOLVED_EVENTS.has(e.type) && record.weakEventIds?.includes(e.id) ? `. ${record.ambiguousEventIds?.includes(e.id) ? AMBIGUOUS_RESULT_NOTE : WEAK_RESULT_NOTE}` : ''}`).join('; ')}.`] : []),
     findingRef(record, site),
   ];
   return `- **${inline(finding.title)}** (${finding.severity}): ${parts.join(' ')}`;
 }
 
 /** A finding this run settled once: a later run opened it again, or an earlier created one took over as the run that settled it. */
-function settledBeforeLine({ record, event }: Extract<Standing, { kind: 'settled_before' }>, runs: ReadonlyMap<string, RunRef>, site: ExportSite): string {
+function settledBeforeLine({ record, event, earlier }: Extract<Standing, { kind: 'settled_before' }>, runs: ReadonlyMap<string, RunRef>, site: ExportSite): string {
   const { finding } = record;
   const since =
     finding.status === 'open'
@@ -549,14 +561,15 @@ function settledBeforeLine({ record, event }: Extract<Standing, { kind: 'settled
       : finding.resolvedRunId
         ? `The records now name ${runText(finding.resolvedRunId, runs)} as the run that settled it.`
         : `State now: ${FINDING_STATUS_LABELS[finding.status]}.`;
-  return `- **${inline(finding.title)}** (${finding.severity}), recorded ${formatTime(event.createdAt)}: ${FINDING_EVENT_LABELS[event.type]}. ${sentence(inline(event.detail))} ${since} ${findingRef(record, site)}`;
+  const history = earlier.length ? ` Recorded for this review before that: ${earlier.map((e) => `${formatTime(e.createdAt)}, ${findingEventLabel(e, record.events)}${RESOLVED_EVENTS.has(e.type) && record.weakEventIds?.includes(e.id) ? `. ${record.ambiguousEventIds?.includes(e.id) ? AMBIGUOUS_RESULT_NOTE : WEAK_RESULT_NOTE}` : ''}`).join('; ')}.` : '';
+  return `- **${inline(finding.title)}** (${finding.severity}), recorded ${formatTime(event.createdAt)}: ${findingEventLabel(event, record.events)}. ${sentence(inline(event.detail))} ${record.weakEventIds?.includes(event.id) ? `${record.ambiguousEventIds?.includes(event.id) ? AMBIGUOUS_RESULT_NOTE : WEAK_RESULT_NOTE} ` : ''}${since}${history} ${findingRef(record, site)}`;
 }
 
 /** The event says that the finding stays open. That was so when it was recorded, so a finding settled since then gets its date and state now. */
 function notSettledLine({ record, event }: Extract<Standing, { kind: 'not_settled' }>, runs: ReadonlyMap<string, RunRef>): string {
   const { finding } = record;
   const since = finding.status !== 'open' ? ` Recorded ${formatTime(event.createdAt)}. State now: ${sentence(stateText(record, runs))}` : '';
-  return `- **${inline(finding.title)}** (${code(finding.id)}): ${FINDING_EVENT_LABELS[event.type]}. ${inline(event.detail)}${since}`;
+  return `- **${inline(finding.title)}** (${code(finding.id)}): ${findingEventLabel(event, record.events)}. ${inline(event.detail)}${since}`;
 }
 
 function bugsOf(data: RunExport): Bug[] {
@@ -601,7 +614,9 @@ export function runExportMarkdown(data: RunExport, site: ExportSite): string {
   const settled = standings.filter((s) => s.kind === 'settled');
   const settledBefore = standings.filter((s) => s.kind === 'settled_before');
   const unsettled = standings.filter((s) => s.kind === 'not_settled');
-  const verdicts = rows.filter(({ result }) => result && hasVerdict(result)).length;
+  const corrected = data.findings.flatMap((record) => record.events.filter((event) => event.runId === run.id && (event.type === 'verification_withdrawn' || eventInvalidated(event, record.events))).map((event) => ({ record, event })));
+  const unreliablePasses = rows.filter(({ result }) => result && result.outcome === 'pass' && resultReliability(result).reliability !== 'normal').length;
+  const verdicts = rows.filter(({ result }) => result && hasVerdict(result) && !(result.outcome === 'pass' && resultReliability(result).reliability !== 'normal')).length;
 
   const header = [
     fact('Repository', code(project.repoFullName)),
@@ -620,17 +635,19 @@ export function runExportMarkdown(data: RunExport, site: ExportSite): string {
   const settledAs = (status: FindingStatus) => settled.filter(({ record }) => record.finding.status === status).length;
   const notCounted = settledBefore.length ? `. Not counted: ${plural(settledBefore.length, 'finding')} it settled at first, which ${settledBefore.length === 1 ? 'is' : 'are'} open again or settled by another review now` : '';
   const openNow = bugs.filter((b) => b.record?.finding.status === 'open').length;
+  const verificationNow = bugs.filter((b) => b.record?.finding.status === 'verification_required').length;
   const summary = [
     fact('Bugs found by this review', `${bugs.length}${isActive(run) ? ' so far' : ''}${bySeverity(bugs.map((b) => b.severity))}${bugs.length > 0 ? `, ${openNow} of them open now` : ''}`),
+    ...(verificationNow ? [fact('Verification required now', `${verificationNow}; withdrawal does not imply a new failure`)] : []),
     ...countLines(bugs),
     fact('Earlier findings settled by this review', `${settledAs('verified_fixed')} verified fixed, ${settledAs('no_longer_flagged')} no longer flagged${weakCount(settled.map((s) => s.record))}${notCounted}`),
-    fact(isActive(run) ? 'Checks without a verdict so far' : 'Checks that gave no verdict', `${rows.length - verdicts} of ${rows.length}`),
+    fact(unreliablePasses ? 'Checks without a reliable verdict' : isActive(run) ? 'Checks without a verdict so far' : 'Checks that gave no verdict', `${rows.length - verdicts} of ${rows.length}`),
   ];
 
   const noBugs = isActive(run)
     ? 'None so far: this review is not finished.'
     : verdicts === 0
-      ? 'None, but no check gave a verdict, so this review says nothing about whether the commit has bugs.'
+      ? `None, but no check gave ${unreliablePasses ? 'a reliable verdict' : 'a verdict'}, so this review says nothing about whether the commit has bugs.`
       : 'None by the checks that gave a verdict. That is not proof that there are none.';
 
   const noneSettled = isActive(run) ? 'None so far: findings are updated when the run finishes.' : settledBefore.length ? 'None now.' : 'None.';
@@ -640,6 +657,7 @@ export function runExportMarkdown(data: RunExport, site: ExportSite): string {
     ...(data.otherOpenFindings > 0
       ? [`- ${plural(data.otherOpenFindings, 'other finding')} of this project ${data.otherOpenFindings === 1 ? 'is' : 'are'} open now and not in this report. The export of the project has every finding: ${site.baseUrl}/projects/${project.id}/export`]
       : []),
+    ...(data.otherVerificationRequired > 0 ? [`- ${plural(data.otherVerificationRequired, 'other finding')} of this project ${data.otherVerificationRequired === 1 ? 'requires' : 'require'} verification and ${data.otherVerificationRequired === 1 ? 'is' : 'are'} not in this report. Withdrawal does not imply a new failure.`] : []),
   ];
 
   return join([
@@ -653,6 +671,7 @@ export function runExportMarkdown(data: RunExport, site: ExportSite): string {
     '## Fixed or no longer flagged in this review',
     settled.length ? settled.map((s) => settledLine(s, site)).join('\n') : noneSettled,
     ...(settledBefore.length ? ['Settled by this review at first, but not by what the records say now:', settledBefore.map((s) => settledBeforeLine(s, runs, site)).join('\n')] : []),
+    ...(corrected.length ? ['## Withdrawn verification history', corrected.map(({ record, event }) => `- **${inline(record.finding.title)}** (${code(record.finding.id)}): ${findingEventLabel(event, record.events)}. ${sentence(inline(event.detail))}${RESOLVED_EVENTS.has(event.type) && record.weakEventIds?.includes(event.id) ? ` ${WEAK_RESULT_NOTE}` : ''}`).join('\n')] : []),
     '## Checks',
     ...rows.map((row, i) => checkSection(row, i, run)),
     '## Model use',
@@ -694,7 +713,7 @@ export function projectExportMarkdown(data: ProjectExport, site: ExportSite): st
     fact('Exported', `${formatTime(data.exportedAt)}. "State now" below means at this time.`),
   ];
   const summary = [
-    fact('Findings', `${bugs.length}: ${open.length} open${bySeverity(open.map((b) => b.severity))}, ${count('verified_fixed')} verified fixed, ${count('no_longer_flagged')} no longer flagged${weakCount(data.findings)}`),
+    fact('Findings', `${bugs.length}: ${open.length} open${bySeverity(open.map((b) => b.severity))}, ${count('verification_required')} verification required, ${count('verified_fixed')} verified fixed, ${count('no_longer_flagged')} no longer flagged${weakCount(data.findings)}`),
     ...countLines(bugs),
   ];
   const limits = latestFinished

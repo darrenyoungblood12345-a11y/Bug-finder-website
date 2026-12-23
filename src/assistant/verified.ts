@@ -1,6 +1,7 @@
 import { CHECK_CATALOG, catalogTitle } from '../checks/catalog.ts';
 import type { RunReport } from '../core/types.ts';
 import { FUNCTION_WORDS } from './claim-words.ts';
+import { isLegacyInputPass } from './legacy-input.ts';
 
 /**
  * The strict half of the claim check: which clauses of a reply the records show to be true.
@@ -269,6 +270,7 @@ export function createVerifier(reports: readonly RunReport[], findingList: reado
     const everyRunIs = (...ids: Array<string | null | undefined>) => inRuns.every((id) => ids.includes(id));
     switch (p.says) {
       case 'open':
+        if (f.status === 'verification_required') return inRuns.length === 0 ? true : null;
         if (f.status !== 'open') return false;
         return everyRunIs(f.firstRunId, f.lastSeenRunId) ? true : null;
       case 'was_open':
@@ -327,6 +329,7 @@ export function createVerifier(reports: readonly RunReport[], findingList: reado
   };
 
   const ofWholeRun = (report: RunReport, says: Predicate): boolean | null => {
+    if (report.checks.some(isLegacyInputPass) && ['pass', 'well', 'no_failures'].includes(says)) return null;
     const outcomes = report.checks.map((c) => c.outcome);
     switch (says) {
       case 'pass':
@@ -396,13 +399,14 @@ export function createVerifier(reports: readonly RunReport[], findingList: reado
       if (every) {
         const group = every.lab ? report.checks.filter((c) => c.kind === 'assertion') : report.checks;
         if (every.two && group.length !== 2) return null;
-        const each = group.map((c) => ofOutcome(says, c.outcome, c.kind));
+        const each = group.map((c) => isLegacyInputPass(c) && ['pass', 'well', 'not_fail'].includes(says) ? null : ofOutcome(says, c.outcome, c.kind));
         // "None passed" is said to be so only when every one of them was seen not to.
         return every.of === 'all' ? together(each) : each.length > 0 && each.every((v) => v === false) ? true : null;
       }
       const found = check ? theCheck(report, check, says) : null;
       if (!found || (mustBe ?? found.checkId) !== found.checkId || (checkId ?? found.checkId) !== found.checkId) return null;
       checkId = found.checkId;
+      if (isLegacyInputPass(found) && ['pass', 'well', 'not_fail'].includes(says)) return null;
       return ofOutcome(says, found.outcome, found.kind);
     });
     const truth = together(verdicts);
@@ -414,7 +418,7 @@ export function createVerifier(reports: readonly RunReport[], findingList: reado
   const recorded = (text: string, ids: readonly string[], ofCheck: string | null): boolean => {
     const said = plain(text);
     if (said.length < MIN_RECORDED || ids.length === 0) return false;
-    return ids.every((id) => runs.get(id)?.checks.some((c) => (ofCheck === null || c.checkId === ofCheck) && [c.summary, c.reason ?? ''].some((t) => plain(t) === said)));
+    return ids.every((id) => runs.get(id)?.checks.some((c) => !isLegacyInputPass(c) && (ofCheck === null || c.checkId === ofCheck) && [c.summary, c.reason ?? ''].some((t) => plain(t) === said)));
   };
   const recordedIn = (text: string): string[] | null => {
     const m = /^(?:- )?in \[?(run_[0-9a-z]+)\]?[,:]? (.+)$/i.exec(text.trim()) ?? /^(?:- )?\[?(run_[0-9a-z]+)\]?: (.+)$/i.exec(text.trim());

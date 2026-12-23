@@ -3,7 +3,7 @@ import { CONTRADICTED_TEXT, createAssistantService } from '../../src/assistant/i
 import type { CheckResultV1 } from '../../src/lab/contract.ts';
 import { ASSERTION, SHA_1, SHA_2, SHA_3, SOURCE, addRun, fakeModel, fakeReviews, failResult, openFinding, passResult, world } from './helpers.ts';
 
-const INPUT = { id: 'input-not-logged', version: '1' };
+const INPUT = { id: 'input-not-logged', version: '3' };
 
 function result(check: { id: string; version: string }, outcome: CheckResultV1['outcome']): CheckResultV1 {
   return { check, kind: 'assertion', outcome, summary: `${outcome}.`, reason: outcome === 'skipped' ? 'The app has no sign-in route.' : null, duration_ms: 1, observations: [] };
@@ -20,7 +20,7 @@ function project() {
   const A = addRun(w.store, w.project, { sha: SHA_1, results: [failResult(), result(INPUT, 'pass')] });
   const S = addRun(w.store, w.project, { sha: SHA_2, results: [result(ASSERTION, 'skipped'), result(INPUT, 'pass')] });
   const B = addRun(w.store, w.project, { sha: SHA_3, results: [passResult(), result(INPUT, 'pass')] });
-  const F = openFinding(w.store, w.project, A, 'Session cookie lacks HttpOnly');
+  const F = openFinding(w.store, w.project, A, 'Session cookie lacks HttpOnly', 'cookie:session:httponly');
   w.store.updateFinding(F.id, { status: 'verified_fixed', resolvedRunId: B.id });
   const N = w.store.insertFinding({
     projectId: w.project.id,

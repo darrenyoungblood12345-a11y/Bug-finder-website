@@ -38,7 +38,7 @@ The styling in `public/style.css` is a deliberate placeholder.
 
 ```sh
 npm ci --ignore-scripts
-npm run check:sqlite # prints "SQLite loads on this machine"
+npm run check:runtime # verifies Node, TypeScript support, and SQLite
 npm start            # http://127.0.0.1:3000, fixture mode, no configuration needed
 ```
 
@@ -47,6 +47,25 @@ even when a prebuilt binary is present. On a host with Python and a compiler tha
 nothing, but without Python it fails and stops the install. The only other package with an
 install script is `fsevents`, an optional macOS file watcher used by development tools in
 watch mode; neither the site nor `npm test` uses it.
+
+The Node version alone is not enough: some Linux distribution builds omit Node's native
+TypeScript support, so even a sufficiently new Node cannot run the site's `.ts` entrypoints.
+`npm run check:runtime` tests actual execution and SQLite before startup. The npm website,
+development and agent-migration commands run this check automatically; the worker, agent
+manager and traffic preflight check TypeScript without requiring SQLite. Direct `node` commands
+bypass these checks.
+
+As a temporary alternative, the following explicitly downloads or reuses a pinned Node binary
+through npm and uses it only for that command; it does not replace system Node. It requires
+network access if the package is not cached and uses npm's package cache:
+
+```sh
+npx --yes --package=node@22.24.0 -c 'npm run check:runtime && npm start'
+```
+
+For a long-running deployment, use an appropriately installed, trusted Node build with native
+TypeScript support instead of relying on a one-off download. The runtime check never downloads
+or installs Node itself.
 
 If `npm run check:sqlite` fails (for example `GLIBC_2.34' not found` on an older Linux), build
 SQLite on the machine instead. This needs Python 3, `make` and a C++ compiler that accepts
@@ -343,20 +362,21 @@ report as one block of Markdown to paste into a chat, an issue or a document.
 | Id | Kind | What it does |
 |---|---|---|
 | `session-cookie-httponly@1` | assertion (runs the app) | Starts the app from the snapshot, signs in with a synthetic account (`POST /login`), and checks that every cookie set by the sign-in response carries `HttpOnly`. It gives a verdict only when the sign-in is confirmed: the page the sign-in redirects to (else `/`) must accept the request with those cookies and turn it away (redirect, 401 or 403) without them, and also with the cookies of a second sign-in made with a wrong password. Otherwise the result is an error, never a pass. Cookie values are never stored. |
-| `input-not-logged@2` | assertion (runs the app, needs local models) | Local models play four kinds of users (new user, power user, messy paste, other language) and write text for every form field declared in `bugfinder.json`. The lab signs in with a synthetic account, posts that text with a unique marker in each entry, and fails the check if a marker or the sign-in password appears in the app's stdout or stderr. The text of an entry found without its marker gives no verdict. A pass is evidence about these entries only, not proof about all user input. |
+| `input-not-logged@3` | assertion (runs the app, needs local models) | Local models play four kinds of users (new user, power user, messy paste, other language) and write text for every form field declared in `bugfinder.json`. The lab signs in with a synthetic account, posts that text with a unique marker in each entry, and fails the check if a marker or the sign-in password appears in the app's stdout or stderr. The text of an entry found without its marker gives no verdict. A pass is evidence about these entries only, not proof about all user input. |
 | `cookie-flags-source@1` | source review (rule based) | Reads JavaScript and TypeScript files and flags places where a cookie appears to be set without `HttpOnly`. |
 | `model-source-review@1` | source review (local model) | Asks the local model for concerns, and keeps only those whose file and line match the real source. |
 
 Only an assertion can pass or fail. A source review can only flag or not flag.
 
-**Upgrading from input-logging version 1:** Version 1 could incorrectly mark a finding fixed
-when output was truncated or a field was no longer tested. Old results and finding statuses
-are not automatically repaired, and old evidence can affect later projections. For disposable
-demo data, configure a fresh `DATA_DIR` and rerun reviews; do not rely on old version 1 reports
-as evidence of fixes. This does not delete old data. An older worker
-refuses version 2 jobs, so the website offers this check only once the worker is updated too (see
-"Upgrade order" under the job contract). Results of version 1 jobs that finish after the website
-was updated are still stored, under version 1 and with its limits.
+**Upgrading to input-logging version 3:** Versions 1 and 2 could report satisfied fields
+after an unprocessed sign-in redirect; version 1 also had output-truncation limitations.
+Their satisfied observations no longer establish a fix, but observed violations still count.
+At startup, historical input-logging resolutions are audited; unsupported fix claims can become
+verification required while their history is retained (see the database upgrade instructions
+below). For disposable demo data,
+configure a fresh `DATA_DIR` and rerun reviews; this does not delete old data. Older workers
+refuse version 3 jobs, so update the worker too (see "Upgrade order" under the job contract).
+In-flight version 1 and 2 jobs can still finish and be stored under their original versions.
 
 **Older session-cookie results:** the first releases of `session-cookie-httponly@1` passed a
 sign-in response without confirming that the sign-in had succeeded. A pass whose evidence does
@@ -449,6 +469,17 @@ Every request carries `Authorization: Bearer <shared secret>`.
   way round, an older website may ask for a check version the updated worker no longer runs, and
   the worker refuses that review. Let running reviews finish before updating the worker: it
   cannot run a check version it no longer has.
+- **Database upgrade for withdrawn verification**: this is a coordinated shutdown, not a live
+  migration. Stop all old website instances and all old maintenance processes that can open or
+  write the database before opening it with the new version, and back up the database first.
+  Do not restart any of those old processes against it while the newer store is in use. The new
+  website's database lock does not protect against versions from before the lock, and there is
+  no automatic detection of all old writers. Opening the new store audits historical input-logging
+  resolutions and may mark unsupported fix claims as verification required; the original history
+  is retained and the withdrawal is not a new observed failure. This also happens when the
+  standalone `src/github/forget-approval.ts` maintenance command opens the store, not only on
+  website startup; stop the website and other database users before running that command. Deploy
+  the compatible worker after the website; a reliable newer check can subsequently verify a fix.
 - **Going back to an older worker**: a worker from before `model_usage` can read every job file
   this release writes: the usage of a finished job is in a file of its own next to it
   (`<job_id>.model-usage`), which the older worker leaves alone. So a finished job that the
@@ -456,6 +487,7 @@ Every request carries `Authorization: Bearer <shared secret>`.
   The exception is a job that finished under the one release that kept the usage inside the job
   file: the older worker skips it, so let the website fetch those results (with that release or
   this one) before going back.
+
 - **Duplicate submission**: the same `idempotency_key` returns the existing job. The same key
   with a different body is refused as `idempotency_conflict`.
 - **Worker interruption**: jobs are kept on disk. A job that was running when the worker
@@ -573,10 +605,10 @@ Notes from a first install on a small Linux machine:
 - Only one website may use a database. The website holds `app.db.lock` (`fixture.db.lock` in
   fixture mode) next to the database while it runs, and a second one refuses to start, on any
   port, without touching anything; a lock left by a crashed website is taken over. A version from
-  before this lock does not hold it, so stop the old website before you start a new version. If
-  the old one still has the port, the new one gives up without ending an answer or a review, but
-  by then it has upgraded the database: the old one works on until it is stopped, what it still
-  stores is kept and shown, and it cannot be started on that database again.
+  before this lock does not hold it. Stop all old website and maintenance processes before opening
+  the database with the new store, as described under "Database upgrade for withdrawn verification".
+  A port conflict is not an upgrade guard: the new website opens and upgrades the database before
+  it attempts to bind the port, and old writers on another port may not be detected at all.
 - Live mode needs `ALLOWED_GITHUB_LOGINS`: the invite list, or `*` to let any GitHub account
   sign in. Read [docs/testers.md](docs/testers.md) before inviting people.
 - A live database belongs to one GitHub instance. The first live start records

@@ -143,7 +143,7 @@ describe('asking the personal agent', () => {
   it('reads claims against the records of the project they are about', async () => {
     const w = liveWorld();
     const shopOld = addRun(w.store, w.project, { sha: SHA_1, results: [failResult()] });
-    const fixed = openFinding(w.store, w.project, shopOld);
+    const fixed = openFinding(w.store, w.project, shopOld, 'Session cookie lacks HttpOnly', 'cookie:session:httponly');
     const shopNew = addRun(w.store, w.project, { sha: SHA_2, results: [passResult()] });
     w.store.updateFinding(fixed.id, { status: 'verified_fixed', resolvedRunId: shopNew.id });
     // The other project's latest run failed, and its finding is open.

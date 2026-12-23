@@ -85,13 +85,13 @@ describe('input comparison wording for mixed outcomes', () => {
     );
   });
 
-  it('preserves existing wording for a mixed result of another check', async () => {
+  it('describes the item rather than claiming a mixed check passed', async () => {
     const ctx = setup();
     const base = await run(ctx, C1, cookieResult('fail'));
     const result = cookieResult('fail');
     result.observations[0]!.key = TITLE;
     result.observations.push(cookieResult('pass').observations[0]!);
     const head = await run(ctx, C2, result);
-    expect(compare(ctx, base, head, COOKIE_KEY).explanation).toBe(`Failed on commit ${C1.slice(0, 7)} and passed on commit ${C2.slice(0, 7)}, a newer descendant commit.`);
+    expect(compare(ctx, base, head, COOKIE_KEY).explanation).toBe(`This item was violated on commit ${C1.slice(0, 7)} and satisfied on commit ${C2.slice(0, 7)}, a newer descendant commit.`);
   });
 });
