@@ -413,6 +413,50 @@ describe('late-active-polls-regress-run-progress: an older status never replaces
     expect(stored.startedAt).toBe('2026-12-19T12:00:01.000Z');
   });
 
+  const PHASES: Array<[string, Partial<JobStatusV1>]> = [
+    ['queued', {}],
+    ['running', { state: 'running', progress: { phase: 'running', checks_done: 0, checks_total: 2 } }],
+    ['preparing', { state: 'running', progress: { phase: 'preparing', checks_done: 0, checks_total: 2 } }],
+    ['the first check', { state: 'running', progress: { phase: 'running session-cookie-httponly', checks_done: 0, checks_total: 2 } }],
+    ['the second check', { state: 'running', progress: { phase: 'running cookie-flags-source', checks_done: 1, checks_total: 2 } }],
+    ['a phase this website does not know', { state: 'running', progress: { phase: 'tidying up', checks_done: 1, checks_total: 2 } }],
+    ['queued again', { attempt: 2 }],
+    ['preparing again', { attempt: 2, state: 'running', progress: { phase: 'preparing', checks_done: 0, checks_total: 2 } }],
+  ];
+  const shown = (seen: Pick<Run, 'attempt' | 'state' | 'progress'>) => ({ attempt: seen.attempt, state: seen.state, progress: seen.progress });
+
+  it('of two answers to overlapping website processes the older one never wins, whatever its phase and whichever arrives first', async () => {
+    for (const [older, [olderName, olderPatch]] of PHASES.entries()) {
+      for (const [newerName, newerPatch] of PHASES.slice(older + 1)) {
+        for (const lateAnswer of ['older', 'newer']) {
+          const w = world();
+          const lab = scriptedLab();
+          const processes = [service(w, lab), service(w, lab)] as const;
+          const run = (await processes[0].startReview(w.alex, w.shop.id, { commitSha: C1, checks: [COOKIE, SOURCE], requestToken: token() })).run;
+          const answers = [deferred<JobStatusV1>(), deferred<JobStatusV1>()] as const;
+          let calls = 0;
+          lab.status = () => answers[calls++]!.promise;
+          const reads = [processes[0].syncRun(w.alex.id, run.id), settle().then(() => processes[1].syncRun(w.alex.id, run.id))] as const;
+          await settle();
+          await settle();
+          expect(calls).toBe(2);
+          const statuses = [statusFor(run, olderPatch), statusFor(run, newerPatch)] as const;
+          const [firstIn, lastIn] = lateAnswer === 'older' ? [1, 0] : [0, 1];
+          answers[firstIn]!.resolve(statuses[firstIn]!);
+          await reads[firstIn];
+          answers[lastIn]!.resolve(statuses[lastIn]!);
+          await reads[lastIn];
+          const what = `${olderName}, then ${newerName}; the ${lateAnswer} one arrives last`;
+          // When the newer one comes last and differs only in its phase it can be dropped, so only this order is certain.
+          if (lateAnswer === 'older') expect(shown(w.store.getRunUnscoped(run.id)!), what).toEqual(shown(statuses[1]));
+          // The next sync shows the present phase in any case.
+          lab.status = async () => statuses[1];
+          expect(shown((await processes[0].syncRun(w.alex.id, run.id))!), what).toEqual(shown(statuses[1]));
+        }
+      }
+    }
+  });
+
   it('ignores a lower attempt and a same-attempt step back, and accepts a requeue at a higher attempt', async () => {
     const ctx = setup();
     const run = (await ctx.reviews.startReview(ctx.w.alex, ctx.w.shop.id, { commitSha: C1, checks: [COOKIE, SOURCE], requestToken: token() })).run;

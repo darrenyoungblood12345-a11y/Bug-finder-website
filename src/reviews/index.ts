@@ -130,14 +130,20 @@ function isTerminal(run: Run): boolean {
 }
 
 /**
- * True when an active status is older than what the run already shows: a lower attempt, or
- * the same attempt moving from running back to queued or losing progress. A requeue after
- * a worker restart comes with a higher attempt and is accepted.
+ * Whether an active status is newer than what the run shows now. `asked` is the run as it was
+ * when the lab was asked. A higher attempt, running after queued, and more checks done are ahead
+ * by themselves (a requeue after a worker restart comes with a higher attempt). Within the same
+ * count only the phase differs, and a phase does not say which one it follows. Then the status
+ * is newer if the run still shows what it did when the lab was asked. If it does not, another
+ * website process has applied an answer meanwhile, which may be the later one: this one is
+ * dropped, and the next sync brings the present phase.
  */
-function goesBackwards(current: Run, status: JobStatusV1): boolean {
-  if (status.attempt !== current.attempt) return status.attempt < current.attempt;
-  if (current.state === 'running' && status.state === 'queued') return true;
-  return current.progress !== null && status.progress.checks_done < current.progress.checks_done;
+function isAhead(status: JobStatusV1, current: Run, asked: Run): boolean {
+  if (status.attempt !== current.attempt) return status.attempt > current.attempt;
+  if (status.state !== current.state) return status.state === 'running';
+  if (current.progress === null) return true;
+  if (status.progress.checks_done !== current.progress.checks_done) return status.progress.checks_done > current.progress.checks_done;
+  return asked.attempt === current.attempt && asked.state === current.state && JSON.stringify(asked.progress) === JSON.stringify(current.progress);
 }
 
 /**
@@ -712,7 +718,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
           labUnreachableSince: null,
           modelUsage: modelUsageFrom(run, active),
         },
-        (current) => !goesBackwards(current, active),
+        (current) => isAhead(active, current, run),
       );
       return updated ?? store.getRunUnscoped(run.id) ?? run;
     } else if (status.state === 'failed') {
