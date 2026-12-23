@@ -514,6 +514,75 @@ export const MIGRATIONS: readonly string[] = [
 
   CREATE TABLE snapshot_archives (snapshot_id TEXT PRIMARY KEY);
   `,
+  // Where the pages from before chats existed go on, and where a message without a chat is kept,
+  // are two questions. A chat deleted by its owner answers the first for good: earlier_chats keeps
+  // its row with chat_id NULL, and no chat ever takes the deleted one's place, or a question typed
+  // under the deleted conversation would be put into another one. Messages that still come without
+  // a chat are then kept in `late_chat_id`, a chat of their own.
+  // The triggers did give such a chat the place of the deleted one. Those are told from the real
+  // earlier chats by their age: the real ones were made when chats were added, so before any chat
+  // the site made itself (its rowid is higher) and before any answer was counted in token_use.
+  `
+  ALTER TABLE earlier_chats ADD COLUMN late_chat_id TEXT REFERENCES chats (id) ON DELETE SET NULL;
+  UPDATE earlier_chats SET late_chat_id = chat_id, chat_id = NULL
+    WHERE EXISTS (
+      SELECT 1 FROM chats e WHERE e.id = earlier_chats.chat_id AND (
+        EXISTS (SELECT 1 FROM chats c WHERE c.rowid < e.rowid AND (length(c.id) <> 29 OR substr(c.id, 6) GLOB '*[^0-9a-f]*'))
+        OR e.created_at > (SELECT MIN(created_at) FROM token_use)));
+
+  DROP TRIGGER personal_agent_messages_without_chat;
+  CREATE TRIGGER personal_agent_messages_without_chat
+  AFTER INSERT ON personal_agent_messages WHEN NEW.chat_id IS NULL
+  BEGIN
+    UPDATE personal_agent_messages SET chat_id =
+      (SELECT q.chat_id FROM personal_agent_messages q
+       WHERE q.user_id = NEW.user_id AND q.turn_id = NEW.turn_id AND q.role = 'user' AND q.chat_id IS NOT NULL)
+      WHERE id = NEW.id;
+    INSERT INTO chats (id, user_id, project_id, title, created_at, last_message_at)
+      SELECT 'chat_' || lower(hex(randomblob(12))), NEW.user_id, NULL, 'Earlier conversation', NEW.created_at, NEW.created_at
+      WHERE EXISTS (SELECT 1 FROM personal_agent_messages WHERE id = NEW.id AND chat_id IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM earlier_chats WHERE user_id = NEW.user_id AND project_id IS NULL AND ifnull(chat_id, late_chat_id) IS NOT NULL);
+    INSERT INTO earlier_chats (user_id, project_id, chat_id)
+      SELECT NEW.user_id, NULL, c.id FROM chats c
+      WHERE c.rowid = last_insert_rowid()
+        AND EXISTS (SELECT 1 FROM personal_agent_messages WHERE id = NEW.id AND chat_id IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM earlier_chats WHERE user_id = NEW.user_id AND project_id IS NULL AND ifnull(chat_id, late_chat_id) IS NOT NULL)
+      ON CONFLICT (user_id, ifnull(project_id, '')) DO UPDATE SET late_chat_id = excluded.chat_id;
+    UPDATE personal_agent_messages SET chat_id = (SELECT ifnull(chat_id, late_chat_id) FROM earlier_chats WHERE user_id = NEW.user_id AND project_id IS NULL)
+      WHERE id = NEW.id AND chat_id IS NULL;
+    UPDATE chats SET last_message_at = MAX(last_message_at, NEW.created_at)
+      WHERE id = (SELECT chat_id FROM personal_agent_messages WHERE id = NEW.id);
+  END;
+
+  DROP TRIGGER assistant_messages_without_chat;
+  CREATE TRIGGER assistant_messages_without_chat
+  AFTER INSERT ON assistant_messages WHEN NEW.chat_id IS NULL
+  BEGIN
+    UPDATE assistant_messages SET chat_id =
+      (SELECT q.chat_id FROM assistant_messages q
+       WHERE q.user_id = NEW.user_id AND q.project_id = NEW.project_id AND q.turn_id = NEW.turn_id AND q.role = 'user' AND q.chat_id IS NOT NULL)
+      WHERE id = NEW.id;
+    INSERT INTO chats (id, user_id, project_id, title, created_at, last_message_at)
+      SELECT 'chat_' || lower(hex(randomblob(12))), NEW.user_id, NEW.project_id, 'Earlier conversation', NEW.created_at, NEW.created_at
+      WHERE EXISTS (SELECT 1 FROM assistant_messages WHERE id = NEW.id AND chat_id IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM earlier_chats WHERE user_id = NEW.user_id AND project_id = NEW.project_id AND ifnull(chat_id, late_chat_id) IS NOT NULL);
+    INSERT INTO earlier_chats (user_id, project_id, chat_id)
+      SELECT NEW.user_id, NEW.project_id, c.id FROM chats c
+      WHERE c.rowid = last_insert_rowid()
+        AND EXISTS (SELECT 1 FROM assistant_messages WHERE id = NEW.id AND chat_id IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM earlier_chats WHERE user_id = NEW.user_id AND project_id = NEW.project_id AND ifnull(chat_id, late_chat_id) IS NOT NULL)
+      ON CONFLICT (user_id, ifnull(project_id, '')) DO UPDATE SET late_chat_id = excluded.chat_id;
+    UPDATE assistant_messages SET chat_id = (SELECT ifnull(chat_id, late_chat_id) FROM earlier_chats WHERE user_id = NEW.user_id AND project_id = NEW.project_id)
+      WHERE id = NEW.id AND chat_id IS NULL;
+    UPDATE chats SET last_message_at = MAX(last_message_at, NEW.created_at)
+      WHERE id = (SELECT chat_id FROM assistant_messages WHERE id = NEW.id);
+  END;
+
+  -- The GitHub instance each account was signed in with. NULL for the accounts of a database that
+  -- has none on record: nothing says that the next start is with the instance they are from.
+  ALTER TABLE users ADD COLUMN github_issuer TEXT;
+  UPDATE users SET github_issuer = (SELECT value FROM instance_settings WHERE key = 'github_issuer') WHERE is_fixture = 0;
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

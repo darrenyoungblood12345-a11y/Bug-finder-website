@@ -5,8 +5,8 @@ import type { SafeHtml } from '../html.ts';
 import { formatTime } from '../labels.ts';
 import { csrfField, layout, notice } from '../layout.ts';
 import type { PageContext } from '../layout.ts';
-import { NEWEST_MESSAGE_ID, askAction, chatHead, chatLayout, newChatIntro, whichChatForm } from './chats.ts';
-import type { ChatChoiceView, ChatListView } from './chats.ts';
+import { NEWEST_MESSAGE_ID, NO_QUESTION_TEXT, askAction, chatHead, chatHref, chatLayout, lacksQuestion, newChatIntro, whichChatForm, withMoreMessages } from './chats.ts';
+import type { ChatChoiceView, ChatListView, ShownPart } from './chats.ts';
 
 export interface AssistantView {
   project: Project;
@@ -24,8 +24,9 @@ export interface AssistantView {
   changes: ChangeSummary;
   /** The user's chats with this project's assistant, and the one that is open (none: a new chat). */
   chats: ChatListView;
-  /** The open chat's messages, oldest first. */
+  /** The open chat's messages, or the part of them that `part` names, oldest first. */
   messages: AssistantMessage[];
+  part?: ShownPart | undefined;
   notes: ProjectNote[];
   /** A question that was not accepted, with the reason. */
   refused?: { reason: string; question: string } | null;
@@ -100,14 +101,19 @@ export function renderAssistant(ctx: PageContext, view: AssistantView): string {
   const { project, messages } = view;
   const { base, current: chat } = view.chats;
   const refused = view.refused ?? null;
+  const noQuestion = lacksQuestion(messages);
   const conversation =
     messages.length === 0
       ? html`<p class="muted">No questions yet.</p>`
-      : html`<ol class="conversation">${messages.map(
-          (m, i) => html`<li class="conversation__message conversation__message--${m.source}"${i === messages.length - 1 ? html` id="${NEWEST_MESSAGE_ID}"` : ''}>
-            <p class="conversation__meta"><strong>${SOURCE_LABELS[m.source]}</strong> <span class="muted">${formatTime(m.createdAt)}</span></p>
-            <div class="prewrap">${linkCitations(m.content, m.citations)}</div>
+      : html`<ol class="conversation">${withMoreMessages(
+          chat ? chatHref(base, chat.id) : base,
+          view.part,
+          messages.map(
+            (m, i) => html`<li class="conversation__message conversation__message--${m.source}"${i === messages.length - 1 && !view.part?.later ? html` id="${NEWEST_MESSAGE_ID}"` : ''}>
+            <p class="conversation__meta"><strong>${SOURCE_LABELS[m.source]}</strong> <span class="muted">${formatTime(m.createdAt)}</span></p>${noQuestion(m) ? html`<p class="muted">${NO_QUESTION_TEXT}</p>` : ''}
+            <div class="prewrap" id="${m.id}">${linkCitations(m.content, m.citations)}</div>
           </li>`,
+          ),
         )}</ol>`;
   const choice = view.whichChat ? whichChatForm(ctx, base, view.whichChat, { label: 'Question', question: refused?.question ?? '', waiting: ASKING }) : null;
   return layout(ctx, {
@@ -121,7 +127,7 @@ export function renderAssistant(ctx: PageContext, view: AssistantView): string {
       <p class="muted">This assistant is about this project only. To ask about all of your projects together, open the <a href="/agent">Personal agent</a> page.</p>
       ${choice ?? chatLayout(
         view.chats,
-        html`${chat ? html`${chatHead(ctx, base, chat, messages.length)}${conversation}` : newChatIntro(ctx, base, { heading: 'New chat about this project', starters: ASSISTANT_STARTERS, waiting: ASKING })}
+        html`${chat ? html`${chatHead(ctx, base, chat, view.part?.stored ?? messages.length)}${conversation}` : newChatIntro(ctx, base, { heading: 'New chat about this project', starters: ASSISTANT_STARTERS, waiting: ASKING })}
           <form method="post" action="${askAction(base, chat)}" class="stack-form" data-waiting="${ASKING}">
             ${csrfField(ctx)}
             <label class="field">Question <textarea name="question" rows="3" maxlength="2000" required>

@@ -44,6 +44,7 @@ export interface UserRow {
   display_name: string;
   is_fixture: number;
   created_at: string;
+  github_issuer: string | null;
 }
 
 export interface SessionRow {
@@ -199,6 +200,7 @@ export interface ChatRow {
   created_at: string;
   last_message_at: string;
   message_count?: number;
+  match_id?: string | null;
 }
 
 export interface PersonalAgentMessageRow {
@@ -476,5 +478,5 @@ export function toChat(row: ChatRow): Chat {
 }
 
 export function toChatSummary(row: ChatRow): ChatSummary {
-  return { ...toChat(row), messageCount: row.message_count ?? 0 };
+  return { ...toChat(row), messageCount: row.message_count ?? 0, ...(row.match_id ? { match: row.match_id } : {}) };
 }

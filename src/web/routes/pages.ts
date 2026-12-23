@@ -264,6 +264,12 @@ function chatList(
   return { base, chats: listed.slice(0, limit), current, search: search ?? '', more: listed.length > limit, all, answering };
 }
 
+/** The message whose part of the chat the address asks for (`at`), or undefined for the newest part. */
+function askedMessage(request: FastifyRequest): string | undefined {
+  const at = ((request.query ?? {}) as Record<string, unknown>)['at'];
+  return typeof at === 'string' ? at : undefined;
+}
+
 /** Every chat a question can be put into, to choose from. */
 function chatsToChoose(list: (options: { limit: number }) => ChatSummary[]): ChatChoiceView {
   const listed = list({ limit: ALL_CHATS_LIMIT + 1 });
@@ -283,13 +289,15 @@ const questionField = (body: unknown): string => textField(body, 'question', 'Th
 async function sendPersonalAgentPage(services: Services, request: FastifyRequest, reply: FastifyReply, user: User, chat: Chat | null, failure: ChatFailure | null = null) {
   const { personalAgent } = services;
   const waiting = personalAgent.waiting(user.id);
+  const page = chat ? personalAgent.page(user.id, chat.id, askedMessage(request)) : undefined;
   return sendHtml(
     reply,
     renderPersonalAgent(pageContext(services, request), {
       status: await personalAgent.status(user.id),
       projects: personalAgent.projects(user.id),
       chats: chatList(PERSONAL_CHATS, (options) => personalAgent.chats(user.id, options), chat, request, new Set(waiting.map((w) => w.chatId))),
-      messages: chat ? personalAgent.history(user.id, chat.id) : [],
+      messages: page?.messages ?? [],
+      part: page,
       waiting,
       projectOf: citationProjects(services, user.id),
       refused: failure?.refused ?? null,
@@ -303,6 +311,7 @@ async function sendPersonalAgentPage(services: Services, request: FastifyRequest
 /** A project's assistant page with one chat open; `chat` null is the page of a new chat. */
 async function sendAssistantPage(services: Services, request: FastifyRequest, reply: FastifyReply, user: User, project: Project, chat: Chat | null, failure: ChatFailure | null = null) {
   const { assistant } = services;
+  const page = chat ? assistant.page(user.id, project.id, chat.id, askedMessage(request)) : undefined;
   return sendHtml(
     reply,
     renderAssistant(pageContext(services, request), {
@@ -310,7 +319,8 @@ async function sendAssistantPage(services: Services, request: FastifyRequest, re
       status: await assistant.status(user.id, project.id),
       changes: assistant.whatChanged(user.id, project.id),
       chats: chatList(assistantChats(project), (options) => assistant.chats(user.id, project.id, options), chat, request, new Set()),
-      messages: chat ? assistant.history(user.id, project.id, chat.id) : [],
+      messages: page?.messages ?? [],
+      part: page,
       notes: assistant.listNotes(user.id, project.id),
       refused: failure?.refused ?? null,
       whichChat: failure?.whichChat ? chatsToChoose((options) => assistant.chats(user.id, project.id, options)) : null,

@@ -67,7 +67,7 @@ export function createAuthService(deps: { config: AppConfig; store: Store; clock
     const bound = store.bindGitHubIssuer(issuer);
     if (bound !== issuer) {
       throw new ConfigError(
-        `This database belongs to the GitHub instance at ${bound}, but GITHUB_API_BASE_URL is now ${issuer}. GitHub account ids are only unique within one instance, so existing users could be matched to other people. Set GITHUB_API_BASE_URL back, or give the new instance its own DATA_DIR.`,
+        `This database belongs to the GitHub instance at ${bound}, but GITHUB_API_BASE_URL is now ${issuer}. GitHub account ids are only unique within one instance, so existing users could be matched to other people. Set GITHUB_API_BASE_URL back, or give the new instance its own DATA_DIR. If ${bound} was a mistake at the first start and nobody has signed in since, run src/github/confirm-instance.ts (see the README).`,
       );
     }
   }

@@ -6,7 +6,7 @@ import { CHECK_SESSION_COOKIE_HTTPONLY } from '../checks/catalog.ts';
 import { githubIssuer } from '../config.ts';
 import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
-import { NotFoundError, ValidationError } from '../core/errors.ts';
+import { AccountNotConfirmedError, NotFoundError, ValidationError } from '../core/errors.ts';
 import { newId } from '../core/ids.ts';
 import type { AgentRun, FindingPatch, ItemObservation, NewFinding, NewFindingEvent, NewProject, NewRun, ReviewModelUse, RunPatch, Store, StoredCommitRelation } from '../core/ports.ts';
 import type {
@@ -67,6 +67,9 @@ export { MIGRATIONS, SCHEMA_VERSION } from './schema.ts';
 const DEFAULT_RUN_LIMIT = 50;
 const INVERSE_RELATION: Record<CommitRelation, CommitRelation> = { ahead: 'behind', behind: 'ahead', identical: 'identical', diverged: 'diverged', unknown: 'unknown' };
 const MAX_RUN_LIMIT = 200;
+
+/** Of the user `u`: a demo user, or signed in with the GitHub instance on record (both NULL while there is none). */
+const OF_THIS_INSTANCE = `(u.is_fixture = 1 OR u.github_issuer IS (SELECT value FROM instance_settings WHERE key = 'github_issuer'))`;
 
 const RUN_PATCH_KEYS = [
   'labJobId',
@@ -129,10 +132,13 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
     userByGitHubId: db.prepare('SELECT * FROM users WHERE github_user_id = ?'),
     fixtureUserByLogin: db.prepare('SELECT * FROM users WHERE is_fixture = 1 AND login = ?'),
     insertUser: db.prepare(
-      `INSERT INTO users (id, github_user_id, login, display_name, is_fixture, created_at)
-       VALUES (@id, @githubUserId, @login, @displayName, @isFixture, @createdAt)`,
+      `INSERT INTO users (id, github_user_id, login, display_name, is_fixture, created_at, github_issuer)
+       VALUES (@id, @githubUserId, @login, @displayName, @isFixture, @createdAt, @githubIssuer)`,
     ),
-    updateGitHubUser: db.prepare('UPDATE users SET login = @login, display_name = @displayName WHERE github_user_id = @githubUserId'),
+    updateGitHubUser: db.prepare('UPDATE users SET login = @login, display_name = @displayName, github_issuer = @githubIssuer WHERE github_user_id = @githubUserId'),
+    githubIssuerInUse: db.prepare('SELECT 1 FROM users WHERE github_issuer = ? LIMIT 1'),
+    confirmGitHubUsers: db.prepare('UPDATE users SET github_issuer = ? WHERE is_fixture = 0 AND github_issuer IS NULL'),
+    putSetting: db.prepare('INSERT INTO instance_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value'),
     insertSettingIfMissing: db.prepare('INSERT INTO instance_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING'),
     settingByKey: db.prepare('SELECT value FROM instance_settings WHERE key = ?'),
 
@@ -140,7 +146,8 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
       `INSERT INTO sessions (token_hash, user_id, csrf_token, created_at, expires_at)
        VALUES (@tokenHash, @userId, @csrfToken, @createdAt, @expiresAt)`,
     ),
-    getSession: db.prepare('SELECT * FROM sessions WHERE token_hash = ? AND expires_at > ?'),
+    getSession: db.prepare(`SELECT s.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ? AND ${OF_THIS_INSTANCE}`),
+    deleteSessionsOfUser: db.prepare('DELETE FROM sessions WHERE user_id = ?'),
     deleteSession: db.prepare('DELETE FROM sessions WHERE token_hash = ?'),
     deleteExpiredSessions: db.prepare('DELETE FROM sessions WHERE expires_at <= ?'),
 
@@ -154,7 +161,7 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
          refresh_expires_at = excluded.refresh_expires_at,
          updated_at = excluded.updated_at`,
     ),
-    getToken: db.prepare('SELECT * FROM github_tokens WHERE user_id = ?'),
+    getToken: db.prepare(`SELECT t.* FROM github_tokens t JOIN users u ON u.id = t.user_id WHERE t.user_id = ? AND ${OF_THIS_INSTANCE}`),
     deleteToken: db.prepare('DELETE FROM github_tokens WHERE user_id = ?'),
     replaceTokenIf: db.prepare(
       `UPDATE github_tokens SET access_token_enc = @accessTokenEnc, refresh_token_enc = @refreshTokenEnc,
@@ -384,13 +391,15 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
     chatOwned: db.prepare('SELECT * FROM chats WHERE id = ? AND user_id = ?'),
     earlierPersonalChat: db.prepare('SELECT chat_id AS chatId FROM earlier_chats WHERE user_id = ? AND project_id IS NULL'),
     earlierProjectChat: db.prepare('SELECT chat_id AS chatId FROM earlier_chats WHERE user_id = ? AND project_id = ?'),
+    keepsLateMessages: db.prepare('SELECT 1 FROM earlier_chats WHERE user_id = ? AND late_chat_id = ?'),
     touchChat: db.prepare('UPDATE chats SET last_message_at = ? WHERE id = ?'),
     renameChat: db.prepare('UPDATE chats SET title = ? WHERE id = ? AND user_id = ?'),
     deleteChat: db.prepare('DELETE FROM chats WHERE id = ? AND user_id = ?'),
     // @search is the text in lower case, or NULL for every chat. Matching is by plain text, so
     // nothing in it is a pattern.
     listPersonalChats: db.prepare(
-      `SELECT c.*, (SELECT COUNT(*) FROM personal_agent_messages m WHERE m.chat_id = c.id) AS message_count
+      `SELECT c.*, (SELECT COUNT(*) FROM personal_agent_messages m WHERE m.chat_id = c.id) AS message_count,
+              (SELECT m.id FROM personal_agent_messages m WHERE m.chat_id = c.id AND instr(lower(m.content), @search) > 0 ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1) AS match_id
        FROM chats c
        WHERE c.user_id = @userId AND c.project_id IS NULL
          AND (@search IS NULL OR instr(lower(c.title), @search) > 0
@@ -398,7 +407,8 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
        ORDER BY c.last_message_at DESC, c.rowid DESC LIMIT @limit`,
     ),
     listProjectChats: db.prepare(
-      `SELECT c.*, (SELECT COUNT(*) FROM assistant_messages m WHERE m.chat_id = c.id) AS message_count
+      `SELECT c.*, (SELECT COUNT(*) FROM assistant_messages m WHERE m.chat_id = c.id) AS message_count,
+              (SELECT m.id FROM assistant_messages m WHERE m.chat_id = c.id AND instr(lower(m.content), @search) > 0 ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1) AS match_id
        FROM chats c
        WHERE c.user_id = @userId AND c.project_id = @projectId
          AND (@search IS NULL OR instr(lower(c.title), @search) > 0
@@ -440,6 +450,8 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
     ),
     deleteNote: db.prepare('DELETE FROM project_notes WHERE id = ? AND user_id = ?'),
   };
+
+  const recordedGitHubIssuer = (): string | null => (q.settingByKey.get('github_issuer') as { value: string } | undefined)?.value ?? null;
 
   /** The chat a message is stored in: this user's, and of this project (null: a personal agent chat). */
   function requireChat(userId: string, chatId: string, projectId: string | null): void {
@@ -535,8 +547,14 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
     upsertGitHubUser(input) {
       return tx(() => {
         const existing = q.userByGitHubId.get(input.githubUserId) as UserRow | undefined;
+        const issuer = recordedGitHubIssuer();
         if (existing) {
-          q.updateGitHubUser.run({ githubUserId: input.githubUserId, login: input.login, displayName: input.displayName });
+          if (existing.github_issuer !== issuer) {
+            // The number alone does not tell: every instance counts its accounts from one.
+            if (existing.github_issuer !== null || existing.login.toLowerCase() !== input.login.toLowerCase()) throw new AccountNotConfirmedError();
+            q.deleteSessionsOfUser.run(existing.id);
+          }
+          q.updateGitHubUser.run({ githubUserId: input.githubUserId, login: input.login, displayName: input.displayName, githubIssuer: issuer });
         } else {
           q.insertUser.run({
             id: newId('usr'),
@@ -545,6 +563,7 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
             displayName: input.displayName,
             isFixture: 0,
             createdAt: now(),
+            githubIssuer: issuer,
           });
         }
         return toUser(q.userByGitHubId.get(input.githubUserId) as UserRow);
@@ -554,7 +573,16 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
     bindGitHubIssuer(issuer) {
       return tx(() => {
         q.insertSettingIfMissing.run('github_issuer', issuer);
-        return (q.settingByKey.get('github_issuer') as { value: string }).value;
+        return recordedGitHubIssuer() as string;
+      });
+    },
+
+    confirmGitHubIssuer(issuer) {
+      return tx(() => {
+        const recorded = recordedGitHubIssuer();
+        if (recorded !== null && recorded !== issuer && q.githubIssuerInUse.get(recorded)) return null;
+        q.putSetting.run('github_issuer', issuer);
+        return q.confirmGitHubUsers.run(issuer).changes;
       });
     },
 
@@ -570,7 +598,7 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
           isFixture: true,
           createdAt: now(),
         };
-        q.insertUser.run({ ...user, isFixture: 1 });
+        q.insertUser.run({ ...user, isFixture: 1, githubIssuer: null });
         return user;
       });
     },
@@ -689,6 +717,16 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
           q.rebindForgottenRepo.run(repoId, now(), bound.instance, fullName);
         }
         return (approvedRepoBindings(instance, fullName)[0] as { repo_id: number }).repo_id;
+      });
+    },
+
+    bindApprovedProjects(instance, fullNames) {
+      tx(() => {
+        for (const name of fullNames) {
+          const existing = q.oldestLiveProjectRepoId.get(name) as { repo_id: number } | undefined;
+          // A name that the operator forgot on purpose has a row, and waits for the next repository seen.
+          if (existing && approvedRepoBindings(instance, name).length === 0) q.bindApprovedRepo.run(instance, name, existing.repo_id, now());
+        }
       });
     },
 
@@ -1145,6 +1183,8 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
       const row = projectId === null ? q.earlierPersonalChat.get(userId) : q.earlierProjectChat.get(userId, projectId);
       return (row as { chatId: string | null } | undefined) ?? null;
     },
+
+    keepsLateMessages: (userId, chatId) => q.keepsLateMessages.get(userId, chatId) !== undefined,
 
     listChats(userId, projectId, options) {
       const text = options?.search?.trim().toLowerCase();

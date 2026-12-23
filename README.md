@@ -221,13 +221,16 @@ change a result.
   doubt: a statement that names a project (or follows the mention of one) and rests on another
   project's record is kept with the "not checked" note. So is every reply that cites a record and
   holds a sentence the records were not found to support, in the assistant and here alike.
+  A pass stored by an earlier version of a check that could report one without proving it is
+  called unconfirmed in both places, and supports no statement that something passed or was fixed.
 - Both places keep separate chats. The past chats are listed beside the open one, newest
   first, each with its title, the time of its last message and its number of messages. "+ New
   chat" starts an empty one, which is stored with its first question and named after it. A chat
   can be renamed, deleted with its messages, and found again with the search box, which looks
-  in titles and in message text. A question is sent with the earlier exchanges of its own chat
-  only. The agent, its memory and the line of questions stay one per user (or per user and
-  project), so a new chat is a fresh conversation, not a fresh agent. Conversations from before
+  in titles and in message text and opens the chat at the message it found. A chat shows its
+  newest 50 questions with their answers, and links to the ones before them. A question is sent
+  with the earlier exchanges of its own chat only. The agent, its memory and the line of
+  questions stay one per user (or per user and project), so a new chat is a fresh conversation, not a fresh agent. Conversations from before
   chats existed are kept as one chat called "Earlier conversation". A page that was already open
   when chats were added still works: its question goes to that chat, and if that chat was
   deleted, the page asks which chat is meant before anything is stored or sent. On a narrow
@@ -604,9 +607,11 @@ Notes from a first install on a small Linux machine:
   `GITHUB_API_BASE_URL` in it, and the website refuses to start if the setting later names
   another instance, because GitHub account ids are only unique within one instance. Moving to
   another instance needs a new `DATA_DIR`. A database from a version before this check has no
-  instance on record and takes the address of its first live start on the new version. If you
-  are upgrading and changing the GitHub address, start the new version once with the old
-  address first; otherwise the old accounts are taken to belong to the new instance.
+  instance on record, so nothing says whose its accounts are: everybody signs in once more, and
+  an account is only given to someone with the same id and the same login. Whoever has changed
+  their login since is refused until the operator, who knows that the site never used another
+  instance, confirms all accounts with `node --env-file=.env src/github/confirm-instance.ts`. The
+  same command corrects a wrong address on record while nobody has signed in with it.
 
 ### Environment variables
 
@@ -626,7 +631,7 @@ Every value in `.env.example` is a placeholder.
 | `GITHUB_APP_SLUG`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | website | The GitHub App. Required in live mode |
 | `GITHUB_API_BASE_URL`, `GITHUB_WEB_BASE_URL` | website | Only for GitHub Enterprise. Must be `https://`; plain `http://` is only accepted for a loopback address. The API address cannot change once a live database has used it |
 | `ALLOWED_GITHUB_LOGINS` | website | Invite list: comma-separated GitHub user names. Only these accounts can sign in, and the sessions of an account that is off the list are refused. `*` on its own lets any GitHub account sign in. Required in live mode: an empty list is refused, it never means everyone |
-| `APPROVED_REPOS` | website | Comma-separated `owner/name` list. Only these can be reviewed. `*` on its own means any repository the GitHub App is installed on and the signed-in account can read; it needs `ALLOWED_GITHUB_LOGINS` to be a list of names. On first sight a listed name is bound to the repository id of the oldest existing project with that name, or, if there is none, to the repository it is seen with. If the name later belongs to a different repository, that one is refused until you run `node --env-file=.env src/github/forget-approval.ts owner/name` |
+| `APPROVED_REPOS` | website | Comma-separated `owner/name` list. Only these can be reviewed. `*` on its own means any repository the GitHub App is installed on and the signed-in account can read; it needs `ALLOWED_GITHUB_LOGINS` to be a list of names. When the site starts, a listed name is bound to the repository id of the oldest existing project with that name, or, if there is none, on first sight to the repository it is seen with. (A version before these bindings may already have replaced the name of a project whose repository was renamed; such a name is bound to the next repository seen with it.) If the name later belongs to a different repository, that one is refused until you run `node --env-file=.env src/github/forget-approval.ts owner/name` |
 | `MAX_SNAPSHOT_BYTES` | website | Largest snapshot download accepted |
 | `LAB_URL` | website | Base URL of the lab worker. Required in live mode |
 | `LAB_SHARED_SECRET` | both | At least 32 characters. Both the live website and the worker refuse to start with a shorter one. Not needed in fixture mode |

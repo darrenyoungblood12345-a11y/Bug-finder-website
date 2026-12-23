@@ -1,9 +1,10 @@
 import { checkModelCitations, markUnverified, projectOfRecord, withoutCopiedNotes, withoutUnverifiedNote } from '../assistant/citations.ts';
-import { NAMED_RUN, completePairs, requireText, transcript } from '../assistant/index.ts';
+import { NAMED_RUN, completePairs, requireText } from '../assistant/index.ts';
 import { DEFAULT_PROMPT_RUNS } from '../assistant/prompt.ts';
 import { buildChangeSummary } from '../assistant/summary.ts';
 import { CHAT_BUSY_TEXT, chatForQuestion, latestChat, ownedChat, requireTitle } from '../chats/index.ts';
 import type { ChatChoice } from '../chats/index.ts';
+import { exchangesOf, pageOf } from '../chats/exchanges.ts';
 import { orAborted } from '../core/abort.ts';
 import type { Clock } from '../core/clock.ts';
 import { AgentBusyError, InferenceUnavailableError, NotFoundError, ValidationError } from '../core/errors.ts';
@@ -16,9 +17,6 @@ import { buildPersonalPrompt } from './prompt.ts';
 import type { PersonalPrompt, ProjectRecords } from './prompt.ts';
 import { namedProjects, personalRecordsAnswer } from './records.ts';
 
-const HISTORY_LIMIT = 100;
-/** How many stored messages are searched for the exchanges sent with a question. */
-const HISTORY_SCAN = 50;
 /** How many runs are read at a time to count them: the most the store lists at once. */
 const COUNT_PAGE = 200;
 
@@ -72,23 +70,23 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
   const host = (): AgentDirectory | null => (mode === 'live' && deps.agents?.describe().configured ? deps.agents : null);
 
   /**
-   * The newest stored messages of a chat, without turns that cite a project of the other mode. A
-   * database normally holds one mode only; should it hold both, neither shows the other's records.
+   * A chat without the exchanges that cite a project of the other mode. A database normally holds
+   * one mode only; should it hold both, neither shows the other's records.
    */
-  function messages(userId: string, chatId: string, limit: number): PersonalAgentMessage[] {
-    const stored = store.listPersonalAgentMessages(userId, { limit, chatId });
-    const current = new Set(store.listProjects(userId, mode).map((p) => p.id));
+  function exchanges(userId: string, chatId: string): PersonalAgentMessage[][] {
+    const all = exchangesOf(store.listPersonalAgentMessages(userId, { chatId }), !store.keepsLateMessages(userId, chatId));
+    const others = new Set(store.listProjects(userId, mode === 'live' ? 'fixture' : 'live').map((p) => p.id));
+    if (others.size === 0) return all;
     const foreign = new Map<string, boolean>();
     const isForeign = ({ id }: Citation) => {
       if (!foreign.has(id)) {
         // A record that no longer exists stays: nothing says it was the other mode's.
         const projectId = projectOfRecord(store, userId, id);
-        foreign.set(id, projectId !== null && !current.has(projectId));
+        foreign.set(id, projectId !== null && others.has(projectId));
       }
       return foreign.get(id)!;
     };
-    const hidden = new Set(stored.filter((m) => m.citations.some(isForeign)).map((m) => m.turnId ?? m.id));
-    return stored.filter((m) => !hidden.has(m.turnId ?? m.id));
+    return all.filter((exchange) => !exchange.some((m) => m.citations.some(isForeign)));
   }
 
   /** Every run of a project. The store lists at most one page at a time, so they are counted page by page. */
@@ -124,7 +122,7 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
   function promptFor(userId: string, chatId: string, projects: Project[], question: string, turnId: string, client: ModelClient): PersonalPrompt {
     // Only this chat's earlier exchanges go along: a new chat starts clean.
     // The "not checked" note is for the reader; the agent sees its earlier answers as written.
-    const history = completePairs(messages(userId, chatId, HISTORY_SCAN).filter((m) => m.turnId !== turnId)).map((m) =>
+    const history = completePairs(exchanges(userId, chatId).filter(([first]) => first?.turnId !== turnId)).map((m) =>
       m.role === 'assistant' ? { ...m, content: withoutUnverifiedNote(m.content) } : m,
     );
     return buildPersonalPrompt(
@@ -312,7 +310,11 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
     stop,
     history(userId, chatId) {
       const chat = chatId === undefined ? latestChat(store, userId, null) : ownedChat(store, userId, null, chatId);
-      return chat ? transcript(messages(userId, chat.id, HISTORY_LIMIT)) : [];
+      return chat ? pageOf(exchanges(userId, chat.id)).messages : [];
+    },
+    page(userId, chatId, at) {
+      const all = ownedChat(store, userId, null, chatId) ? exchanges(userId, chatId) : [];
+      return { ...pageOf(all, at), stored: all.flat().length };
     },
     chats: (userId, options) => store.listChats(userId, null, options),
     chat: (userId, chatId) => ownedChat(store, userId, null, chatId),

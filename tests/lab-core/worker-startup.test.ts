@@ -154,12 +154,11 @@ describe('lab worker startup', () => {
   it('regression: a start that loses its lock while it sweeps gives Docker no further command and recovers no job', async () => {
     const config = configFor(temps.make());
     mkdirSync(config.jobsDir, { recursive: true });
-    const owner: LockProbe = { pid: 400, bootId: () => 'boot-a', procStart: (p) => String(p), pidExists: () => true };
     const docker = stateDocker((args) => {
       if (args[0] !== 'ps') return undefined;
       docker.containers.set('aaaaaaaaaaaa', { 'bug-finder-lab': '1' });
-      fs.rmSync(path.join(config.jobsDir, 'worker.lock'));
-      acquireWorkerLock(config.jobsDir, owner);
+      // Taken over by a worker of a version that knows the lock file only.
+      writeFileSync(path.join(config.jobsDir, 'worker.lock'), JSON.stringify({ pid: 400, token: '4'.repeat(32), bootId: null, procStart: null, startedAt: '' }));
       return undefined;
     });
     await expect(startWorker({ config, logger: quiet, sourceReviewer: null, trafficWriters: [], run: docker.run })).rejects.toThrow(WorkerLockError);

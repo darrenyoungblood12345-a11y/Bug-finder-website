@@ -83,6 +83,7 @@ export function failResult(observed = 'HttpOnly is not set'): CheckResultV1 {
   };
 }
 
+/** A pass as the check reports it now: its evidence shows that the sign-in was confirmed. */
 export function passResult(): CheckResultV1 {
   return {
     check: ASSERTION,
@@ -101,10 +102,23 @@ export function passResult(): CheckResultV1 {
         observed: 'HttpOnly is set',
         location: { type: 'scenario', scenario: 'synthetic-sign-in@1', step: 'login' },
         remediation: null,
-        evidence: [],
+        evidence: [
+          {
+            type: 'response_header',
+            summary: 'Every cookie of the confirmed sign-in carries HttpOnly',
+            data: { session_check: { target: '/account', with_cookies: 200, without_cookies: 302, after_wrong_password: 302 } },
+            redactions: ['cookie value'],
+          },
+        ],
       },
     ],
   };
+}
+
+/** The same from the first releases of the check, which did not confirm the sign-in: no evidence of a pass. */
+export function unconfirmedPassResult(): CheckResultV1 {
+  const pass = passResult();
+  return { ...pass, observations: pass.observations.map((o) => ({ ...o, evidence: [{ type: 'response_header', summary: 'Every cookie carries HttpOnly', data: { value: 'session=[redacted]; HttpOnly' }, redactions: ['cookie value'] }] })) };
 }
 
 export function errorResult(reason = 'The app did not start within 20 seconds.'): CheckResultV1 {

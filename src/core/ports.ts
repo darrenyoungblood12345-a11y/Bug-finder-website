@@ -6,6 +6,7 @@
  * when the record does not exist OR belongs to someone else. Callers cannot tell the
  * two apart, and neither can the person at the browser.
  */
+import type { ChatPage } from '../chats/exchanges.ts';
 import type { ChatChoice } from '../chats/index.ts';
 import type { CheckRef, CheckResultV1, JobAcceptedV1, JobRequestV1, JobStatusV1, LabHealthV1 } from '../lab/contract.ts';
 import type {
@@ -119,7 +120,12 @@ export interface Store {
   close(): void;
 
   // ---- users --------------------------------------------------------------------------
-  /** Creates the user on first sign-in, otherwise updates login and display name. */
+  /**
+   * Creates the user on first sign-in, otherwise updates login and display name. The user of a
+   * GitHub id is that of the instance on record (see `bindGitHubIssuer`). One from before an
+   * instance was recorded is taken to be the same account when its login is the same as well, and
+   * its open sessions end; otherwise throws AccountNotConfirmedError and changes nothing.
+   */
   upsertGitHubUser(input: { githubUserId: number; login: string; displayName: string }): User;
   /** Creates the fixture user if missing. Keyed by login among fixture users. */
   ensureFixtureUser(input: { login: string; displayName: string }): User;
@@ -129,10 +135,19 @@ export interface Store {
    * returns the recorded one (equal to `issuer` the first time).
    */
   bindGitHubIssuer(issuer: string): string;
+  /**
+   * The operator's word that the accounts from before an instance was recorded are of `issuer`:
+   * returns how many there were. Records `issuer` in place of another instance only while no
+   * account has been signed in with that one; otherwise changes nothing and returns null.
+   */
+  confirmGitHubIssuer(issuer: string): number | null;
 
   // ---- sessions -----------------------------------------------------------------------
   insertSession(session: Session): void;
-  /** Returns null for unknown or expired sessions (`now` is an ISO timestamp). */
+  /**
+   * Returns null for unknown or expired sessions (`now` is an ISO timestamp), and, like
+   * `getGitHubToken`, for those of an account that is not known to be of the instance on record.
+   */
   getSession(tokenHash: string, now: string): Session | null;
   deleteSession(tokenHash: string): void;
   deleteExpiredSessions(now: string): number;
@@ -166,6 +181,13 @@ export interface Store {
    * with that name, or `repoId` if there is none. Returns the bound id.
    */
   bindApprovedRepo(instance: string, fullName: string, repoId: number): number;
+  /**
+   * Binds each approved name (lower case) that has no binding yet, and that a live project is stored
+   * under, to that project's repository. To be called before any project's name is refreshed: a
+   * refresh writes a renamed repository's new name over the approved one, and with it goes the only
+   * record of which repository was meant.
+   */
+  bindApprovedProjects(instance: string, fullNames: string[]): void;
   /**
    * Forgets the binding, so the next repository seen under that name is approved (existing projects
    * are not consulted again). True if a repository was bound.
@@ -312,9 +334,14 @@ export interface Store {
    */
   getEarlierChat(userId: string, projectId: string | null): { chatId: string | null } | null;
   /**
+   * Whether this chat holds messages that came without a chat when the earlier conversation was
+   * gone. Those can be parts of exchanges whose other parts were deleted with it.
+   */
+  keepsLateMessages(userId: string, chatId: string): boolean;
+  /**
    * The user's chats with the personal agent (`projectId` null) or with one project's assistant,
    * the one with the newest message first. `search` keeps the chats whose title or whose
-   * messages contain the text, whatever its case.
+   * messages contain the text, whatever its case; `match` then names the newest such message.
    */
   listChats(userId: string, projectId: string | null, options?: { limit?: number; search?: string }): ChatSummary[];
   /** False when there is no such chat of this user. */
@@ -754,8 +781,10 @@ export interface AssistantService {
    * Throws NotFoundError when the project is not the user's.
    */
   ask(user: User, projectId: string, question: string, chat?: ChatChoice): Promise<AssistantMessage[]>;
-  /** The messages of one chat, oldest first; without `chatId`, of the chat with the newest message. Empty for a chat that is not this user's chat of this project. */
+  /** The newest messages of one chat (see `page`), oldest first; without `chatId`, of the chat with the newest message. Empty for a chat that is not this user's chat of this project. */
   history(userId: string, projectId: string, chatId?: string): AssistantMessage[];
+  /** The part of one chat that is shown at a time: the newest, or the one with the message `at`. Empty for a chat that is not this user's chat of this project. */
+  page(userId: string, projectId: string, chatId: string, at?: string): ChatPage<AssistantMessage>;
   /** The user's chats with this project's assistant, the one with the newest message first. Throws NotFoundError when not the user's project. */
   chats(userId: string, projectId: string, options?: { search?: string; limit?: number }): ChatSummary[];
   /** Null when it is not one of this user's chats of this project. */
@@ -843,10 +872,13 @@ export interface PersonalAgentService {
    */
   stop(): Promise<void>;
   /**
-   * One chat as it is shown: oldest first, each question followed by its own answers. Without
-   * `chatId`, the chat with the newest message. Empty for a chat that is not this user's.
+   * The newest messages of one chat as it is shown (see `page`): oldest first, each question
+   * followed by its own answers. Without `chatId`, the chat with the newest message. Empty for a
+   * chat that is not this user's.
    */
   history(userId: string, chatId?: string): PersonalAgentMessage[];
+  /** The part of one chat that is shown at a time: the newest, or the one with the message `at`. */
+  page(userId: string, chatId: string, at?: string): ChatPage<PersonalAgentMessage>;
   /** The user's chats with their personal agent, the one with the newest message first. */
   chats(userId: string, options?: { search?: string; limit?: number }): ChatSummary[];
   /** Null when it is not one of this user's chats with the personal agent. */

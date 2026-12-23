@@ -1,5 +1,7 @@
 import { CHAT_BUSY_TEXT, chatForQuestion, createAskingCount, latestChat, ownedChat, requireTitle } from '../chats/index.ts';
 import type { ChatChoice } from '../chats/index.ts';
+import { exchangesOf, pageOf } from '../chats/exchanges.ts';
+import type { ChatPage, TurnMessage } from '../chats/exchanges.ts';
 import type { Clock } from '../core/clock.ts';
 import { newId } from '../core/ids.ts';
 import { AgentBusyError, InferenceUnavailableError, NotFoundError, ValidationError } from '../core/errors.ts';
@@ -8,13 +10,12 @@ import type { AssistantMessage, Chat, Citation, Mode, Project, RunReport, User }
 import { recordTokenUse, recordUnansweredUse } from '../stats/record.ts';
 import { checkModelCitations, checkOutcomeClaims, markUnverified, withoutCopiedNotes, withoutUnverifiedNote } from './citations.ts';
 import { buildAssistantPrompt, DEFAULT_PROMPT_RUNS, MAX_HISTORY_PAIRS } from './prompt.ts';
+import { countWeaklyResolved } from './shown.ts';
 import { buildChangeSummary, openFindingLine, runOutcomeLine } from './summary.ts';
 import type { SummaryLine } from './summary.ts';
 import { shortSha } from './wording.ts';
 
 const MAX_TEXT = 2000;
-const HISTORY_LIMIT = 100;
-const HISTORY_SCAN = 50;
 
 export const FIXTURE_PREFIX = 'Fixture mode has no model, so this answer comes straight from the records.';
 export const OUTAGE_TEXT = "The local model is unavailable, so I can't answer in my own words right now. Reports and findings are unaffected.";
@@ -41,72 +42,21 @@ export function requireText(value: unknown, what: string): string {
   return text;
 }
 
-/** What pairing questions with answers needs to know of a message, in either kind of conversation. */
-type TurnMessage = Pick<AssistantMessage, 'role' | 'source' | 'turnId'>;
-
 /**
- * Earlier conversation as complete exchanges only: a user question and the model or agent
- * answer to that same question. A question and its answers share a turn id, so questions
- * asked side by side (two tabs) are never paired with each other's answers. Messages stored
- * before turn ids existed have none; among those, a question immediately followed by an
- * answer still counts as an exchange, but only while no earlier question is waiting for its
- * answer: after "Q1, Q2, A1" nothing says whose answer comes next, and an exchange left out
- * misleads the model less than a wrong one. Questions that got only outage/records answers are left
- * out, so the chat strictly alternates user/assistant. Keeps the last MAX_HISTORY_PAIRS
- * exchanges, oldest first.
+ * The exchanges of a chat that are sent along with a question: a question and the model or agent
+ * answer to that same question, oldest first. Questions that got only outage or records answers
+ * are left out, so the chat strictly alternates user/assistant, and so is every message of which
+ * it is not certain what it belongs to: an exchange left out misleads the model less than a wrong
+ * one. Keeps the last MAX_HISTORY_PAIRS.
  */
-export function completePairs<T extends TurnMessage>(messages: T[]): T[] {
-  const answered = (m: T) => m.role === 'assistant' && (m.source === 'model' || m.source === 'agent');
-  const answers = new Map<string, T>();
-  for (const m of messages) if (m.turnId && answered(m) && !answers.has(m.turnId)) answers.set(m.turnId, m);
-  const out: T[] = [];
-  let waiting = 0; // questions without a turn id that have no answer yet
-  for (let i = 0; i < messages.length; i++) {
-    const question = messages[i]!;
-    if (question.role !== 'user') {
-      // An outage notice is always followed by the records answer, so it does not end a turn.
-      if (question.turnId || question.source === 'outage') continue;
-      if (waiting > 0) waiting -= 1;
-      // One answer too many: its question came before this list, so the answers seen so far
-      // may each belong to the question before the one they follow.
-      else out.splice(0, out.length, ...out.filter((m) => m.turnId));
-      continue;
-    }
-    if (question.turnId) {
-      const answer = answers.get(question.turnId);
-      if (answer) out.push(question, answer);
-      continue;
-    }
-    const next = messages[i + 1];
-    if (waiting === 0 && next && !next.turnId && answered(next)) {
-      out.push(question, next);
-      i += 1;
-    } else waiting += 1;
-  }
-  return out.slice(-MAX_HISTORY_PAIRS * 2);
-}
-
-/**
- * The conversation as it is shown: each question followed by its own answers, whatever order
- * the answers were stored in. Messages without a turn id (stored before turns existed) stay
- * where they are. The list is the newest part of the conversation, so it can start between a
- * question and its answer; such an answer is left out, or it would read as the answer to the
- * question shown above it.
- */
-export function transcript<T extends TurnMessage>(messages: T[]): T[] {
-  const questions = new Set(messages.filter((m) => m.role === 'user' && m.turnId).map((m) => m.turnId as string));
-  const answersOf = new Map<string, T[]>();
-  for (const m of messages) {
-    if (m.role !== 'assistant' || !m.turnId || !questions.has(m.turnId)) continue;
-    answersOf.set(m.turnId, [...(answersOf.get(m.turnId) ?? []), m]);
-  }
-  const out: T[] = [];
-  for (const m of messages) {
-    if (m.role === 'assistant' && m.turnId) continue;
-    out.push(m);
-    if (m.role === 'user' && m.turnId) out.push(...(answersOf.get(m.turnId) ?? []));
-  }
-  return out;
+export function completePairs<T extends TurnMessage>(exchanges: T[][]): T[] {
+  return exchanges
+    .flatMap(([question, ...answers]) => {
+      const answer = answers.find((m) => m.source === 'model' || m.source === 'agent');
+      return question?.role === 'user' && answer ? [[question, answer]] : [];
+    })
+    .slice(-MAX_HISTORY_PAIRS)
+    .flat();
 }
 
 export function mergeCitations(lines: SummaryLine[]): Citation[] {
@@ -144,7 +94,9 @@ function overviewLines(store: Store, userId: string, projectId: string, changes:
   }
   const findings = store.listFindings(userId, projectId);
   const open = findings.filter((f) => f.status === 'open').length;
-  lines.push({ text: `Findings: ${open} open, ${findings.length - open} resolved.`, citations: [] });
+  const weak = countWeaklyResolved(store, userId, findings);
+  const doubt = weak === 0 ? '' : ` ${weak} of the resolved ${weak === 1 ? 'rests' : 'rest'} on a result from an earlier version of a check that no longer counts as evidence of a fix.`;
+  lines.push({ text: `Findings: ${open} open, ${findings.length - open} resolved.${doubt}`, citations: [] });
   return [...lines, ...changes];
 }
 
@@ -182,6 +134,9 @@ export function createAssistantService(deps: {
     const lines = recordsLines(store, reviews, userId, projectId, question);
     return { text: lines.map((l) => l.text).join('\n'), citations: mergeCitations(lines) };
   }
+
+  const exchanges = (userId: string, projectId: string, chatId: string): AssistantMessage[][] =>
+    exchangesOf(store.listAssistantMessages(userId, projectId, { chatId }), !store.keepsLateMessages(userId, chatId));
 
   /** Chats with a question that is being answered: the answer is stored in the chat, so it is not deleted meanwhile. */
   const asking = createAskingCount();
@@ -248,7 +203,7 @@ export function createAssistantService(deps: {
     const reports = runIds.map((id) => store.getRunReport(user.id, id)).filter((r): r is RunReport => r !== null && r.run.projectId === projectId);
     // Only this chat's earlier exchanges go along: a new chat starts clean.
     // The "not checked" note is for the reader; the model sees its earlier answers as written.
-    const history = completePairs(store.listAssistantMessages(user.id, projectId, { limit: HISTORY_SCAN, chatId }).filter((m) => m.id !== asked.id)).map((m) =>
+    const history = completePairs(exchanges(user.id, projectId, chatId).filter(([first]) => first?.id !== asked.id)).map((m) =>
       m.role === 'assistant' ? { ...m, content: withoutUnverifiedNote(m.content) } : m,
     );
     const prompt = buildAssistantPrompt(
@@ -321,7 +276,11 @@ export function createAssistantService(deps: {
     ask,
     history(userId, projectId, chatId) {
       const chat = chatId === undefined ? latestChat(store, userId, projectId) : ownedChat(store, userId, projectId, chatId);
-      return chat ? transcript(store.listAssistantMessages(userId, projectId, { limit: HISTORY_LIMIT, chatId: chat.id })) : [];
+      return chat ? pageOf(exchanges(userId, projectId, chat.id)).messages : [];
+    },
+    page(userId, projectId, chatId, at): ChatPage<AssistantMessage> {
+      const all = ownedChat(store, userId, projectId, chatId) ? exchanges(userId, projectId, chatId) : [];
+      return { ...pageOf(all, at), stored: all.flat().length };
     },
     chats(userId, projectId, options) {
       ownedProject(userId, projectId);

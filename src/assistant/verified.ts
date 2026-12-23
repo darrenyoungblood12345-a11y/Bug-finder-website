@@ -1,6 +1,8 @@
 import { CHECK_CATALOG, catalogTitle } from '../checks/catalog.ts';
 import type { RunReport } from '../core/types.ts';
+import { RESOLVED_EVENTS } from '../reviews/reconcile.ts';
 import { FUNCTION_WORDS } from './claim-words.ts';
+import { eitherWay, shownOutcome } from './shown.ts';
 
 /**
  * The strict half of the claim check: which clauses of a reply the records show to be true.
@@ -24,6 +26,23 @@ export interface VerifiableFinding {
   title?: string;
   firstRunId?: string;
   lastSeenRunId?: string;
+  /** Its whole history, oldest first. Without it nothing is known of what the finding was before. */
+  events?: ReadonlyArray<{ type: string; runId: string }>;
+  /** Set when the result that resolved it is no evidence of a fix any more (see shown.ts). */
+  weakResult?: string;
+}
+
+/**
+ * Whether the finding's history shows it resolved at some time, or by one of these runs. Null
+ * when the history is not at hand. The status alone never says: a finding that is open can have
+ * been resolved and opened again.
+ */
+export function everResolved(f: VerifiableFinding, inRuns: readonly string[] = []): boolean | null {
+  if (!f.events || f.events.length === 0) return null;
+  const resolved = f.events.filter((e) => (RESOLVED_EVENTS as ReadonlySet<string>).has(e.type));
+  if (resolved.length > 0) return inRuns.length === 0 || resolved.some((e) => inRuns.includes(e.runId));
+  // Resolved or opened again without an event that says by which run.
+  return f.status !== 'open' || f.events.some((e) => e.type === 'reopened') ? (inRuns.length === 0 ? true : null) : false;
 }
 
 /** What a verified clause claims, and the ids of every record it was held against. */
@@ -46,6 +65,8 @@ type Predicate =
   | 'no_failures'
   | 'open'
   | 'was_open'
+  /** "Has not been fixed", "not yet resolved": of all the time up to now, not of how it stands. */
+  | 'never_resolved'
   | 'fixed'
   | 'resolved'
   | 'first_seen'
@@ -83,7 +104,8 @@ const phrase = (says: Predicate, words: string): Phrase => ({ says, words: new R
 const PHRASES: readonly Phrase[] = [
   phrase('first_seen', `(?:${BE} )?first (?:seen|reported|flagged)|(?:${BE} )?opened`),
   phrase('last_seen', `(?:${BE} )?last seen`),
-  phrase('open', `(?:is|are) not (?:yet )?(?:fixed|resolved|closed)(?: yet)?|(?:has|have) not (?:yet )?been (?:fixed|resolved|closed)(?: yet)?`),
+  phrase('never_resolved', `(?:is|are) not yet (?:fixed|resolved|closed)|(?:is|are) not (?:fixed|resolved|closed) yet|(?:has|have) not (?:yet )?been (?:fixed|resolved|closed)(?: yet)?`),
+  phrase('open', `(?:is|are) not (?:fixed|resolved|closed)`),
   phrase('open', `(?:(?:is|are) )?(?:unresolved|unfixed)|(?:(?:is|are) (?:still )?|remains? |still )?open`),
   phrase('was_open', '(?:was|were) open'),
   phrase('resolved', `(?:is|are) (?:not|no longer) open|(?:${BE} )?no longer flagged`),
@@ -266,6 +288,12 @@ export function createVerifier(reports: readonly RunReport[], findingList: reado
 
   /** Whether the finding's record shows this. Null when it settles neither yes nor no. */
   const ofFinding = (f: VerifiableFinding, p: Parsed, inRuns: readonly string[]): boolean | null => {
+    if (f.weakResult) {
+      const { weakResult: _, ...asRecorded } = f;
+      return eitherWay(ofFinding(asRecorded, p, inRuns), ofFinding({ ...asRecorded, status: 'open', resolvedRunId: null }, p, inRuns), null);
+    }
+    /** Not so now. That it never was is another matter, which the past tense and a named run ask about. */
+    const notNow = () => ((inRuns.length === 0 && /^(?:is|are) /.test(p.said)) || everResolved(f, inRuns) === false ? false : null);
     const everyRunIs = (...ids: Array<string | null | undefined>) => inRuns.every((id) => ids.includes(id));
     switch (p.says) {
       case 'open':
@@ -274,11 +302,13 @@ export function createVerifier(reports: readonly RunReport[], findingList: reado
       case 'was_open':
         // Without a run it would say that the finding is not open now.
         return inRuns.length > 0 && everyRunIs(f.firstRunId, f.lastSeenRunId) ? true : null;
+      case 'never_resolved':
+        return f.status === 'open' && everResolved(f, inRuns) === false && everyRunIs(f.firstRunId, f.lastSeenRunId) ? true : null;
       case 'fixed':
         if (f.status === 'no_longer_flagged') return null;
-        return f.status === 'verified_fixed' && everyRunIs(f.resolvedRunId);
+        return (f.status === 'verified_fixed' && everyRunIs(f.resolvedRunId)) || notNow();
       case 'resolved':
-        return (f.status === 'verified_fixed' || f.status === 'no_longer_flagged') && everyRunIs(f.resolvedRunId);
+        return ((f.status === 'verified_fixed' || f.status === 'no_longer_flagged') && everyRunIs(f.resolvedRunId)) || notNow();
       case 'first_seen':
         return inRuns.length === 1 ? (everyRunIs(f.firstRunId) ? true : null) : null;
       case 'last_seen':
@@ -289,6 +319,7 @@ export function createVerifier(reports: readonly RunReport[], findingList: reado
   };
 
   const ofOutcome = (says: Predicate, outcome: string, kind: string): boolean | null => {
+    if (outcome === 'unconfirmed') return eitherWay(ofOutcome(says, 'pass', kind), ofOutcome(says, 'skipped', kind), null);
     // Only an assertion can pass or fail, and only a source review flags.
     if (['pass', 'fail', 'not_pass', 'not_fail'].includes(says) && kind !== 'assertion') return null;
     if ((says === 'flagged' || says === 'nothing_flagged') && kind !== 'source_review') return null;
@@ -327,17 +358,17 @@ export function createVerifier(reports: readonly RunReport[], findingList: reado
   };
 
   const ofWholeRun = (report: RunReport, says: Predicate): boolean | null => {
-    const outcomes = report.checks.map((c) => c.outcome);
+    const outcomes = report.checks.map(shownOutcome);
     switch (says) {
       case 'pass':
       case 'fail':
         return outcomes.length > 0 && outcomes.every((o) => o === says) ? true : null;
       case 'well':
       case 'no_failures':
-        return together(report.checks.map((c) => ofOutcome('well', c.outcome, c.kind)));
+        return together(report.checks.map((c) => ofOutcome('well', shownOutcome(c), c.kind)));
       case 'not_well':
       case 'found':
-        return outcomes.some((o) => o === 'fail' || o === 'flagged') ? true : together(report.checks.map((c) => ofOutcome('found', c.outcome, c.kind)));
+        return outcomes.some((o) => o === 'fail' || o === 'flagged') ? true : together(report.checks.map((c) => ofOutcome('found', shownOutcome(c), c.kind)));
       case 'nothing_flagged':
         return together(report.checks.filter((c) => c.kind === 'source_review').map((c) => ofOutcome(says, c.outcome, c.kind)));
       default:
@@ -396,14 +427,16 @@ export function createVerifier(reports: readonly RunReport[], findingList: reado
       if (every) {
         const group = every.lab ? report.checks.filter((c) => c.kind === 'assertion') : report.checks;
         if (every.two && group.length !== 2) return null;
-        const each = group.map((c) => ofOutcome(says, c.outcome, c.kind));
-        // "None passed" is said to be so only when every one of them was seen not to.
+        const each = group.map((c) => ofOutcome(says, shownOutcome(c), c.kind));
+        // "None passed" is said to be so only when every one of them was seen not to, and "none
+        // failed" only when every one of them came to a verdict that is not a failure.
+        if (every.of === 'none' && says === 'fail') return together(group.map((c) => ofOutcome('not_fail', shownOutcome(c), c.kind)));
         return every.of === 'all' ? together(each) : each.length > 0 && each.every((v) => v === false) ? true : null;
       }
       const found = check ? theCheck(report, check, says) : null;
       if (!found || (mustBe ?? found.checkId) !== found.checkId || (checkId ?? found.checkId) !== found.checkId) return null;
       checkId = found.checkId;
-      return ofOutcome(says, found.outcome, found.kind);
+      return ofOutcome(says, shownOutcome(found), found.kind);
     });
     const truth = together(verdicts);
     return truth === null ? null : { truth, restsOn: [...inRuns], next: { subject: { findings: [], check, every, ofRun }, says: p.says, checkId } };
@@ -414,7 +447,7 @@ export function createVerifier(reports: readonly RunReport[], findingList: reado
   const recorded = (text: string, ids: readonly string[], ofCheck: string | null): boolean => {
     const said = plain(text);
     if (said.length < MIN_RECORDED || ids.length === 0) return false;
-    return ids.every((id) => runs.get(id)?.checks.some((c) => (ofCheck === null || c.checkId === ofCheck) && [c.summary, c.reason ?? ''].some((t) => plain(t) === said)));
+    return ids.every((id) => runs.get(id)?.checks.some((c) => shownOutcome(c) !== 'unconfirmed' && (ofCheck === null || c.checkId === ofCheck) && [c.summary, c.reason ?? ''].some((t) => plain(t) === said)));
   };
   const recordedIn = (text: string): string[] | null => {
     const m = /^(?:- )?in \[?(run_[0-9a-z]+)\]?[,:]? (.+)$/i.exec(text.trim()) ?? /^(?:- )?\[?(run_[0-9a-z]+)\]?: (.+)$/i.exec(text.trim());
@@ -441,8 +474,9 @@ export function createVerifier(reports: readonly RunReport[], findingList: reado
     if (!p || p.says === null) return null;
     const decided = decide(p, null, p.runs, []);
     if (!decided || decided.truth !== yes) return null;
-    // "No" to a question about several records does not say of which.
-    if (!yes && (p.findings.length > 1 || p.runs.length > 1 || p.every || p.said.includes('not'))) return null;
+    // "Is it not fixed?" can be answered either way for the same thing, and "no" to a question
+    // about several records does not say of which.
+    if (/\bno(?:t|thing)?\b/.test(p.said) || (!yes && (p.findings.length > 1 || p.runs.length > 1 || p.every))) return null;
     return { claim: p.says, restsOn: decided.restsOn };
   };
 

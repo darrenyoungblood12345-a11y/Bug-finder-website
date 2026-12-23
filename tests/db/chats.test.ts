@@ -145,6 +145,12 @@ describe('chats', () => {
     expect(w.store.listChats(w.alice.id, w.aliceProject.id, { search: 'httponly' }).map((c) => c.id)).toEqual([shop.id]);
     // A search of the personal agent's chats does not reach into a project's.
     expect(found('again')).toEqual([]);
+
+    // It names the newest message with the text, and none when only the title has it.
+    const flag = personal(w, w.alice.id, other.id, 'the flag once more');
+    personal(w, w.alice.id, other.id, 'something else');
+    expect(w.store.listChats(w.alice.id, null, { search: 'FLAG' }).map((c) => [c.id, c.match])).toEqual([[other.id, flag.id], [cookies.id, undefined]]);
+    expect(w.store.listChats(w.alice.id, null).every((c) => c.match === undefined)).toBe(true);
   });
 
   it('renames and deletes only for the owner, and a deleted chat takes its messages along', () => {
