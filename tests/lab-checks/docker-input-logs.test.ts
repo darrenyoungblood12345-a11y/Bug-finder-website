@@ -6,7 +6,7 @@ import { createDockerExecutor, defaultDockerRun } from '../../src/lab/executors/
 import type { DockerExecutor, DockerRunResult } from '../../src/lab/executors/docker.ts';
 import { expectValidResult, makeContext, makeJob } from './helpers.ts';
 import { fakeWriters } from './traffic-helpers.ts';
-import { makeTempDirs, ok, stateDocker, TEST_DOCKER, writeProbeDir, writeSnapshot } from './docker-fakes.ts';
+import { makeTempDirs, mountedAt, ok, stateDocker, TEST_DOCKER, writeProbeDir, writeSnapshot } from './docker-fakes.ts';
 
 const CAP = 256 * 1024;
 const temps = makeTempDirs();
@@ -33,7 +33,7 @@ async function runCheck(logs: (args: string[], plan: Plan, password: string) => 
       return undefined;
     }
     if (args[0] === 'run' && args.includes('--rm')) {
-      const dir = args[args.indexOf('-v') + 1]!.replace(/:\/probe:ro$/, '');
+      const dir = mountedAt(args, '/probe');
       plan = JSON.parse(readFileSync(path.join(dir, 'inputs.json'), 'utf8')) as Plan;
       const line = {
         reachable: true,

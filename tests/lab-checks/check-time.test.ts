@@ -17,7 +17,7 @@ import type { DockerExecutor, DockerRunResult } from '../../src/lab/executors/do
 import { runFixtureInputs } from '../../src/lab/executors/fixture.ts';
 import { createMemoryJobStore } from '../../src/lab/job-store.ts';
 import type { SourceReviewer } from '../../src/lab/ports.ts';
-import { makeTempDirs, ok, PROBE_PASS_LINE, stateDocker, TEST_DOCKER, writeProbeDir, writeSnapshot } from './docker-fakes.ts';
+import { makeTempDirs, mountedAt, ok, PROBE_PASS_LINE, stateDocker, TEST_DOCKER, writeProbeDir, writeSnapshot } from './docker-fakes.ts';
 import { expectValidResult, makeContext, makeJob } from './helpers.ts';
 import { fakeWriters } from './traffic-helpers.ts';
 
@@ -112,7 +112,7 @@ async function setup(checks: CheckRef[], fake: Fake, revision = 'team-notes/rev-
     const seen = { timeoutMs: opts.timeoutMs, endsInMs: endsAt - Date.now(), submissions: 0 };
     probes.push(seen);
     if (!args.includes('--inputs')) return undefined;
-    const plan = JSON.parse(readFileSync(path.join(args[args.indexOf('-v') + 1]!.replace(/:\/probe:ro$/, ''), 'inputs.json'), 'utf8')) as { submissions: Array<{ fields: Record<string, string> }> };
+    const plan = JSON.parse(readFileSync(path.join(mountedAt(args, '/probe'), 'inputs.json'), 'utf8')) as { submissions: Array<{ fields: Record<string, string> }> };
     values = plan.submissions.flatMap((s) => Object.values(s.fields));
     seen.submissions = plan.submissions.length;
     if (fake.probe) return fake.probe;

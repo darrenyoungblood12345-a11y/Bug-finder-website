@@ -8,7 +8,7 @@ import type { DockerExecutor, DockerRun, DockerRunResult } from '../../src/lab/e
 import { JobFailure } from '../../src/lab/ports.ts';
 import { expectValidResult, makeContext, makeJob } from './helpers.ts';
 import { fakeWriters } from './traffic-helpers.ts';
-import { makeTempDirs, ok, stateDocker, TEST_DOCKER, writeProbeDir, writeSnapshot } from './docker-fakes.ts';
+import { makeTempDirs, mountedAt, ok, stateDocker, TEST_DOCKER, writeProbeDir, writeSnapshot } from './docker-fakes.ts';
 
 const OWNER = 'ownerkey-tests';
 const temps = makeTempDirs();
@@ -536,7 +536,7 @@ describe('docker executor: stale scratch directories', () => {
   it('names job scratch directories with the owner, and removes them after the job', async () => {
     let seen: string[] = [];
     const docker = stateDocker((args) => {
-      if (args[0] === 'run' && args.includes('-d')) seen = readdirSync(path.dirname(args[args.indexOf('-v') + 1]!.split(':')[0]!.replace(/\/src$/, '')));
+      if (args[0] === 'run' && args.includes('-d')) seen = readdirSync(path.dirname(path.dirname(mountedAt(args, '/app'))));
       return undefined;
     });
     const { executor, job, workDir } = await setup(docker.run);
@@ -544,5 +544,21 @@ describe('docker executor: stale scratch directories', () => {
     expect(seen).toHaveLength(1);
     expect(seen[0]).toMatch(new RegExp(`^job-${OWNER}-[0-9A-Za-z]{6}$`));
     expect(readdirSync(workDir)).toEqual([]);
+  });
+
+  it('regression: a container that Docker gets to only after the job cannot bring the directory of the job back', async () => {
+    let late: string[] = [];
+    const docker = stateDocker((args) => {
+      if (args[0] !== 'run' || !args.includes('-d')) return undefined;
+      late = args;
+      return { code: 1, stdout: '', stderr: 'error during connect: EOF' };
+    });
+    const { executor, job, workDir } = await setup(docker.run);
+    await executor.execute(job, makeContext().ctx);
+    expect(readdirSync(workDir)).toEqual([]);
+    // What Docker does with a source that does not exist: `-v` makes it, as root; `--mount` refuses the container.
+    for (const [i, flag] of late.entries()) if (flag === '-v' || flag === '--volume') mkdirSync(late[i + 1]!.split(':')[0]!, { recursive: true });
+    expect(readdirSync(workDir)).toEqual([]);
+    expect(late[late.indexOf('--mount') + 1]).toMatch(/^type=bind,"source=.*\/src",target=\/app,readonly$/);
   });
 });

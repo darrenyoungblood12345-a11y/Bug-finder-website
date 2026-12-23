@@ -377,6 +377,16 @@ function hardeningFlags(docker: WorkerConfig['docker']): string[] {
   ];
 }
 
+/**
+ * A read-only mount of a directory of the job. Not `-v`: when Docker creates the container only
+ * after the job is over and its directory gone, `-v` makes the directory again, as root, and a worker
+ * under its own account can never remove it. With `--mount` Docker refuses to create the container.
+ */
+function bindMount(source: string, target: string): string[] {
+  // The value is a line of CSV, so a path with a comma or a quote in it needs quotes.
+  return ['--mount', `type=bind,"source=${source.replaceAll('"', '""')}",target=${target},readonly`];
+}
+
 /** Whether `version` (e.g. "29.0.1", "28.0.0-rc.1") is at least MIN_DOCKER_VERSION. */
 export function dockerVersionSupported(version: string): boolean {
   const match = /^(\d+)\.(\d+)/.exec(version.trim());
@@ -843,7 +853,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
           '--network-alias', 'app',
           ...labels,
           ...hardening,
-          '-v', `${appDir}:/app:ro`,
+          ...bindMount(appDir, '/app'),
           '-w', '/app',
           '-e', `PORT=${APP_PORT}`,
           '-e', `LAB_SYNTHETIC_USER=${username}`,
@@ -864,7 +874,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
           '--network', network,
           ...labels,
           ...hardening,
-          '-v', `${probeMount}:/probe:ro`,
+          ...bindMount(probeMount, '/probe'),
           '-e', `LAB_SYNTHETIC_USER=${username}`,
           '-e', `LAB_SYNTHETIC_PASSWORD=${password}`,
           ...limits.env,
@@ -942,7 +952,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
           '--network-alias', 'app',
           ...labels,
           ...hardening,
-          '-v', `${appDir}:/app:ro`,
+          ...bindMount(appDir, '/app'),
           '-w', '/app',
           '-e', `PORT=${APP_PORT}`,
           '-e', `LAB_SYNTHETIC_USER=${username}`,
@@ -963,7 +973,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
           '--network', network,
           ...labels,
           ...hardening,
-          '-v', `${probeMount}:/probe:ro`,
+          ...bindMount(probeMount, '/probe'),
           '-e', `LAB_SYNTHETIC_USER=${username}`,
           '-e', `LAB_SYNTHETIC_PASSWORD=${password}`,
           ...limits.env,

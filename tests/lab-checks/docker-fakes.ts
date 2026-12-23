@@ -66,6 +66,15 @@ export const PROBE_PASS_LINE = JSON.stringify({
   error: null,
 });
 
+/** The directory of this machine that a `docker run` mounts, read-only, at `target`. */
+export function mountedAt(args: readonly string[], target: string): string {
+  for (const arg of args) {
+    const [, source, at] = /^type=bind,"source=(.*)",target=(.*),readonly$/.exec(arg) ?? [];
+    if (at === target) return source!;
+  }
+  throw new Error(`nothing is mounted read-only at ${target}`);
+}
+
 export const ok = (stdout = ''): DockerRunResult => ({ code: 0, stdout, stderr: '' });
 
 /**

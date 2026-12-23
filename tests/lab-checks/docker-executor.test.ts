@@ -17,6 +17,7 @@ import { createModelSourceReviewer } from '../../src/lab/checks/model-source-rev
 import { createTrafficWriters } from '../../src/lab/traffic.ts';
 import { createModelClient } from '../../src/model/client.ts';
 import { fakeWriters } from './traffic-helpers.ts';
+import { mountedAt } from './docker-fakes.ts';
 
 const ALL: CheckRef[] = [CHECK_SESSION_COOKIE_HTTPONLY, CHECK_COOKIE_FLAGS_SOURCE, CHECK_MODEL_SOURCE_REVIEW];
 const REPOSITORY = 'example-org/shop-app';
@@ -211,12 +212,10 @@ describe('docker executor', () => {
     expect(hasSequence(probe.args, ['--network', network])).toBe(true);
     expect(hasSequence(app.args, ['--network-alias', 'app'])).toBe(true);
 
-    const appMount = app.args[app.args.indexOf('-v') + 1]!;
-    expect(appMount).toMatch(/:\/app:ro$/);
-    expect(appMount.startsWith(workDir)).toBe(true);
+    expect(mountedAt(app.args, '/app').startsWith(workDir)).toBe(true);
     expect(app.args.slice(-3)).toEqual([DOCKER.runtimeImage, 'node', 'server.js']);
-    const probeMount = probe.args[probe.args.indexOf('-v') + 1]!;
-    expect(probeMount).toMatch(/\/probe:\/probe:ro$/);
+    const probeMount = mountedAt(probe.args, '/probe');
+    expect(probeMount).toMatch(/\/probe$/);
     expect(probeMount.startsWith(workDir)).toBe(true);
     expect(probe.args.slice(-4)).toEqual([DOCKER.runtimeImage, 'node', '/probe/probe.mjs', 'http://app:8080']);
 
@@ -237,7 +236,7 @@ describe('docker executor', () => {
     const fake = fakeDocker({
       other: (args) => {
         if (args[0] === 'run' && args.includes('--rm')) {
-          const dir = args[args.indexOf('-v') + 1]!.replace(/:\/probe:ro$/, '');
+          const dir = mountedAt(args, '/probe');
           seen = { dir: statSync(dir).mode & 0o777, file: statSync(path.join(dir, 'probe.mjs')).mode & 0o777, text: readFileSync(path.join(dir, 'probe.mjs'), 'utf8') };
         }
         return undefined;
@@ -573,7 +572,7 @@ describe('docker executor: generated input not in captured output', () => {
           return undefined;
         }
         if (args[0] === 'run' && args.includes('--rm')) {
-          const dir = args[args.indexOf('-v') + 1]!.replace(/:\/probe:ro$/, '');
+          const dir = mountedAt(args, '/probe');
           plan = JSON.parse(readFileSync(path.join(dir, 'inputs.json'), 'utf8')) as Plan;
           const line = { reachable: true, signIn: { status: 302, cookieCount: 1 }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, signedInAgain: { status: 302, page: 200 }, submissions: plan.submissions.map(() => ({ status: probeStatus })), error: null };
           return { code: 0, stdout: `${JSON.stringify(line)}\n`, stderr: '' };
