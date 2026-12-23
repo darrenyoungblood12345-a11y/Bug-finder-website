@@ -112,14 +112,15 @@ describe('moving agents into their users\' containers', () => {
   });
 
   it('regression: counts only an agent whose memory is all there as moved, and tells the rest apart', async () => {
-    const agents = ['whole', 'before', 'cut', 'other', 'unclear', 'failed'].map((id) => agentNameFor('usr_alice', id));
-    const [whole, before, cut, other, unclear, failed] = agents as [string, string, string, string, string, string];
+    const agents = ['whole', 'before', 'cut', 'other', 'doubtful', 'unclear', 'failed'].map((id) => agentNameFor('usr_alice', id));
+    const [whole, before, cut, other, doubtful, unclear, failed] = agents as [string, string, string, string, string, string, string];
     const container = userContainerNameFor('usr_alice');
     const importMemory = async (_container: string, agent: string) => {
       if (agent === whole) return { written: ['MEMORY.md', 'USER.md'] };
       if (agent === before) return { written: [], already: true };
       if (agent === cut) throw new ContainerError('import_partial', 'Only a part arrived.');
       if (agent === other) throw new ContainerError('memory_conflict', 'Other memory.');
+      if (agent === doubtful) throw new ContainerError('memory_unclear', 'Nobody can tell.');
       if (agent === unclear) throw new ContainerError('has_memory', 'Has memory.');
       throw new ContainerError('start_failed', 'The container did not answer after it was started.');
     };
@@ -127,18 +128,19 @@ describe('moving agents into their users\' containers', () => {
     const say = { info: (line: string) => lines.push(line), error: (line: string) => lines.push(`ERROR ${line}`) };
     const move = (names: string[]) => moveAll({ moves: names.map((agent) => ({ agent, container })), containers: { importMemory }, memory: () => ({ 'MEMORY.md': 'a secret it remembers' }), say });
 
-    expect(await move(agents)).toEqual({ complete: 1, already: 1, partial: 1, conflicting: 1, unclear: 1, failed: 1, done: false });
+    expect(await move(agents)).toEqual({ complete: 1, already: 1, partial: 1, conflicting: 1, doubtful: 1, unclear: 1, failed: 1, done: false });
     const about = (agent: string) => lines.find((line) => line.includes(agent));
     expect(about(whole)).toMatch(/with MEMORY\.md and USER\.md/);
     expect(about(before)).toMatch(/moved .* before/);
     expect(about(cut)).toMatch(/^ERROR .*only a part.*[Rr]un this again/);
     expect(about(other)).toMatch(/^ERROR .*other memory/);
+    expect(about(doubtful)).toMatch(/^ERROR .*cannot be told whether that had arrived.*--fill-empty/);
     expect(about(unclear)).toMatch(/^ERROR .*[Bb]uild the agent image again/);
     expect(about(failed)).toMatch(/^ERROR .*could not be moved/);
     expect(lines.join('\n')).not.toContain('a secret it remembers');
 
     // Only these two count as a move that is done.
     expect((await move([whole, before])).done).toBe(true);
-    for (const agent of [cut, other, unclear, failed]) expect((await move([whole, agent])).done, agent).toBe(false);
+    for (const agent of [cut, other, doubtful, unclear, failed]) expect((await move([whole, agent])).done, agent).toBe(false);
   });
 });

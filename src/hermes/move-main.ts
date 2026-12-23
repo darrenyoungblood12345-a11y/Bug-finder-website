@@ -4,7 +4,7 @@
  * manager's settings for AGENT_ISOLATION=containers and while no agent manager runs:
  *
  *   npm run agents:move -- --database /path/to/the/site/app.db
- *   npm run agents:move -- --database /path/to/the/site/app.db --apply
+ *   npm run agents:move -- --database /path/to/the/site/app.db --apply [--fill-empty]
  *
  * Without --apply it only says what it would do. An agent's name does not say whose it is, so
  * the site's database (opened read-only) is asked for its users and projects, and every name
@@ -16,6 +16,9 @@
  * over, so running this twice does no harm: a move that was cut off is finished, and one that
  * was finished is left as it is. It ends with status 0 only when every agent it should move has
  * all of its memory in its container. Nothing an agent remembers is printed.
+ *
+ * An empty memory file may be one that the agent emptied since, or one that never got its memory.
+ * Where that cannot be told, the agent counts as not moved until --fill-empty says the second.
  */
 import fs from 'node:fs';
 import net from 'node:net';
@@ -111,6 +114,8 @@ export interface MoveResult {
   partial: number;
   /** The agent has other memory there, which is not written over. */
   conflicting: number;
+  /** A memory file is empty there, or holds nothing of this memory, and nobody can tell whether it had arrived. */
+  doubtful: number;
   /** The agent has memory there, and the agent image is too old to say whether it is this. */
   unclear: number;
   failed: number;
@@ -123,13 +128,15 @@ export async function moveAll(options: {
   moves: Plan['moves'];
   containers: Pick<ContainerProvisioner, 'importMemory'>;
   memory: (agent: string) => Record<string, string>;
+  /** Writes empty files of which nobody can tell whether the memory had arrived in them. */
+  fillEmpty?: boolean;
   say: { info(line: string): void; error(line: string): void };
 }): Promise<MoveResult> {
   const { say } = options;
-  const count = { complete: 0, already: 0, partial: 0, conflicting: 0, unclear: 0, failed: 0 };
+  const count = { complete: 0, already: 0, partial: 0, conflicting: 0, doubtful: 0, unclear: 0, failed: 0 };
   for (const { agent, container } of options.moves) {
     try {
-      const { written, already } = await options.containers.importMemory(container, agent, options.memory(agent));
+      const { written, already } = await options.containers.importMemory(container, agent, options.memory(agent), { fillEmpty: options.fillEmpty });
       if (already) {
         count.already += 1;
         say.info(`  ${agent} was moved to ${container} before: left as it is`);
@@ -145,6 +152,9 @@ export async function moveAll(options: {
       } else if (code === 'memory_conflict') {
         count.conflicting += 1;
         say.error(`  ${agent} has other memory in ${container}, which was not written over. Compare it with its old home by hand`);
+      } else if (code === 'memory_unclear') {
+        count.doubtful += 1;
+        say.error(`  ${agent} has a memory file in ${container} that is empty or holds nothing of what it had in its old home, and it cannot be told whether that had arrived. Nothing was written. If the agent dropped it itself, empty the same file in the old home (keep a copy); if it never arrived, run this again with --fill-empty`);
       } else if (code === 'has_memory') {
         count.unclear += 1;
         say.error(`  ${agent} already has memory in ${container}, and this agent image cannot tell whether it is all of it. Build the agent image again, then run this again`);
@@ -154,7 +164,7 @@ export async function moveAll(options: {
       }
     }
   }
-  return { ...count, done: count.partial + count.conflicting + count.unclear + count.failed === 0 };
+  return { ...count, done: count.partial + count.conflicting + count.doubtful + count.unclear + count.failed === 0 };
 }
 
 function listening(host: string, port: number): Promise<boolean> {
@@ -180,6 +190,7 @@ function listening(host: string, port: number): Promise<boolean> {
 export async function applyMove(options: {
   config: AgentManagerConfig;
   moves: Plan['moves'];
+  fillEmpty?: boolean;
   logger: { info(msg: string): void; warn(msg: string): void };
   say: { info(line: string): void; error(line: string): void };
   /** For tests, as in manager-startup.ts. */
@@ -207,7 +218,7 @@ export async function applyMove(options: {
   try {
     assertStillHeld(lock);
     await containers.start();
-    return await moveAll({ moves: options.moves, containers, memory: (agent) => memoryOf(config.hermesHome, agent), say: options.say });
+    return await moveAll({ moves: options.moves, containers, memory: (agent) => memoryOf(config.hermesHome, agent), fillEmpty: options.fillEmpty, say: options.say });
   } finally {
     await containers.stop();
     process.removeListener('exit', releaseOnExit);
@@ -220,7 +231,7 @@ async function main(argv: string[]): Promise<number> {
   const at = argv.indexOf('--database');
   const databasePath = at === -1 ? undefined : argv[at + 1];
   if (databasePath === undefined || databasePath.startsWith('--')) {
-    console.error('Usage: npm run agents:move -- --database <the site\'s database file> [--apply]');
+    console.error('Usage: npm run agents:move -- --database <the site\'s database file> [--apply [--fill-empty]]');
     return 2;
   }
   const config = loadAgentManagerConfig();
@@ -253,9 +264,9 @@ async function main(argv: string[]): Promise<number> {
 
   const logger = { info: (msg: string) => console.log(`[move] ${msg}`), warn: (msg: string) => console.warn(`[move] ${msg}`) };
   const say = { info: (line: string) => console.log(line), error: (line: string) => console.error(line) };
-  const result = await applyMove({ config, moves: plan.moves, logger, say });
+  const result = await applyMove({ config, moves: plan.moves, fillEmpty: argv.includes('--fill-empty'), logger, say });
   console.log(
-    `${result.complete} moved, ${result.already} moved before, ${result.partial} moved in part, ${result.conflicting} with other memory in the way, ${result.unclear} that cannot be told, ${result.failed} failed. The old homes under ${config.hermesHome} were not changed.`,
+    `${result.complete} moved, ${result.already} moved before, ${result.partial} moved in part, ${result.conflicting} with other memory in the way, ${result.doubtful + result.unclear} that cannot be told, ${result.failed} failed. The old homes under ${config.hermesHome} were not changed.`,
   );
   if (!result.done) console.error('The move is not complete: see the lines above.');
   return result.done ? 0 : 1;

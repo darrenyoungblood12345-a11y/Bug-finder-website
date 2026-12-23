@@ -1375,8 +1375,15 @@ describe('container manager: bringing memory along', () => {
     const bring = () => containers.importMemory(ALICE, ALICE_SHOP, { 'MEMORY.md': 'old', 'USER.md': 'old' });
     const answers = (body: object, exit = 3) => (docker.importScript = () => ({ code: exit, stdout: `${JSON.stringify(body)}\n`, stderr: '' }));
 
-    answers({ error: 'has_memory', state: 'already' });
+    answers({ error: 'has_memory', state: 'already', version: 2 });
     expect(await bring()).toEqual({ written: [], already: true });
+    // The script before that one said so of an empty file, too.
+    answers({ error: 'has_memory', state: 'already' });
+    expect(await code(bring())).toBe('has_memory');
+    answers({ error: 'has_memory', state: 'unclear', unclear: ['USER.md'], version: 2 });
+    expect(await code(bring())).toBe('memory_unclear');
+    await code(containers.importMemory(ALICE, ALICE_SHOP, { 'MEMORY.md': 'old' }, { fillEmpty: true }));
+    expect(docker.commands.at(-1)).toMatch(/import_memory\.py --fill-empty bf-[0-9a-f]{24}$/);
     answers({ error: 'has_memory', state: 'conflict' });
     expect(await code(bring())).toBe('memory_conflict');
     answers({ error: 'partial', written: ['MEMORY.md'], missing: ['USER.md'] });

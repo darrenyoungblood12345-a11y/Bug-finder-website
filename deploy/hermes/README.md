@@ -304,6 +304,10 @@ they are in their owner's container. What moves is what they remember (`MEMORY.m
      again, and it brings what is missing;
    - the agent *has other memory* in its container, or its old home changed after it was moved:
      nothing was written, and you decide by hand what to keep;
+   - *it cannot be told* whether a memory file that is empty now had arrived: nothing was written.
+     An earlier version of the script left no reliable note of that. If the agent dropped it
+     itself, empty the same file in the old home (keep a copy) and run the command again; if it
+     never arrived, run it again with `--fill-empty` after `--apply`;
    - the agent image *cannot tell* whether the memory there is all of it: it was built before
      this check existed. Build it again (step 1) and run the command again.
 4. Start the agent manager and the website with the settings above.

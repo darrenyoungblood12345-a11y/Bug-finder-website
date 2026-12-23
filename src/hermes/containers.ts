@@ -93,7 +93,7 @@ export function defaultDockerRun(bin: string, source: NodeJS.ProcessEnv = proces
 }
 
 export class ContainerError extends Error {
-  readonly code: 'invalid_name' | 'docker_unavailable' | 'door_unavailable' | 'start_failed' | 'storage_missing' | 'storage_moved' | 'storage_full' | 'at_capacity' | 'instructions_missing' | 'create_failed' | 'not_set_up' | 'has_memory' | 'memory_conflict' | 'import_partial' | 'import_failed' | 'read_failed' | 'not_owner' | 'other_install';
+  readonly code: 'invalid_name' | 'docker_unavailable' | 'door_unavailable' | 'start_failed' | 'storage_missing' | 'storage_moved' | 'storage_full' | 'at_capacity' | 'instructions_missing' | 'create_failed' | 'not_set_up' | 'has_memory' | 'memory_conflict' | 'memory_unclear' | 'import_partial' | 'import_failed' | 'read_failed' | 'not_owner' | 'other_install';
   constructor(code: ContainerError['code'], message: string) {
     super(message);
     this.name = 'ContainerError';
@@ -180,9 +180,10 @@ export interface ContainerProvisioner {
   /**
    * Gives a moved agent the memory it had before, and finishes an import that was cut off.
    * Resolves only when all of it is in the container: `already` when an earlier import had
-   * brought it. Memory the agent has of its own is never written over.
+   * brought it. Memory the agent has of its own is never written over. `fillEmpty`: an empty file
+   * of which nobody can tell whether the agent emptied it is one that was never brought.
    */
-  importMemory(container: string, agent: string, files: Record<string, string>): Promise<{ written: string[]; already?: boolean }>;
+  importMemory(container: string, agent: string, files: Record<string, string>, how?: { fillEmpty?: boolean }): Promise<{ written: string[]; already?: boolean }>;
   /**
    * For the stats page: how much storage the user holds, and the memory of the agents named.
    * Only reads, and never starts the user's container: when it does not run, a short-lived
@@ -936,7 +937,7 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     return true;
   }
 
-  function scriptAnswer(stdout: string): { created?: unknown; written?: unknown; error?: unknown; state?: unknown } {
+  function scriptAnswer(stdout: string): { created?: unknown; written?: unknown; error?: unknown; state?: unknown; version?: unknown } {
     try {
       const parsed: unknown = JSON.parse(stdout.trim().split('\n').at(-1) ?? '');
       return typeof parsed === 'object' && parsed !== null ? parsed : {};
@@ -954,8 +955,8 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
    * out of the user's storage, and `timeout` ends the script inside the container when it
    * takes too long: ending the Docker command alone would leave it running there.
    */
-  const script = (container: string, name: string, agent: string, input?: string) =>
-    docker(['exec', ...(input === undefined ? [] : ['--interactive']), container, 'timeout', '--signal=KILL', String(SCRIPT_SECONDS), 'python', '-I', `${SCRIPTS}/${name}`, agent], { timeoutMs: SCRIPT_TIMEOUT_MS, input });
+  const script = (container: string, name: string, agent: string, input?: string, flags: string[] = []) =>
+    docker(['exec', ...(input === undefined ? [] : ['--interactive']), container, 'timeout', '--signal=KILL', String(SCRIPT_SECONDS), 'python', '-I', `${SCRIPTS}/${name}`, ...flags, agent], { timeoutMs: SCRIPT_TIMEOUT_MS, input });
 
   async function setUp(container: string, agent: string): Promise<{ created: boolean }> {
     const result = await script(container, 'ensure_agent.py', agent);
@@ -1236,7 +1237,7 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
 
     sweep: () => inTurn(sweepNow),
 
-    importMemory(container, agent, files) {
+    importMemory(container, agent, files, how = {}) {
       try {
         checked(container, agent);
       } catch (error) {
@@ -1244,10 +1245,13 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
       }
       const bring = () => withContainer(container, async () => {
         await setUp(container, agent);
-        const result = await script(container, 'import_memory.py', agent, JSON.stringify(files));
+        const result = await script(container, 'import_memory.py', agent, JSON.stringify(files), how.fillEmpty ? ['--fill-empty'] : []);
         const answer = scriptAnswer(result.stdout);
         if (result.code !== 0 || !Array.isArray(answer.written)) {
-          if (answer.error === 'has_memory' && answer.state === 'already') return { written: [], already: true };
+          // An earlier script took an empty file for one that the agent had emptied: its word for it is not enough.
+          const sure = typeof answer.version === 'number' && answer.version >= 2;
+          if (answer.error === 'has_memory' && answer.state === 'already' && sure) return { written: [], already: true };
+          if (answer.error === 'has_memory' && answer.state === 'unclear') throw new ContainerError('memory_unclear', 'It cannot be told whether all of the memory was brought before.');
           if (answer.error === 'has_memory' && answer.state === 'conflict') throw new ContainerError('memory_conflict', 'The agent has other memory in its container.');
           // The script of an older image does not say whether that is all of the memory it was given.
           if (answer.error === 'has_memory') throw new ContainerError('has_memory', 'The agent already has memory in its container.');
