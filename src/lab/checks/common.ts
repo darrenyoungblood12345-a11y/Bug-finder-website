@@ -1,3 +1,4 @@
+import { findCatalogEntry } from '../../checks/catalog.ts';
 import type { CheckKind, CheckRef, CheckResultV1, SourceCoverageV1 } from '../contract.ts';
 
 export function clipText(text: string, max: number): string {
@@ -39,6 +40,22 @@ export function noVerdictResult(
     observations: [],
     duration_ms: Math.max(0, Math.round(durationMs)),
   };
+}
+
+export function kindOf(check: CheckRef): CheckKind {
+  return findCatalogEntry(check)?.kind ?? 'assertion';
+}
+
+/** The result of a check that was not done in time. `why` says which time that was. */
+export function outOfTimeResult(check: CheckRef, why: string, durationMs: number): CheckResultV1 {
+  return noVerdictResult(
+    check,
+    kindOf(check),
+    'error',
+    'The time for this check ran out, so it has no verdict.',
+    `${why} The operator of the lab can give jobs more time with LAB_JOB_TIMEOUT_MS.`,
+    durationMs,
+  );
 }
 
 const MAX_UNREVIEWED_PATHS = 200;
