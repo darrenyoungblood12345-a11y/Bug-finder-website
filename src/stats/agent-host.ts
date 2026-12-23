@@ -20,11 +20,11 @@ import type { StatSource } from './index.ts';
 export const MEMORY_LIMITS = { notes: 2200, user: 1375 } as const;
 /** How Hermes separates the entries of a memory file. */
 const ENTRY_DELIMITER = '\n\u00a7\n';
-/** Longest a page waits for the agent manager. A read of a stopped container takes about a second. */
-const READ_TIMEOUT_MS = 12_000;
+/** Longest a page waits for the agent manager: longer than the manager gives a read (STATS_READ_MS). One of a stopped container takes about a second. */
+export const READ_TIMEOUT_MS = 12_000;
 /** Most the manager's answer may be: the memory of every agent of one read, with room to spare. */
 const MAX_ANSWER_BYTES = 4 * 1024 * 1024;
-/** The cards of one page load share one read. */
+/** The cards of one page load share one read: everybody who asks while it is under way, and for this long after it. */
 const SHARED_MS = 3000;
 
 export const NO_AGENTS_FIXTURE_TEXT = 'Fixture mode has no agents, so there is nothing to show here.';
@@ -68,7 +68,8 @@ export function createAgentHostStats(deps: AgentHostDeps): { memory: StatSource;
   const now = deps.now ?? Date.now;
   const containers = hermes.isolation === 'containers';
   const configured = mode === 'live' && Boolean(hermes.baseUrl && hermes.managerUrl && hermes.managerSecret);
-  const shared = new Map<string, { at: number; read: Promise<HostRead> }>();
+  /** The last read of each user. `endedAt` is null while it is under way. */
+  const shared = new Map<string, { endedAt: number | null; read: Promise<HostRead> }>();
 
   async function ask(user: User): Promise<HostRead> {
     const all = store.listProjects(user.id, mode);
@@ -106,15 +107,16 @@ export function createAgentHostStats(deps: AgentHostDeps): { memory: StatSource;
   /** One read per user and page load, whichever card asks first. A failed read is not kept. */
   function read(user: User): Promise<HostRead> {
     if (!configured) return Promise.reject(new StatUnavailableError(mode === 'fixture' ? NO_AGENTS_FIXTURE_TEXT : NO_AGENTS_TEXT));
-    for (const [id, kept] of shared) if (now() - kept.at >= SHARED_MS) shared.delete(id);
+    for (const [id, kept] of shared) if (kept.endedAt !== null && now() - kept.endedAt >= SHARED_MS) shared.delete(id);
     const kept = shared.get(user.id);
     if (kept) return kept.read;
-    const fresh = ask(user);
-    shared.set(user.id, { at: now(), read: fresh });
-    fresh.catch(() => {
-      if (shared.get(user.id)?.read === fresh) shared.delete(user.id);
-    });
-    return fresh;
+    const fresh: { endedAt: number | null; read: Promise<HostRead> } = { endedAt: null, read: ask(user) };
+    shared.set(user.id, fresh);
+    fresh.read.then(
+      () => (fresh.endedAt = now()),
+      () => shared.delete(user.id),
+    );
+    return fresh.read;
   }
 
   async function memory(user: User): Promise<AgentMemoryStat> {

@@ -24,7 +24,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DOOR_KEY_HEADER, DOOR_ROUTES } from './door.ts';
 import { agentKindOf, containerKeyFor, containerModelTokenFor, doorAccessKeyFor, doorControlKeyFor, isUserContainerName } from './names.ts';
-import { emptyStats, parseScriptStats, statsAgentNames } from './stats-read.ts';
+import { STATS_READ_MS, emptyStats, parseScriptStats, statsAgentNames } from './stats-read.ts';
 import type { HostStatsRead } from './stats-read.ts';
 
 const ROLE_LABEL = 'bugfinder.role';
@@ -45,9 +45,10 @@ const TIMED_OUT = 124;
 /** Longest setting an agent up, or importing its memory, may take inside a container (seconds), and for the command around it. */
 const SCRIPT_SECONDS = 60;
 const SCRIPT_TIMEOUT_MS = (SCRIPT_SECONDS + 15) * 1000;
-/** Reading for the stats page is given less time: a page waits for it. */
-const READ_SECONDS = 20;
-const READ_TIMEOUT_MS = (READ_SECONDS + 10) * 1000;
+/** A read for the stats page with less than this left (ms) is not started: it could not end in time. */
+const STATS_LEAST_MS = 3000;
+/** Most reads for the stats page that wait or are under way at a time. A page that comes on top of them is told so at once. */
+const STATS_MOST_READS = 16;
 /** A read is kept this long while the container runs. Of a stopped container it is kept until it starts: nothing changes in it meanwhile. */
 const STATS_FRESH_MS = 10_000;
 const STATS_KEPT_MS = 15 * 60_000;
@@ -153,9 +154,11 @@ export interface ContainerProvisioner {
   /**
    * For the stats page: how much storage the user holds, and the memory of the agents named.
    * Only reads, and never starts the user's container: when it does not run, a short-lived
-   * container without a network reads the storage instead.
+   * container without a network reads the storage instead. A read has STATS_READ_MS, waiting
+   * included. `caller` aborts when nobody waits for the answer any more: a read that was not
+   * started by then is dropped.
    */
-  readStats(container: string, agents: string[]): Promise<StatsAnswer>;
+  readStats(container: string, agents: string[], caller?: AbortSignal): Promise<StatsAnswer>;
   /** Names of the user containers that run now. */
   running(): string[];
   /** Stops the timer. Containers keep running: the next manager takes them over. */
@@ -511,6 +514,7 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     running.set(container, { usedAt: now(), busy: 0 });
     // What was read of its storage while it was stopped is out of date from here on.
     statsSeen.delete(container);
+    starts += 1;
     log?.info(`container ${container} started (${running.size} of ${settings.maxRunning} running)`);
   }
 
@@ -649,6 +653,32 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
   // ---- reading for the stats page ------------------------------------------------------------
 
   const statsSeen = new Map<string, { key: string; at: number; live: boolean; answer: StatsAnswer }>();
+  /** How many user containers were started so far: a read can tell by it that one was started meanwhile. */
+  let starts = 0;
+
+  /** A read that waits or is under way, for everybody who asks for the same meanwhile. */
+  interface Reading {
+    container: string;
+    agents: string[];
+    /** How many still wait for the answer. */
+    callers: number;
+    /** When it must be over (ms): counted from the last one who asked. */
+    until: number;
+    answer?: Promise<StatsAnswer>;
+  }
+  const readings = new Map<string, Reading>();
+
+  /** How long the next command of a read may take. Throws when there is no use in starting it any more. */
+  function timeLeft(reading: Reading): number {
+    if (reading.callers === 0) throw new ContainerError('read_failed', 'Nobody waits for this read any more.');
+    const left = reading.until - now();
+    if (left < STATS_LEAST_MS) {
+      log?.warn(`the stats of ${reading.container} were not read: their turn came too late`);
+      throw new ContainerError('read_failed', 'The storage of this user could not be read in time.');
+    }
+    return left;
+  }
+
   /** The short-lived containers run one at a time, whoever they read for: many pages opened at once do not become many containers. */
   let besideTurn: Promise<unknown> = Promise.resolve();
   function oneBeside<T>(work: () => Promise<T>): Promise<T> {
@@ -657,16 +687,22 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     return next;
   }
 
+  /** The script gets a second less than the command around it, and is told so: it stops measuring in time to print what it has. */
+  const scriptSeconds = (timeoutMs: number) => String(Math.floor(timeoutMs / 1000) - 1);
+
   /** The read-only script, in the user's running container. */
-  const readInside = (container: string, agents: string[]) =>
-    docker(['exec', container, 'timeout', '--signal=KILL', String(READ_SECONDS), 'python', '-I', `${SCRIPTS}/read_stats.py`, ...agents], { timeoutMs: READ_TIMEOUT_MS });
+  const readInside = (container: string, agents: string[], timeoutMs: number) =>
+    docker(
+      ['exec', '--env', `STATS_SECONDS=${scriptSeconds(timeoutMs)}`, container, 'timeout', '--signal=KILL', scriptSeconds(timeoutMs), 'python', '-I', `${SCRIPTS}/read_stats.py`, ...agents],
+      { timeoutMs },
+    );
 
   /**
    * The same script in a container of its own that ends with it: the user's storage read-only,
    * no network at all, and nothing of the user's container's keys in it. This is how a stopped
    * container's storage is read without starting the container.
    */
-  const readBeside = (container: string, agents: string[]) =>
+  const readBeside = (container: string, agents: string[], timeoutMs: number) =>
     docker(
       [
         'run', '--rm',
@@ -677,11 +713,12 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
         '--memory', '128m', '--memory-swap', '128m', '--cpus', '1', '--pids-limit', '64',
         '--user', CONTAINER_USER,
         '--volume', `${container}:/data:ro`,
+        '--env', `STATS_SECONDS=${scriptSeconds(timeoutMs)}`,
         '--entrypoint', 'timeout',
         settings.agentImage,
-        '--signal=KILL', String(READ_SECONDS), 'python', '-I', `${SCRIPTS}/read_stats.py`, ...agents,
+        '--signal=KILL', scriptSeconds(timeoutMs), 'python', '-I', `${SCRIPTS}/read_stats.py`, ...agents,
       ],
-      { timeoutMs: READ_TIMEOUT_MS },
+      { timeoutMs },
     );
 
   /**
@@ -689,10 +726,10 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
    * and there is no folder either: that is a user who has nothing yet. Anything else that does
    * not fit together throws, because what the user holds is then not known.
    */
-  async function hasStorage(container: string): Promise<boolean> {
+  async function hasStorage(container: string, timeoutMs: number): Promise<boolean> {
     requireStorage();
     const home = path.join(homesDir, container);
-    const volume = await docker(['volume', 'inspect', '--format', '{{index .Options "device"}}', container]);
+    const volume = await docker(['volume', 'inspect', '--format', '{{index .Options "device"}}', container], { timeoutMs });
     const noVolume = volume.code !== 0 && /no such volume/i.test(volume.stderr);
     if (volume.code !== 0 && !noVolume) {
       log?.warn(`the storage volume of ${container} could not be looked up for the stats page (code ${volume.code}): ${firstLine(volume.stderr)}`);
@@ -707,25 +744,36 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
   /** One that lacks something is kept for a short while only, so that the rest is soon tried again. */
   const isWhole = (read: HostStatsRead) => read.complete && read.agents !== null;
 
-  async function readStatsNow(container: string, agents: string[]): Promise<StatsAnswer> {
+  /**
+   * Not in the container's own turn, where a question of the same user would have to wait for a
+   * page. So the user's container can be started, and can write, while a short-lived one reads
+   * the same storage. That does no harm: the short-lived one has the storage read-only and
+   * shares nothing else with it, and what it reads is what a read inside the running container
+   * would get. Only keeping the answer would be wrong, because it says nothing about what the
+   * storage holds once the container is stopped again.
+   */
+  async function readStatsNow(reading: Reading): Promise<StatsAnswer> {
+    const { container, agents } = reading;
     const key = agents.join(' ');
     // Held as busy while it is read, so that it is not stopped under the read. It is not started
     // for one, and a read does not count as use: looking at a page keeps no container running.
-    const live = await inTurn(() => {
-      const state = running.get(container);
-      if (state) state.busy += 1;
-      return state !== undefined;
+    const { state, startsBefore } = await inTurn(() => {
+      timeLeft(reading);
+      const up = running.get(container);
+      if (up) up.busy += 1;
+      return { state: up, startsBefore: starts };
     });
+    const live = state !== undefined;
     try {
       const seen = statsSeen.get(container);
       if (seen && seen.key === key && seen.live === live && now() - seen.at < (live || !isWhole(seen.answer.read) ? STATS_FRESH_MS : STATS_KEPT_MS)) return seen.answer;
       let result: Awaited<ReturnType<DockerRun>>;
       if (live) {
-        result = await readInside(container, agents);
+        result = await readInside(container, agents, timeLeft(reading));
       } else {
         // A user who never asked anything has no storage yet, and nothing is made for a read.
-        if (!(await hasStorage(container))) return { read: emptyStats(agents), measuredAt: now(), capMb: settings.storageCapMb };
-        result = await oneBeside(() => readBeside(container, agents));
+        if (!(await hasStorage(container, timeLeft(reading)))) return { read: emptyStats(agents), measuredAt: now(), capMb: settings.storageCapMb };
+        result = await oneBeside(async () => readBeside(container, agents, timeLeft(reading)));
       }
       const read = result.code === 0 ? parseScriptStats(result.stdout, agents) : null;
       if (read === null) {
@@ -735,14 +783,29 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
       if (!isWhole(read)) log?.warn(`the stats of ${container} are incomplete: ${firstLine(result.stderr) || 'the read script it has is older and does not say whether it measured everything (build the agent image again; a running container has it from its next start)'}`);
       const answer = { read, measuredAt: now(), capMb: settings.storageCapMb };
       for (const [name, kept] of statsSeen) if (now() - kept.at >= STATS_KEPT_MS) statsSeen.delete(name);
-      statsSeen.set(container, { key, at: now(), live, answer });
+      if (live || starts === startsBefore) statsSeen.set(container, { key, at: now(), live, answer });
       return answer;
     } finally {
-      if (live) {
-        const state = running.get(container);
-        if (state) state.busy = Math.max(0, state.busy - 1);
-      }
+      // The count it was added to: a container started again since then has one of its own.
+      if (state) state.busy = Math.max(0, state.busy - 1);
     }
+  }
+
+  /** Joins the read of the same that is waiting or under way, or starts one. */
+  function readStatsFor(container: string, agents: string[], caller?: AbortSignal): Promise<StatsAnswer> {
+    if (caller?.aborted) return Promise.reject(new ContainerError('read_failed', 'Nobody waits for this read any more.'));
+    const id = [container, ...agents].join(' ');
+    const reading: Reading = readings.get(id) ?? { container, agents, callers: 0, until: 0 };
+    // One that everybody has left is dropped when its turn comes, and takes nobody's place.
+    if (reading.callers === 0 && [...readings.values()].filter((other) => other.callers > 0).length >= STATS_MOST_READS) {
+      return Promise.reject(new ContainerError('at_capacity', 'Too many reads for the stats page are waiting.'));
+    }
+    reading.callers += 1;
+    reading.until = now() + STATS_READ_MS;
+    caller?.addEventListener('abort', () => (reading.callers -= 1), { once: true });
+    readings.set(id, reading);
+    reading.answer ??= readStatsNow(reading).finally(() => readings.delete(id));
+    return reading.answer;
   }
 
   async function sweepNow(): Promise<void> {
@@ -824,10 +887,9 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
       });
     },
 
-    readStats(container, agents) {
+    readStats(container, agents, caller) {
       if (!isUserContainerName(container) || statsAgentNames(agents) === null) return Promise.reject(new ContainerError('invalid_name', 'Not the name of a user container and of its agents.'));
-      // In the container's own turn: after a start or a setup that is under way, and holding up nobody else.
-      return inContainerTurn(container, () => readStatsNow(container, agents));
+      return readStatsFor(container, agents, caller);
     },
 
     running: () => [...running.keys()].sort(),

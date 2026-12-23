@@ -335,6 +335,13 @@ function containerStatus(code: ContainerError['code']): number {
   return code === 'invalid_name' ? 400 : 503;
 }
 
+/** Aborts when the connection of the request closes: nobody reads the answer after that. */
+function whenGone(reply: FastifyReply): AbortSignal {
+  const gone = new AbortController();
+  reply.raw.once('close', () => gone.abort());
+  return gone.signal;
+}
+
 /**
  * The manager serves agents in one of two ways, never both: as profiles under its own account
  * (`provisioner`), or in one container per user (`containers`). A request for the other way
@@ -406,7 +413,7 @@ export function createManagerServer(options: { provisioner?: AgentProvisioner; c
       const names = statsAgentNames(request.query.agent);
       if (!isUserContainerName(container) || names === null) return sendError(reply, 400, 'invalid_name', 'Not the name of a user container and of its agents.');
       try {
-        const { read, measuredAt, capMb } = await containers.readStats(container, names);
+        const { read, measuredAt, capMb } = await containers.readStats(container, names, whenGone(reply));
         return statsReply('containers', read, capMb, new Date(measuredAt).toISOString());
       } catch (err) {
         if (err instanceof ContainerError) return sendError(reply, containerStatus(err.code), err.code, err.message);

@@ -49,7 +49,7 @@ function containersManager(readStats: ContainerProvisioner['readStats']) {
     health: async () => ({ ok: true, problem: null }),
     sweep: refuse,
     importMemory: refuse,
-    readStats: (container, agents) => (asked.push([container, agents]), readStats(container, agents)),
+    readStats: (container, agents, caller) => (asked.push([container, agents]), readStats(container, agents, caller)),
     running: () => [],
     stop: async () => undefined,
   };
@@ -187,6 +187,33 @@ describe('agent manager: the stats read with one container per user', () => {
     const hidden = await odd.app.inject({ method: 'GET', url: MANAGER_ROUTES.userStats(ALICE, [OWN]), headers: auth });
     expect([hidden.statusCode, hidden.json()]).toEqual([500, { error: { code: 'internal', message: 'Internal error.' } }]);
     expect(odd.errors).toEqual([`stats of ${ALICE}: could not be read: spawn docker ENOENT /usr/local/secret`]);
+  });
+
+  it('tells the read when the connection of its caller closes, and not before', async () => {
+    const signals: AbortSignal[] = [];
+    let asked: () => void = () => undefined;
+    const { app } = containersManager((_c, agents, caller) => {
+      signals.push(caller!);
+      asked();
+      return new Promise((resolve) => {
+        if (signals.length === 1) return resolve({ read: emptyStats(agents), measuredAt: 0, capMb: 3072 });
+        caller!.addEventListener('abort', () => resolve({ read: emptyStats(agents), measuredAt: 0, capMb: 3072 }));
+      });
+    });
+    const base = await app.listen({ host: '127.0.0.1', port: 0 });
+    try {
+      expect((await fetch(`${base}${MANAGER_ROUTES.userStats(ALICE, [OWN])}`, { headers: auth })).status).toBe(200);
+      const page = new AbortController();
+      const arrived = new Promise<void>((resolve) => (asked = resolve));
+      const waiting = fetch(`${base}${MANAGER_ROUTES.userStats(ALICE, [OWN])}`, { headers: auth, signal: page.signal }).then(() => 'answered', () => 'gave up');
+      await arrived;
+      expect(signals[1]!.aborted).toBe(false);
+      page.abort();
+      expect(await waiting).toBe('gave up');
+      await new Promise<void>((resolve) => (signals[1]!.aborted ? resolve() : signals[1]!.addEventListener('abort', () => resolve())));
+    } finally {
+      await app.close();
+    }
   });
 
   it('refuses the read of profiles: this manager keeps agents the other way', async () => {

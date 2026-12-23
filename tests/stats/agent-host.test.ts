@@ -184,6 +184,24 @@ describe('stats from the agent host', () => {
     expect(seen).toHaveLength(2);
   });
 
+  it('joins a read that is still under way, however long it takes', async () => {
+    let release: () => void = () => undefined;
+    const { seen, memory, storage, time } = setup({
+      answer: async () => {
+        await new Promise<void>((resolve) => (release = resolve));
+        return json(reply('containers', []));
+      },
+    });
+    const first = memory(ALICE);
+    time.t += 9000;
+    const reloaded = storage(ALICE);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(seen).toHaveLength(1);
+    release();
+    expect((await first).agents).toHaveLength(3);
+    expect((await reloaded).usedBytes).toBe(2048 * 1024);
+  });
+
   it('asks about the personal agent and only so many projects, and says how many are left out', async () => {
     const many = Array.from({ length: 40 }, (_, i) => project(`prj_${String(i).padStart(8, '0')}`, ALICE.id, `alice/repo-${i}`));
     const { seen, memory } = setup({ projects: { [ALICE.id]: many } });

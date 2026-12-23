@@ -335,10 +335,14 @@ the signed-in user; no text from a browser reaches a command.
 With containers, the manager's account cannot read a user's files, so the read runs
 `read_stats.py` from the agent image: inside the user's container when it is running, and
 otherwise in a short-lived container of its own that has the user's storage read-only, no
-network, no keys, a read-only file system and a 20 second limit. A page load never starts a
-user's container and does not count as use, so it keeps none running. The short-lived
-containers run one at a time. The script opens every path step by step without following
-links and reads at most 8 KB of each memory file.
+network, no keys and a read-only file system. A page load never starts a user's container and
+does not count as use, so it keeps none running. The script opens every path step by step
+without following links and reads at most 8 KB of each memory file.
+
+A read has 10 seconds, waiting included, which is less than the website waits for it. The
+short-lived containers run one at a time, and a question never waits for them. Whoever asks for
+the same while a read waits or runs gets that read's answer. One whose page is gone or whose
+time is nearly up is dropped before it starts anything, and more than 16 at a time are refused.
 
 The size and the memory are read apart, and one can be missing while the other is shown. A size
 that is not known to be all of it (a folder that could not be read, for example) travels under a

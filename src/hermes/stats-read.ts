@@ -18,6 +18,8 @@ export type MemoryFileName = (typeof STATS_MEMORY_FILES)[number];
 /** Most agents one read covers, and most of one memory file that is read. Hermes keeps a file to a few thousand characters. */
 export const STATS_MAX_AGENTS = 32;
 export const MEMORY_READ_BYTES = 8192;
+/** Longest a read may take on the agent host (ms), waiting included. Less than the website waits for the answer (src/stats/agent-host.ts). */
+export const STATS_READ_MS = 10_000;
 /** Written into an agent's home once it is fully set up (as in manager.ts and the container's scripts). */
 const MARKER = '.bug-finder-agent';
 /** Most entries of the agent homes that are looked at to add up their size. With more, only a part is known. */
