@@ -468,6 +468,52 @@ export const MIGRATIONS: readonly string[] = [
   `
   ALTER TABLE agent_runs ADD COLUMN owner TEXT;
   `,
+  // The submission of a review, kept so that nothing said about it is taken back or lost.
+  // run_submissions holds each attempt to hand a run to the lab that has no answer yet, so that a
+  // refusal of one attempt does not end a run the lab may have taken with another. An attempt is
+  // inconclusive when the answer to another one was lost while it was under way.
+  // A recorded run is never removed, whatever the lab answers. A site of an earlier version can
+  // still be running on the database, and it removes a run whose first attempt is refused: the
+  // trigger keeps the row, and that site then goes on as for any run it still has to submit.
+  // Removing a whole project (or user) still removes its runs.
+  // project_former_names remembers what a repository was called before it was renamed: the request
+  // of a run from before requests were kept can only be rebuilt with the name of that time. A
+  // trigger, because a site of an earlier version records a new name too.
+  // lab_job_missing_since: since when the lab has said that it does not know the job it took. NULL
+  // while it knows it.
+  // snapshot_archives names the archives this site wrote into the snapshot directory. Another site,
+  // with a database of its own, may use the same directory: only what is listed here is removed.
+  `
+  ALTER TABLE runs ADD COLUMN lab_job_missing_since TEXT;
+
+  CREATE TABLE run_submissions (
+    id           TEXT PRIMARY KEY,
+    run_id       TEXT NOT NULL REFERENCES runs (id) ON DELETE CASCADE,
+    sent_at      TEXT NOT NULL,
+    inconclusive INTEGER NOT NULL DEFAULT 0 CHECK (inconclusive IN (0, 1))
+  );
+  CREATE INDEX run_submissions_run ON run_submissions (run_id);
+
+  CREATE TRIGGER runs_stay_recorded
+  BEFORE DELETE ON runs
+  WHEN OLD.lab_job_id IS NULL AND OLD.state = 'queued' AND EXISTS (SELECT 1 FROM projects WHERE id = OLD.project_id)
+  BEGIN
+    SELECT RAISE(IGNORE);
+  END;
+
+  CREATE TABLE project_former_names (
+    project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+    full_name  TEXT NOT NULL,
+    PRIMARY KEY (project_id, full_name)
+  );
+  CREATE TRIGGER projects_former_names
+  AFTER UPDATE OF repo_full_name ON projects WHEN OLD.repo_full_name <> NEW.repo_full_name
+  BEGIN
+    INSERT INTO project_former_names (project_id, full_name) VALUES (OLD.id, OLD.repo_full_name) ON CONFLICT DO NOTHING;
+  END;
+
+  CREATE TABLE snapshot_archives (snapshot_id TEXT PRIMARY KEY);
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

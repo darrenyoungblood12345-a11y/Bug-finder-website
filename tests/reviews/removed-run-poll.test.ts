@@ -2,7 +2,7 @@ import { expect, it } from 'vitest';
 import { LabRejectedError } from '../../src/core/errors.ts';
 import { C1, C2, COOKIE, scriptedLab, service, token, world } from './helpers.ts';
 
-it('a poller holding an older list does not submit a run that was removed in the meantime', async () => {
+it('a poller holding an older list does not submit a run that the lab refused in the meantime', async () => {
   const w = world();
   const lab = scriptedLab();
   const s = service(w, lab);
@@ -33,7 +33,7 @@ it('a poller holding an older list does not submit a run that was removed in the
   refuse();
   expect(await second).toBeInstanceOf(LabRejectedError);
 
-  // The lab works again; the poller reaches its old copy of the removed run.
+  // The lab works again; the poller reaches its old copy of the refused run.
   lab.submit = accept;
   const before = lab.submits;
   releaseStatus();

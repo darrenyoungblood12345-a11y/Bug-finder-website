@@ -131,6 +131,34 @@ async function reviewing(start: (config: AppConfig, overrides: ServiceOverrides)
   };
 }
 
+describe('starting a website after one that stopped while it was submitting a review', () => {
+  it('takes the review up as one whose answer was lost', async () => {
+    const dir = dataDir();
+    const config = fixtureConfig(dir);
+    const store = openStore({ path: config.databasePath });
+    const user = store.ensureFixtureUser({ login: 'fixture-alex', displayName: 'Alex' });
+    const project = store.createProject({ userId: user.id, mode: 'fixture', repoId: 1, repoFullName: 'demo/shop', installationId: null, defaultBranch: 'main' });
+    const run = store.createRun({
+      projectId: project.id,
+      userId: user.id,
+      mode: 'fixture',
+      commitSha: 'a'.repeat(40),
+      commitSummary: 'x',
+      commitCommittedAt: null,
+      checksRequested: [{ id: 'cookie-flags-source', version: '1' }],
+      idempotencyKey: 'rv_interrupted-submission',
+      snapshotId: 'b'.repeat(64),
+      commitRelations: {},
+    });
+    store.beginSubmission(run.id);
+    store.close();
+
+    const site = await started(config, { lab }, asProcess(1001));
+    expect(site.services.store.listSubmissions(run.id)).toEqual([]);
+    expect(site.services.store.getRunUnscoped(run.id)).toMatchObject({ state: 'queued', labUnreachableSince: expect.any(String) });
+  });
+});
+
 describe('starting a second website on a database that one is serving', () => {
   it('touches neither the answer in progress nor the database, and says what to do', async () => {
     const dir = dataDir();

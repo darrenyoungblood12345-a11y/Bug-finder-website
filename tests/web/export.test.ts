@@ -4,7 +4,8 @@ import vm from 'node:vm';
 import { afterEach, describe, expect, it } from 'vitest';
 import { PUBLIC_DIR } from '../../src/web/app.ts';
 import { fixedClock } from '../../src/core/clock.ts';
-import { scriptedLab } from '../reviews/helpers.ts';
+import type { RunReport } from '../../src/core/types.ts';
+import { cookieResult, scriptedLab } from '../reviews/helpers.ts';
 import { C1, Client, SHOP, addProject, closeWorlds, escapeHtml, finishRun, fixtureConfig, makeWorld, signIn, startReview, userIdOf } from './helpers.ts';
 
 afterEach(closeWorlds);
@@ -105,6 +106,29 @@ describe('export routes', () => {
     const file = await alex.get(`/runs/${runId}/export.md`);
     expect(file.body.slice(0, file.body.indexOf('## '))).toContain(header);
     expect((await alex.get(`/runs/${runId}`)).body).toContain(warning);
+  });
+
+  it('says on the page, in the text and in the API while the lab does not know the job, and shows the results once it does', async () => {
+    const lab = scriptedLab();
+    const world = makeWorld({ clock: fixedClock(), lab });
+    const alex = await signIn(world.app);
+    lab.nextScript = { kind: 'null' };
+    const runId = await startReview(alex, await addProject(alex, SHOP.id), C1, ['session-cookie-httponly@1']);
+    const warning = 'The lab has not known the job of this review since 2026-12-19 12:00:00 UTC.';
+    const promise = 'keeps asking for 24 hours';
+    for (const page of [`/runs/${runId}`, `/runs/${runId}/export`]) {
+      const body = (await alex.get(page)).body;
+      expect(body).toContain(warning);
+      expect(body).toContain(promise);
+    }
+    const file = (await alex.get(`/runs/${runId}/export.md`)).body;
+    expect(file.slice(0, file.indexOf('## '))).toContain(`- **Lab:** has not known the job of this review since 2026-12-19 12:00:00 UTC. The website ${promise}`);
+    expect((await alex.get(`/api/v1/runs/${runId}`)).json<RunReport>().run).toMatchObject({ state: 'queued', labJobMissingSince: '2026-12-19T12:00:00.000Z' });
+
+    lab.script.set(world.services.store.getRunUnscoped(runId)!.labJobId!, { kind: 'complete', results: [cookieResult('fail')] });
+    const back = (await alex.get(`/runs/${runId}`)).body;
+    expect(back).toContain('A cookie is missing HttpOnly.');
+    expect(back).not.toContain(warning);
   });
 
   it('writes addresses with the public address of the site', async () => {

@@ -1,6 +1,7 @@
 import { CHECK_INPUT_NOT_LOGGED, catalogTitle, findCatalogEntry } from '../../checks/catalog.ts';
 import type { CheckResultWithObservations, EvidenceRecord, FindingWithEvents, ModelUsage, ObservationWithEvidence, Run, RunReport } from '../../core/types.ts';
 import { WEAK_RESULT_NOTE, dispositionOf, restsOnWeakResult } from '../../reviews/disposition.ts';
+import { labWaitNotes } from '../../reviews/lab-wait.ts';
 import { countedCalls, modelTotalsLine, modelUsageNotes, noAnswerLine, noModelUsageLine } from '../../reviews/model-use.ts';
 import { html, jsonBlock } from '../html.ts';
 import type { SafeHtml } from '../html.ts';
@@ -234,10 +235,10 @@ export function renderRun(ctx: PageContext, view: RunView): string {
     body: html`<h1>Review of ${project.repoFullName}</h1>
       <p><a class="button" href="/runs/${run.id}/export">Export report</a></p>
       ${view.syncFailed ? notice('warning', 'The latest status could not be fetched from the lab. Showing the stored run.') : ''}
-      ${run.labUnreachableSince ? notice('warning', `The lab has been unreachable since ${formatTime(run.labUnreachableSince)}.`) : ''}
+      ${labWaitNotes(run, formatTime).map((note) => notice('warning', note))}
       ${failure}
       <section class="card">${status}</section>
-      ${modelSection(run, view.syncFailed || Boolean(run.labUnreachableSince))}
+      ${modelSection(run, view.syncFailed || Boolean(run.labUnreachableSince ?? run.labJobMissingSince))}
       <h2>Checks</h2>
       ${checkBlocks}
       <section class="card">

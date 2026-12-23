@@ -77,6 +77,7 @@ const RUN_PATCH_KEYS = [
   'labRunner',
   'labWorkerId',
   'labUnreachableSince',
+  'labJobMissingSince',
   'reconciled',
   'startedAt',
   'finishedAt',
@@ -199,11 +200,30 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
          NULL, NULL, 0, @createdAt, NULL, NULL, @labRequest)`,
     ),
     runLabRequest: db.prepare('SELECT lab_request FROM runs WHERE id = ?'),
-    deleteUnsubmittedRun: db.prepare(
-      `DELETE FROM runs WHERE id = ? AND lab_job_id IS NULL AND lab_unreachable_since IS NULL AND state = 'queued' AND reconciled = 0
-         AND NOT EXISTS (SELECT 1 FROM check_results c WHERE c.run_id = runs.id)
-         AND NOT EXISTS (SELECT 1 FROM finding_events e WHERE e.run_id = runs.id)`,
-    ),
+    insertSubmission: db.prepare('INSERT INTO run_submissions (id, run_id, sent_at) VALUES (?, ?, ?)'),
+    submissionsForRun: db.prepare('SELECT id, sent_at, inconclusive FROM run_submissions WHERE run_id = ? ORDER BY sent_at, rowid'),
+    setInconclusive: db.prepare('UPDATE run_submissions SET inconclusive = 1 WHERE run_id = (SELECT run_id FROM run_submissions WHERE id = ?)'),
+    deleteSubmission: db.prepare('DELETE FROM run_submissions WHERE id = ?'),
+    deleteSubmissionsForRun: db.prepare('DELETE FROM run_submissions WHERE run_id = ?'),
+    insertSnapshotArchive: db.prepare('INSERT INTO snapshot_archives (snapshot_id) VALUES (?) ON CONFLICT DO NOTHING'),
+    deleteSnapshotArchive: db.prepare('DELETE FROM snapshot_archives WHERE snapshot_id = ?'),
+    snapshotArchives: db.prepare('SELECT snapshot_id FROM snapshot_archives ORDER BY rowid').pluck(),
+    runsWithSubmissions: db.prepare('SELECT * FROM runs WHERE id IN (SELECT run_id FROM run_submissions) ORDER BY created_at, rowid'),
+    // Everywhere a name of the project's repository can be on record: renames, the projects of other
+    // users, the requests of other runs, and the operator's approvals (which are in lower case).
+    repoNames: db
+      .prepare(
+        `WITH same AS (SELECT o.id, o.repo_id, o.repo_full_name FROM projects p JOIN projects o ON o.mode = p.mode AND o.repo_id = p.repo_id WHERE p.id = ?)
+         SELECT name FROM (
+           SELECT 1 AS place, f.rowid AS at, f.full_name AS name FROM project_former_names f WHERE f.project_id IN (SELECT id FROM same)
+           UNION ALL SELECT 2, 0, repo_full_name FROM same
+           UNION ALL SELECT 3, r.rowid, CASE WHEN json_valid(r.lab_request) THEN json_extract(r.lab_request, '$.source.repository') END
+             FROM runs r WHERE r.project_id IN (SELECT id FROM same) AND r.lab_request IS NOT NULL
+           UNION ALL SELECT 4, b.rowid, b.full_name FROM approved_repo_bindings b WHERE b.repo_id IN (SELECT repo_id FROM same)
+         ) WHERE name IS NOT NULL
+         GROUP BY name ORDER BY MIN(place), MAX(at) DESC LIMIT 20`,
+      )
+      .pluck(),
     runById: db.prepare('SELECT * FROM runs WHERE id = ?'),
     runByIdempotencyKey: db.prepare('SELECT * FROM runs WHERE idempotency_key = ?'),
     runOwned: db.prepare(
@@ -233,7 +253,7 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
     updateRun: db.prepare(
       `UPDATE runs SET lab_job_id = @labJobId, state = @state, attempt = @attempt, progress = @progress, failure = @failure,
          lab_runner = @labRunner, lab_worker_id = @labWorkerId, lab_unreachable_since = @labUnreachableSince,
-         reconciled = @reconciled, started_at = @startedAt, finished_at = @finishedAt, model_usage = @modelUsage
+         lab_job_missing_since = @labJobMissingSince, reconciled = @reconciled, started_at = @startedAt, finished_at = @finishedAt, model_usage = @modelUsage
        WHERE id = @id`,
     ),
 
@@ -485,6 +505,7 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
       labRunner: run.labRunner,
       labWorkerId: run.labWorkerId,
       labUnreachableSince: run.labUnreachableSince,
+      labJobMissingSince: run.labJobMissingSince ?? null,
       reconciled: run.reconciled ? 1 : 0,
       startedAt: run.startedAt,
       finishedAt: run.finishedAt,
@@ -761,8 +782,46 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
       return row?.lab_request ? (JSON.parse(row.lab_request) as JobRequestV1) : null;
     },
 
-    deleteUnsubmittedRun(runId) {
-      return q.deleteUnsubmittedRun.run(runId).changes > 0;
+    listRepoNames(projectId) {
+      return q.repoNames.all(projectId) as string[];
+    },
+
+    beginSubmission(runId, sentAt) {
+      const id = randomUUID();
+      q.insertSubmission.run(id, runId, sentAt ?? now());
+      return id;
+    },
+
+    listSubmissions(runId) {
+      const rows = q.submissionsForRun.all(runId) as Array<{ id: string; sent_at: string; inconclusive: number }>;
+      return rows.map((row) => ({ id: row.id, sentAt: row.sent_at, inconclusive: row.inconclusive === 1 }));
+    },
+
+    endSubmission(submissionId, options) {
+      tx(() => {
+        if (options?.answerLost) q.setInconclusive.run(submissionId);
+        q.deleteSubmission.run(submissionId);
+      });
+    },
+
+    endSubmissions(runId) {
+      q.deleteSubmissionsForRun.run(runId);
+    },
+
+    listRunsBeingSubmitted() {
+      return (q.runsWithSubmissions.all() as RunRow[]).map(toRun);
+    },
+
+    addSnapshotArchive(snapshotId) {
+      q.insertSnapshotArchive.run(snapshotId);
+    },
+
+    removeSnapshotArchive(snapshotId) {
+      q.deleteSnapshotArchive.run(snapshotId);
+    },
+
+    listSnapshotArchives() {
+      return q.snapshotArchives.all() as string[];
     },
 
     updateRun(runId, patch: RunPatch) {

@@ -43,6 +43,7 @@ import {
 } from '../web/labels.ts';
 import { WEAK_RESULT_NOTE, dispositionOf, resolverOf, restsOnWeakResult } from './disposition.ts';
 import type { Disposition } from './disposition.ts';
+import { LOST_JOB_WAIT_HOURS } from './lab-wait.ts';
 import { hasVerdict, isProblemObservation, speaksForItem } from './ledger.ts';
 import { code, fenced, inline } from './markdown.ts';
 import { countedCalls, modelTotalsLine, modelUsageNotes, noAnswerLine, noModelUsageLine } from './model-use.ts';
@@ -467,6 +468,7 @@ function limitLines(report: RunReport): string[] {
   if (isActive(run)) lines.push('- This review is not finished. No result is stored yet, so nothing here is a pass, a bug or a fix.');
   if (run.state === 'failed') lines.push('- Nothing in this run counts as a pass, and nothing here is evidence of a fix.');
   if (run.labUnreachableSince) lines.push(`- The lab has been unreachable since ${formatTime(run.labUnreachableSince)}, so newer results may exist there.`);
+  if (isActive(run) && run.labJobMissingSince) lines.push(`- The lab has not known the job of this review since ${formatTime(run.labJobMissingSince)}, so whether results exist is not known.`);
   for (const row of rows) {
     const { ref, title, result } = row;
     const parts: string[] = [];
@@ -505,6 +507,9 @@ function runState(run: Run): string {
 function labFacts(run: Run, site: ExportSite): string[] {
   if (run.labUnreachableSince) {
     return [fact('Lab', `could not be reached since ${formatTime(run.labUnreachableSince)}. This report shows the stored state as of that time, and the lab may have newer results`)];
+  }
+  if (isActive(run) && run.labJobMissingSince) {
+    return [fact('Lab', `has not known the job of this review since ${formatTime(run.labJobMissingSince)}. The website keeps asking for ${LOST_JOB_WAIT_HOURS} hours, and then ends the review as incomplete`)];
   }
   return site.syncFailed ? [fact('Lab', 'could not be asked for the latest status when this was exported. This report shows the stored state, and the lab may have newer results')] : [];
 }

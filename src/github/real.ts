@@ -153,6 +153,43 @@ async function openToGroup(dir: string, config: AppConfig, wanted: (mode: number
   }
 }
 
+/**
+ * Lets the group of the snapshot directory read an archive that was written while the hand-off was
+ * private. Only a plain file of the website's own, with no second name, is changed, and through the
+ * open file: whatever else lies under the name keeps its mode. An archive that is gone is left to
+ * the lab to report.
+ */
+async function openArchiveToGroup(file: string, config: AppConfig): Promise<void> {
+  // Not blocking, in case the name leads to a pipe.
+  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  });
+  if (handle === null) return;
+  try {
+    const opened = await handle.stat();
+    if (!opened.isFile() || opened.nlink !== 1 || opened.uid !== process.getuid?.()) throw new Error('The snapshot is not a file of the website\'s own');
+    await ensureSnapshotDir(config);
+    // The group first: the archive may still have the website's own one, which is not to read it.
+    const { gid } = await fs.stat(config.snapshotDir);
+    if (opened.gid !== gid) await handle.chown(opened.uid, gid);
+    if ((opened.mode & 0o040) === 0) await handle.chmod((opened.mode & 0o777) | 0o040);
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * An empty gzip member (RFC 1952) with a comment that nobody else has. A gzip file may have several
+ * members, so at the end of an archive it changes nothing about the contents, and gives the file a
+ * digest of its own.
+ */
+function uniqueGzipMember(): Buffer {
+  const header = Buffer.from([0x1f, 0x8b, 8, 0x10, 0, 0, 0, 0, 0, 0xff]); // deflate, with a comment, no time, unknown system
+  const comment = Buffer.from(`bug-finder ${randomBytes(16).toString('hex')}\0`);
+  return Buffer.concat([header, comment, Buffer.from([3, 0]), Buffer.alloc(8)]); // no data, its CRC and its length
+}
+
 /** Whether a name is taken, also by a link that leads nowhere. */
 async function exists(target: string): Promise<boolean> {
   return fs.lstat(target).then(() => true, () => false);
@@ -397,6 +434,14 @@ export function createRealGitHubProvider(deps: { config: AppConfig; store: Store
     }
   }
 
+  const archivePath = (snapshotId: string): string => path.join(config.snapshotDir, `${snapshotId}.tar.gz`);
+
+  /**
+   * The lab finds an archive by its digest. Two reviews of one commit get the same bytes from
+   * GitHub, and would share a file that one of them removes while the other still waits for the lab.
+   * That cannot be settled between two websites that use one directory and do not know of each
+   * other, so every archive is made unique: it belongs to one review, and goes with it.
+   */
   async function writeSnapshot(response: Response): Promise<string> {
     const max = config.github.maxSnapshotBytes;
     const declared = Number(response.headers.get('content-length'));
@@ -418,21 +463,32 @@ export function createRealGitHubProvider(deps: { config: AppConfig; store: Store
       // The umask may have removed the group read bit a shared hand-off needs.
       await handle.chmod(modes.file);
       const hash = createHash('sha256');
-      let bytes = 0;
-      for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
-        bytes += chunk.byteLength;
-        if (bytes > max) throw new ValidationError('The repository snapshot is too large');
+      const append = async (chunk: Uint8Array): Promise<void> => {
         hash.update(chunk);
         let offset = 0;
         while (offset < chunk.byteLength) {
           const { bytesWritten } = await handle.write(chunk, offset, chunk.byteLength - offset);
           offset += bytesWritten;
         }
+      };
+      let bytes = 0;
+      for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+        bytes += chunk.byteLength;
+        if (bytes > max) throw new ValidationError('The repository snapshot is too large');
+        await append(chunk);
       }
+      await append(uniqueGzipMember());
       await handle.close();
       closed = true;
       const snapshotId = hash.digest('hex');
-      await fs.rename(tmpPath, path.join(config.snapshotDir, `${snapshotId}.tar.gz`));
+      // Recorded first: a crash in between leaves a record without a file, not a file nobody removes.
+      deps.store.addSnapshotArchive(snapshotId);
+      try {
+        await fs.rename(tmpPath, archivePath(snapshotId));
+      } catch (err) {
+        deps.store.removeSnapshotArchive(snapshotId);
+        throw err;
+      }
       return snapshotId;
     } catch (err) {
       if (!closed) await handle.close().catch(() => undefined);
@@ -524,7 +580,17 @@ export function createRealGitHubProvider(deps: { config: AppConfig; store: Store
 
     async discardSnapshot(snapshotId) {
       if (typeof snapshotId !== 'string' || !SNAPSHOT_ID_PATTERN.test(snapshotId)) return;
-      await fs.rm(path.join(config.snapshotDir, `${snapshotId}.tar.gz`), { force: true });
+      // An archive from before they were unique is not listed: another website may still need it.
+      if (!deps.store.listSnapshotArchives().includes(snapshotId)) return;
+      await fs.rm(archivePath(snapshotId), { force: true });
+      deps.store.removeSnapshotArchive(snapshotId);
+    },
+
+    listSnapshots: () => deps.store.listSnapshotArchives(),
+
+    async shareSnapshot(snapshotId) {
+      if (config.snapshotSharedGroup !== true || !SNAPSHOT_ID_PATTERN.test(snapshotId)) return;
+      await openArchiveToGroup(archivePath(snapshotId), config);
     },
   };
 }

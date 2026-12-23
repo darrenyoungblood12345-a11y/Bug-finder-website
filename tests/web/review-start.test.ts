@@ -81,9 +81,9 @@ describe('concurrent-api-review-replays-both-report-created: the API status code
 
 describe('a review the lab refuses', () => {
   it.each([
-    ['nobody opened it: it is not recorded', false],
-    ['somebody opened it meanwhile: it is listed as incomplete, and the page does not deny that', true],
-  ])('%s', async (_name, opened) => {
+    ['nobody opened it', false],
+    ['somebody opened it meanwhile', true],
+  ])('%s: it is listed as incomplete, and the page says so', async (_name, opened) => {
     const lab = scriptedLab();
     let refuse!: () => void;
     let reached!: () => void;
@@ -101,12 +101,37 @@ describe('a review the lab refuses', () => {
     await submitting;
     const [run] = world.services.store.listRuns(userIdOf(world, alex), projectId);
     if (opened) expect((await alex.get(`/runs/${run!.id}`)).status).toBe(200);
+    // The API names the run while the lab has not answered yet.
+    expect((await alex.get(`/api/v1/projects/${projectId}`)).json().runs).toMatchObject([{ id: run!.id, state: 'queued' }]);
     refuse();
     const page = await response;
     expect(page.status).toBe(502);
     expect(page.body).toContain('The lab refused this review (check_not_allowed), so it did not run.');
     expect(page.body).not.toContain('Nothing was recorded');
-    expect(page.body.includes(`/runs/${run!.id}`)).toBe(opened);
-    expect((await alex.get(`/runs/${run!.id}`)).status).toBe(opened ? 200 : 404);
+    expect(page.body).toContain('It is listed below as incomplete.');
+    expect(page.body).toContain(`/runs/${run!.id}`);
+    const shown = await alex.get(`/runs/${run!.id}`);
+    expect(shown.status).toBe(200);
+    expect(shown.body).toContain('lab_refused');
+  });
+
+  it('the API names the refused run again for the same token, and it can be read', async () => {
+    const lab = scriptedLab();
+    lab.submit = async () => {
+      throw new LabRejectedError('check_not_allowed', 'No.');
+    };
+    const world = makeWorld({ lab });
+    const alex = await signIn(world.app);
+    const projectId = await addProject(alex, SHOP.id);
+    const headers = { 'x-csrf-token': await alex.csrf() };
+    const json = { commitSha: C1, checks: [COOKIE], requestToken: 'api-token-refused-0000000000' };
+    const url = `/api/v1/projects/${projectId}/reviews`;
+    const refused = await alex.request('POST', url, { json, headers });
+    expect(refused.status).toBe(502);
+    expect(refused.json().error.message).toBe('The lab refused the job (check_not_allowed), so the review did not run. It is recorded as incomplete.');
+    const again = await alex.request('POST', url, { json, headers });
+    expect(again.status).toBe(200);
+    expect(again.json().run).toMatchObject({ state: 'failed', failure: { code: 'lab_refused' } });
+    expect((await alex.get(`/api/v1/runs/${again.json().run.id}`)).status).toBe(200);
   });
 });

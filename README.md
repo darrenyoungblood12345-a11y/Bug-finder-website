@@ -21,7 +21,7 @@ The styling in `public/style.css` is a deliberate placeholder.
 | Built, and run against a real Hermes with a stand-in model | Project agents, behind the per-project assistant: one Hermes agent per user and project, each with its own home and memory. Twelve more tests drive a real Hermes Agent 0.19.0 gateway (run them with `REAL_HERMES_BIN`); a thirteenth, for a personal agent, is written but has not been run. Not yet run against a real model. See [deploy/hermes](deploy/hermes/README.md). |
 | Built, and run with real Docker and a real Hermes with a stand-in model | One container per user for the Hermes agents (`AGENT_ISOLATION=containers`, off by default): each user's agents in a container of their own with its own storage, key and private network, behind an agent door that is the only way in and the only way out to the model. Twelve tests drive real containers (run them with `REAL_AGENT_IMAGE` and `REAL_DOOR_IMAGE`), including a look from inside one user's container for a way to another's, to the machine or around the door. Needs Docker 28 or later. Not yet run under rootless Docker or with a real model. See [deploy/hermes](deploy/hermes/README.md#one-container-per-user). |
 | Built and tested here, the agent host's part not yet run on a real install | The Stats page (`/stats`): each user's agent memory (read-only), storage used and token use. The token counts of agent answers rest on what Hermes Agent 0.19.0 reports with a finished run, which was read in its source and not yet seen from a real run with a real model. The read of a stopped container's storage ran against a real Docker with the real agent image (`tests/hermes/real-stats-read.test.ts`). |
-| Not built | Deployment scripts, a reverse proxy or TLS setup, clean-up of old snapshots, any check beyond the four listed below. |
+| Not built | Deployment scripts, a reverse proxy or TLS setup, any check beyond the four listed below. |
 
 ## Requirements
 
@@ -481,12 +481,18 @@ Every request carries `Authorization: Bearer <shared secret>`.
   snapshot, checks in order, and each result's kind). Anything else fails the run as
   `lab_mismatch` and stores nothing.
 - The website records a run, with its exact job, before it calls the lab, then links the job
-  id the lab answers with. If that answer is lost (a timeout, a restart), the next sync sends
-  the same job again with the same key and links the job the lab already has. Only a refusal
-  fails such a run (`lab_refused`); a linked job the lab no longer knows fails as
-  `lab_lost_job`. A refusal speaks only for the attempt it answers: when two website
-  processes overlap (an update, for example) and the other one linked the job, or is waiting to
-  hear about its own attempt, the run is kept and followed.
+  id the lab answers with. A recorded run is never removed: when the lab refuses the job, the
+  person who started the review is told at once, and the run stays in the list as incomplete
+  (`lab_refused`). If the answer is lost (a timeout, a restart), the next sync sends the same
+  job again with the same key and links the job the lab already has. Only a refusal fails such
+  a run. When the lab does not know a linked job, for example while an older worker that skips
+  its job files is running, the run waits, says so, and still gets the results if the job
+  comes back; after 24 hours it fails as `lab_lost_job`. A refusal speaks only for the attempt
+  it answers: when two website processes overlap (an update, for example) and the other one
+  linked the job, or its attempt has no answer yet or lost it, the run is kept and followed. A
+  run from the release that did not keep the exact job yet can only be linked with the name
+  its repository had then; if the repository was renamed since and no record holds the old
+  name, the run fails as `lab_request_not_kept`, and the review has to be started again.
 
 ## Live mode
 
@@ -537,12 +543,14 @@ Every request carries `Authorization: Bearer <shared secret>`.
      The same goes for the directory in which missing parents are created.
 
    If the website's own account made `SNAPSHOT_DIR` before the setting was turned on, the
-   website opens it to the directory's group with the next snapshot; that group must be the
-   shared one, so run the `install` line for an existing directory too. Archives written before
-   the setting was turned on keep their private mode, so a worker under another account still
-   cannot read them: a review already queued on one fails, and starting a new review of that
-   commit writes the archive again, readable by the group. Restart both services after changing
-   group membership. On a shared mount the two accounts must see the same group id.
+   website opens it to the directory's group; that group must be the shared one, so run the
+   `install` line for an existing directory too. When it starts with the setting on, the website
+   also opens the archives of reviews that are still waiting or running, and no others. So turn
+   the setting on and restart the website before the worker starts under its own account: a worker
+   that takes a job it cannot read the archive of fails it as `snapshot_invalid`. If
+   `SNAPSHOT_DIR` changes too, move its archives along or let those reviews finish first. Restart
+   both services after changing group membership. On a shared mount the two accounts must see the
+   same group id.
 
 6. Optional: Hermes agents (project agents and personal agents). Follow
    [deploy/hermes/README.md](deploy/hermes/README.md) on the agent host, then set the
@@ -714,7 +722,10 @@ Every value in `.env.example` is a placeholder.
   itself out of the archive cannot be noticed: files it hides then look deleted.
 - A finding that has been observed on more than about 60 different commits can no longer be
   resolved automatically, because commit relations are only computed for a bounded set.
-- Old snapshots are not cleaned up yet.
+- Each review has a snapshot archive of its own, which the website removes when the review ends, or
+  at its next start after a crash. Archives from earlier versions and unfinished downloads
+  (`.download-*.part`) stay in `SNAPSHOT_DIR`: another website may be using them. Delete them by
+  hand while no website that uses the directory has a review waiting or running.
 - Only one application stack is supported by the assertion checks.
 - The session-cookie check gives a verdict only when the page the sign-in leads to (its
   redirect target, else `/`) accepts the request with the sign-in's cookies and turns it away

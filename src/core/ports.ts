@@ -70,7 +70,7 @@ export interface NewRun {
 
 /** Fields the review service may change on a run after it is created. */
 export type RunPatch = Partial<
-  Pick<Run, 'labJobId' | 'state' | 'attempt' | 'progress' | 'failure' | 'labRunner' | 'labWorkerId' | 'labUnreachableSince' | 'reconciled' | 'startedAt' | 'finishedAt' | 'modelUsage'>
+  Pick<Run, 'labJobId' | 'state' | 'attempt' | 'progress' | 'failure' | 'labRunner' | 'labWorkerId' | 'labUnreachableSince' | 'labJobMissingSince' | 'reconciled' | 'startedAt' | 'finishedAt' | 'modelUsage'>
 >;
 
 export interface NewFinding {
@@ -193,11 +193,36 @@ export interface Store {
   /** System use: the job request recorded with the run, or null for runs recorded before requests were kept. */
   getRunLabRequest(runId: string): JobRequestV1 | null;
   /**
-   * System use: removes a run that the lab never accepted (no job id, no attempt whose outcome
-   * is unknown, nothing stored for it). Returns false, and keeps the row, when anything else
-   * already happened to it.
+   * System use: the names this project's repository is known to have or to have had, the present
+   * one included, the most likely ones for an old request first.
    */
-  deleteUnsubmittedRun(runId: string): boolean;
+  listRepoNames(projectId: string): string[];
+  /**
+   * System use: records that the run's request is about to be sent to the lab, and returns the id
+   * of this attempt. It stays on record until it is ended, also across a crash.
+   * `sentAt` (default: now) is for an attempt that was made without being recorded.
+   */
+  beginSubmission(runId: string, sentAt?: string): string;
+  /**
+   * System use: the attempts of a run that have no answer yet, oldest first. `inconclusive`: the
+   * answer to another attempt was lost while this one was under way.
+   */
+  listSubmissions(runId: string): Array<{ id: string; sentAt: string; inconclusive: boolean }>;
+  /**
+   * System use: the attempt has its answer, or with `answerLost`, will not get one any more, which
+   * makes the run's other attempts inconclusive. Safe to call twice.
+   */
+  endSubmission(submissionId: string, options?: { answerLost: boolean }): void;
+  /** System use: it no longer matters how the attempts of this run end. */
+  endSubmissions(runId: string): void;
+  /** System use: every run with an attempt on record. */
+  listRunsBeingSubmitted(): Run[];
+  /** System use: this website is about to put a snapshot archive with this id into the snapshot directory. */
+  addSnapshotArchive(snapshotId: string): void;
+  /** System use: that archive is gone. Safe to call twice. */
+  removeSnapshotArchive(snapshotId: string): void;
+  /** System use: the ids of the archives this website wrote and has not removed. */
+  listSnapshotArchives(): string[];
   updateRun(runId: string, patch: RunPatch): Run;
   /** Stores the lab's results for a run (check results, observations, evidence). Replaces any earlier results for the run. */
   saveRunResults(runId: string, results: CheckResultV1[]): void;
@@ -433,8 +458,18 @@ export interface GitHubProvider {
    * and returns its snapshot id (sha256). The token never leaves this module.
    */
   prepareSnapshot(userId: string, repo: RepoRef, sha: string): Promise<{ snapshotId: string }>;
-  /** Removes a prepared snapshot. Safe to call twice. */
+  /**
+   * Removes a snapshot that this website prepared. Any other one stays: another website may use the
+   * same directory. Safe to call twice.
+   */
   discardSnapshot(snapshotId: string): Promise<void>;
+  /** The snapshots this website prepared and has not removed. Absent when none are written. */
+  listSnapshots?(): string[];
+  /**
+   * Opens a snapshot that was written before SNAPSHOT_SHARED_GROUP was turned on to the worker's
+   * group. Does nothing without the setting, or when the snapshot is shared already or gone.
+   */
+  shareSnapshot?(snapshotId: string): Promise<void>;
 }
 
 // =======================================================================================
@@ -673,13 +708,19 @@ export interface ReviewService {
    * (ValidationError if unknown), check the lab is online (LabUnavailableError, nothing
    * recorded) and offers every chosen check (ValidationError, nothing recorded), prepare the
    * snapshot, record the run with its exact job request, submit the
-   * job and attach its id. A refusal by the lab removes the run (or fails it, when somebody
-   * already opened it) and rethrows; an answer
-   * that was lost keeps the run, and syncing submits the same request again.
+   * job and attach its id. A recorded run is never removed: a refusal by the lab is recorded as
+   * how it ended and rethrown; an answer
+   * that was lost keeps the run waiting, and syncing submits the same request again.
    * `created` is false when an earlier or concurrent request with the token made the run.
    * Throws NotFoundError when the project is not the user's.
    */
   startReview(user: User, projectId: string, input: StartReviewInput): Promise<StartedReview>;
+  /**
+   * Takes up what an earlier process of the site left behind when it stopped: nobody hears any more
+   * how the submissions it was waiting for ended, so those runs wait for the next sync. Called once,
+   * when no other site can be running on the database.
+   */
+  recover?(): void;
   /** Polls the lab once for this run and updates records and findings. Owner-scoped: null if not theirs. */
   syncRun(userId: string, runId: string): Promise<Run | null>;
   /** One poller tick: syncs every active run. Never throws. */

@@ -174,7 +174,7 @@ describe('model usage stored with a run', () => {
   it('keeps the last numbers of a run that fails without any, and clears the open call', async () => {
     const lost = await followed();
     await lost.sync({ usage: [reported()] });
-    lost.lab.script.set(lost.jobId, { kind: 'null' });
+    lost.lab.script.set(lost.jobId, { kind: 'mismatch', results: [cookieResult('pass')] });
     expect(await lost.sync({})).toMatchObject({ state: 'failed', modelUsage: [{ calls: 2, totalTokens: 110, inFlight: null }] });
 
     const interrupted = await followed();
