@@ -308,9 +308,11 @@ function removeKeyEnds(text: string, found: (value: string) => void): string {
 export function redactText(input: string, mode: RedactionMode = 'output'): Redacted {
   const counts = new Map<Kind, number>();
   const removed: string[] = [];
-  const note = (kind: Kind, value: string) => {
+  /** `alone`: the part of the value that text about it may repeat without the rest. */
+  const note = (kind: Kind, value: string, alone = '') => {
     counts.set(kind, (counts.get(kind) ?? 0) + 1);
     if (value) removed.push(value);
+    if (alone && alone !== value) removed.push(alone);
   };
   let text = input;
 
@@ -320,7 +322,10 @@ export function redactText(input: string, mode: RedactionMode = 'output'): Redac
   });
   text = removeKeyEnds(text, (value) => note('private_key', value));
   text = text.replace(URL_CREDENTIALS, (_whole, scheme: string, userinfo: string) => {
-    note('url_credentials', userinfo);
+    const [user = '', ...password] = userinfo.split(':');
+    const secret = password.join(':');
+    // In `postgres://postgres:postgres@db` it is only the word that names the server and the user.
+    note('url_credentials', userinfo, secret === user || onlyPlaceholders(secret) ? '' : secret);
     return `${scheme}${MARK}@`;
   });
   text = text.replace(COOKIE_HEADER, (whole, name: string, sep: string, rest: string) => {
@@ -376,13 +381,17 @@ export function redactText(input: string, mode: RedactionMode = 'output'): Redac
       if (mode === 'prose' && !quoted && !looksLikeValue(inner)) continue;
       let end = m.index + whole.length;
       let removedValue = inner;
+      let alone = '';
       if (mode === 'output' && !quoted && sep.trim() === ':') {
         REST_OF_LINE.lastIndex = end;
         end += REST_OF_LINE.exec(text)?.[0].length ?? 0;
         removedValue = text.slice(m.index + whole.length - value.length, end);
+        // What follows can be a comment or the next pair (`"pin": 4711, "port": 80`). In a sentence
+        // (`password: must be long`) the first word is not the value.
+        if (isSpokenValue(inner) || /^\s*(?:[,;#]|\/\/)/.test(removedValue.slice(inner.length))) alone = inner;
         NAMED_VALUE.lastIndex = end;
       }
-      note('named_value', removedValue);
+      note('named_value', removedValue, alone);
       out += `${text.slice(from, m.index)}${quote}${name}${quote}${sep}${quoted ? `${first}${MARK}${first}` : MARK}`;
       from = end;
     }

@@ -99,6 +99,26 @@ describe('model source review keeps no secret of the file it cites', () => {
     expect(observation.observed).toBe('The value [redacted] is in the call.');
   });
 
+  // Regression: only the whole of what was removed was taken out of the model's text, so the
+  // password of an address, or a value with a comment or another pair after it, stayed in there.
+  it.each([
+    ['.env', `DATABASE_URL=postgres://app:${VALUE}@db/shop`],
+    ['compose.yml', `    BROKER: amqp://app:${VALUE}@mq:5672`],
+    ['server.js', `connect(\`mongodb://app:${VALUE}@\${host}/shop\`);`],
+    ['config/app.yml', `  password: ${VALUE}  # rotate me`],
+    ['config.json', `  "token": ${VALUE}, "port": 8080,`],
+  ])('a value the model repeats without what stands around it: %s: %s', async (path, line) => {
+    const result = await review(path, `${line}\n`, line, { title: `Uses ${VALUE}`, explanation: `Anyone who can read the file learns that it is ${VALUE}, and can sign in.` });
+    expect(JSON.stringify(result)).not.toContain('hunter2');
+  });
+
+  it.each([
+    ['.env', 'DATABASE_URL=postgres://postgres:postgres@db/shop', 'The postgres user has a default password.'],
+    ['README.md', 'Password: must be at least 8 characters', 'Nothing says it must be checked.'],
+  ])('leaves a word alone that is not the value: %s: %s', async (path, line, explanation) => {
+    expect((await review(path, `${line}\n`, line, { explanation })).observations[0]!.observed).toBe(explanation);
+  });
+
   it('a quote in a regular expression does not uncover the literals after it', async () => {
     const line = `const x = s.replace(/'/g, ""); login('admin', '${VALUE}');`;
     expect(JSON.stringify(await review('server.js', line, line))).not.toContain('hunter2');
