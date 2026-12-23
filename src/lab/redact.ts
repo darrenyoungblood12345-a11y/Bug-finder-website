@@ -76,12 +76,12 @@ const KNOWN_TOKENS: RegExp[] = [
 const NAME_CH = 'A-Za-z0-9_.-';
 /**
  * Names whose value is treated as a secret. The long words count anywhere in a name: `dbPassword`,
- * `API_KEY`, `x-auth-token`. The short ones (`pass`, `pw`, `passwd`) only as a whole part of a
+ * `API_KEY`, `x-auth-token`. The short ones (`pass`, `pw`, `passwd`, `pin`) only as a whole part of a
  * name, so `DB_PASS` and `--pass` count but `bypass` and `passed` do not.
  */
 const SECRET_WORD =
-  '(?:passw(?:or)?d|passphrase|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|auth|session|signature|salt|dsn|conn(?:ection)?[_-]?str' +
-  '|(?<![A-Za-z0-9])(?:pass(?:wd)?|pw)(?![A-Za-z0-9]))';
+  '(?:passw(?:or)?d|passphrase|passcode|pwd|secret|token|(?:api|access|private|encryption|signing|client)[_-]?key|credential|auth|session|signature|salt|dsn|conn(?:ection)?[_-]?str' +
+  '|(?<![A-Za-z0-9])(?:pass(?:wd)?|pw|pin)(?![A-Za-z0-9]))';
 const SECRET_NAME = `(?<![${NAME_CH}])(?=[${NAME_CH}]{0,80}?${SECRET_WORD})[${NAME_CH}]{1,120}(?![${NAME_CH}])`;
 /** A quoted literal, possibly cut off at the end of the text. It always matches, so it never backtracks. */
 const QUOTED = '"(?:\\\\[\\s\\S]|[^"\\\\])*(?:"|$)|\'(?:\\\\[\\s\\S]|[^\'\\\\])*(?:\'|$)|`(?:\\\\[\\s\\S]|[^`\\\\])*(?:`|$)';
@@ -96,6 +96,17 @@ const REST_OF_LINE = /[^\r\n]*/y;
 const NAMED_VALUE = new RegExp(`(?<![${NAME_CH}])(["'\`]?)(${SECRET_NAME})\\1(\\s{0,20}(?:=>|=|:)\\s{0,20})(${VALUE})`, 'gi');
 /** `--password value` on a command line, in output or in code. */
 const FLAG_VALUE = new RegExp(`(?=--)(${SECRET_NAME})([ \\t]{1,20})(${QUOTED}|(?!-)${BARE})`, 'gi');
+/** `'--password', 'value'`: the same flag in a printed list of arguments. */
+const LISTED_FLAG_VALUE = new RegExp(`((["'\`])(?=-)${SECRET_NAME}\\2\\s{0,20},\\s{0,20})(${QUOTED})`, 'gi');
+/**
+ * `connecting with password abc123`, `using password "abc"`: a value after the plain word for a
+ * secret, with nothing between them. Not after "unexpected token", which is a syntax error.
+ */
+const SPOKEN_VALUE = new RegExp(
+  `(?<![${NAME_CH}])(?<!unexpected\\s)(?:password|passwd|pwd|passphrase|passcode|pin|secret|token|(?:api|access|private|encryption|signing|client)[ _-]?key)` +
+    `(\\s{1,10}(?:(?:is|was)\\s{1,10})?)("[^"\\r\\n]{1,200}"|'[^'\\r\\n]{1,200}'|(?!["'])${BARE})`,
+  'gi',
+);
 /**
  * A secret-like name assigned in code or compared with something, with the rest of its statement
  * on the line, or on the next line that has text when it ends there.
@@ -240,6 +251,24 @@ function looksLikeValue(word: string): boolean {
   return /[^A-Za-z]/.test(bare) || bare.length >= 16;
 }
 
+/** Words with a digit in them that say how a secret is made or kept, and versions and amounts. */
+const TECHNICAL_WORD =
+  /^(?:sha-?\d+|md5|h?mac|hs\d+|rs\d+|es\d+|aes-?\d+|rsa-?\d+|scrypt|argon2(?:id?)?|pbkdf2|base-?\d+(?:url)?|utf-?\d+|latin1|x509|oauth-?\d|http-?\d|v?\d+(?:\.\d+)*|\d+(?:ms|sec|min|kb|mb|px|bits?|st|nd|rd|th))(?![A-Za-z0-9])/i;
+
+/**
+ * Whether a bare word right after "password" or "token" in a sentence is the value itself. Only a
+ * word that mixes letters with digits or with the symbols passwords are made of is: "password
+ * reset", "token expired" and "secret config.js" are ordinary text, and so is a value that is an
+ * ordinary word, which cannot be told apart from them.
+ */
+function isSpokenValue(word: string): boolean {
+  const bare = word.slice(0, 200).replace(/[.,!?:]+$/, '');
+  if (bare.length < 6 || !/[A-Za-z]/.test(bare) || !/[0-9@#$%^*!]/.test(bare)) return false;
+  // A placeholder, something in brackets, a path, a URL, `name=value`, `12-character`.
+  if (/^[$%#{([<./~]|:\/\/|^[A-Za-z_-]+=|^\d+-[a-z]+$/i.test(bare)) return false;
+  return !TECHNICAL_WORD.test(bare) && !FILE_LINE_NAME.test(bare.replace(/(?::\d+){1,2}$/, ''));
+}
+
 /** A value that is a marker put there by the redactor or by a check (`[redacted]`, `[password]`): nothing left to remove. */
 function isMarker(value: string): boolean {
   return /^\[(?:redacted|marker|password)\b/.test(value);
@@ -365,6 +394,39 @@ export function redactText(input: string, mode: RedactionMode = 'output'): Redac
     note('named_value', inner);
     return `${name}${space}${quoted ? `${first}${MARK}${first}` : MARK}`;
   });
+  if (mode !== 'source') {
+    text = text.replace(LISTED_FLAG_VALUE, (whole, head: string, _quote: string, literal: string) => {
+      const q = literal[0] as string;
+      const closed = literal.length > 1 && literal.endsWith(q);
+      const inner = literal.slice(1, closed ? -1 : undefined);
+      // The next flag is not the value of this one.
+      if (inner.startsWith('-') || isMarker(inner) || KEPT_WORDS.has(inner.trim().toLowerCase())) return whole;
+      note('named_value', inner);
+      return `${head}${q}${MARK}${closed ? q : ''}`;
+    });
+    let out = '';
+    let from = 0;
+    SPOKEN_VALUE.lastIndex = 0;
+    for (let m = SPOKEN_VALUE.exec(text); m !== null; m = SPOKEN_VALUE.exec(text)) {
+      const [whole, gap = '', value = ''] = m;
+      const start = m.index + whole.length - value.length;
+      const quoted = QUOTES.has(value[0] ?? '');
+      const inner = quoted ? value.slice(1, -1) : value;
+      // In output a quoted value of any kind is taken out. In prose it may be the name of a token.
+      const isValue = quoted
+        ? /[A-Za-z0-9]{3}/.test(inner) && !isMarker(inner) && !isKeyName(inner) && (mode === 'output' || (!/\s/.test(inner) && looksLikeValue(inner)))
+        : isSpokenValue(inner);
+      if (!isValue) {
+        // The word may itself be the name in front of a value: `token password abc123`.
+        SPOKEN_VALUE.lastIndex = start - gap.length;
+        continue;
+      }
+      note('named_value', inner);
+      out += `${text.slice(from, start)}${quoted ? `${value[0]}${MARK}${value[0]}` : MARK}`;
+      from = start + value.length;
+    }
+    text = out + text.slice(from);
+  }
   // A string literal passed as the value to `.cookie(name, ...)`. Each head is found by a bounded
   // pattern; its literal is scanned once, and a quote kind that did not close is not scanned again.
   {
@@ -560,7 +622,7 @@ const KEY_WORDS = new Set(
   ('password passwords passwd passphrase pwd pass pw secret secrets token tokens key keys api apikey credential credentials auth authtoken authorization authentication ' +
     'authenticate bearer basic digest session sessions sessionid cookie cookies csrf xsrf jwt oauth signature salt dsn connection string user username usernames email login ' +
     'signin sign in id name value header field type access accesstoken refresh refreshtoken private public client server admin db database app x new old current confirm confirmation ' +
-    'repeat reset forgot change invalid missing required').split(' '),
+    'repeat reset forgot change invalid missing required encryption signing passcode pin').split(' '),
 );
 
 /**
