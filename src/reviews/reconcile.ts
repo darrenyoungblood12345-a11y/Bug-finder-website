@@ -2,7 +2,7 @@ import { NON_VERDICT_OUTCOMES, checkRefKey } from '../lab/contract.ts';
 import { catalogTitle, CHECK_INPUT_NOT_LOGGED } from '../checks/catalog.ts';
 import type { Store } from '../core/ports.ts';
 import type { CheckResultWithObservations, CommitRelation, EvidenceRecord, Finding, FindingEvent, FindingEventType, FindingKind, FindingStatus, Run } from '../core/types.ts';
-import { blockerFor, evidenceReader, isProblemObservation, observationPath, problemCommits, project, relationLookup, speaksForItem } from './ledger.ts';
+import { blockerFor, evidenceReader, isProblemObservation, isUnconfirmedSession, observationPath, problemCommits, project, relationLookup, sessionConfirmed, speaksForItem } from './ledger.ts';
 import type { EvidenceReader, Projection, Sample } from './ledger.ts';
 import { clause, outcomeWords, shortSha } from './text.ts';
 
@@ -225,7 +225,9 @@ function reconcileVerdict(store: Store, run: Run, result: CheckResultWithObserva
         store.addFindingEvent({
           findingId: finding.id, projectId: run.projectId, runId: run.id, observationId: null,
           type: 'not_evaluated',
-          detail: `The check "${title}" did not report a satisfied observation for this item on commit ${short}, so this finding was not evaluated and stays open.`,
+          detail: isUnconfirmedSession(result, own)
+            ? `The check "${title}" passed on commit ${short}, but its result does not show that the sign-in was confirmed (an older lab worker did not check that), so this finding was not evaluated and stays open.`
+            : `The check "${title}" did not report a satisfied observation for this item on commit ${short}, so this finding was not evaluated and stays open.`,
         });
       }
       continue;
@@ -234,7 +236,7 @@ function reconcileVerdict(store: Store, run: Run, result: CheckResultWithObserva
 
     const { samples, projection } = projectionOf(result.checkId, finding.key);
     if (projection.problems.length === 0) continue;
-    const head = samples.find((s) => s.result.id === result.id) ?? { run, result, observation: own ? { ...own, path: observationPath(own) } : null };
+    const head = samples.find((s) => s.result.id === result.id) ?? { run, result, observation: own ? { ...own, path: observationPath(own), sessionConfirmed: sessionConfirmed(own) } : null };
     const base = { findingId: finding.id, projectId: run.projectId, runId: run.id, observationId: satisfied?.id ?? null };
     if (projection.resolver?.run.id === run.id) {
       recordResolver(store, run.userId, finding, title, projection.resolver, projection);

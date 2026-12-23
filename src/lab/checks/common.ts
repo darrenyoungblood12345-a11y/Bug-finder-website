@@ -59,11 +59,25 @@ export function sourceCoverage(unreviewed: Iterable<string>, indeterminate: bool
 }
 
 /**
+ * Why a path is among what was left out though the reader never saw it: the repository's
+ * .gitattributes keeps files that match it (a pattern) out of its archives.
+ */
+export const EXPORT_IGNORE = 'export-ignore in .gitattributes';
+
+/** What a source check's summary says about them. */
+export const EXPORT_IGNORE_NOTE = "The repository's .gitattributes keeps some files out of its archives (export-ignore), so they could not be reviewed.";
+
+export function isExportIgnore(entry: { reason?: string }): boolean {
+  return entry.reason === EXPORT_IGNORE;
+}
+
+/**
  * Which files the snapshot reader left out count against a review's coverage. Directories the
  * reader always skips (.git, node_modules) and lock files are never reviewed by any check, so
  * they are out of scope. Every other entry is in scope when `inScope` accepts its path. A
  * symbolic link is taken for a file only when `linkedFile` accepts its path (a source file
- * name); any other link may stand for a directory of unknown files. That, and a reader that
+ * name); any other link may stand for a directory of unknown files, and so may any export-ignore
+ * pattern but the full path of one source file. That, and a reader that
  * stopped at its source budget without listing what came after, make the coverage indeterminate.
  */
 export function omittedCoverage(
@@ -77,6 +91,11 @@ export function omittedCoverage(
     const reason = entry.reason ?? '';
     if (reason.endsWith('directory skipped') || reason === 'lock file') continue;
     if (reason.startsWith('source budget reached')) indeterminate = true;
+    if (isExportIgnore(entry)) {
+      if (/[*?[\\]/.test(entry.path) || !linkedFile(entry.path)) indeterminate = true;
+      else paths.push(entry.path);
+      continue;
+    }
     if (reason.startsWith('symbolic link') && !linkedFile(entry.path)) indeterminate = true;
     if (inScope(entry.path)) paths.push(entry.path);
   }

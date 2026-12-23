@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { redactClipped, redactText, type RedactionMode } from '../../src/lab/redact.ts';
+import { hideLiterals, redactClipped, redactText, type RedactionMode } from '../../src/lab/redact.ts';
 
 // Regression: several redactor patterns ran in quadratic time or worse on hostile input. An app
 // under review controls its own output, and checks redact lines and whole files of up to 256 KB,
@@ -39,6 +39,14 @@ const HOSTILE: Record<string, string> = {
   'flags': rep('--password '),
   'flag then spaces': rep(' ', '--pass'),
   'names with dots': rep('a.'),
+  'listed flags': rep("'--password', "),
+  'listed flags, open values': rep("'--token','\\'"),
+  'listed flag then spaces': rep(' ', "'--token'"),
+  'spoken names': rep('password '),
+  'spoken names, open quotes': rep('password "'),
+  'spoken name then spaces': rep(' ', 'password is'),
+  'spoken name, long word': rep('a', 'password ', '1'),
+  'spoken name, word of colons': rep(':', 'password a1', 'x'),
   'long name before a separator': rep('x', 'password', '=1'),
   'secret names on short lines': rep('secret: a\n'),
   'kept values after colons': rep('session: null '),
@@ -46,6 +54,11 @@ const HOSTILE: Record<string, string> = {
   // Private keys, URLs and schemes.
   'private key header run': rep('A ', '-----BEGIN '),
   'private key end markers': rep('-----END A', '-----BEGIN PRIVATE KEY-----'),
+  'key ends': rep('-----END PRIVATE KEY-----'),
+  'key ends on lines': rep('\n-----END PRIVATE KEY-----'),
+  'key lines without a start': rep('abc\n', '', '-----END PRIVATE KEY-----'),
+  'a key line that does not end': rep('n+', '', '!\n-----END PRIVATE KEY-----'),
+  'escapes in a key line': rep('\\n', 'a', '!\n-----END PRIVATE KEY-----'),
   'url, long userinfo': rep('x', 'a://'),
   'url schemes': rep('a://'),
   'bearer then spaces': rep(' ', 'Bearer'),
@@ -149,5 +162,13 @@ describe('redactClipped', () => {
     const result = redactClipped(line, 200, 'source');
     expect(result.text).not.toContain('kkkk');
     expect(result.text.startsWith('const SECRET = process.env.SECRET ||')).toBe(true);
+  });
+});
+
+describe('hideLiterals', () => {
+  it.each(['double quotes', 'escaped quotes', 'template placeholders', 'joined values', 'letters', 'elements', 'assignment of quotes'])('%s', (name) => {
+    const started = performance.now();
+    hideLiterals(HOSTILE[name] as string, 'source');
+    expect(performance.now() - started).toBeLessThan(BOUND_MS);
   });
 });

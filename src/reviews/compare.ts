@@ -2,7 +2,7 @@ import { NON_VERDICT_OUTCOMES, checkRefKey } from '../lab/contract.ts';
 import { CHECK_CATALOG, CHECK_INPUT_NOT_LOGGED, catalogTitle } from '../checks/catalog.ts';
 import type { CheckComparison, ComparisonSideState, ObservationChange, RunComparison, Store } from '../core/ports.ts';
 import type { CheckRef, CheckResultWithObservations, CommitRelation, Finding, ObservationWithEvidence, Run, RunReport } from '../core/types.ts';
-import { commitsNotBehind, evidenceReader, observationPath, projectFinding, relationLookup, speaksFor, speaksForItem } from './ledger.ts';
+import { commitsNotBehind, evidenceReader, isUnconfirmedSession, observationPath, projectFinding, relationLookup, speaksFor, speaksForItem } from './ledger.ts';
 import type { EvidenceReader, Relation } from './ledger.ts';
 import { inputEvidence } from './reconcile.ts';
 import { clause, outcomeWords, relationWords, shortSha } from './text.ts';
@@ -120,6 +120,9 @@ function judge(
       if (baseResult.kind !== 'assertion') {
         return { change: 'not_evaluated', explanation: `Flagged on commit ${headShort}, but the base run's result on commit ${baseShort} does not show that ${path ?? 'the flagged code'} was reviewed in full, so it cannot be called new.` };
       }
+      if (isUnconfirmedSession(baseResult, bObs)) {
+        return { change: 'not_evaluated', explanation: `The head run reported this item, but the base run's pass on commit ${baseShort} does not show that the sign-in was confirmed, so it cannot be called new.` };
+      }
       return { change: 'not_evaluated', explanation: `The head run reported this item, but the base run on commit ${baseShort} did not evaluate it, so it cannot be called new.` };
     }
     return { change: 'new', explanation: `Reported on commit ${headShort} but not in the base run on commit ${baseShort}.` };
@@ -128,7 +131,9 @@ function judge(
     if (!passedFor(headResult, hObs)) {
       return {
         change: 'not_evaluated',
-        explanation: `The head run on commit ${headShort} did not report on this item, so it is not a pass and not a fix.`,
+        explanation: isUnconfirmedSession(headResult, hObs)
+          ? `The check passed in the head run on commit ${headShort}, but its result does not show that the sign-in was confirmed, so it does not count as evidence and is not a fix.`
+          : `The head run on commit ${headShort} did not report on this item, so it is not a pass and not a fix.`,
       };
     }
     // The input-logging check speaks for one item and only for what the lab submitted: say so.
@@ -174,6 +179,8 @@ function judge(
   if (unreported.length > 0) {
     const reasons = unreported.map((s) => s.result?.checkId === CHECK_INPUT_NOT_LOGGED.id
       ? `in the ${s.label} run (commit ${shortSha(s.run.commitSha)}) the check did not report a satisfied observation for this item`
+      : isUnconfirmedSession(s.result as CheckResultWithObservations, s.label === 'base' ? bObs : hObs)
+      ? `the result of the ${s.label} run (commit ${shortSha(s.run.commitSha)}) does not show that the sign-in was confirmed`
       : `in the ${s.label} run (commit ${shortSha(s.run.commitSha)}) the check ${s.result?.outcome === 'pass' ? 'passed' : 'failed'} on other items without reporting on this one`);
     return {
       change: 'not_evaluated',

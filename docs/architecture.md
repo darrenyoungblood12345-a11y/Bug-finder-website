@@ -50,7 +50,8 @@ personal agent, answers questions about all of the user's projects together.
    flag. `skipped`, `unsupported`, `error` and a failed job are shown as such and never
    counted as a pass. A missing check is not a fix.
 3. **A finding is `verified_fixed` only** when one run of the same check reported the item
-   satisfied (a pass that did not report it says nothing about it) on a commit that descends, as confirmed by GitHub, from every commit
+   satisfied (a pass that did not report it says nothing about it, and neither does a session-cookie
+   pass whose evidence does not show a confirmed sign-in) on a commit that descends, as confirmed by GitHub, from every commit
    where the problem was observed. A run on one of those commits, or on a commit whose
    relation to any of them is unknown, resolves nothing. The status is projected from all
    stored results, so it does not depend on the order runs finish in; when several runs
@@ -58,8 +59,10 @@ personal agent, answers questions about all of the user's projects together.
    under the same rule, and only when that review's coverage shows that the flagged file was
    read. A comparison never calls a pair "Verified fixed" while the finding itself is open.
 4. **Secrets stay on the trusted server.** GitHub tokens are encrypted at rest and never
-   reach the browser, the lab, a model prompt or a log line. Evidence never contains cookie
-   values, passwords or tokens.
+   reach the browser, the lab, a model prompt or a log line. What the lab itself puts in
+   evidence never holds the values of cookies it received or its synthetic password. App output
+   and source lines kept as evidence are redacted before they are stored, by patterns: a secret
+   in a shape no pattern knows can still get through (see "Security" in the README).
 5. **The lab decides nothing from user input** beyond the commit and the list of approved
    check ids. No request carries a command, a path, a mount, a network or a URL to probe.
    The input-logging check takes its routes from `bugfinder.json` inside the snapshot, accepts

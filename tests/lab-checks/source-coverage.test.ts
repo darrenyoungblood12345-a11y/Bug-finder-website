@@ -72,6 +72,18 @@ describe('cookie-flags-source coverage', () => {
     expect(result.coverage).toEqual({ complete: false, unreviewed_paths: ['gen.js'], indeterminate: false });
   });
 
+  it.each([
+    ['more lines', Array.from({ length: 30 }, (_, i) => `  // reason ${i}`).join('\n')],
+    ['more characters', Array.from({ length: 5 }, (_, i) => `  note${i}: '${'x'.repeat(500)}',`).join('\n')],
+  ])('a .cookie() call that grew past what the check reads (%s) was not judged', async (_, filler) => {
+    const grown = { path: 'login.js', content: `res.cookie('sid', id, {\n${filler}\n});\n` };
+    const result = await cookieFlagsSourceResult([grown, clean('ok.js')]);
+    expectValidResult(result);
+    expect(result.outcome).toBe('nothing_flagged');
+    expect(result.summary).toContain('1 .cookie() call(s) in 1 file(s) were not judged');
+    expect(result.coverage).toEqual({ complete: false, unreviewed_paths: ['login.js'], indeterminate: false });
+  });
+
   it('a reader that stopped at its source budget -> indeterminate', async () => {
     const result = await cookieFlagsSourceResult([clean('a.js')], {
       omitted: [{ path: 'm.js', reason: 'source budget reached (5000 files or 20 MB); this and later files were not read' }],

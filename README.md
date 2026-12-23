@@ -358,6 +358,13 @@ refuses version 2 jobs, so the website offers this check only once the worker is
 "Upgrade order" under the job contract). Results of version 1 jobs that finish after the website
 was updated are still stored, under version 1 and with its limits.
 
+**Older session-cookie results:** the first releases of `session-cookie-httponly@1` passed a
+sign-in response without confirming that the sign-in had succeeded. A pass whose evidence does
+not show that confirmation (stored back then, or sent by a lab worker that is not updated yet)
+no longer resolves a finding, and a comparison calls it "not evaluated"; its failures count as
+before. As above, statuses are not repaired: a finding such a pass already closed stays closed
+until the check fails again. Run the check again on the newest commit to be sure.
+
 Supported stack for the assertions: `node-server-js@1`, a `server.js` at the repository root
 with no dependencies to install. Anything else is reported as unsupported.
 
@@ -657,8 +664,11 @@ Every value in `.env.example` is a placeholder.
   (a startup log tail, logged lines) and source lines kept by a check go through one shared
   redactor (`src/lab/redact.ts`) that removes values after secret-like names, credentials in
   URLs, authorization values, cookie values, tokens in known formats, long token-like strings
-  and email addresses. It is conservative but pattern based: a secret in an unusual shape can
-  still get through, so checks prefer a file and line or a count to raw text.
+  and email addresses. A line cited by a source check also loses every quoted text that is not a
+  name, a route or a fixed word, and the model's text about it loses the same values. It is
+  conservative but pattern based: a secret in an unusual shape (an ordinary word after
+  "password", an unquoted value in a comment) can still get through, so checks prefer a file
+  and line or a count to raw text.
 - A project agent or personal agent is named by the website from ids it has already
   authorized, never from anything a user sent. The agent manager can only create a home with such a name from the
   operator's template; neither the browser nor an agent can choose a path, a command, a
@@ -680,6 +690,11 @@ Every value in `.env.example` is a placeholder.
 - The source rule check is a heuristic. It reads one line at a time with a small look-around,
   so it can miss cookies built in unusual ways, and in code written without semicolons a
   nearby statement that mentions `HttpOnly` can suppress a flag. It says so in every result.
+- A source finding is only shown as no longer flagged when the review read its file in full. A
+  symbolic link that may lead to a directory, and files that `.gitattributes` keeps out of
+  GitHub's archives (`export-ignore`), can hide any file, so in a repository with them source
+  findings stay open unless the pattern names one source file. A `.gitattributes` that also keeps
+  itself out of the archive cannot be noticed: files it hides then look deleted.
 - A finding that has been observed on more than about 60 different commits can no longer be
   resolved automatically, because commit relations are only computed for a bounded set.
 - Old snapshots are not cleaned up yet.

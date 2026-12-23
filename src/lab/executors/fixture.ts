@@ -11,7 +11,7 @@ import { probeTimeMs, runInputProbe, runSignInProbe } from '../../../lab-probe/p
 import type { InputProbePlan } from '../../../lab-probe/probe.mjs';
 import { stepTimeMs } from '../check-time.ts';
 import type { CheckTime } from '../check-time.ts';
-import { clipTail, elapsedMs, noVerdictResult } from '../checks/common.ts';
+import { elapsedMs, noVerdictResult } from '../checks/common.ts';
 import { cookieFlagsSourceResult } from '../checks/cookie-flags-source.ts';
 import { inputLoggingResult, planInputLogging } from '../checks/input-logging.ts';
 import { createModelMeter } from '../model-meter.ts';
@@ -31,7 +31,8 @@ export interface FixtureExecutorOptions {
 }
 
 const REQUEST_TIMEOUT_MS = 3_000;
-const STDERR_KEEP = 4 * 1024;
+/** Far more than is shown: the check redacts before it clips, and needs to see where a secret starts. */
+const STDERR_KEEP = 64 * 1024;
 const OUTPUT_KEEP = 256 * 1024;
 /** How long what a stopped app had printed may take to arrive. */
 const PIPE_WAIT_MS = 1_000;
@@ -199,8 +200,7 @@ async function runFixtureApp(dir: string, startupTimeoutMs: number, time: CheckT
       signal: app.stopWaiting,
     });
     if (signal.aborted) throw abortError(signal);
-    const stderr = app.stderrTail();
-    const logTail = !probe.reachable && stderr.trim() ? clipTail(stderr.trim(), 500) : null;
+    const logTail = probe.reachable ? null : app.stderrTail().trim() || null;
     return sessionCookieResult({
       probe,
       startupTimeoutMs,

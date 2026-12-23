@@ -9,7 +9,7 @@ import { checkRefKey, checkResultSchema } from '../contract.ts';
 import type { CheckKind, CheckRef, CheckResultV1, JobRequestV1 } from '../contract.ts';
 import { JobFailure } from '../ports.ts';
 import type { ExecutionContext, JobExecutor, SourceReviewer } from '../ports.ts';
-import { clipTail, elapsedMs, noVerdictResult } from '../checks/common.ts';
+import { elapsedMs, noVerdictResult } from '../checks/common.ts';
 import { cookieFlagsSourceResult } from '../checks/cookie-flags-source.ts';
 import { probeTimeMs } from '../../../lab-probe/probe.mjs';
 import type { InputProbePlan } from '../../../lab-probe/probe.mjs';
@@ -646,9 +646,10 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
         const state = await cli(['inspect', '--format', '{{.State.Status}} {{.State.ExitCode}}', app], signal);
         const match = /^(\w+) (-?\d+)\s*$/.exec(state.stdout.trim());
         if (match && match[1] === 'exited') exitCode = Number(match[2]);
-        const logs = await cli(['logs', '--tail', '20', app], signal);
-        const text = `${logs.stdout}\n${logs.stderr}`.trim();
-        logTail = text ? clipTail(text, 500) : null;
+        // Far more than is shown: the check redacts first and clips after, and a secret such as a
+        // private key is recognized by its first line. A read that was cut off lacks the last lines.
+        const logs = await cli(['logs', '--tail', '500', app], signal);
+        logTail = logs.cutOff ? null : `${logs.stdout}\n${logs.stderr}`.trim() || null;
       }
       return sessionCookieResult({ probe: result, startupTimeoutMs: docker.startupTimeoutMs, exitCode, logTail, durationMs: elapsedMs(started) });
     } finally {
@@ -906,7 +907,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
         const appDir = path.join(jobDir, 'src');
         await mkdir(appDir, { mode: 0o755 });
         await chmod(appDir, 0o755);
-        await extractSnapshot({ snapshotDir, snapshotId: job.source.snapshot_id, destDir: appDir, signal });
+        const extracted = await extractSnapshot({ snapshotDir, snapshotId: job.source.snapshot_id, destDir: appDir, signal });
         if (signal.aborted) throw abortError(signal);
         // The probe container runs as an unprivileged user that is not the worker's. It gets
         // its own world-readable copy, so the modes of the worker's checkout do not matter.
@@ -922,7 +923,8 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
           }
         }
         let sources: ReturnType<typeof readSourceFiles> | null = null;
-        const readSources = () => (sources ??= readSourcesUntilAborted(appDir, undefined, signal));
+        const readSources = () =>
+          (sources ??= readSourcesUntilAborted(appDir, undefined, signal).then((read) => ({ ...read, omitted: [...read.omitted, ...extracted.omitted] })));
 
         /** An ordinary error inside one check becomes that check's error result; an abort, or the end of its time, still rejects. */
         const guarded =
