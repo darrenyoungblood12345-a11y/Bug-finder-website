@@ -22,7 +22,8 @@ export interface ProbeSignIn {
 
 /**
  * The page the sign-in led to (its redirect target, else the root), requested once
- * with the cookies the sign-in set and once without. Status 0 means no response.
+ * with the cookies the sign-in set and once without. Status 0 means no response, or that no time
+ * was left to ask (see `outOfTime`).
  */
 export interface ProbeSession {
   target: 'redirect' | 'root';
@@ -35,7 +36,7 @@ export interface ProbeSession {
  * a probe that made none; the lab then confirms no session.
  */
 export interface ProbeWrongPassword {
-  /** What the attempt answered. 0 means no response: nothing after it was asked. */
+  /** What the attempt answered. 0 means no response, or no time to ask: nothing after it was asked. */
   status: number;
   /** Whether it set cookies of exactly the names the real sign-in set. */
   sameCookies?: boolean;
@@ -58,7 +59,15 @@ export interface ProbeResult {
   /** Present when `session` is, unless the probe is older than this control. */
   wrongPassword?: ProbeWrongPassword;
   error: string | null;
+  outOfTime?: OutOfTime;
 }
+
+/**
+ * Set when `endsAt` left the probe less time than it may normally take, and something was not
+ * asked, or not waited for as long as usual, because of it. What is missing is then unknown and
+ * says nothing about the app.
+ */
+export type OutOfTime = true;
 
 export interface SignInProbeOptions {
   baseUrl: string;
@@ -66,6 +75,8 @@ export interface SignInProbeOptions {
   password: string;
   startupTimeoutMs?: number;
   requestTimeoutMs?: number;
+  /** When the probe has to be done (milliseconds since the epoch). Default: after probeTimeMs. */
+  endsAt?: number;
   /** Stops waiting for the app (for example when its process has exited). */
   signal?: AbortSignal;
 }
@@ -108,6 +119,7 @@ export interface InputProbeResult {
    */
   submissions: Array<{ status: number; toSignIn?: boolean }>;
   error: string | null;
+  outOfTime?: OutOfTime;
   /** Set when the plan itself was refused (see inputPlanProblem): nothing was sent to the app. */
   invalidPlan?: true;
 }
@@ -120,10 +132,27 @@ export interface InputProbeOptions {
   submissions: InputSubmission[];
   startupTimeoutMs?: number;
   requestTimeoutMs?: number;
+  /** As in SignInProbeOptions. */
+  endsAt?: number;
   signal?: AbortSignal;
   /** Called just before the sign-in request is sent. */
   onSignIn?: () => void;
 }
+
+/** What the input probe is asked to do. */
+export interface InputProbePlan {
+  signIn: InputSignIn | null;
+  submissions: readonly InputSubmission[];
+}
+
+/** The most requests a probe makes once the app answers. `inputs`: null for the sign-in probe. */
+export function probeRequests(inputs: InputProbePlan | null): number;
+
+/** The longest a probe takes, all of its controls included. Take the limit around a probe from here. */
+export function probeTimeMs(options: { startupTimeoutMs: number; requestTimeoutMs: number; inputs: InputProbePlan | null }): number;
+
+/** `ownMs` while `laterMs` still fits after it in `leftMs`, otherwise at most half of `leftMs`. */
+export function stepTimeMs(ownMs: number, leftMs: number, laterMs: number): number;
 
 export function inputPlanProblem(plan: unknown): string | null;
 
