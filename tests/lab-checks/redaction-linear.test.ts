@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { redactClipped, redactText, type RedactionMode } from '../../src/lab/redact.ts';
+import { hideLiterals, redactClipped, redactText, type RedactionMode } from '../../src/lab/redact.ts';
 
 // Regression: several redactor patterns ran in quadratic time or worse on hostile input. An app
 // under review controls its own output, and checks redact lines and whole files of up to 256 KB,
@@ -162,5 +162,13 @@ describe('redactClipped', () => {
     const result = redactClipped(line, 200, 'source');
     expect(result.text).not.toContain('kkkk');
     expect(result.text.startsWith('const SECRET = process.env.SECRET ||')).toBe(true);
+  });
+});
+
+describe('hideLiterals', () => {
+  it.each(['double quotes', 'escaped quotes', 'template placeholders', 'joined values', 'letters', 'elements', 'assignment of quotes'])('%s', (name) => {
+    const started = performance.now();
+    hideLiterals(HOSTILE[name] as string, 'source');
+    expect(performance.now() - started).toBeLessThan(BOUND_MS);
   });
 });

@@ -725,6 +725,78 @@ export function valueScrubber(values: readonly string[]): Scrubber {
   };
 }
 
+/** Words of the messages an app shows, on top of KEY_WORDS: a text made only of these holds no value. */
+const MESSAGE_WORDS = new Set(
+  ('a an the is are was not no or and of for to in on by with your you this that must be been has have wrong incorrect bad expired failed failure error denied forbidden ' +
+    'unauthorized found already exists does did please try again too many cannot could unknown empty set get html json text').split(' '),
+);
+/** Fixed words of a language, a protocol or a library: algorithms, encodings, methods, types, header names. */
+const FIXED_WORD =
+  /^(?:\*|get|post|put|patch|delete|head|options|hex|ascii|binary|buffer|use strict|localhost|127\.0\.0\.1|0\.0\.0\.0|lax|strict|same-origin|no-store|no-cache|nosniff|aes-\d+-[a-z]{3}|(?:text|application|image|multipart)\/[a-z0-9.+-]+|(?:x|access-control|content|cache|cross-origin|strict|www|referrer|permissions|accept|user|if|set)(?:-[a-z]+)+)$/i;
+/** What stands before a literal that names a module, a property, a parameter or a cookie. */
+const NAMES_SOMETHING = /(?:\brequire\s?\(\s?|\bimport\s?\(?\s?|\bfrom\s|[A-Za-z0-9_$)\]]\[\s?|\.(?:cookie|get|has|header|param|getenv|getItem|getHeader|getParameter)\s?\(\s?)$/;
+const SQL = /^\s*(?:select\s|insert\s+into\s|update\s+\S+\s+set\s|delete\s+from\s)/i;
+/** An apostrophe inside a word of a comment (`don't`): it opens no string, so another character stands in for it. */
+const APOSTROPHE = /(?<=[a-z]{2}|\bI)'(?=(?:t|s|re|ll|ve|d|m)\b(?!'))/gi;
+const APOSTROPHE_STAND_IN = '\ue000';
+
+/** Whether a quoted text in code can be shown: it is a route or a name, or made of words that hold no value. */
+function isHarmlessLiteral(inner: string): boolean {
+  // A placeholder names a value. One with a literal in it is left in, and so is not harmless.
+  const text = inner.replace(/\$\{[^{}"'`]*\}/g, '').trim();
+  // Too short to be worth hiding, or to be told from an ordinary letter or number in other text.
+  if (text.length <= 3) return true;
+  if (text.length > 200) return false;
+  if (isMarker(text) || KEPT_WORDS.has(text.toLowerCase()) || TYPE_NAMES.has(text) || FIXED_WORD.test(text) || /^[-=_*.,:;|/<>()[\]{}+\s]+$/.test(text)) return true;
+  // A number alone can be a PIN; `sha256` and `utf-8` say how something is done.
+  if (/^[a-z]{2}/i.test(text) && TECHNICAL_WORD.exec(text)?.[0].length === text.length) return true;
+  if (/^(?:<\/?[a-z][a-z0-9]{0,20}>\s*)+$/i.test(text)) return true;
+  if (/^\.{0,2}\/[\w.:*/-]*$/.test(text)) return !text.split('/').some(isTokenLike);
+  const words = text.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  return words.length > 0 && words.every((word) => KEY_WORDS.has(word) || MESSAGE_WORDS.has(word));
+}
+
+/**
+ * Hides the quoted literals of a line of a repository file that may be a value: a line cited as a
+ * problem can hold a secret under a name, or in a place, that no pattern knows
+ * (`createPool('db', 'root', 'abc')`). What a reader needs to follow the line stays: names,
+ * routes, SQL without its values, placeholders, fixed words and very short text. `hidden` holds
+ * the hidden texts, to scrub other text about the line; it is never stored.
+ */
+export function hideLiterals(line: string, mode: RedactionMode): { text: string; hidden: string[] } {
+  const hidden: string[] = [];
+  const kept = new Set<string>();
+  const restore = (text: string) => text.replaceAll(APOSTROPHE_STAND_IN, "'");
+  const hide = (inner: string): string => {
+    if (isHarmlessLiteral(inner)) return inner;
+    hidden.push(restore(inner));
+    return MARK;
+  };
+  const hideNested = (text: string): string => mapLiterals(text, true, (q, inner, closed) => `${q}${hide(inner)}${closed ? q : ''}`);
+  const shown = (q: string, inner: string, before: string, after: string): string => {
+    if (inner.length <= 100 && /^[@\w$./:-]+$/.test(inner) && !isTokenLike(inner)) {
+      // In JSON and YAML the names are quoted too. In code such a name can be the secret of a table.
+      if (NAMES_SOMETHING.test(before) || (mode === 'output' && /^\s*:/.test(after) && !/[0-9]/.test(inner))) {
+        kept.add(inner);
+        return inner;
+      }
+    }
+    if (SQL.test(inner)) return hideNested(inner).replace(/([=<>(,]\s{0,20})([0-9][\w.]{3,})/g, (_whole, head: string, value: string) => `${head}${hide(value)}`);
+    // Text between placeholders is hidden piece by piece, and so are the literals inside them.
+    if (q === '`') return inner.split(/(\$\{[^{}]*\})/).map((part, i) => (i % 2 === 1 ? hideNested(part) : hide(part))).join('');
+    return hide(inner);
+  };
+  const source = line.replace(APOSTROPHE, APOSTROPHE_STAND_IN);
+  const text = mapLiterals(source, true, (q, inner, closed, start) => {
+    const end = start + inner.length + 2;
+    return `${q}${shown(q, inner, source.slice(Math.max(0, start - 40), start), source.slice(end, end + 20))}${closed ? q : ''}`;
+  });
+  // A quote inside a regular expression or a comment shifts which quotes belong together: a
+  // single word left between two quotes is then the inside of a literal.
+  const rest = text.replace(/(?<=(["'`]))(?![.+=:?&|<>!*$])[^\s"'`(),;[\]{}]+(?=\1)/g, (inner) => (kept.has(inner) ? inner : hide(inner)));
+  return { text: restore(rest), hidden };
+}
+
 /** Files whose lines are code, where an unquoted value after a name is an expression. */
 const CODE_FILE = /\.(?:[cm]?[jt]sx?|vue|svelte|html?|s?css|py|rb|go|rs|java|kt|scala|swift|php|cs|c|h|cc|cpp|hpp|sql)$/i;
 

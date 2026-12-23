@@ -77,6 +77,50 @@ describe('model source review keeps no secret of the file it cites', () => {
     expect(JSON.stringify(result)).not.toContain('hunter2');
   });
 
+  // Names no pattern knows, and arguments that have no name at all.
+  it.each([
+    [`const signer = '${VALUE}';`, "const signer = '[redacted]';"],
+    [`if (req.body.code === '${VALUE}') return admin();`, "if (req.body.code === '[redacted]') return admin();"],
+    [`const pool = mysql.createPool('localhost', 'svc', '${VALUE}');`, "const pool = mysql.createPool('localhost', 'svc', '[redacted]');"],
+    [`login('admin', "${VALUE}");`, `login('admin', "[redacted]");`],
+    [`const hash = crypto.createHmac('sha256', '${VALUE}').digest('hex');`, "const hash = crypto.createHmac('sha256', '[redacted]').digest('hex');"],
+    [`jwt.sign(payload, '${VALUE}', { algorithm: 'HS256' });`, "jwt.sign(payload, '[redacted]', { algorithm: 'HS256' });"],
+    [`/* don't */ login('admin', '${VALUE}'); // it's bad`, "/* don't */ login('admin', '[redacted]'); // it's bad"],
+    ['connect(`${host}/${VALUE}?${q}`);'.replace('${VALUE}', VALUE), 'connect(`${host}[redacted]${q}`);'],
+    [`db.query("SELECT id FROM users WHERE name = '" + name + "' AND code = '${VALUE}'");`, `db.query("SELECT id FROM users WHERE name = '" + name + "[redacted]");`],
+  ])('hides the value and keeps the line readable: %s', async (line, expected) => {
+    const result = await review('server.js', `${line}\n`, line, { title: `Uses ${VALUE}`, explanation: `The value ${VALUE} is in the call.`, remediation: `Rotate "${VALUE}".` });
+    const observation = result.observations[0]!;
+    expect(JSON.stringify(result)).not.toContain('hunter2');
+    expect(observation.evidence[0]!.data.text).toBe(expected);
+    expect(observation.evidence[0]!.redactions).toContain("secret-like values in the model's text about this line");
+    expect(observation.observed).toBe('The value [redacted] is in the call.');
+  });
+
+  it('a quote in a regular expression does not uncover the literals after it', async () => {
+    const line = `const x = s.replace(/'/g, ""); login('admin', '${VALUE}');`;
+    expect(JSON.stringify(await review('server.js', line, line))).not.toContain('hunter2');
+  });
+
+  it('a value on another line of the cited call, repeated by the model', async () => {
+    const result = await review('server.js', `const pool = createPool(\n  'db.internal',\n  '${VALUE}',\n);\n`, 'const pool = createPool(', { explanation: `The pool is opened with ${VALUE} on the db.internal host.` });
+    expect(result.observations[0]!.observed).toBe('The pool is opened with [redacted] on the db.internal host.');
+  });
+
+  it.each([
+    ['server.js', "app.post('/api/v1/users/:id', requireAuth('admin'), save);"],
+    ['server.js', "res.setHeader('Access-Control-Allow-Origin', '*');"],
+    ['server.js', "const vm = require('node:vm'); vm.run(req.body['snippet'], req.get('origin'));"],
+    ['server.js', "return res.status(401).json({ error: 'Invalid username or password' });"],
+    ['server.js', 'db.query(`SELECT * FROM orders WHERE owner = \'${req.query.owner}\'`);'],
+    ['server.js', "el.innerHTML = '<b>' + location.hash + '</b>';"],
+    ['config.json', '"allowOrigins": "*", "debug": true'],
+  ])('keeps names, routes and fixed words: %s: %s', async (path, line) => {
+    const result = await review(path, line, line);
+    expect(result.observations[0]!.evidence[0]!.data.text).toBe(line);
+    expect(result.observations[0]!.evidence[0]!.redactions).toEqual([]);
+  });
+
   it('removes a value of several words whole', () => {
     expect(redactText('<password>one two</password>', 'output').text).toBe('<password>[redacted]</password>');
     expect(redactText('FROM node:22\nENV DB_PASSWORD one two\nENV NODE_ENV production\nENV DB_PASSWORD $FROM_BUILD', 'output').text).toBe(

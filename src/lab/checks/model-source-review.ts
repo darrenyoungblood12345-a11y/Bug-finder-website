@@ -5,7 +5,7 @@ import type { ModelClient } from '../../core/ports.ts';
 import { checkResultSchema, SEVERITIES } from '../contract.ts';
 import type { CheckRef, CheckResultV1, ObservationV1, Severity } from '../contract.ts';
 import type { SourceFile, SourceReviewer, SourceReviewInput } from '../ports.ts';
-import { modeForFile, redactText, redactWindow, valueScrubber } from '../redact.ts';
+import { hideLiterals, modeForFile, redactText, redactWindow, valueScrubber } from '../redact.ts';
 import type { Scrubber } from '../redact.ts';
 import { clipText, elapsedMs, EXPORT_IGNORE_NOTE, isExportIgnore, noVerdictResult, omittedCoverage, sourceCoverage } from './common.ts';
 
@@ -221,28 +221,56 @@ function prepareScrubbers(file: ReviewedFile): { prose: Scrubber; line: Scrubber
 /** One line of the file as kept in a result. */
 function safeLine(text: string, file: ReviewedFile): { text: string; redactions: string[] } {
   const scrub = prepareScrubbers(file).line;
+  const mode = modeForFile(file.path);
   let scrubbed = 0;
+  let hidden = 0;
   const result = redactWindow(text, EXCERPT_MAX, (window) => {
-    const redacted = redactText(window, modeForFile(file.path));
+    const redacted = redactText(window, mode);
     const clean = scrub(redacted.text);
     scrubbed = clean.count;
-    return { ...redacted, text: clean.text };
+    // The line was cited as a problem: a literal still in it may be a secret in a shape the redactor does not know.
+    const rest = hideLiterals(clean.text, mode);
+    hidden = rest.hidden.length;
+    return { ...redacted, text: rest.text };
   });
-  return { text: result.text, redactions: [...result.redactions, ...(scrubbed > 0 ? ['a value found to be secret-like elsewhere in the file'] : [])] };
+  return {
+    text: result.text,
+    redactions: [
+      ...result.redactions,
+      ...(scrubbed > 0 ? ['a value found to be secret-like elsewhere in the file'] : []),
+      ...(hidden > 0 ? [`${hidden} other quoted value${hidden === 1 ? '' : 's'} in the line`] : []),
+    ],
+  };
+}
+
+/** A cited call or object often goes on over a few lines, and the model may name a value on any of them. */
+const NEARBY_LINES = 10;
+
+/**
+ * Takes the literals hidden in the cited line (1-based) out of text about it. Of the lines around
+ * it, and of parts of a literal, only what has a digit in it is taken out: words are left alone.
+ */
+function citedValueScrubber(file: ReviewedFile, line: number): Scrubber {
+  const mode = modeForFile(file.path);
+  const cited = hideLiterals(file.lines[line - 1] ?? '', mode).hidden;
+  const nearby = file.lines.slice(Math.max(0, line - 1 - NEARBY_LINES), line + NEARBY_LINES).flatMap((text) => hideLiterals(text, mode).hidden);
+  const parts = nearby.flatMap((value) => [value, ...value.split(/[\s:;,=@&|/?'"`()<>{}[\]]+/)]).filter((part) => /[0-9]/.test(part));
+  return valueScrubber([...cited, ...parts]);
 }
 
 /**
- * Model text about a file, with every value the redactor would remove from that file taken out:
- * a model explaining a hard-coded secret tends to repeat it.
+ * Model text about a cited line, with every value the redactor would remove from its file taken
+ * out, and the literals of the line that were hidden: a model explaining a hard-coded secret tends to repeat it.
  */
-function safeProse(text: string, file: ReviewedFile, max: number): { text: string; changed: boolean } {
+function safeProse(text: string, file: ReviewedFile, cited: Scrubber, max: number): { text: string; changed: boolean } {
   const scrub = prepareScrubbers(file).prose;
   let scrubbed = 0;
   // The reply has no length limit: only a bounded window at its start is scrubbed and redacted.
   // Model prose is not code: an unquoted value in it (`token=abc123`) is the value itself.
   const result = redactWindow(text, max, (window) => {
-    const clean = scrub(window);
-    scrubbed = clean.count;
+    const known = scrub(window);
+    const clean = cited(known.text);
+    scrubbed = known.count + clean.count;
     return redactText(clean.text, 'prose');
   });
   return { text: result.text, changed: scrubbed > 0 || result.removed.length > 0 };
@@ -325,9 +353,10 @@ function buildObservation({ claim, file, key, line: best }: MatchedClaim): Obser
   // The cited line is repository text and the rest is model text about it: both may repeat a
   // value hard-coded in the file, so both go through the shared redactor before they are kept.
   const line = safeLine(lines[best - 1] ?? '', file);
+  const cited = citedValueScrubber(file, best);
   let proseChanged = false;
   const prose = (text: string, max: number): string => {
-    const safe = safeProse(text, file, max);
+    const safe = safeProse(text, file, cited, max);
     proseChanged ||= safe.changed;
     return safe.text;
   };
