@@ -339,6 +339,9 @@ function withdrawResolution(records: Records, finding: Finding, samples: Sample[
   const run = closedBy ?? store.getRunUnscoped(finding.lastSeenRunId) ?? store.getRunUnscoped(finding.firstRunId);
   if (!run) return;
   const title = catalogTitle(finding.checkId);
+  // A review requested after the one that was named for the fix can have reported it on an older commit.
+  const latest = projection.problems.at(-1)?.run ?? store.getRunUnscoped(finding.lastSeenRunId);
+  const seenSince = finding.status === 'open' || (closedBy !== null && latest !== null && latest.createdAt > closedBy.createdAt);
   const why = closedBy ? whyNoFix(records, finding, title, closedBy, samples, projection) : named === null ? 'no run is named for it' : `run ${named}, which was named for it, is not on record any more`;
   store.addFindingEvent({
     findingId: finding.id,
@@ -346,7 +349,7 @@ function withdrawResolution(records: Records, finding: Finding, samples: Sample[
     runId: run.id,
     observationId: null,
     type: 'verification_withdrawn',
-    detail: `${WITHDRAWS_RESOLUTION}this was recorded as ${resolvedWords(finding.kind)}${closedBy ? ` by the run on commit ${shortSha(closedBy.commitSha)}` : ''}, but the evidence on record does not show it is: ${why}. So the finding is not settled any more. The problem was not seen again; run the check "${title}" again on the newest commit to find out.`,
+    detail: `${WITHDRAWS_RESOLUTION}this was recorded as ${resolvedWords(finding.kind)}${closedBy ? ` by the run on commit ${shortSha(closedBy.commitSha)}` : ''}, but the evidence on record does not show it is: ${why}. So the finding is not settled any more. ${seenSince ? 'This is not a new observation of the problem' : 'The problem was not seen again'}; run the check "${title}" again on the newest commit to find out.`,
   });
 }
 

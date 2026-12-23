@@ -243,6 +243,21 @@ describe('a finding resolved on less than the rule asks for requires verificatio
     expect(r.events(finding).map((e) => e.type)).toEqual(['opened', 'verified_fixed', 'verified_fixed']);
   });
 
+  it('does not say that the problem was not seen again when a later review saw it on an older commit', () => {
+    const w = world();
+    const r = records(w);
+    const seen = r.run(C1, cookieResult('fail'));
+    const old = r.run(C3, cookiePass(null));
+    const late = r.run(C2, cookieResult('fail'));
+    const finding = r.finding(seen, cookieResult('fail'), old, [['verified_fixed', old], ['observed_again', late]]);
+    r.settle();
+    expect(r.now(finding)).toMatchObject({ status: 'verification_required', resolvedRunId: null, lastSeenRunId: late.id });
+    const last = r.events(finding).at(-1)!;
+    expect(last).toMatchObject({ type: 'verification_withdrawn', runId: old.id });
+    expect(last.detail).not.toContain('was not seen again');
+    expect(last.detail).toContain('This is not a new observation of the problem; run the check');
+  });
+
   it('even when no run and no event is named for it', () => {
     const w = world();
     const r = records(w);
