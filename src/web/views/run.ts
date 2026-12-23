@@ -45,6 +45,8 @@ function writingBlock(e: EvidenceRecord): SafeHtml | null {
   const text = textField(e, 'text');
   if (e.type !== 'note' || model === null || userType === null || field === null || text === null) return null;
   const input = textField(e, 'input');
+  // Words the lab put after a text that was too short to look for: not the model's.
+  const added = textField(e, 'text_added_by_lab');
   const inLogs = e.data.in_logs;
   return html`<div class="evidence evidence--writing">
     <p>
@@ -57,6 +59,7 @@ function writingBlock(e: EvidenceRecord): SafeHtml | null {
           : html`<span class="badge badge--noverdict">Not evaluated</span>`}
     </p>
     <blockquote class="writing" dir="auto">${text}</blockquote>
+    ${added === null ? '' : html`<p class="muted">The lab added the words at its end, "${added}", so that the text could be looked for.</p>`}
   </div>`;
 }
 

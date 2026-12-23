@@ -33,6 +33,12 @@ describe('input-logging evidence on the run page', () => {
     expect(note(false)).toContain('Marker not found in the captured output');
   });
 
+  it('regression: says which words of a writing are the lab\'s and not the model\'s', () => {
+    const data = { model: 'm', user_type: 'New user', field: 'title', text: 'hello test entry <1>', in_logs: false };
+    expect(evidenceBlock(record('note', { ...data, text_added_by_lab: 'test entry <1>' })).toString()).toContain('The lab added the words at its end, "test entry &lt;1&gt;"');
+    expect(evidenceBlock(record('note', data)).toString()).not.toContain('The lab added');
+  });
+
   it('says when a writing was not evaluated', () => {
     const out = evidenceBlock(record('note', { model: 'm', user_type: 'New user', field: 'title', text: 'hello', in_logs: null })).toString();
     expect(out).toContain('Not evaluated');
