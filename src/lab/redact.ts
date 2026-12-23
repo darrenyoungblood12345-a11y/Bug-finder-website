@@ -794,6 +794,15 @@ const APOSTROPHE = /(?<=[a-z]{2}|\bI)'(?=(?:t|s|re|ll|ve|d|m)\b(?!'))/gi;
 const APOSTROPHE_STAND_IN = '\ue000';
 const UNQUOTED_SETTING = /^(\s*(?:export\s+|-\s+)?[\w.-]{1,100}\s{0,20}[=:]\s{0,20})([^\s"'`#]+)(?=\s|$)/;
 
+/** `sid=`: a name in one of the usual spellings, with its value still to come. */
+const NAME_OF_NEXT = /^(?:[a-z]{1,20}(?:[A-Z][a-z]{1,20}){0,4}|[A-Z]{1,20})(?:[_.-][A-Za-z]{1,20}){0,4}=$/;
+
+/** `; Path=/; SameSite=Lax`: how a cookie is set, which is what a finding about it is about. */
+function isCookieAttribute(part: string): boolean {
+  const [name = '', ...value] = part.split('=');
+  return part.trim() === '' || (COOKIE_ATTRIBUTES.has(name.trim().toLowerCase()) && /^[\w./:, +-]{0,60}$/.test(value.join('=')) && !value.some(isTokenLike));
+}
+
 /** Whether a quoted text in code can be shown: it is a route, a fact or a name, or made of words that hold no value. */
 export function isHarmlessLiteral(inner: string): boolean {
   // A placeholder names a value. One with a literal in it is left in, and so is not harmless.
@@ -804,7 +813,7 @@ export function isHarmlessLiteral(inner: string): boolean {
   if (isMarker(text) || KEPT_WORDS.has(text.toLowerCase()) || TYPE_NAMES.has(text) || FIXED_WORD.test(text) || /^[-=_*.,:;|/<>()[\]{}+\s]+$/.test(text)) return true;
   // A number alone can be a PIN; `sha256` and `utf-8` say how something is done.
   if (/^[a-z]{2}/i.test(text) && TECHNICAL_WORD.test(text)) return true;
-  if (FACT.test(text)) return true;
+  if (FACT.test(text) || NAME_OF_NEXT.test(text) || (text.includes(';') && text.split(';').every(isCookieAttribute))) return true;
   const address = PLAIN_ADDRESS.exec(text);
   if (address) return !(address[1] ?? '').split('/').some(isOpaquePart);
   if (/^(?:<\/?[a-z][a-z0-9]{0,20}>\s*)+$/i.test(text)) return true;
@@ -839,6 +848,9 @@ export function hideLiterals(line: string, mode: RedactionMode): { text: string;
         return inner;
       }
     }
+    // `sid=abc; Path=/` in one piece: only the value of the cookie goes.
+    const cookie = /^([\w.-]{1,64}=)([^;]*)(;.*)$/.exec(inner);
+    if (cookie && (cookie[3] ?? '').split(';').every(isCookieAttribute)) return `${cookie[1]}${hide(cookie[2] ?? '')}${cookie[3]}`;
     if (SQL.test(inner)) return hideNested(inner).replace(/([=<>(,]\s{0,20})([0-9][\w.]{3,})/g, (_whole, head: string, value: string) => `${head}${hide(value)}`);
     // Text between placeholders is hidden piece by piece, and so are the literals inside them.
     if (q === '`') return inner.split(/(\$\{[^{}]*\})/).map((part, i) => (i % 2 === 1 ? hideNested(part) : hide(part))).join('');

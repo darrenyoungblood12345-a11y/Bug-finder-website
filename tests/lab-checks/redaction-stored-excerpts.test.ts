@@ -87,6 +87,7 @@ describe('model source review keeps no secret of the file it cites', () => {
     [`login('admin', "${VALUE}");`, `login('admin', "[redacted]");`],
     [`const hash = crypto.createHmac('sha256', '${VALUE}').digest('hex');`, "const hash = crypto.createHmac('sha256', '[redacted]').digest('hex');"],
     [`jwt.sign(payload, '${VALUE}', { algorithm: 'HS256' });`, "jwt.sign(payload, '[redacted]', { algorithm: 'HS256' });"],
+    [`res.setHeader('Set-Cookie', ['sid=${VALUE}; Path=/; Secure', '${VALUE}']);`, "res.setHeader('Set-Cookie', ['sid=[redacted]; Path=/; Secure', '[redacted]']);"],
     [`/* don't */ login('admin', '${VALUE}'); // it's bad`, "/* don't */ login('admin', '[redacted]'); // it's bad"],
     ['connect(`${host}/${VALUE}?${q}`);'.replace('${VALUE}', VALUE), 'connect(`${host}[redacted]${q}`);'],
     [`db.query("SELECT id FROM users WHERE name = '" + name + "' AND code = '${VALUE}'");`, `db.query("SELECT id FROM users WHERE name = '" + name + "[redacted]");`],
@@ -152,6 +153,8 @@ describe('model source review keeps no secret of the file it cites', () => {
     ['server.js', "fetch('http://pay.example.com:8080/v1/charge'); connect('db.internal');"],
     ['server.js', "res.sendFile(path.join(__dirname, 'uploads', req.params.name));"],
     ['server.js', "window.addEventListener('message', run); if (process.env.NODE_ENV !== 'production') debug();"],
+    ['server.js', "res.writeHead(200, { 'Set-Cookie': `sid=${id}; Path=/; SameSite=Lax` });"],
+    ['server.js', "res.setHeader('Set-Cookie', 'sid=' + id + '; Path=/; Max-Age=3600; Secure');"],
     ['users.ts', "@Get('users/:id') find(id: string) { return this.users.find(id); }"],
   ])('keeps names, routes and fixed words: %s: %s', async (path, line) => {
     const result = await review(path, line, line, { explanation: `This is a problem: ${line.trim()}` });
@@ -165,6 +168,8 @@ describe('model source review keeps no secret of the file it cites', () => {
     ["fetch('https://api.example.com/v1/users?key=abc123xyz');", 'abc123xyz'],
     ["unlock('471199');", '471199'],
     ["login('root', '4.17-hunter2');", '4.17-hunter2'],
+    ["login('root', '; Path=aZ3kP9qL2mN8xR4tV7wY1b');", 'aZ3kP9qL2mN8xR4tV7wY1b'],
+    ["login('root', 'c2VjcmV0LWtleQ=');", 'c2VjcmV0LWtleQ'],
   ])('hides a value that only starts like an address or a version: %s', async (line, value) => {
     expect(JSON.stringify(await review('server.js', line, line, { explanation: `The value ${value} is in the file.` }))).not.toContain(value);
   });
