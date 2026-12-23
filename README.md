@@ -694,10 +694,12 @@ Every value in `.env.example` is a placeholder.
 - A source finding is only shown as no longer flagged when the review read its file in full. A
   symbolic link to a directory or out of the repository, and files that `.gitattributes` keeps out of
   GitHub's archives (`export-ignore`), can hide any file, so in a repository with them source
-  findings stay open unless the pattern names one source file. A `.gitattributes` that also keeps
-  itself out of the archive cannot be noticed: files it hides then look deleted.
-- A finding that has been observed on more than about 60 different commits can no longer be
-  resolved automatically, because commit relations are only computed for a bounded set.
+  findings stay open unless the pattern names one source file. Before a review closes a source
+  finding because it did not flag it, the website also asks GitHub whether the archive may have
+  been made without the file. While GitHub cannot say, the finding stays open.
+- At most 60 questions about commits and files go to GitHub each time a review is recorded. What
+  is left, or was not answered, is asked again later, so a finding can stay open for some minutes
+  (up to a day after repeated failures) although a newer commit passed.
 - Old snapshots are not cleaned up yet.
 - Only one application stack is supported by the assertion checks.
 - The session-cookie check gives a verdict only when the page the sign-in leads to (its

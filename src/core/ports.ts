@@ -265,7 +265,7 @@ export interface Store {
   listProjectsWithFindings(options?: { userId?: string; notSettledUnder?: number }): Array<Pick<Project, 'id' | 'userId' | 'mode'>>;
   /** Records that every finding of the project was settled under `rule`. Evidence stored later takes that back. */
   markFindingsSettled(projectId: string, rule: number): void;
-  /** What is known of files that source reviews of a commit did not mention. */
+  /** What is known of files that source reviews of a commit did not mention (see GitHubProvider.filesInArchive). */
   listArchiveFiles(projectId: string): ArchiveFileRecord[];
   /**
    * Records what GitHub said about a file of a commit. From then on every reader is given a file
@@ -463,6 +463,12 @@ export interface GitHubProvider {
   prepareSnapshot(userId: string, repo: RepoRef, sha: string): Promise<{ snapshotId: string }>;
   /** Removes a prepared snapshot. Safe to call twice. */
   discardSnapshot(snapshotId: string): Promise<void>;
+  /**
+   * For files that a source review of this commit did not mention: whether the commit still has
+   * them, and whether the archive the review read held them. Asked only when a finding would be
+   * closed on that silence. Left out where there is nobody to ask (fixture mode).
+   */
+  filesInArchive?(userId: string, repo: RepoRef, sha: string, paths: string[]): Promise<Map<string, ArchiveFileState>>;
 }
 
 // =======================================================================================
@@ -715,6 +721,8 @@ export interface ReviewService {
    * two projects; what is left is done by a later call. Never throws.
    */
   settleFindings?(options?: { userId?: string; budgetMs?: number }): void;
+  /** One poller tick: asks GitHub, for one project, what its findings still wait for. Never throws. */
+  catchUp?(): Promise<void>;
   /** Both runs must belong to the same project and to this user, otherwise null. */
   compareRuns(userId: string, baseRunId: string, headRunId: string): RunComparison | null;
 }

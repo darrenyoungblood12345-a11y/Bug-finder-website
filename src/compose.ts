@@ -193,6 +193,7 @@ export function composeServices(config: AppConfig, overrides: ServiceOverrides =
 
   let timer: NodeJS.Timeout | null = null;
   let ticking = false;
+  let catchingUp = false;
 
   return {
     config,
@@ -218,6 +219,13 @@ export function composeServices(config: AppConfig, overrides: ServiceOverrides =
       if (timer) return;
       timer = setInterval(() => {
         reviews.settleFindings?.({ budgetMs: SETTLE_PER_POLL_MS });
+        // GitHub can take long to answer; the runs are followed meanwhile.
+        if (!catchingUp && reviews.catchUp) {
+          catchingUp = true;
+          void reviews.catchUp().finally(() => {
+            catchingUp = false;
+          });
+        }
         if (ticking) return;
         ticking = true;
         reviews.syncActiveRuns().finally(() => {

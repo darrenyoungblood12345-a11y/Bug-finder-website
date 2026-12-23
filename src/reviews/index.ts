@@ -172,10 +172,12 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
   const clock = deps.clock ?? systemClock;
   const logger = deps.logger ?? silentLogger;
   const now = (): string => clock.now().toISOString();
-  const relations = createRelationResolver({ store, github, logger });
+  const relations = createRelationResolver({ store, github, logger, now: () => clock.now().getTime() });
   const warn = (message: string): void => logger.warn(`reviews: ${message}`);
   /** Brings the findings of one project in line with what is stored, all of them or, if that fails, none. */
   const settle = (project: Pick<Project, 'id' | 'userId'>): void => store.transaction(() => settleProject(store, project, warn), { immediate: true });
+  /** Whether every project was given a turn to ask what its findings wait for, since this process started. */
+  let everyProjectWaits = false;
 
   /*
    * Snapshots are stored by digest, so runs of the same commit share one file. A snapshot is
@@ -739,6 +741,18 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
         }
       } catch (err) {
         logger.error(`reviews: the stored findings could not be brought in line with their evidence: ${errorLabel(err)}`);
+      }
+    },
+
+    async catchUp(): Promise<void> {
+      try {
+        if (!everyProjectWaits) {
+          for (const project of store.listProjectsWithFindings()) if (project.mode === mode) relations.catchUpLater(project, 0);
+          everyProjectWaits = true;
+        }
+        await relations.catchUp(settle);
+      } catch (err) {
+        logger.error(`reviews: the questions stored findings wait for could not be asked: ${errorLabel(err)}`);
       }
     },
 
