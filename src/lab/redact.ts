@@ -253,7 +253,7 @@ function looksLikeValue(word: string): boolean {
 
 /** Words with a digit in them that say how a secret is made or kept, and versions and amounts. */
 const TECHNICAL =
-  'sha-?\\d+|md5|hs\\d+|rs\\d+|es\\d+|aes-?\\d+|rsa-?\\d+|argon2(?:id?)?|pbkdf2|base-?\\d+(?:url)?|utf-?\\d+|latin1|x509|oauth-?\\d|http-?\\d|v?\\d+(?:\\.\\d+)*|\\d+(?:ms|sec|min|kb|mb|px|bits?|st|nd|rd|th)';
+  'sha-?\\d+|md5|hs\\d+|rs\\d+|es\\d+|aes-?\\d+|rsa-?\\d+|argon2(?:id?)?|pbkdf2|base-?\\d+(?:url)?|utf-?\\d+|latin1|x509|oauth-?\\d|http-?\\d|v?\\d+(?:\\.\\d+)*|\\d+(?:ms|sec|min|kb|mb|px|bits?|bytes?|st|nd|rd|th)';
 const TECHNICAL_WORD = new RegExp(`^(?:${TECHNICAL})$`, 'i');
 /** The same with plain words joined to it: `sha256-hashed`, `12-character`. */
 const TECHNICAL_COMPOUND = new RegExp(`^(?:${TECHNICAL})(?:[-_][a-z]+)*$`, 'i');
@@ -269,6 +269,9 @@ function isSpokenValue(word: string): boolean {
   if (bare.length < 6 || !/[A-Za-z]/.test(bare) || !/[0-9@#$%^*!]/.test(bare)) return false;
   // A placeholder, something in brackets, a path, a URL, `name=value`.
   if (/^[$%#{([<./~]|:\/\/|^[A-Za-z_-]+=/i.test(bare)) return false;
+  // Where the value is read from (`process.env.SECRET2`), or the name of a field with a number (`X-Api-Key2`).
+  if (/^(?:process|import|req|request|config|settings|env|this|self)\.[\w.$]+$/i.test(bare)) return false;
+  if (/[a-z][_-][a-z]/i.test(bare) && isKeyName(bare.replace(/[0-9]{1,2}$/, ''))) return false;
   return !TECHNICAL_COMPOUND.test(bare) && !FILE_LINE_NAME.test(bare.replace(/(?::\d+){1,2}$/, ''));
 }
 
@@ -308,9 +311,11 @@ function removeKeyEnds(text: string, found: (value: string) => void): string {
 export function redactText(input: string, mode: RedactionMode = 'output'): Redacted {
   const counts = new Map<Kind, number>();
   const removed: string[] = [];
-  const note = (kind: Kind, value: string) => {
+  /** `alone`: the part of the value that text about it may repeat without the rest. */
+  const note = (kind: Kind, value: string, alone = '') => {
     counts.set(kind, (counts.get(kind) ?? 0) + 1);
     if (value) removed.push(value);
+    if (alone && alone !== value) removed.push(alone);
   };
   let text = input;
 
@@ -320,7 +325,10 @@ export function redactText(input: string, mode: RedactionMode = 'output'): Redac
   });
   text = removeKeyEnds(text, (value) => note('private_key', value));
   text = text.replace(URL_CREDENTIALS, (_whole, scheme: string, userinfo: string) => {
-    note('url_credentials', userinfo);
+    const [user = '', ...password] = userinfo.split(':');
+    const secret = password.join(':');
+    // In `postgres://postgres:postgres@db` it is only the word that names the server and the user.
+    note('url_credentials', userinfo, secret === user || onlyPlaceholders(secret) ? '' : secret);
     return `${scheme}${MARK}@`;
   });
   text = text.replace(COOKIE_HEADER, (whole, name: string, sep: string, rest: string) => {
@@ -376,13 +384,17 @@ export function redactText(input: string, mode: RedactionMode = 'output'): Redac
       if (mode === 'prose' && !quoted && !looksLikeValue(inner)) continue;
       let end = m.index + whole.length;
       let removedValue = inner;
+      let alone = '';
       if (mode === 'output' && !quoted && sep.trim() === ':') {
         REST_OF_LINE.lastIndex = end;
         end += REST_OF_LINE.exec(text)?.[0].length ?? 0;
         removedValue = text.slice(m.index + whole.length - value.length, end);
+        // What follows can be a comment or the next pair (`"pin": 4711, "port": 80`). In a sentence
+        // (`password: must be long`) the first word is not the value.
+        if (isSpokenValue(inner) || /^\s*(?:[,;#]|\/\/)/.test(removedValue.slice(inner.length))) alone = inner;
         NAMED_VALUE.lastIndex = end;
       }
-      note('named_value', removedValue);
+      note('named_value', removedValue, alone);
       out += `${text.slice(from, m.index)}${quote}${name}${quote}${sep}${quoted ? `${first}${MARK}${first}` : MARK}`;
       from = end;
     }
@@ -416,9 +428,12 @@ export function redactText(input: string, mode: RedactionMode = 'output'): Redac
       const quoted = QUOTES.has(value[0] ?? '');
       const inner = quoted ? value.slice(1, -1) : value;
       // In output a quoted value of any kind is taken out. In prose it may be the name of a token.
-      const isValue = quoted
-        ? /[A-Za-z0-9]{3}/.test(inner) && !isMarker(inner) && !isKeyName(inner) && (mode === 'output' || (!/\s/.test(inner) && looksLikeValue(inner)))
-        : isSpokenValue(inner);
+      // "Pin lodash@4.17.21" is advice: a PIN itself is only digits.
+      const isValue = /^pin\s/i.test(whole)
+        ? quoted && /^[0-9]{3,12}$/.test(inner)
+        : quoted
+          ? /[A-Za-z0-9]{3}/.test(inner) && !isMarker(inner) && !isKeyName(inner) && (mode === 'output' || (!/\s/.test(inner) && looksLikeValue(inner)))
+          : isSpokenValue(inner);
       if (!isValue) {
         // The word may itself be the name in front of a value: `token password abc123`.
         SPOKEN_VALUE.lastIndex = start - gap.length;
@@ -736,6 +751,41 @@ const MESSAGE_WORDS = new Set(
 /** Fixed words of a language, a protocol or a library: algorithms, encodings, methods, types, header names. */
 const FIXED_WORD =
   /^(?:\*|get|post|put|patch|delete|head|options|hex|ascii|binary|buffer|use strict|localhost|127\.0\.0\.1|0\.0\.0\.0|lax|strict|same-origin|no-store|no-cache|nosniff|aes-\d+-[a-z]{3}|(?:text|application|image|multipart)\/[a-z0-9.+-]+|(?:x|access-control|content|cache|cross-origin|strict|www|referrer|permissions|accept|user|if|set)(?:-[a-z]+)+)$/i;
+/**
+ * What findings are about and no secret looks like: a version (`^4.17.4`; a number without a dot
+ * can be a PIN), published ports and addresses (`5432:5432`, `0.0.0.0/0`), an amount or a time
+ * (`500mb`, `365d`), a TLS version or a cipher (`TLSv1.1`, `RC4-SHA`).
+ */
+const FACT = new RegExp(
+  `^(?:${[
+    '[\\^~<>=]{0,2} ?v?\\d{1,8}(?:\\.(?:\\d{1,8}|x|\\*)){1,3}(?:[-+.](?:alpha|beta|rc|pre|preview|next|canary|dev|snapshot|final|release|lts|slim|alpine|incompatible)(?:[.-]?\\d{1,4}){0,2})?',
+    '(?:\\d{1,3}(?:\\.\\d{1,3}){3}(?:\\/\\d{1,2}|(?::\\d{1,5}){1,2})|\\d{2,5}:\\d{2,5})(?:\\/(?:tcp|udp))?',
+    '\\d{1,5} ?(?:ms|[smhdwy]|secs?|seconds?|mins?|minutes?|hours?|days?|weeks?|months?|years?|[kmg]i?b?|bytes|px|%)',
+    '(?:tls|ssl)v?\\d(?:[._]\\d)?(?:_method)?',
+    '(?:rc4|3?des3?|aes-?\\d{3})(?:-[a-z]{2,6}\\d{0,3}){0,3}',
+  ].join('|')})$`,
+  'i',
+);
+/** The host of an address, under an ending that says it is one, or the address of a machine. */
+const HOST = '(?:localhost|\\d{1,3}(?:\\.\\d{1,3}){3}|(?:[a-z0-9-]{1,63}\\.){1,6}(?:com|org|net|io|dev|app|co|ai|eu|uk|de|fr|es|it|nl|example|test|invalid|local|internal))';
+/** An address without a user name or a query, which are where one holds a secret. Its path is looked at by itself. */
+const PLAIN_ADDRESS = new RegExp(`^(?:(?:https?|wss?)://)?${HOST}(?::\\d{1,5})?((?:/[\\w.:*-]{0,40}){0,12})$`, 'i');
+
+/** A part of a path in an address that may be a key: a web hook has one there. */
+function isOpaquePart(part: string): boolean {
+  return isTokenLike(part) || (part.length > 8 && /[0-9]/.test(part));
+}
+
+/** What stands before a value that names one of a known set: an image, an action, a role, an event, a folder, a route. */
+const NAMES_A_KIND = new RegExp(
+  `(?:${[
+    '(?<![\\w-])["\']?(?:image|uses|runs-on|kind|roles?|acl|NODE_ENV|algorithms?|ciphers?|[\\w-]{0,30}(?:version|protocols?|_type))["\']?\\s{0,20}(?:[:=]|[!=]==?)\\s{0,20}\\[?',
+    '\\.(?:addEventListener|on|once|emit)\\(',
+    '\\bpath\\.(?:join|resolve)\\([^()]*',
+    '@(?:Get|Post|Put|Patch|Delete|All|Controller|(?:Get|Post|Put|Patch|Delete|Request)Mapping)\\(',
+  ].join('|')})$`,
+  'i',
+);
 /** What stands before a literal that names a module, a property, a parameter or a cookie. */
 const NAMES_SOMETHING = /(?:\brequire\s?\(\s?|\bimport\s?\(?\s?|\bfrom\s|[A-Za-z0-9_$)\]]\[\s?|\.(?:cookie|get|has|header|param|getenv|getItem|getHeader|getParameter)\s?\(\s?)$/;
 const SQL = /^\s*(?:select\s|insert\s+into\s|update\s+\S+\s+set\s|delete\s+from\s)/i;
@@ -744,8 +794,17 @@ const APOSTROPHE = /(?<=[a-z]{2}|\bI)'(?=(?:t|s|re|ll|ve|d|m)\b(?!'))/gi;
 const APOSTROPHE_STAND_IN = '\ue000';
 const UNQUOTED_SETTING = /^(\s*(?:export\s+|-\s+)?[\w.-]{1,100}\s{0,20}[=:]\s{0,20})([^\s"'`#]+)(?=\s|$)/;
 
-/** Whether a quoted text in code can be shown: it is a route or a name, or made of words that hold no value. */
-function isHarmlessLiteral(inner: string): boolean {
+/** `sid=`: a name in one of the usual spellings, with its value still to come. */
+const NAME_OF_NEXT = /^(?:[a-z]{1,20}(?:[A-Z][a-z]{1,20}){0,4}|[A-Z]{1,20})(?:[_.-][A-Za-z]{1,20}){0,4}=$/;
+
+/** `; Path=/; SameSite=Lax`: how a cookie is set, which is what a finding about it is about. */
+function isCookieAttribute(part: string): boolean {
+  const [name = '', ...value] = part.split('=');
+  return part.trim() === '' || (COOKIE_ATTRIBUTES.has(name.trim().toLowerCase()) && /^[\w./:, +-]{0,60}$/.test(value.join('=')) && !value.some(isTokenLike));
+}
+
+/** Whether a quoted text in code can be shown: it is a route, a fact or a name, or made of words that hold no value. */
+export function isHarmlessLiteral(inner: string): boolean {
   // A placeholder names a value. One with a literal in it is left in, and so is not harmless.
   const text = inner.replace(/\$\{[^{}"'`]*\}/g, '').trim();
   // Too short to be worth hiding, or to be told from an ordinary letter or number in other text.
@@ -754,6 +813,9 @@ function isHarmlessLiteral(inner: string): boolean {
   if (isMarker(text) || KEPT_WORDS.has(text.toLowerCase()) || TYPE_NAMES.has(text) || FIXED_WORD.test(text) || /^[-=_*.,:;|/<>()[\]{}+\s]+$/.test(text)) return true;
   // A number alone can be a PIN; `sha256` and `utf-8` say how something is done.
   if (/^[a-z]{2}/i.test(text) && TECHNICAL_WORD.test(text)) return true;
+  if (FACT.test(text) || NAME_OF_NEXT.test(text) || (text.includes(';') && text.split(';').every(isCookieAttribute))) return true;
+  const address = PLAIN_ADDRESS.exec(text);
+  if (address) return !(address[1] ?? '').split('/').some(isOpaquePart);
   if (/^(?:<\/?[a-z][a-z0-9]{0,20}>\s*)+$/i.test(text)) return true;
   if (/^\.{0,2}\/[\w.:*/-]*$/.test(text)) return !text.split('/').some(isTokenLike);
   const words = text.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
@@ -764,7 +826,8 @@ function isHarmlessLiteral(inner: string): boolean {
  * Hides the quoted literals of a line of a repository file that may be a value: a line cited as a
  * problem can hold a secret under a name, or in a place, that no pattern knows
  * (`createPool('db', 'root', 'abc')`). What a reader needs to follow the line stays: names,
- * routes, SQL without its values, placeholders, fixed words and very short text. `hidden` holds
+ * routes, plain addresses, versions and amounts, SQL without its values, placeholders, fixed words
+ * and very short text. `hidden` holds
  * the hidden texts, to scrub other text about the line; it is never stored.
  */
 export function hideLiterals(line: string, mode: RedactionMode): { text: string; hidden: string[] } {
@@ -780,11 +843,14 @@ export function hideLiterals(line: string, mode: RedactionMode): { text: string;
   const shown = (q: string, inner: string, before: string, after: string): string => {
     if (inner.length <= 100 && /^[@\w$./:-]+$/.test(inner) && !isTokenLike(inner)) {
       // In JSON and YAML the names are quoted too. In code such a name can be the secret of a table.
-      if (NAMES_SOMETHING.test(before) || (mode === 'output' && /^\s*:/.test(after) && !/[0-9]/.test(inner))) {
+      if (NAMES_SOMETHING.test(before) || NAMES_A_KIND.test(before) || (mode === 'output' && /^\s*:/.test(after) && !/[0-9]/.test(inner))) {
         kept.add(inner);
         return inner;
       }
     }
+    // `sid=abc; Path=/` in one piece: only the value of the cookie goes.
+    const cookie = /^([\w.-]{1,64}=)([^;]*)(;.*)$/.exec(inner);
+    if (cookie && (cookie[3] ?? '').split(';').every(isCookieAttribute)) return `${cookie[1]}${hide(cookie[2] ?? '')}${cookie[3]}`;
     if (SQL.test(inner)) return hideNested(inner).replace(/([=<>(,]\s{0,20})([0-9][\w.]{3,})/g, (_whole, head: string, value: string) => `${head}${hide(value)}`);
     // Text between placeholders is hidden piece by piece, and so are the literals inside them.
     if (q === '`') return inner.split(/(\$\{[^{}]*\})/).map((part, i) => (i % 2 === 1 ? hideNested(part) : hide(part))).join('');
@@ -799,7 +865,7 @@ export function hideLiterals(line: string, mode: RedactionMode): { text: string;
   // single word left between two quotes is then the inside of a literal.
   const rest = text.replace(/(?<=(["'`]))(?![.+=:?&|<>!*$])[^\s"'`(),;[\]{}]+(?=\1)/g, (inner) => (kept.has(inner) ? inner : hide(inner)));
   // `SIGNER=abc123` in a settings file has no quotes.
-  const settled = mode === 'output' ? rest.replace(UNQUOTED_SETTING, (whole, head: string, value: string) => (isSpokenValue(value) ? `${head}${hide(value)}` : whole)) : rest;
+  const settled = mode === 'output' ? rest.replace(UNQUOTED_SETTING, (whole, head: string, value: string) => (isSpokenValue(value) && !NAMES_A_KIND.test(head) ? `${head}${hide(value)}` : whole)) : rest;
   return { text: restore(settled), hidden };
 }
 

@@ -666,10 +666,10 @@ Every value in `.env.example` is a placeholder.
   redactor (`src/lab/redact.ts`) that removes values after secret-like names, credentials in
   URLs, authorization values, cookie values, tokens in known formats, long token-like strings
   and email addresses. A line cited by a source check also loses every quoted text that is not a
-  name, a route or a fixed word, and the model's text about it loses the same values. It is
-  conservative but pattern based: a secret in an unusual shape (an ordinary word after
-  "password", an unquoted value in a comment) can still get through, so checks prefer a file
-  and line or a count to raw text.
+  name, a route, a plain address, a version or a fixed word, and the model's text about it loses
+  the same values. It is conservative but pattern based: a secret in an unusual shape (an
+  ordinary word after "password", an unquoted value in a comment) can still get through, so
+  checks prefer a file and line or a count to raw text.
 - A project agent or personal agent is named by the website from ids it has already
   authorized, never from anything a user sent. The agent manager can only create a home with such a name from the
   operator's template; neither the browser nor an agent can choose a path, a command, a
@@ -692,7 +692,7 @@ Every value in `.env.example` is a placeholder.
   so it can miss cookies built in unusual ways, and in code written without semicolons a
   nearby statement that mentions `HttpOnly` can suppress a flag. It says so in every result.
 - A source finding is only shown as no longer flagged when the review read its file in full. A
-  symbolic link that may lead to a directory, and files that `.gitattributes` keeps out of
+  symbolic link to a directory or out of the repository, and files that `.gitattributes` keeps out of
   GitHub's archives (`export-ignore`), can hide any file, so in a repository with them source
   findings stay open unless the pattern names one source file. A `.gitattributes` that also keeps
   itself out of the archive cannot be noticed: files it hides then look deleted.

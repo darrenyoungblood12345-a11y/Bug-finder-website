@@ -87,6 +87,7 @@ describe('model source review keeps no secret of the file it cites', () => {
     [`login('admin', "${VALUE}");`, `login('admin', "[redacted]");`],
     [`const hash = crypto.createHmac('sha256', '${VALUE}').digest('hex');`, "const hash = crypto.createHmac('sha256', '[redacted]').digest('hex');"],
     [`jwt.sign(payload, '${VALUE}', { algorithm: 'HS256' });`, "jwt.sign(payload, '[redacted]', { algorithm: 'HS256' });"],
+    [`res.setHeader('Set-Cookie', ['sid=${VALUE}; Path=/; Secure', '${VALUE}']);`, "res.setHeader('Set-Cookie', ['sid=[redacted]; Path=/; Secure', '[redacted]']);"],
     [`/* don't */ login('admin', '${VALUE}'); // it's bad`, "/* don't */ login('admin', '[redacted]'); // it's bad"],
     ['connect(`${host}/${VALUE}?${q}`);'.replace('${VALUE}', VALUE), 'connect(`${host}[redacted]${q}`);'],
     [`db.query("SELECT id FROM users WHERE name = '" + name + "' AND code = '${VALUE}'");`, `db.query("SELECT id FROM users WHERE name = '" + name + "[redacted]");`],
@@ -97,6 +98,26 @@ describe('model source review keeps no secret of the file it cites', () => {
     expect(observation.evidence[0]!.data.text).toBe(expected);
     expect(observation.evidence[0]!.redactions).toContain("secret-like values in the model's text about this line");
     expect(observation.observed).toBe('The value [redacted] is in the call.');
+  });
+
+  // Regression: only the whole of what was removed was taken out of the model's text, so the
+  // password of an address, or a value with a comment or another pair after it, stayed in there.
+  it.each([
+    ['.env', `DATABASE_URL=postgres://app:${VALUE}@db/shop`],
+    ['compose.yml', `    BROKER: amqp://app:${VALUE}@mq:5672`],
+    ['server.js', `connect(\`mongodb://app:${VALUE}@\${host}/shop\`);`],
+    ['config/app.yml', `  password: ${VALUE}  # rotate me`],
+    ['config.json', `  "token": ${VALUE}, "port": 8080,`],
+  ])('a value the model repeats without what stands around it: %s: %s', async (path, line) => {
+    const result = await review(path, `${line}\n`, line, { title: `Uses ${VALUE}`, explanation: `Anyone who can read the file learns that it is ${VALUE}, and can sign in.` });
+    expect(JSON.stringify(result)).not.toContain('hunter2');
+  });
+
+  it.each([
+    ['.env', 'DATABASE_URL=postgres://postgres:postgres@db/shop', 'The postgres user has a default password.'],
+    ['README.md', 'Password: must be at least 8 characters', 'Nothing says it must be checked.'],
+  ])('leaves a word alone that is not the value: %s: %s', async (path, line, explanation) => {
+    expect((await review(path, `${line}\n`, line, { explanation })).observations[0]!.observed).toBe(explanation);
   });
 
   it('a quote in a regular expression does not uncover the literals after it', async () => {
@@ -118,10 +139,39 @@ describe('model source review keeps no secret of the file it cites', () => {
     ['server.js', "el.innerHTML = '<b>' + location.hash + '</b>';"],
     ['config.json', '"allowOrigins": "*", "debug": true'],
     ['compose.yml', '    privileged: true'],
+    // Regression: what these findings are about was hidden, in the line and in the explanation.
+    ['package.json', '    "lodash": "^4.17.4",'],
+    ['Gemfile', "ruby '2.7.1'"],
+    ['compose.yml', '      - "5432:5432"'],
+    ['compose.yml', '    image: postgres:9.6-alpine'],
+    ['deploy.yaml', '          image: "registry.example.com/shop:v1.2"'],
+    ['ci.yml', '      - uses: some/action@v35'],
+    ['main.tf', '  cidr_blocks = ["0.0.0.0/0", "10.0.0.0/8"]'],
+    ['main.tf', '  acl           = "public-read"'],
+    ['server.js', "tls.createServer({ minVersion: 'TLSv1.1', ciphers: 'RC4-SHA' });"],
+    ['server.js', "jwt.sign(payload, key, { expiresIn: '365d' }); app.use(json({ limit: '500mb' }));"],
+    ['server.js', "fetch('http://pay.example.com:8080/v1/charge'); connect('db.internal');"],
+    ['server.js', "res.sendFile(path.join(__dirname, 'uploads', req.params.name));"],
+    ['server.js', "window.addEventListener('message', run); if (process.env.NODE_ENV !== 'production') debug();"],
+    ['server.js', "res.writeHead(200, { 'Set-Cookie': `sid=${id}; Path=/; SameSite=Lax` });"],
+    ['server.js', "res.setHeader('Set-Cookie', 'sid=' + id + '; Path=/; Max-Age=3600; Secure');"],
+    ['users.ts', "@Get('users/:id') find(id: string) { return this.users.find(id); }"],
   ])('keeps names, routes and fixed words: %s: %s', async (path, line) => {
-    const result = await review(path, line, line);
+    const result = await review(path, line, line, { explanation: `This is a problem: ${line.trim()}` });
     expect(result.observations[0]!.evidence[0]!.data.text).toBe(line);
     expect(result.observations[0]!.evidence[0]!.redactions).toEqual([]);
+    expect(result.observations[0]!.observed).toBe(`This is a problem: ${line.trim()}`);
+  });
+
+  it.each([
+    ["notify('https://hooks.example.com/services/T02AB3CDE/B04FGH5JK/a1b2c3d4e5f6a7b8');", 'a1b2c3d4e5f6a7b8'],
+    ["fetch('https://api.example.com/v1/users?key=abc123xyz');", 'abc123xyz'],
+    ["unlock('471199');", '471199'],
+    ["login('root', '4.17-hunter2');", '4.17-hunter2'],
+    ["login('root', '; Path=aZ3kP9qL2mN8xR4tV7wY1b');", 'aZ3kP9qL2mN8xR4tV7wY1b'],
+    ["login('root', 'c2VjcmV0LWtleQ=');", 'c2VjcmV0LWtleQ'],
+  ])('hides a value that only starts like an address or a version: %s', async (line, value) => {
+    expect(JSON.stringify(await review('server.js', line, line, { explanation: `The value ${value} is in the file.` }))).not.toContain(value);
   });
 
   it('removes a value of several words whole', () => {

@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { chmod, lstat, mkdir, open, readdir, realpath } from 'node:fs/promises';
+import { chmod, lstat, mkdir, open, readdir, readlink, realpath } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import { entries } from 'tar';
 import { JobFailure } from './ports.ts';
 import type { SourceFile } from './ports.ts';
-import { EXPORT_IGNORE } from './checks/common.ts';
+import { EXPORT_IGNORE, LINK_TO_FILE } from './checks/common.ts';
 
 // ---------------------------------------------------------------------------------------
 // Reading source files
@@ -75,6 +75,32 @@ function isLockFile(name: string): boolean {
   return LOCK_FILES.has(lower) || lower.endsWith('.lock');
 }
 
+/** Far longer than any real one: each part of it is looked up. */
+const MAX_LINK_TARGET = 1000;
+
+/**
+ * Whether the symbolic link at `rel`, a path below `root`, leads to a regular file below `root`.
+ * No other link is followed on the way: what lies behind one is not known.
+ */
+async function leadsToFile(root: string, rel: string, target: string): Promise<boolean> {
+  if (target.length > MAX_LINK_TARGET || path.posix.isAbsolute(target)) return false;
+  const at = rel.split('/').slice(0, -1);
+  let isFile = false;
+  for (const part of target.split('/')) {
+    if (part === '' || part === '.') continue;
+    if (isFile) return false;
+    if (part === '..') {
+      if (at.pop() === undefined) return false;
+      continue;
+    }
+    at.push(part);
+    const info = await lstat(path.join(root, ...at)).catch(() => null);
+    if (!info?.isFile() && !info?.isDirectory()) return false;
+    isFile = info.isFile();
+  }
+  return isFile;
+}
+
 /** Git's own files, which many repositories leave out of their archives. They hold no code. */
 const GIT_FILE = /^\.git(?:attributes|ignore|keep|modules)$/;
 
@@ -124,7 +150,7 @@ async function readSourceFilesUnguarded(dir: string, limits: SourceReadLimits, s
       const abs = path.join(absDir, name);
       const info = await lstat(abs);
       if (info.isSymbolicLink()) {
-        omitted.push({ path: rel, reason: REASON_LINK });
+        omitted.push({ path: rel, reason: (await leadsToFile(dir, rel, await readlink(abs))) ? LINK_TO_FILE : REASON_LINK });
         continue;
       }
       if (info.isDirectory()) {
@@ -298,12 +324,16 @@ async function extractSnapshotUnguarded(options: ExtractOptions): Promise<Extrac
     if ((await readdir(root)).length > 0) throw new Error('extraction directory is not empty');
 
     const summary: ExtractSummary = { entries: 0, files: 0, directories: 0, skipped: 0, bytes: 0, omitted: [] };
-    const skip = (entry: { path: string; type: string }) => {
+    /** Links left out, judged at the end: what they lead to may come after them in the archive. */
+    const links: Array<{ omitted: SourceReadResult['omitted'][number]; target: string }> = [];
+    const skip = (entry: { path: string; type: string; linkpath?: string }) => {
       summary.skipped++;
       const parts = safeParts(entry.path) ?? [entry.path];
       // The reader never looks inside these directories either.
       if (parts.slice(0, -1).some((part) => SKIPPED_DIRS.has(part))) return;
-      summary.omitted.push({ path: parts.join('/'), reason: entry.type === 'SymbolicLink' ? REASON_LINK : REASON_NOT_A_FILE });
+      const omitted = { path: parts.join('/'), reason: entry.type === 'SymbolicLink' ? REASON_LINK : REASON_NOT_A_FILE };
+      summary.omitted.push(omitted);
+      if (entry.type === 'SymbolicLink' && entry.linkpath) links.push({ omitted, target: entry.linkpath });
     };
     const madeDirs = new Set<string>([root]);
     const ensureDir = async (dir: string) => {
@@ -368,6 +398,10 @@ async function extractSnapshotUnguarded(options: ExtractOptions): Promise<Extrac
       throw invalid('The snapshot could not be read as a tar archive.', err);
     } finally {
       input.destroy();
+    }
+    for (const link of links) {
+      throwIfAborted(signal);
+      if (await leadsToFile(root, link.omitted.path, link.target)) link.omitted.reason = LINK_TO_FILE;
     }
     // Explicit modes, so the umask cannot hide the tree from the unprivileged container user.
     for (const dir of madeDirs) {

@@ -25,6 +25,7 @@ describe('secret shapes the redactor removes', () => {
     ["{ clientKey: 'letmein', encryptionKey: 'letmein' }", "{ clientKey: '[redacted]', encryptionKey: '[redacted]' }"],
     ["{ pin: '4711', passcode: 'letmein' }", "{ pin: '[redacted]', passcode: '[redacted]' }"],
     ['SIGNING_KEY=letmein', 'SIGNING_KEY=[redacted]'],
+    ["pin '4711' and password secret-pass-2024", "pin '[redacted]' and password [redacted]"],
   ])('output: %s', (input, expected) => {
     expect(redactedText(input, 'output')).toBe(expected);
   });
@@ -58,6 +59,10 @@ describe('ordinary words are kept', () => {
     'A password 12-character minimum, a token 3600sec lifetime, a secret v1.22.333 file',
     'password %(password1)s, token ${TOKEN_2}, secret (HS256-based), token id=12',
     "args: [ '--password', '--verbose' ]",
+    // Regression: advice and names in a review were hidden as if they were the value.
+    'Pin actions/checkout@v2 to a commit, pin node:22.1-slim and pin "lodash@4.17.21" as well.',
+    'The secret process.env.SECRET2 is not set, the API key X-Api-Key2 is not checked, the token refresh_token2 never expires.',
+    'The secret is 32bytes long.',
     'pinned opinions: spinning, pinpoint 12345, mapping 3 pins',
   ])('%s', (text) => {
     expect(redactText(text, 'output')).toMatchObject({ text, redactions: [] });
