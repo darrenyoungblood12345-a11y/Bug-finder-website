@@ -506,16 +506,19 @@ describe('docker executor', () => {
     for (const call of fake.calls.slice(-8)) expect(call.hadSignal).toBe(false);
   });
 
-  it('sweepLabLeftovers removes this worker\'s and unowned containers and networks, confirms, and never throws', async () => {
+  it('sweepLabLeftovers removes this worker\'s and old unowned containers and networks, confirms, and never throws', async () => {
     const calls: string[][] = [];
-    const removed = { containers: false, networks: false };
+    const removed = { containers: false, networks: false, unowned: false };
+    const hoursAgo = (hours: number) => new Date(Date.now() - hours * 3_600_000).toISOString().replace('Z', '123456Z');
     const run: DockerRun = async (args) => {
       calls.push(args);
       if (args[0] === 'rm') removed.containers = true;
-      if (args[0] === 'network' && args[1] === 'rm') removed.networks = true;
+      if (args[0] === 'network' && args[1] === 'rm') removed[args[2]!.startsWith('d') ? 'unowned' : 'networks'] = true;
+      // Unowned: one from long ago, one that an older worker may be using now, and one of unknown age.
+      if (args[0] === 'network' && args[1] === 'inspect') return { code: 1, stdout: `${'d'.repeat(64)} "${hoursAgo(3)}"\n${'e'.repeat(64)} "${hoursAgo(1)}"\n${'f'.repeat(64)} null\n`, stderr: 'No such network' };
       // Another worker's container is never removed, and stays listed.
       if (args[0] === 'ps') return { code: 0, stdout: `${removed.containers ? '' : `${'a'.repeat(64)} ${OWNER}\n`}${'b'.repeat(64)} someone-else\n`, stderr: '' };
-      if (args[0] === 'network' && args[1] === 'ls') return { code: 0, stdout: removed.networks ? '' : `${'c'.repeat(64)} ${OWNER}\n${'d'.repeat(64)} \n`, stderr: '' };
+      if (args[0] === 'network' && args[1] === 'ls') return { code: 0, stdout: `${removed.networks ? '' : `${'c'.repeat(64)} ${OWNER}\n`}${removed.unowned ? '' : `${'d'.repeat(64)} \n`}${'e'.repeat(64)} \n${'f'.repeat(64)} \n`, stderr: '' };
       return { code: 0, stdout: '', stderr: '' };
     };
     const outcome = await sweepLabLeftovers(run, OWNER);
@@ -525,8 +528,14 @@ describe('docker executor', () => {
       ['ps', '-a', '--no-trunc', '--filter', 'label=bug-finder-lab=1', ...format],
       ['rm', '-f', 'a'.repeat(64)],
       ['network', 'ls', '--no-trunc', '--filter', 'label=bug-finder-lab=1', ...format],
-      ['network', 'rm', 'c'.repeat(64), 'd'.repeat(64)],
+      ['network', 'rm', 'c'.repeat(64)],
       ['ps', '-a', '--no-trunc', '--filter', 'label=bug-finder-lab=1', ...format],
+      ['network', 'ls', '--no-trunc', '--filter', 'label=bug-finder-lab=1', ...format],
+      // Then the unowned ones, by age.
+      ['ps', '-a', '--no-trunc', '--filter', 'label=bug-finder-lab=1', ...format],
+      ['network', 'ls', '--no-trunc', '--filter', 'label=bug-finder-lab=1', ...format],
+      ['network', 'inspect', '--format', '{{.Id}} {{json .Created}}', 'd'.repeat(64), 'e'.repeat(64), 'f'.repeat(64)],
+      ['network', 'rm', 'd'.repeat(64)],
       ['network', 'ls', '--no-trunc', '--filter', 'label=bug-finder-lab=1', ...format],
     ]);
 
@@ -537,7 +546,7 @@ describe('docker executor', () => {
         return { code: 0, stdout: '', stderr: '' };
       }, OWNER),
     ).toEqual({ found: { containers: 0, networks: 0 }, removed: { containers: 0, networks: 0 }, confirmed: true, answered: true });
-    expect(empty.map((a) => a[0])).toEqual(['ps', 'network', 'ps', 'network']);
+    expect(empty.map((a) => a[0])).toEqual(['ps', 'network', 'ps', 'network', 'ps', 'network']);
 
     await expect(
       sweepLabLeftovers(async () => {

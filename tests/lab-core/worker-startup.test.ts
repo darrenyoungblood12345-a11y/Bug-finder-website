@@ -141,6 +141,32 @@ describe('lab worker startup', () => {
     expect(first.worker.engine.status(first.jobId)?.state).toBe('complete');
   });
 
+  it('regression: a second worker leaves the review of an older one, which puts no owner on its containers, alone', async () => {
+    const docker = stateDocker();
+    docker.containers.set('aaaaaaaaaaaa', { 'bug-finder-lab': '1', 'bug-finder-job': 'abcdefabcdef' });
+    docker.networks.set('bbbbbbbbbbbb', { 'bug-finder-lab': '1', 'bug-finder-job': 'abcdefabcdef' });
+    const worker = await startWorker({ config: configFor(temps.make()), logger: quiet, sourceReviewer: null, trafficWriters: [], run: docker.run });
+    workers.push(worker);
+    expect(docker.containers.size + docker.networks.size).toBe(2);
+    expect(worker.engine.health().ok).toBe(true);
+  });
+
+  it('regression: a start that loses its lock while it sweeps gives Docker no further command and recovers no job', async () => {
+    const config = configFor(temps.make());
+    mkdirSync(config.jobsDir, { recursive: true });
+    const owner: LockProbe = { pid: 400, bootId: () => 'boot-a', procStart: (p) => String(p), pidExists: () => true };
+    const docker = stateDocker((args) => {
+      if (args[0] !== 'ps') return undefined;
+      docker.containers.set('aaaaaaaaaaaa', { 'bug-finder-lab': '1' });
+      fs.rmSync(path.join(config.jobsDir, 'worker.lock'));
+      acquireWorkerLock(config.jobsDir, owner);
+      return undefined;
+    });
+    await expect(startWorker({ config, logger: quiet, sourceReviewer: null, trafficWriters: [], run: docker.run })).rejects.toThrow(WorkerLockError);
+    expect(docker.calls).toHaveLength(1);
+    expect(JSON.parse(readFileSync(path.join(config.jobsDir, 'worker.lock'), 'utf8')).pid).toBe(400);
+  });
+
   it('regression: a start whose lock another starter takes over right after it took it stops before touching jobs or Docker', async () => {
     const config = configFor(temps.make());
     mkdirSync(config.jobsDir, { recursive: true });

@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { chmod, copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as sleepFor } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -56,6 +56,12 @@ export interface DockerExecutorOptions {
    * directories. The worker passes its lock's owner key. Defaults to one derived from workDir.
    */
   owner?: string;
+  /**
+   * Whether this process still is that owner: the worker's lock on its jobs directory. Asked
+   * again before every command of a sweep of all that carries the owner's name, which stops when
+   * it is not: another worker with the same name may have work in progress. Default: always.
+   */
+  held?: () => boolean;
   /** How long to wait before trying an unconfirmed cleanup again. Default 30 s. */
   cleanupRetryMs?: number;
   /**
@@ -79,6 +85,11 @@ export interface DockerExecutor extends JobExecutor {
   recoverLeftovers(): Promise<{ docker: CleanupOutcome; scratchRemoved: number }>;
   /** Runs the pending cleanup retries now. For tests; the executor schedules them itself. */
   retryCleanup(): Promise<void>;
+  /**
+   * Looks for what appeared after its cleanup, and for unlabelled leftovers that are old enough
+   * by now. For tests; after recoverLeftovers the executor does it every few minutes.
+   */
+  lookForStrays(): Promise<void>;
   /** Stops background retries. */
   close(): void;
 }
@@ -87,6 +98,9 @@ const OUTPUT_CAP = 256 * 1024;
 const CLI_TIMEOUT_MS = 30_000;
 const CLEANUP_RETRY_MS = 30_000;
 const ABORT_RECHECK_MS = 5_000;
+const LOOK_FOR_STRAYS_MS = 5 * 60_000;
+/** Older than any job can be: the longest LAB_JOB_TIMEOUT_MS is one hour. */
+const OLDER_THAN_ANY_JOB_MS = 2 * 60 * 60_000;
 /** The most an app check waits for the cleanup of an earlier check of its job, and how often it looks. */
 const EARLIER_CLEANUP_MS = 15_000;
 const EARLIER_LOOK_MS = 2_000;
@@ -157,6 +171,8 @@ const JOB_LABEL_KEY = 'bug-finder-job';
 export const OWNER_LABEL_KEY = 'bug-finder-worker';
 const DOCKER_ID = /^[0-9a-f]{12,64}$/;
 const OWNER_KEY = /^[0-9a-z-]{1,64}$/;
+/** What the job label of a check holds. */
+const CHECK_SUFFIX = /^[0-9a-f]{12}$/;
 
 /**
  * The job network: no route out (`--internal`), and, with gateway mode `isolated`, no
@@ -282,21 +298,60 @@ export async function removeInScope(run: DockerRun, scope: CleanupScope): Promis
   };
 }
 
-/**
- * The scope of a worker-wide sweep: everything this worker (`owner`) created, plus lab
- * resources with no owner label at all, which only a version from before owner labels
- * created.
- */
+/** The scope of a worker-wide sweep: everything this worker (`owner`) created. */
 export function workerScope(owner: string): CleanupScope {
-  return { label: LAB_LABEL, owner: (value) => value === owner || value === '' };
+  return { label: LAB_LABEL, owner: (value) => value === owner };
+}
+
+/** Which of `ids` Docker created longer ago than any job can run. Those of unknown age are not among them. */
+async function olderThanAnyJob(run: DockerRun, kind: ResourceKind, ids: string[]): Promise<string[]> {
+  const inspect = kind === 'containers' ? ['container', 'inspect'] : ['network', 'inspect'];
+  try {
+    // One that is gone by now makes the command fail, and it still prints the others.
+    const { stdout } = await run([...inspect, '--format', '{{.Id}} {{json .Created}}', ...ids], { timeoutMs: CLI_TIMEOUT_MS });
+    const old = new Set<string>();
+    for (const line of stdout.split('\n')) {
+      const [, id, created] = /^([0-9a-f]+) "([^"]+)"$/.exec(line.trim()) ?? [];
+      const at = created ? Date.parse(created) : Number.NaN;
+      if (id && at > 0 && Date.now() - at > OLDER_THAN_ANY_JOB_MS) old.add(id);
+    }
+    return ids.filter((id) => old.has(id));
+  } catch {
+    return [];
+  }
 }
 
 /**
- * Removes every container and network this worker ever created, and unowned ones from
- * earlier versions. Meant for worker startup, before any job runs. Never throws.
+ * Removes lab containers and networks without an owner label. Only versions from before that
+ * label created such, and one of them may be running a review on this Docker right now, so only
+ * what is older than any job is taken. The rest is left for a later look. Never throws.
+ */
+export async function removeOldUnowned(run: DockerRun): Promise<Pick<CleanupOutcome, 'found' | 'removed'>> {
+  const scope: CleanupScope = { label: LAB_LABEL, owner: (value) => value === '' };
+  const counts = { found: { containers: 0, networks: 0 }, removed: { containers: 0, networks: 0 } };
+  for (const kind of ['containers', 'networks'] as const) {
+    const ids = await listIds(run, kind, scope);
+    const old = ids && ids.length > 0 ? await olderThanAnyJob(run, kind, ids) : [];
+    if (old.length === 0) continue;
+    await tryRun(run, kind === 'containers' ? ['rm', '-f', ...old] : ['network', 'rm', ...old]);
+    const left = await listIds(run, kind, scope);
+    counts.found[kind] = old.length;
+    counts.removed[kind] = left === null ? 0 : old.filter((id) => !left.includes(id)).length;
+  }
+  return counts;
+}
+
+/**
+ * Removes every container and network this worker ever created, and old unowned ones from
+ * earlier versions. Whether it is confirmed says nothing of those: what is not this worker's
+ * must not keep it from working. Meant for worker startup, before any job runs. Never throws.
  */
 export async function sweepLabLeftovers(run: DockerRun, owner: string): Promise<CleanupOutcome> {
-  return removeInScope(run, workerScope(owner));
+  const own = await removeInScope(run, workerScope(owner));
+  if (!own.answered) return own;
+  const unowned = await removeOldUnowned(run);
+  const sum = (a: CleanupCounts, b: CleanupCounts) => ({ containers: a.containers + b.containers, networks: a.networks + b.networks });
+  return { ...own, found: sum(own.found, unowned.found), removed: sum(own.removed, unowned.removed) };
 }
 
 function hardeningFlags(docker: WorkerConfig['docker']): string[] {
@@ -343,6 +398,8 @@ const LEGACY_SCRATCH = /^job-[0-9A-Za-z]{6}$/;
 /** Something in Docker that is not confirmed gone, found by a label. */
 interface Leftover {
   scope: CleanupScope;
+  /** Runs the commands of its cleanup. */
+  run: DockerRun;
   /** Everything this worker created, so never looked at while a job runs. Otherwise what one check created. */
   workerWide: boolean;
   /** Whether Docker answered the last look. */
@@ -384,6 +441,12 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
   const retryMs = options.cleanupRetryMs ?? CLEANUP_RETRY_MS;
   const recheckMs = options.abortRecheckMs ?? ABORT_RECHECK_MS;
   const logger = options.logger;
+  const held = options.held ?? (() => true);
+  /** For sweeps of all that carries the owner's name. Refuses every command once this worker is not the owner any more. */
+  const ownerRun: DockerRun = async (args, opts) => {
+    if (!held()) throw new Error('this worker lost its lock');
+    return run(args, opts);
+  };
 
   /**
    * What is not confirmed gone, by label. While there is any the executor is not ready, so the
@@ -395,6 +458,9 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
   const closing = new AbortController();
   /** Directories of finished jobs that could not be removed. Retried, and not ready until gone, like `pending`. */
   const scratchLeft = new Set<string>();
+  /** The job labels of the checks that run, or are being cleaned up, now. */
+  const inUse = new Set<string>();
+  let strayTimer: NodeJS.Timeout | null = null;
   let activeJobs = 0;
   /**
    * The worker-wide recovery under way, if any. It removes everything that carries this
@@ -464,7 +530,12 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
 
   /** The entry of everything this worker (`owner`) created, for a sweep that keeps jobs out. */
   function workerWide(answered: boolean, scratchOnly = false): Leftover {
-    return { scope: workerScope(owner), workerWide: true, answered, creating: 0, notBefore: 0, nextLook: performance.now() + retryMs, scratchOnly };
+    return { scope: workerScope(owner), run: ownerRun, workerWide: true, answered, creating: 0, notBefore: 0, nextLook: performance.now() + retryMs, scratchOnly };
+  }
+
+  /** The entry of what one check created, or may still create. */
+  function ofCheck(suffix: string, entryRun: DockerRun): Leftover {
+    return { scope: { label: `${JOB_LABEL_KEY}=${suffix}` }, run: entryRun, workerWide: false, answered: true, creating: 0, notBefore: 0, nextLook: 0 };
   }
 
   function warnUnconfirmed(outcome: CleanupOutcome): void {
@@ -482,9 +553,9 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
    */
   function look(entry: Leftover, named: string[][] = []): Promise<CleanupOutcome> {
     const pass = async () => {
-      for (const args of named) await tryRun(run, args);
+      for (const args of named) await tryRun(entry.run, args);
       const nothingToCome = entry.creating === 0 && performance.now() >= entry.notBefore;
-      const outcome = await removeInScope(run, entry.scope);
+      const outcome = await removeInScope(entry.run, entry.scope);
       entry.looking = undefined;
       entry.answered = outcome.answered;
       entry.settling = outcome.confirmed;
@@ -511,8 +582,9 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     const network = `bf-${suffix}-net`;
     const app = `bf-${suffix}-app`;
     const probe = `bf-${suffix}-probe`;
-    const scope = { label: `${JOB_LABEL_KEY}=${suffix}` };
-    const entry: Leftover = { scope, workerWide: false, answered: true, creating: 0, notBefore: 0, nextLook: 0 };
+    const entry = ofCheck(suffix, run);
+    const { label } = entry.scope;
+    inUse.add(suffix);
     return {
       network,
       app,
@@ -534,7 +606,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
             const now = performance.now();
             if (!answered) entry.notBefore = now + recheckMs;
             entry.nextLook = Math.max(now, entry.notBefore);
-            if (pending.has(scope.label)) scheduleRetry();
+            if (pending.has(label)) scheduleRetry();
           });
         // The check stops waiting when its time is up. The command is left to end by itself: its
         // answer is what tells that nothing more is being created.
@@ -544,11 +616,13 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
         let done = false;
         const removal = look(entry, [['rm', '-f', app], ['rm', '-f', probe], ['network', 'rm', network]]).then((outcome) => {
           done = true;
+          // Gone, or in `pending` from here on.
+          inUse.delete(suffix);
           if (!outcome.confirmed) warnUnconfirmed(outcome);
         });
         await waitAtMost(removal, ms);
         // It goes on, and until it is done nothing is confirmed.
-        if (!done) pending.set(scope.label, entry);
+        if (!done) pending.set(label, entry);
       },
     };
   }
@@ -572,6 +646,31 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     }
   }
 
+  /**
+   * Finds what no cleanup is waiting for any more: Docker can finish creating something long
+   * after the command that asked for it, or the worker, was gone. What carries this worker's name
+   * and belongs to no check that runs now gets a cleanup of its own. Never throws.
+   */
+  async function lookForStrays(): Promise<void> {
+    const suffixes = new Set<string>();
+    const listing = ['--filter', `label=${OWNER_LABEL_KEY}=${owner}`, '--format', `{{.Label "${JOB_LABEL_KEY}"}}`];
+    for (const args of [['ps', '-a', ...listing], ['network', 'ls', ...listing]]) {
+      const result = await ownerRun(args, { timeoutMs: CLI_TIMEOUT_MS }).catch(() => null);
+      for (const line of result?.code === 0 ? result.stdout.split('\n') : []) if (CHECK_SUFFIX.test(line.trim())) suffixes.add(line.trim());
+    }
+    for (const suffix of suffixes) {
+      const entry = ofCheck(suffix, ownerRun);
+      // A recovery under way removes them all itself.
+      if (closed || recovery || inUse.has(suffix) || pending.has(entry.scope.label)) continue;
+      pending.set(entry.scope.label, entry);
+      const { found, removed } = await look(entry);
+      if (found.containers + found.networks === 0) continue;
+      logger?.warn(`found ${found.containers} container(s) and ${found.networks} network(s) that appeared after their check was over; confirmed removed ${removed.containers} and ${removed.networks}`);
+    }
+    await removeOldUnowned(ownerRun);
+    await removeStaleScratch('unowned');
+  }
+
   /** Never throws. Returns whether the directory is gone. */
   async function removeScratch(dir: string): Promise<boolean> {
     try {
@@ -583,25 +682,39 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     }
   }
 
+  /** Whether a scratch directory was last changed longer ago than any job can run. */
+  async function scratchIsOld(dir: string): Promise<boolean> {
+    try {
+      return Date.now() - (await stat(dir)).mtimeMs > OLDER_THAN_ANY_JOB_MS;
+    } catch {
+      return false;
+    }
+  }
+
   /**
-   * Removes this worker's scratch directories (and pre-owner-prefix ones). Only as part of
-   * recoverWorker, which keeps jobs out. `done` is false when any may be left. Never throws.
+   * Removes scratch directories: those from before the owner prefix, which may be those of an
+   * older worker that still runs, once they are older than any job; and with `all` this worker's
+   * own, only as part of recoverWorker, which keeps jobs out. `done` is false when any of its own
+   * may be left. Never throws.
    */
-  async function removeStaleScratch(): Promise<{ removed: number; done: boolean }> {
+  async function removeStaleScratch(which: 'all' | 'unowned'): Promise<{ removed: number; done: boolean }> {
     let names: string[];
     try {
       names = await readdir(workDir);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { removed: 0, done: true };
-      logger?.warn('could not list the scratch directories; the worker takes no new job until a retry can');
+      if (which === 'all') logger?.warn('could not list the scratch directories; the worker takes no new job until a retry can');
       return { removed: 0, done: false };
     }
     let removed = 0;
     let done = true;
     for (const name of names) {
-      if (!name.startsWith(scratchPrefix) && !LEGACY_SCRATCH.test(name)) continue;
-      if (await removeScratch(path.join(workDir, name))) removed++;
-      else done = false;
+      const dir = path.join(workDir, name);
+      const own = name.startsWith(scratchPrefix);
+      if (own ? which !== 'all' : !LEGACY_SCRATCH.test(name) || !(await scratchIsOld(dir))) continue;
+      if (!held()) return { removed, done: false };
+      if (own ? await removeScratch(dir) : await rm(dir, { recursive: true, force: true }).then(() => true, () => false)) removed++;
+      else if (own) done = false;
     }
     return { removed, done };
   }
@@ -618,14 +731,14 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     if (!pending.has(scope.label)) pending.set(scope.label, workerWide(true));
     const sweep = async () => {
       try {
-        const outcome = await removeInScope(run, scope);
+        const outcome = await sweepLabLeftovers(ownerRun, owner);
         if (!outcome.confirmed) {
           pending.set(scope.label, workerWide(outcome.answered));
           warnUnconfirmed(outcome);
           scheduleRetry();
           return { docker: outcome, scratchRemoved: 0 };
         }
-        const scratch = await removeStaleScratch();
+        const scratch = await removeStaleScratch('all');
         if (scratch.done) {
           pending.delete(scope.label);
         } else {
@@ -972,6 +1085,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     readiness() {
       if (pending.size === 0 && scratchLeft.size === 0) return { ok: true, detail: null };
       const entries = [...pending.values()];
+      if (!held()) return { ok: false, detail: 'This worker does not hold the lock of its jobs directory any more, so it takes no new work. Stop it, or start it again.' };
       if (entries.every((entry) => entry.scratchOnly)) {
         return { ok: false, detail: 'Files of an earlier job could not be removed from the lab\'s scratch directory. Cleanup is being retried.' };
       }
@@ -988,6 +1102,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     },
 
     async recoverLeftovers() {
+      strayTimer ??= setInterval(() => void lookForStrays(), LOOK_FOR_STRAYS_MS).unref();
       if (activeJobs === 0) return recoverWorker();
       // Too late to sweep around a running job: retried once it has finished.
       const none = { containers: 0, networks: 0 };
@@ -999,12 +1114,15 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     },
 
     retryCleanup,
+    lookForStrays,
 
     close() {
       closed = true;
       closing.abort(new Error('lab worker stopping'));
       if (retryTimer) clearTimeout(retryTimer);
       retryTimer = null;
+      if (strayTimer) clearInterval(strayTimer);
+      strayTimer = null;
     },
 
     async execute(job: JobRequestV1, ctx: ExecutionContext): Promise<CheckResultV1[]> {

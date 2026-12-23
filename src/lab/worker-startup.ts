@@ -75,6 +75,7 @@ export async function startWorker(options: WorkerStartOptions): Promise<RunningW
       trafficWriters: options.trafficWriters,
       run: options.run ?? defaultDockerRun(config.docker.bin),
       owner: lock.ownerKey,
+      held: () => lock.held(),
       logger,
     });
     // The job store removes leftover temp files as it opens.
@@ -93,9 +94,11 @@ export async function startWorker(options: WorkerStartOptions): Promise<RunningW
 
     // Containers, networks and scratch directories a crashed or killed run of this worker
     // left behind are removed before any job runs. Only this worker's: another worker's
-    // live review on the same Docker host is left alone.
+    // live review on the same Docker host is left alone. The sweep itself stops as soon as the
+    // lock is lost.
     stillHeld();
     const recovered = await executor.recoverLeftovers();
+    stillHeld();
     const { found, removed } = recovered.docker;
     if (found.containers > 0 || found.networks > 0) {
       logger.warn(`found ${found.containers} leftover container(s) and ${found.networks} network(s); confirmed removed ${removed.containers} and ${removed.networks}`);
@@ -103,7 +106,6 @@ export async function startWorker(options: WorkerStartOptions): Promise<RunningW
     if (!recovered.docker.confirmed) logger.warn(`not ready: ${executor.readiness().detail ?? 'cleanup unconfirmed'}`);
     if (recovered.scratchRemoved > 0) logger.warn(`removed ${recovered.scratchRemoved} stale scratch director${recovered.scratchRemoved === 1 ? 'y' : 'ies'}`);
 
-    stillHeld();
     engine.start();
   } catch (err) {
     executor?.close();

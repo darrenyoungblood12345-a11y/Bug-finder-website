@@ -1,4 +1,4 @@
-import { mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { CHECK_COOKIE_FLAGS_SOURCE, CHECK_INPUT_NOT_LOGGED, CHECK_SESSION_COOKIE_HTTPONLY } from '../../src/checks/catalog.ts';
@@ -18,7 +18,7 @@ afterEach(() => {
   temps.cleanup();
 });
 
-async function setup(run: DockerRun, options: { checks?: CheckRef[]; revision?: string; cleanupRetryMs?: number; abortRecheckMs?: number } = {}) {
+async function setup(run: DockerRun, options: { checks?: CheckRef[]; revision?: string; cleanupRetryMs?: number; abortRecheckMs?: number; held?: () => boolean } = {}) {
   const snapshotDir = temps.make();
   const workDir = path.join(temps.make(), 'work');
   const snapshotId = await writeSnapshot(snapshotDir, options.revision ?? 'demo-shop/rev-2-httponly-set');
@@ -32,6 +32,7 @@ async function setup(run: DockerRun, options: { checks?: CheckRef[]; revision?: 
     run,
     owner: OWNER,
     cleanupRetryMs: options.cleanupRetryMs ?? 60_000,
+    ...(options.held ? { held: options.held } : {}),
     ...(options.abortRecheckMs !== undefined ? { abortRecheckMs: options.abortRecheckMs } : {}),
   });
   executors.push(executor);
@@ -316,6 +317,102 @@ describe('docker executor: cleanup is confirmed, not assumed', () => {
   });
 });
 
+describe('docker executor: a sweep takes only what cannot belong to a running review', () => {
+  const HOUR_MS = 3_600_000;
+  const ago = (hours: number) => new Date(Date.now() - hours * HOUR_MS).toISOString();
+  const unowned = { 'bug-finder-lab': '1', 'bug-finder-job': 'abcdefabcdef' };
+  const owned = (suffix: string) => ({ 'bug-finder-lab': '1', 'bug-finder-worker': OWNER, 'bug-finder-job': suffix });
+
+  it('regression: leaves the containers of a worker from before the owner label alone until no job can be that old', async () => {
+    const docker = stateDocker();
+    docker.containers.set('aaaaaaaaaaaa', unowned);
+    docker.networks.set('bbbbbbbbbbbb', unowned);
+    docker.containers.set('cccccccccccc', unowned);
+    docker.created.set('aaaaaaaaaaaa', ago(1));
+    docker.created.set('bbbbbbbbbbbb', ago(1));
+    docker.created.set('cccccccccccc', ago(5));
+    const { executor } = await setup(docker.run);
+    const { docker: outcome } = await executor.recoverLeftovers();
+    expect(outcome).toMatchObject({ found: { containers: 1, networks: 0 }, removed: { containers: 1, networks: 0 }, confirmed: true });
+    expect([...docker.containers.keys(), ...docker.networks.keys()]).toEqual(['aaaaaaaaaaaa', 'bbbbbbbbbbbb']);
+    // They are not this worker's, so they do not keep it from working.
+    expect(executor.readiness()).toEqual({ ok: true, detail: null });
+
+    await executor.lookForStrays();
+    expect(docker.containers.size + docker.networks.size).toBe(2);
+    docker.created.set('aaaaaaaaaaaa', ago(3));
+    docker.created.set('bbbbbbbbbbbb', ago(3));
+    await executor.lookForStrays();
+    expect(docker.containers.size + docker.networks.size).toBe(0);
+  });
+
+  it('an old unlabelled container that cannot be removed does not keep the worker from working', async () => {
+    const docker = stateDocker((args) => (args[0] === 'rm' ? { code: 1, stdout: '', stderr: 'permission denied' } : undefined));
+    docker.containers.set('aaaaaaaaaaaa', unowned);
+    docker.created.set('aaaaaaaaaaaa', ago(5));
+    const { executor } = await setup(docker.run);
+    expect((await executor.recoverLeftovers()).docker).toMatchObject({ found: { containers: 1 }, removed: { containers: 0 }, confirmed: true });
+    expect(executor.readiness().ok).toBe(true);
+  });
+
+  it('regression: a sweep whose worker lost its lock gives Docker no further command, and removes no files', async () => {
+    let held = true;
+    const docker = stateDocker((args) => {
+      // Another worker takes over while Docker answers the listing.
+      if (args[0] === 'ps') held = false;
+      return undefined;
+    });
+    docker.containers.set('aaaaaaaaaaaa', owned('abcdefabcdef'));
+    const { executor, workDir } = await setup(docker.run, { held: () => held });
+    mkdirSync(path.join(workDir, `job-${OWNER}-Ab12Cd`), { recursive: true });
+    await executor.recoverLeftovers();
+    await executor.retryCleanup();
+    await executor.lookForStrays();
+    expect(docker.calls).toHaveLength(1);
+    expect(docker.containers.size).toBe(1);
+    expect(readdirSync(workDir)).toHaveLength(1);
+    expect(executor.readiness()).toMatchObject({ ok: false, detail: expect.stringContaining('does not hold the lock') });
+  });
+
+  it('regression: finds what Docker finished creating long after its check was cleaned up, and leaves a running check alone', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let probing!: () => void;
+    const started = new Promise<void>((resolve) => (probing = resolve));
+    const docker = stateDocker(async (args) => {
+      if (args[0] !== 'run' || !args.includes('--rm')) return undefined;
+      probing();
+      await gate;
+      return undefined;
+    });
+    const { executor, job } = await setup(docker.run);
+    const running = executor.execute(job, makeContext().ctx);
+    await started;
+    const [app, network] = [[...docker.containers.keys()][0]!, [...docker.networks.keys()][0]!];
+    docker.containers.set('dddddddddddd', owned('0123456789ab'));
+    docker.networks.set('eeeeeeeeeeee', owned('ba9876543210'));
+    await executor.lookForStrays();
+    expect([...docker.containers.keys()]).toEqual([app]);
+    expect([...docker.networks.keys()]).toEqual([network]);
+    expect(executor.readiness().ok).toBe(true);
+    release();
+    expect((await running)[0]?.outcome).toBe('pass');
+  });
+
+  it('is not ready while something it found cannot be removed', async () => {
+    let stuck = true;
+    const docker = stateDocker((args) => (args[0] === 'rm' && stuck ? { code: 1, stdout: '', stderr: 'device or resource busy' } : undefined));
+    const { executor } = await setup(docker.run);
+    docker.containers.set('dddddddddddd', owned('0123456789ab'));
+    await executor.lookForStrays();
+    expect(executor.readiness().ok).toBe(false);
+    stuck = false;
+    await executor.retryCleanup();
+    expect(executor.readiness().ok).toBe(true);
+    expect(docker.containers.size).toBe(0);
+  });
+});
+
 describe('docker executor: the job network keeps the app away from the Docker host', () => {
   it('regression: creates an internal bridge with gateway mode isolated, for IPv4 and IPv6', async () => {
     const docker = stateDocker();
@@ -403,11 +500,15 @@ describe('docker executor: host-side container logs are bounded', () => {
 describe('docker executor: stale scratch directories', () => {
   function seedScratch(workDir: string) {
     mkdirSync(workDir, { recursive: true });
-    for (const name of [`job-${OWNER}-Ab12Cd`, 'job-Zz9yX8', 'job-otherworker00001-Ab12Cd', 'notes', 'job-toolongname1']) {
+    for (const name of [`job-${OWNER}-Ab12Cd`, 'job-Zz9yX8', 'job-Yy8xW7', 'job-otherworker00001-Ab12Cd', 'notes', 'job-toolongname1']) {
       mkdirSync(path.join(workDir, name));
       writeFileSync(path.join(workDir, name, 'server.js'), '// private source\n');
     }
+    // From before the owner prefix: only one that no job can be using any more is a leftover.
+    const longAgo = new Date(Date.now() - 3 * 3_600_000);
+    utimesSync(path.join(workDir, 'job-Zz9yX8'), longAgo, longAgo);
   }
+  const KEPT = ['job-Yy8xW7', 'job-otherworker00001-Ab12Cd', 'job-toolongname1', 'notes'];
 
   it('regression: recovery removes this worker\'s (and pre-upgrade) scratch directories once no container is left', async () => {
     const docker = stateDocker();
@@ -415,7 +516,7 @@ describe('docker executor: stale scratch directories', () => {
     seedScratch(workDir);
     const recovered = await executor.recoverLeftovers();
     expect(recovered.scratchRemoved).toBe(2);
-    expect(readdirSync(workDir).sort()).toEqual(['job-otherworker00001-Ab12Cd', 'job-toolongname1', 'notes']);
+    expect(readdirSync(workDir).sort()).toEqual(KEPT);
   });
 
   it('regression: keeps scratch directories while a container may still use them, and removes them once a retry confirms', async () => {
@@ -424,12 +525,12 @@ describe('docker executor: stale scratch directories', () => {
     const { executor, workDir } = await setup(docker.run);
     seedScratch(workDir);
     expect((await executor.recoverLeftovers()).scratchRemoved).toBe(0);
-    expect(readdirSync(workDir)).toHaveLength(5);
+    expect(readdirSync(workDir)).toHaveLength(6);
 
     down = false;
     await executor.retryCleanup();
     expect(executor.readiness().ok).toBe(true);
-    expect(readdirSync(workDir).sort()).toEqual(['job-otherworker00001-Ab12Cd', 'job-toolongname1', 'notes']);
+    expect(readdirSync(workDir).sort()).toEqual(KEPT);
   });
 
   it('names job scratch directories with the owner, and removes them after the job', async () => {

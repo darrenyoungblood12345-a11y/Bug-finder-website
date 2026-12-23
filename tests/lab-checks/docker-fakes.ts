@@ -76,6 +76,8 @@ export function stateDocker(answer?: (args: string[], opts: { timeoutMs: number;
   const calls: string[][] = [];
   const containers = new Map<string, Record<string, string>>();
   const networks = new Map<string, Record<string, string>>();
+  /** When Docker created something, as it reports it. Without an entry: a moment ago. */
+  const created = new Map<string, string>();
   let counter = 0;
   const newId = () => (++counter).toString(16).padStart(12, '0').replace(/^0/, 'a');
 
@@ -94,8 +96,10 @@ export function stateDocker(answer?: (args: string[], opts: { timeoutMs: number;
     const filter = args[args.indexOf('--filter') + 1]!.replace(/^label=/, '');
     const [key, ...rest] = filter.split('=');
     const value = rest.join('=');
-    const format = args.includes('--format');
-    const lines = [...store].filter(([, labels]) => labels[key!] === value).map(([id, labels]) => (format ? `${id} ${labels['bug-finder-worker'] ?? ''}` : id));
+    const format = args.includes('--format') ? args[args.indexOf('--format') + 1]! : null;
+    const lines = [...store]
+      .filter(([, labels]) => labels[key!] === value)
+      .map(([id, labels]) => (format === null ? id : format.replace('{{.ID}}', id).replace(/\{\{\.Label "([^"]+)"\}\}/g, (_all, label: string) => labels[label] ?? '')));
     return ok(lines.map((line) => `${line}\n`).join(''));
   }
 
@@ -106,6 +110,11 @@ export function stateDocker(answer?: (args: string[], opts: { timeoutMs: number;
     if (opts.signal?.aborted) throw opts.signal.reason;
     const [cmd, sub] = args;
     if (cmd === 'version') return ok('29.0.0\n');
+    if (sub === 'inspect' && (cmd === 'container' || cmd === 'network')) {
+      const store = cmd === 'container' ? containers : networks;
+      const known = args.slice(args.indexOf('--format') + 2).filter((id) => store.has(id));
+      return ok(known.map((id) => `${id} ${JSON.stringify(created.get(id) ?? new Date().toISOString())}\n`).join(''));
+    }
     if (cmd === 'image') return ok('sha256:abc\n');
     if (cmd === 'network' && sub === 'create') {
       networks.set(newId(), labelsOf(args));
@@ -133,5 +142,5 @@ export function stateDocker(answer?: (args: string[], opts: { timeoutMs: number;
     }
     return ok();
   };
-  return { run, calls, containers, networks };
+  return { run, calls, containers, networks, created };
 }

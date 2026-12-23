@@ -572,10 +572,12 @@ Notes from a first install on a small Linux machine:
   checks that start the app.
 - Only one worker may use a jobs directory. The worker holds `worker.lock` in `LAB_JOBS_DIR`
   while it runs and refuses to start if another live worker holds it; a lock left by a crashed
-  worker is taken over. At start-up the worker removes only its own leftover containers
-  (label `bug-finder-worker`, plus unlabelled ones from versions before it) and its own stale
-  scratch directories in `LAB_WORK_DIR`. If Docker does not confirm a cleanup, the worker
-  reports itself not ready and retries until it can.
+  worker is taken over. At start-up, and every few minutes after that, the worker removes only
+  its own leftover containers and networks (label `bug-finder-worker`), and at start-up its own
+  stale scratch directories in `LAB_WORK_DIR`. Those of versions before that label may belong to
+  an older worker that still runs, so they are removed once they are two hours old, longer than
+  any job. If Docker does not confirm the cleanup of its own, the worker reports itself not ready
+  and retries until it can.
 - Only one website may use a database. The website holds `app.db.lock` (`fixture.db.lock` in
   fixture mode) next to the database while it runs, and a second one refuses to start, on any
   port, without touching anything; a lock left by a crashed website is taken over. A version from
