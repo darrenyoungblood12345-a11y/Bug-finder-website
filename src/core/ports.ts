@@ -120,7 +120,12 @@ export interface Store {
   close(): void;
 
   // ---- users --------------------------------------------------------------------------
-  /** Creates the user on first sign-in, otherwise updates login and display name. */
+  /**
+   * Creates the user on first sign-in, otherwise updates login and display name. The user of a
+   * GitHub id is that of the instance on record (see `bindGitHubIssuer`). One from before an
+   * instance was recorded is taken to be the same account when its login is the same as well, and
+   * its open sessions end; otherwise throws AccountNotConfirmedError and changes nothing.
+   */
   upsertGitHubUser(input: { githubUserId: number; login: string; displayName: string }): User;
   /** Creates the fixture user if missing. Keyed by login among fixture users. */
   ensureFixtureUser(input: { login: string; displayName: string }): User;
@@ -130,10 +135,19 @@ export interface Store {
    * returns the recorded one (equal to `issuer` the first time).
    */
   bindGitHubIssuer(issuer: string): string;
+  /**
+   * The operator's word that the accounts from before an instance was recorded are of `issuer`:
+   * returns how many there were. Records `issuer` in place of another instance only while no
+   * account has been signed in with that one; otherwise changes nothing and returns null.
+   */
+  confirmGitHubIssuer(issuer: string): number | null;
 
   // ---- sessions -----------------------------------------------------------------------
   insertSession(session: Session): void;
-  /** Returns null for unknown or expired sessions (`now` is an ISO timestamp). */
+  /**
+   * Returns null for unknown or expired sessions (`now` is an ISO timestamp), and, like
+   * `getGitHubToken`, for those of an account that is not known to be of the instance on record.
+   */
   getSession(tokenHash: string, now: string): Session | null;
   deleteSession(tokenHash: string): void;
   deleteExpiredSessions(now: string): number;

@@ -44,6 +44,7 @@ export interface UserRow {
   display_name: string;
   is_fixture: number;
   created_at: string;
+  github_issuer: string | null;
 }
 
 export interface SessionRow {

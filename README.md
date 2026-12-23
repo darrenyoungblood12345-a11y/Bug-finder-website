@@ -584,9 +584,11 @@ Notes from a first install on a small Linux machine:
   `GITHUB_API_BASE_URL` in it, and the website refuses to start if the setting later names
   another instance, because GitHub account ids are only unique within one instance. Moving to
   another instance needs a new `DATA_DIR`. A database from a version before this check has no
-  instance on record and takes the address of its first live start on the new version. If you
-  are upgrading and changing the GitHub address, start the new version once with the old
-  address first; otherwise the old accounts are taken to belong to the new instance.
+  instance on record, so nothing says whose its accounts are: everybody signs in once more, and
+  an account is only given to someone with the same id and the same login. Whoever has changed
+  their login since is refused until the operator, who knows that the site never used another
+  instance, confirms all accounts with `node --env-file=.env src/github/confirm-instance.ts`. The
+  same command corrects a wrong address on record while nobody has signed in with it.
 
 ### Environment variables
 

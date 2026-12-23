@@ -525,6 +525,11 @@ export const MIGRATIONS: readonly string[] = [
     UPDATE chats SET last_message_at = MAX(last_message_at, NEW.created_at)
       WHERE id = (SELECT chat_id FROM assistant_messages WHERE id = NEW.id);
   END;
+
+  -- The GitHub instance each account was signed in with. NULL for the accounts of a database that
+  -- has none on record: nothing says that the next start is with the instance they are from.
+  ALTER TABLE users ADD COLUMN github_issuer TEXT;
+  UPDATE users SET github_issuer = (SELECT value FROM instance_settings WHERE key = 'github_issuer') WHERE is_fixture = 0;
   `,
 ];
 
