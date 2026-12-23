@@ -191,8 +191,9 @@ export interface Store {
   /** System use: the job request recorded with the run, or null for runs recorded before requests were kept. */
   getRunLabRequest(runId: string): JobRequestV1 | null;
   /**
-   * System use: removes a run that the lab never accepted (no job id, nothing stored for it).
-   * Returns false, and keeps the row, when anything else already happened to it.
+   * System use: removes a run that the lab never accepted (no job id, no attempt whose outcome
+   * is unknown, nothing stored for it). Returns false, and keeps the row, when anything else
+   * already happened to it.
    */
   deleteUnsubmittedRun(runId: string): boolean;
   updateRun(runId: string, patch: RunPatch): Run;

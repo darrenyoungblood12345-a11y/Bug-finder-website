@@ -104,7 +104,7 @@ describe('a real pass says what was done and no more', () => {
     const runPage = renderRun(PAGE, {
       report: w.store.getRunReport(w.alex.id, b.id)!,
       syncFailed: false,
-      events: found.events.filter((e) => e.runId === b.id).map((event) => ({ event, findingTitle: found.finding.title })),
+      events: [found],
       previousRunId: a.id,
     }).toString();
     const summary = buildChangeSummary(w.store, reviews, w.alex.id, w.shop.id).lines.map((l) => l.text);

@@ -307,6 +307,11 @@ report as one block of Markdown to paste into a chat, an issue or a document.
   the run page shows, and what the report does not cover: what each check does not test, files
   that were not read, and checks without a verdict. A run that failed or is still active can be
   exported too, and the text says so. It also says so when the lab could not be reached.
+- Each earlier finding stands in one place of a run export, by what the records say at that
+  moment. A pass that counted as a fix only once GitHub confirmed how the commits relate is
+  listed as a fix, with the date of what was recorded before. A fix that was withdrawn (the
+  finding was opened again, or an earlier review settles it) is not counted, and is listed with
+  its date and the state now. The run page follows the same rule.
 - Addresses in the text begin with `PUBLIC_BASE_URL`, so they work outside the site.
 - A project export has every finding, open ones first, with the evidence of the review that last
   saw it, and the limits of the latest finished review.
@@ -443,7 +448,9 @@ Every request carries `Authorization: Bearer <shared secret>`.
   id the lab answers with. If that answer is lost (a timeout, a restart), the next sync sends
   the same job again with the same key and links the job the lab already has. Only a refusal
   fails such a run (`lab_refused`); a linked job the lab no longer knows fails as
-  `lab_lost_job`.
+  `lab_lost_job`. A refusal speaks only for the attempt it answers: when two website
+  processes overlap (an update, for example) and the other one linked the job, or is waiting to
+  hear about its own attempt, the run is kept and followed.
 
 ## Live mode
 

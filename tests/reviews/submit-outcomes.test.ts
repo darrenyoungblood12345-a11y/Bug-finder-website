@@ -349,3 +349,175 @@ describe('a repeated request while the lab has not answered the first one', () =
     expect(ctx.w.store.getRun(ctx.w.alex.id, ctx.row.id)).toMatchObject({ state: 'failed', failure: { code: 'lab_refused' } });
   });
 });
+
+describe('a refusal of one attempt while another website process works on the same review', () => {
+  const REFUSED = ['check_not_allowed', 'idempotency_conflict'];
+  const UNUSABLE = ['unauthorized', 'unsupported_contract_version'];
+
+  /** The first submission waits for `refuse`; what any other one gets is up to `answer` (the lab takes it by default). */
+  async function overlapping(options: { opened: boolean }) {
+    const w = world();
+    const lab = scriptedLab();
+    const accept = lab.submit.bind(lab);
+    const gate = deferred<Error>();
+    const submitting = deferred();
+    const state = { calls: 0, answer: accept as LabAdapter['submit'] };
+    lab.submit = async (request) => {
+      state.calls += 1;
+      if (state.calls > 1) return state.answer(request);
+      submitting.resolve();
+      throw await gate.promise;
+    };
+    const first = service(w, lab);
+    const second = service(w, lab);
+    const input = { commitSha: C1, checks: [COOKIE], requestToken: token() };
+    const outcome = first.startReview(w.alex, w.shop.id, input).then((value) => ({ value, error: null }), (error: unknown) => ({ value: null, error }));
+    await submitting.promise;
+    const [row] = w.store.listActiveRuns();
+    if (options.opened) expect((await first.syncRun(w.alex.id, row!.id))?.labJobId).toBeNull();
+    return { w, lab, state, accept, first, second, input, outcome, refuse: (code: string) => gate.resolve(new LabRejectedError(code, 'No.')), runId: row!.id };
+  }
+
+  it.each([...REFUSED, ...UNUSABLE].flatMap((code) => [[code, true] as const, [code, false] as const]))(
+    '%s (opened: %s): a job the other process linked stays linked, and its results are imported',
+    async (code, opened) => {
+      const ctx = await overlapping({ opened });
+      ctx.lab.nextScript = { kind: 'status', state: 'running' };
+      const linked = (await ctx.second.syncRun(ctx.w.alex.id, ctx.runId))!;
+      expect(linked.labJobId).toMatch(/^job_/);
+
+      ctx.refuse(code);
+      // The review goes on, so whoever started it is sent to it, not told that it was refused.
+      expect(await ctx.outcome).toEqual({ value: { run: linked, created: true }, error: null });
+      expect(ctx.w.store.getRunUnscoped(ctx.runId)).toEqual(linked);
+      expect(ctx.w.github.discarded).toEqual([]);
+
+      ctx.lab.script.set(linked.labJobId!, { kind: 'complete', results: [cookieResult('fail')] });
+      await ctx.first.syncActiveRuns();
+      expect(ctx.w.store.getRunReport(ctx.w.alex.id, ctx.runId)).toMatchObject({ run: { state: 'complete', failure: null }, checks: [{ outcome: 'fail' }] });
+      expect(ctx.w.github.discarded).toEqual([SNAPSHOT_C1]);
+    },
+  );
+
+  it.each(UNUSABLE)('%s: an opened run waits for the next sync, which links the job the lab takes', async (code) => {
+    const ctx = await overlapping({ opened: true });
+    const repeated = ctx.first.startReview(ctx.w.alex, ctx.w.shop.id, ctx.input);
+    ctx.refuse(code);
+    const { value, error } = await ctx.outcome;
+    expect(error).toBeNull();
+    expect(value).toMatchObject({ created: true, run: { id: ctx.runId, state: 'queued', failure: null, labJobId: null } });
+    expect(value!.run.labUnreachableSince).not.toBeNull();
+    expect(await repeated).toEqual({ created: false, run: value!.run });
+    expect(ctx.w.github.discarded).toEqual([]);
+
+    ctx.lab.nextResults = [cookieResult('pass')];
+    await ctx.first.syncActiveRuns();
+    expect(ctx.w.store.getRunUnscoped(ctx.runId)).toMatchObject({ state: 'complete', labUnreachableSince: null });
+  });
+
+  it.each([...REFUSED, ...UNUSABLE].flatMap((code) => [[code, true] as const, [code, false] as const]))(
+    '%s (opened: %s): a run whose other attempt lost its answer is kept until the lab names the job',
+    async (code, opened) => {
+      const ctx = await overlapping({ opened });
+      let taken: JobAcceptedV1 | null = null;
+      ctx.lab.nextResults = [cookieResult('pass')];
+      ctx.state.answer = async (request) => {
+        taken = await ctx.accept(request);
+        throw new LabUnavailableError();
+      };
+      expect((await ctx.second.syncRun(ctx.w.alex.id, ctx.runId))?.labUnreachableSince).not.toBeNull();
+
+      ctx.refuse(code);
+      expect(await ctx.outcome).toMatchObject({ value: { created: true, run: { id: ctx.runId, state: 'queued' } }, error: null });
+      expect(ctx.w.github.discarded).toEqual([]);
+
+      ctx.state.answer = async () => ({ ...taken!, duplicate: true });
+      await ctx.second.syncActiveRuns();
+      expect(ctx.w.store.getRunUnscoped(ctx.runId)).toMatchObject({ state: 'complete', labJobId: taken!.job_id });
+    },
+  );
+
+  it('a kept run still ends as refused when the lab refuses it again', async () => {
+    const ctx = await overlapping({ opened: false });
+    ctx.state.answer = async () => {
+      throw new LabUnavailableError();
+    };
+    await ctx.second.syncRun(ctx.w.alex.id, ctx.runId);
+    ctx.refuse('check_not_allowed');
+    await ctx.outcome;
+    ctx.state.answer = async () => {
+      throw new LabRejectedError('check_not_allowed', 'No.');
+    };
+    await ctx.first.syncActiveRuns();
+    expect(ctx.w.store.getRunUnscoped(ctx.runId)).toMatchObject({ state: 'failed', failure: { code: 'lab_refused' } });
+    expect(ctx.w.github.discarded).toEqual([SNAPSHOT_C1]);
+  });
+
+  it('a run the other process already ended as refused is reported as refused', async () => {
+    const ctx = await overlapping({ opened: false });
+    ctx.state.answer = async () => {
+      throw new LabRejectedError('check_not_allowed', 'No.');
+    };
+    const ended = (await ctx.second.syncRun(ctx.w.alex.id, ctx.runId))!;
+    expect(ended.failure?.code).toBe('lab_refused');
+    ctx.refuse('check_not_allowed');
+    expect((await ctx.outcome).error).toBeInstanceOf(LabRejectedError);
+    expect(ctx.w.store.getRunUnscoped(ctx.runId)).toEqual(ended);
+  });
+
+  /** A run waiting for a second submission, which the first process has sent and which is refused only later. */
+  async function resubmitting() {
+    const w = world();
+    const lab = scriptedLab();
+    const accept = lab.submit.bind(lab);
+    lab.submit = async () => {
+      throw new LabRejectedError('internal', 'Something broke inside the lab.');
+    };
+    const first = service(w, lab);
+    const { run } = await first.startReview(w.alex, w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() });
+    const gate = deferred();
+    lab.submit = async () => {
+      await gate.promise;
+      throw new LabRejectedError('check_not_allowed', 'No.');
+    };
+    const refused = first.syncRun(w.alex.id, run.id);
+    await settle();
+    lab.submit = accept;
+    return { w, lab, run, second: service(w, lab), refused, refuse: gate.resolve };
+  }
+
+  it('a refused resubmission leaves a run the other process linked meanwhile to polling', async () => {
+    const ctx = await resubmitting();
+    ctx.lab.nextScript = { kind: 'status', state: 'running' };
+    const linked = (await ctx.second.syncRun(ctx.w.alex.id, ctx.run.id))!;
+    expect(linked.labJobId).toMatch(/^job_/);
+    ctx.refuse();
+    expect(await ctx.refused).toMatchObject({ state: 'running', labJobId: linked.labJobId, failure: null });
+    expect(ctx.w.github.discarded).toEqual([]);
+  });
+});
+
+describe('an attempt whose answer was lost while another website process linked the job', () => {
+  it('does not mark the lab as unreachable', async () => {
+    const w = world();
+    const lab = scriptedLab();
+    const accept = lab.submit.bind(lab);
+    const gate = deferred();
+    const submitting = deferred();
+    let calls = 0;
+    lab.submit = async (request) => {
+      calls += 1;
+      if (calls > 1) return accept(request);
+      submitting.resolve();
+      await gate.promise;
+      throw new LabUnavailableError();
+    };
+    const started = service(w, lab).startReview(w.alex, w.shop.id, { commitSha: C1, checks: [COOKIE], requestToken: token() });
+    await submitting.promise;
+    lab.nextScript = { kind: 'status', state: 'running' };
+    const linked = (await service(w, lab).syncRun(w.alex.id, w.store.listActiveRuns()[0]!.id))!;
+    gate.resolve();
+    expect(await started).toEqual({ run: linked, created: true });
+    expect(linked.labUnreachableSince).toBeNull();
+  });
+});

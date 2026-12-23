@@ -1,11 +1,13 @@
 import { CHECK_INPUT_NOT_LOGGED, catalogTitle, findCatalogEntry } from '../../checks/catalog.ts';
-import type { CheckResultWithObservations, EvidenceRecord, FindingEvent, ModelUsage, ObservationWithEvidence, Run, RunReport } from '../../core/types.ts';
+import type { CheckResultWithObservations, EvidenceRecord, FindingWithEvents, ModelUsage, ObservationWithEvidence, Run, RunReport } from '../../core/types.ts';
+import { dispositionOf } from '../../reviews/disposition.ts';
 import { countedCalls, modelTotalsLine, modelUsageNotes, noAnswerLine, noModelUsageLine } from '../../reviews/model-use.ts';
 import { html, jsonBlock } from '../html.ts';
 import type { SafeHtml } from '../html.ts';
 import {
   CHECK_KIND_LABELS,
   FINDING_EVENT_LABELS,
+  FINDING_STATUS_LABELS,
   INCOMPLETE_LABEL,
   describeLocation,
   formatCount,
@@ -22,7 +24,8 @@ import type { PageContext } from '../layout.ts';
 export interface RunView {
   report: RunReport;
   syncFailed: boolean;
-  events: Array<{ event: FindingEvent; findingTitle: string }>;
+  /** The findings this run has events on, each with its whole history. */
+  events: FindingWithEvents[];
   previousRunId: string | null;
 }
 
@@ -167,6 +170,24 @@ function modelSection(run: Run, stale: boolean): SafeHtml {
       </section>`;
 }
 
+/**
+ * What the run means for one finding. A run can have several events on it, of which a later one
+ * replaced the earlier: only the one that counts is told in full, and what was so when it was
+ * recorded stands next to what is so now.
+ */
+function changeItem(record: FindingWithEvents, runId: string): SafeHtml {
+  const { finding } = record;
+  const disposition = dispositionOf(record, runId);
+  if (!disposition) return html``;
+  const { event, earlier } = disposition;
+  const by = finding.resolvedRunId !== null && finding.resolvedRunId !== runId ? html`, by <a href="/runs/${finding.resolvedRunId}">another run</a>` : '';
+  return html`<li><a href="/findings/${finding.id}">${finding.title}</a>: ${
+    event ? `${FINDING_EVENT_LABELS[event.type]}. ${event.detail}` : `${FINDING_STATUS_LABELS[finding.status]}. The records name this run as the one that settled it, but not when.`
+  } <span class="muted">${event ? `Recorded ${formatTime(event.createdAt)}. ` : ''}State now: ${FINDING_STATUS_LABELS[finding.status]}${by}.</span>${
+    earlier.length ? html` <span class="muted">Recorded before that: ${earlier.map((e) => `${formatTime(e.createdAt)}, ${FINDING_EVENT_LABELS[e.type]}`).join('; ')}.</span>` : ''
+  }</li>`;
+}
+
 export function renderRun(ctx: PageContext, view: RunView): string {
   const { run, project, checks } = view.report;
   const active = run.state === 'queued' || run.state === 'running';
@@ -202,9 +223,7 @@ export function renderRun(ctx: PageContext, view: RunView): string {
   });
 
   const events = view.events.length
-    ? html`<ul class="events">${view.events.map(
-        ({ event, findingTitle }) => html`<li><a href="/findings/${event.findingId}">${findingTitle}</a>: ${FINDING_EVENT_LABELS[event.type]}. ${event.detail}</li>`,
-      )}</ul>`
+    ? html`<ul class="events">${view.events.map((record) => changeItem(record, run.id))}</ul>`
     : html`<p class="muted">${finished ? 'This run did not change any findings.' : 'Findings are updated when the run finishes.'}</p>`;
 
   return layout(ctx, {
