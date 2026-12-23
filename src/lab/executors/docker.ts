@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { chmod, copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { setTimeout as sleepFor } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { CHECK_COOKIE_FLAGS_SOURCE, CHECK_INPUT_NOT_LOGGED, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../../checks/catalog.ts';
 import type { WorkerConfig } from '../../config.ts';
@@ -24,7 +25,7 @@ import { createModelMeter } from '../model-meter.ts';
 import type { ModelMeter } from '../model-meter.ts';
 import { meteredWriters, trafficDeadlineMs } from '../traffic.ts';
 import type { TrafficWriter } from '../traffic.ts';
-import { ALL_LAB_CHECKS, DRAINED_EXIT_CODE, DRAIN_NODE_ARGS, DRAIN_SIGNAL, DRAIN_WAIT_MS, OUTPUT_WAIT_MAX_MS, abortError, readWhenQuiet, runChecksInOrder, untilAborted } from './common.ts';
+import { ALL_LAB_CHECKS, DRAINED_EXIT_CODE, DRAIN_NODE_ARGS, DRAIN_SIGNAL, DRAIN_WAIT_MS, OUTPUT_WAIT_MAX_MS, abortError, readWhenQuiet, runChecksInOrder, untilAborted, waitAtMost } from './common.ts';
 import type { CheckHandler } from './common.ts';
 
 export interface DockerRunResult {
@@ -58,9 +59,9 @@ export interface DockerExecutorOptions {
   /** How long to wait before trying an unconfirmed cleanup again. Default 30 s. */
   cleanupRetryMs?: number;
   /**
-   * How long after a check whose container creation was cut short (abort or time limit) to
-   * sweep its label once more: the daemon can finish creating the container after the first
-   * cleanup. Default 5 s.
+   * How long after a command that creates something ended without an answer from Docker to sweep
+   * the check's label once more: the daemon can finish creating it after the first cleanup.
+   * Default 5 s.
    */
   abortRecheckMs?: number;
   logger?: { info(msg: string): void; warn(msg: string): void };
@@ -86,6 +87,11 @@ const OUTPUT_CAP = 256 * 1024;
 const CLI_TIMEOUT_MS = 30_000;
 const CLEANUP_RETRY_MS = 30_000;
 const ABORT_RECHECK_MS = 5_000;
+/** The most an app check waits for the cleanup of an earlier check of its job, and how often it looks. */
+const EARLIER_CLEANUP_MS = 15_000;
+const EARLIER_LOOK_MS = 2_000;
+/** What an app check needs for itself after that wait. With less, it waits for at most half of its time. */
+const APP_CHECK_MS = 60_000;
 /** What defaultDockerRun appends when it killed the CLI. */
 const CLI_STOPPED = '[stopped:';
 const PROBE_REQUEST_TIMEOUT_MS = 5_000;
@@ -111,7 +117,8 @@ export function defaultDockerRun(bin: string): DockerRun {
       execFile(
         bin,
         args,
-        { timeout: opts.timeoutMs, signal: opts.signal, maxBuffer: OUTPUT_CAP, encoding: 'utf8', windowsHide: true, shell: false },
+        // SIGKILL: `docker run` passes other signals on to the container and goes on waiting for it.
+        { timeout: opts.timeoutMs, signal: opts.signal, killSignal: 'SIGKILL', maxBuffer: OUTPUT_CAP, encoding: 'utf8', windowsHide: true, shell: false },
         (error, stdout, stderr) => {
           if (!error) return resolve({ code: 0, stdout: capOutput(stdout), stderr: capOutput(stderr) });
           if (opts.signal?.aborted) return reject(abortError(opts.signal));
@@ -126,6 +133,17 @@ export function defaultDockerRun(bin: string): DockerRun {
         },
       );
     });
+}
+
+/**
+ * Whether a command that creates a container or a network ended with Docker's own answer. Without
+ * it (the command was stopped, the connection was lost) the daemon may still be creating it.
+ */
+function dockerAnswered(args: readonly string[], result: DockerRunResult): boolean {
+  if (result.cutOff || result.stderr.includes(CLI_STOPPED)) return false;
+  // `docker run` in the foreground ends with 125 when the container did not start, else with its exit code.
+  if (result.code === 0 || (args.includes('--rm') && result.code !== 125)) return true;
+  return result.stderr.includes('Error response from daemon');
 }
 
 /** Every container and network the lab creates carries this label, so leftovers can be found. */
@@ -322,6 +340,39 @@ const readSourcesUntilAborted: (dir: string, limits: SourceReadLimits | undefine
 /** Scratch directories of the layout before owner prefixes: `job-` and mkdtemp's six characters. */
 const LEGACY_SCRATCH = /^job-[0-9A-Za-z]{6}$/;
 
+/** Something in Docker that is not confirmed gone, found by a label. */
+interface Leftover {
+  scope: CleanupScope;
+  /** Everything this worker created, so never looked at while a job runs. Otherwise what one check created. */
+  workerWide: boolean;
+  /** Whether Docker answered the last look. */
+  answered: boolean;
+  /** How many commands that create something of it are not over. */
+  creating: number;
+  /** A listing before this (by performance.now()) does not show that nothing is left. */
+  notBefore: number;
+  /** When it is looked at next (by performance.now()). */
+  nextLook: number;
+  /** The look under way. */
+  looking?: Promise<CleanupOutcome> | undefined;
+  /** The last look found nothing left, but something could still appear. */
+  settling?: boolean;
+  /** Only scratch directories are left. */
+  scratchOnly?: boolean;
+}
+
+/** The containers and the network of one check. */
+interface CheckResources {
+  network: string;
+  app: string;
+  probe: string;
+  labels: string[];
+  /** Runs a command that creates one of them. Rejects when `signal` aborts, also if the command goes on. */
+  create(args: string[], signal: AbortSignal, timeoutMs?: number): Promise<DockerRunResult>;
+  /** Removes all of it, and waits for that at most `ms`. What is not confirmed gone by then stays in `pending`. */
+  remove(ms: number): Promise<void>;
+}
+
 export function createDockerExecutor(options: DockerExecutorOptions): DockerExecutor {
   const { docker, snapshotDir, workDir, sourceReviewer } = options;
   const trafficWriters = options.trafficWriters ?? [];
@@ -335,12 +386,13 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
   const logger = options.logger;
 
   /**
-   * Cleanups that could not be confirmed, by label. While any is pending the executor is
-   * not ready, so the engine starts no new job, and they are retried in the background.
-   * A `recheck` entry was confirmed once, but creating its container or network was cut short,
-   * so it is swept again no earlier than `notBefore`.
+   * What is not confirmed gone, by label. While there is any the executor is not ready, so the
+   * engine starts no new job, and a running job starts no other app. It is looked at again in
+   * the background until nothing of it can be left.
    */
-  const pending = new Map<string, { scope: CleanupScope; workerWide: boolean; answered: boolean; recheck?: { notBefore: number }; scratchOnly?: boolean }>();
+  const pending = new Map<string, Leftover>();
+  /** Ends the commands that create something when the executor is closed. A check that ends does not. */
+  const closing = new AbortController();
   /** Directories of finished jobs that could not be removed. Retried, and not ready until gone, like `pending`. */
   const scratchLeft = new Set<string>();
   let activeJobs = 0;
@@ -357,16 +409,19 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
 
   function scheduleRetry(): void {
     if (closed || (pending.size === 0 && scratchLeft.size === 0)) return;
-    const now = Date.now();
-    const delays = [...pending.values()].map((entry) => (entry.recheck ? Math.max(0, entry.recheck.notBefore - now) : retryMs));
-    const delay = Math.min(...delays, ...(scratchLeft.size > 0 ? [retryMs] : []));
-    if (retryTimer && retryDueAt <= now + delay) return;
+    const now = performance.now();
+    // One that is being looked at is scheduled again when that is done.
+    const due = [...pending.values()].filter((entry) => !entry.looking).map((entry) => entry.nextLook);
+    if (scratchLeft.size > 0) due.push(now + retryMs);
+    if (due.length === 0) return;
+    const dueAt = Math.max(now, Math.min(...due));
+    if (retryTimer && retryDueAt <= dueAt) return;
     if (retryTimer) clearTimeout(retryTimer);
-    retryDueAt = now + delay;
+    retryDueAt = dueAt;
     retryTimer = setTimeout(() => {
       retryTimer = null;
       void retryCleanup();
-    }, delay);
+    }, dueAt - now);
     // Never keeps the process alive.
     retryTimer.unref();
   }
@@ -380,7 +435,10 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
         for (const [key, entry] of [...pending]) {
           if (entry.workerWide) {
             // It would remove a running job's containers and files.
-            if (activeJobs > 0) continue;
+            if (activeJobs > 0) {
+              entry.nextLook = performance.now() + retryMs;
+              continue;
+            }
             const { docker: outcome, scratchRemoved } = await recoverWorker();
             if (!pending.has(key)) {
               logger?.info(`cleanup confirmed on retry: removed ${outcome.removed.containers} container(s), ${outcome.removed.networks} network(s) and ${scratchRemoved} scratch director${scratchRemoved === 1 ? 'y' : 'ies'}`);
@@ -388,16 +446,9 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
             continue;
           }
           // Too early: what was being created may not exist yet.
-          if (entry.recheck && Date.now() < entry.recheck.notBefore) continue;
-          const outcome = await removeInScope(run, entry.scope);
-          if (!outcome.confirmed) {
-            // From now on an ordinary unconfirmed cleanup, retried at the usual pace.
-            delete entry.recheck;
-            entry.answered = outcome.answered;
-            continue;
-          }
-          pending.delete(key);
-          logger?.info(`cleanup confirmed on retry: removed ${outcome.removed.containers} container(s) and ${outcome.removed.networks} network(s)`);
+          if (performance.now() < entry.notBefore) continue;
+          const outcome = await look(entry);
+          if (!pending.has(key)) logger?.info(`cleanup confirmed on retry: removed ${outcome.removed.containers} container(s) and ${outcome.removed.networks} network(s)`);
         }
         for (const dir of [...scratchLeft]) {
           if (await removeScratch(dir)) scratchLeft.delete(dir);
@@ -411,15 +462,114 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     return retrying;
   }
 
-  function track(scope: CleanupScope, workerWide: boolean, outcome: CleanupOutcome): void {
-    if (outcome.confirmed) return;
-    pending.set(scope.label, { scope, workerWide, answered: outcome.answered });
+  /** The entry of everything this worker (`owner`) created, for a sweep that keeps jobs out. */
+  function workerWide(answered: boolean, scratchOnly = false): Leftover {
+    return { scope: workerScope(owner), workerWide: true, answered, creating: 0, notBefore: 0, nextLook: performance.now() + retryMs, scratchOnly };
+  }
+
+  function warnUnconfirmed(outcome: CleanupOutcome): void {
     logger?.warn(
       outcome.answered
         ? 'lab cleanup could not remove every container or network; the worker takes no new job until a retry confirms they are gone'
         : 'the container runtime did not answer during lab cleanup; the worker takes no new job until a retry confirms nothing is left',
     );
-    scheduleRetry();
+  }
+
+  /**
+   * Removes what one check left, first what `named` removes by name, then lists it again. The
+   * entry ends only when that listing is empty and began after the last command that could
+   * create something was over; until then it is `pending` and looked at again later. Never throws.
+   */
+  function look(entry: Leftover, named: string[][] = []): Promise<CleanupOutcome> {
+    const pass = async () => {
+      for (const args of named) await tryRun(run, args);
+      const nothingToCome = entry.creating === 0 && performance.now() >= entry.notBefore;
+      const outcome = await removeInScope(run, entry.scope);
+      entry.looking = undefined;
+      entry.answered = outcome.answered;
+      entry.settling = outcome.confirmed;
+      if (outcome.confirmed && nothingToCome) {
+        pending.delete(entry.scope.label);
+      } else {
+        const now = performance.now();
+        pending.set(entry.scope.label, entry);
+        // A command that is not over yet may be waiting for what this look did not find.
+        entry.nextLook = !outcome.confirmed ? now + retryMs : entry.creating > 0 ? now + recheckMs : Math.max(now, entry.notBefore);
+        scheduleRetry();
+      }
+      return outcome;
+    };
+    return (entry.looking ??= pass());
+  }
+
+  /**
+   * What one check creates in Docker. Its names and its label are known before any of it exists,
+   * so it is found whatever becomes of the command that creates it.
+   */
+  function checkResources(): CheckResources {
+    const suffix = randomBytes(6).toString('hex');
+    const network = `bf-${suffix}-net`;
+    const app = `bf-${suffix}-app`;
+    const probe = `bf-${suffix}-probe`;
+    const scope = { label: `${JOB_LABEL_KEY}=${suffix}` };
+    const entry: Leftover = { scope, workerWide: false, answered: true, creating: 0, notBefore: 0, nextLook: 0 };
+    return {
+      network,
+      app,
+      probe,
+      labels: labelFlags(owner, suffix),
+      async create(args, signal, timeoutMs) {
+        if (signal.aborted) throw abortError(signal);
+        entry.creating++;
+        let answered = false;
+        const command = cli(args, closing.signal, timeoutMs)
+          .then((result) => {
+            answered = dockerAnswered(args, result);
+            return result;
+          })
+          .finally(() => {
+            entry.creating--;
+            // Without an answer the daemon can still be at it, and what it creates can appear
+            // after any listing that is made now.
+            const now = performance.now();
+            if (!answered) entry.notBefore = now + recheckMs;
+            entry.nextLook = Math.max(now, entry.notBefore);
+            if (pending.has(scope.label)) scheduleRetry();
+          });
+        // The check stops waiting when its time is up. The command is left to end by itself: its
+        // answer is what tells that nothing more is being created.
+        return untilAborted(command, signal);
+      },
+      async remove(ms) {
+        let done = false;
+        const removal = look(entry, [['rm', '-f', app], ['rm', '-f', probe], ['network', 'rm', network]]).then((outcome) => {
+          done = true;
+          if (!outcome.confirmed) warnUnconfirmed(outcome);
+        });
+        await waitAtMost(removal, ms);
+        // It goes on, and until it is done nothing is confirmed.
+        if (!done) pending.set(scope.label, entry);
+      },
+    };
+  }
+
+  /**
+   * Whether nothing of an earlier check can be left. Until then no other app is started: it would
+   * run next to one that is out of the lab's hands. Gives the cleanup a little of `time` first.
+   */
+  async function earlierChecksGone(time: CheckTime): Promise<boolean> {
+    const left = () => [...pending.values()].filter((entry) => !entry.workerWide);
+    if (left().length === 0) return true;
+    const endsAt = performance.now() + stepTimeMs(EARLIER_CLEANUP_MS, time.leftMs(), APP_CHECK_MS);
+    for (;;) {
+      await untilAborted(waitAtMost(retryCleanup(), endsAt - performance.now()), time.signal);
+      const entries = left();
+      if (entries.length === 0) return true;
+      const leftMs = endsAt - performance.now();
+      if (leftMs <= 0) return false;
+      const dueMs = Math.min(EARLIER_LOOK_MS, ...entries.map((entry) => entry.nextLook - performance.now()));
+      await untilAborted(sleepFor(Math.min(leftMs, Math.max(20, dueMs))), time.signal);
+    }
   }
 
   /** Never throws. Returns whether the directory is gone. */
@@ -465,19 +615,21 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
   function recoverWorker(): Promise<{ docker: CleanupOutcome; scratchRemoved: number }> {
     if (recovery) return recovery;
     const scope = workerScope(owner);
-    if (!pending.has(scope.label)) pending.set(scope.label, { scope, workerWide: true, answered: true });
+    if (!pending.has(scope.label)) pending.set(scope.label, workerWide(true));
     const sweep = async () => {
       try {
         const outcome = await removeInScope(run, scope);
         if (!outcome.confirmed) {
-          track(scope, true, outcome);
+          pending.set(scope.label, workerWide(outcome.answered));
+          warnUnconfirmed(outcome);
+          scheduleRetry();
           return { docker: outcome, scratchRemoved: 0 };
         }
         const scratch = await removeStaleScratch();
         if (scratch.done) {
           pending.delete(scope.label);
         } else {
-          pending.set(scope.label, { scope, workerWide: true, answered: true, scratchOnly: true });
+          pending.set(scope.label, workerWide(true, true));
           scheduleRetry();
         }
         return { docker: outcome, scratchRemoved: scratch.removed };
@@ -489,29 +641,12 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     return recovery;
   }
 
-  /**
-   * Per-job cleanup: the named resources, then anything else carrying the job label. Never
-   * throws. `cutShort`: creating a container or the network was stopped by an abort or a time limit.
-   */
-  async function cleanupJob(suffix: string, app: string, probe: string, network: string, cutShort: boolean): Promise<void> {
-    // Runs without the job signal, so an abort cannot skip it.
-    for (const args of [['rm', '-f', app], ['rm', '-f', probe], ['network', 'rm', network]]) await tryRun(run, args);
-    // What was still being created when its command was stopped can appear after the removal
-    // above: remove anything that still carries this job's label, and confirm nothing does.
-    const scope = { label: `${JOB_LABEL_KEY}=${suffix}` };
-    const outcome = await removeInScope(run, scope);
-    if (!outcome.confirmed || !cutShort) return track(scope, false, outcome);
-    // The daemon can still be creating it, and it can appear after that listing too: sweep
-    // the label once more a little later, and count the cleanup unconfirmed until then. The
-    // label belongs to this finished check alone, so no running job is touched.
-    pending.set(scope.label, { scope, workerWide: false, answered: true, recheck: { notBefore: Date.now() + recheckMs } });
-    scheduleRetry();
-  }
-
   async function cli(args: string[], signal?: AbortSignal, timeoutMs = CLI_TIMEOUT_MS): Promise<DockerRunResult> {
     // At least 1: no limit at all is what 0 would mean.
     const limit = Math.max(1, Math.floor(timeoutMs));
-    return run(args, signal ? { timeoutMs: limit, signal } : { timeoutMs: limit });
+    if (!signal) return run(args, { timeoutMs: limit });
+    // Not left to the command: one that hangs all the same must not hold the check.
+    return untilAborted(run(args, { timeoutMs: limit, signal }), signal);
   }
 
   /**
@@ -576,29 +711,18 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
       return noVerdictResult(check, 'assertion', 'unsupported', 'The app was not started because its stack is not supported.', stack.reason, elapsedMs(started));
     }
 
-    const suffix = randomBytes(6).toString('hex');
-    const network = `bf-${suffix}-net`;
-    const app = `bf-${suffix}-app`;
-    const probe = `bf-${suffix}-probe`;
+    const resources = checkResources();
+    const { network, app, probe, labels } = resources;
     const username = `synthetic-${randomBytes(4).toString('hex')}`;
     const password = randomBytes(18).toString('base64url');
     const hardening = hardeningFlags(docker);
-    const labels = labelFlags(owner, suffix);
     const fail = (summary: string, reason: string) => noVerdictResult(check, 'assertion', 'error', summary, reason, elapsedMs(started));
-    // Whether creating something was cut short, so it may appear after cleanup.
-    let cutShort = false;
-    const create = async (args: string[], timeoutMs?: number): Promise<DockerRunResult> => {
-      cutShort = true;
-      const result = await cli(args, signal, timeoutMs);
-      cutShort = result.stderr.includes(CLI_STOPPED);
-      return result;
-    };
 
     try {
-      const net = await create(['network', 'create', ...NETWORK_ISOLATION_FLAGS, ...labels, network]);
+      const net = await resources.create(['network', 'create', ...NETWORK_ISOLATION_FLAGS, ...labels, network], signal);
       if (net.code !== 0) return fail('The lab could not prepare an isolated network, so the check did not run.', 'Creating the isolated lab network failed.');
 
-      const appRun = await create(
+      const appRun = await resources.create(
         [
           'run', '-d', '--pull', 'never',
           '--name', app,
@@ -615,11 +739,12 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
           docker.runtimeImage,
           'node', 'server.js',
         ],
+        signal,
       );
       if (appRun.code !== 0) return fail('The app container could not be created, so the check did not run.', 'The container runtime refused to start the app container.');
 
       const limits = probeLimits(null, LAST_READS_MS, time);
-      const probeRun = await create(
+      const probeRun = await resources.create(
         [
           'run', '--rm', '--pull', 'never',
           '--name', probe,
@@ -633,6 +758,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
           docker.runtimeImage,
           'node', `/probe/${PROBE_FILE}`, `http://app:${APP_PORT}`,
         ],
+        signal,
         limits.timeoutMs,
       );
       const result = probeRun.code === 0 ? parseProbeOutput(probeRun.stdout) : null;
@@ -653,7 +779,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
       }
       return sessionCookieResult({ probe: result, startupTimeoutMs: docker.startupTimeoutMs, exitCode, logTail, durationMs: elapsedMs(started) });
     } finally {
-      await cleanupJob(suffix, app, probe, network, cutShort || signal.aborted);
+      await resources.remove(time.cleanupMs());
     }
   }
 
@@ -680,33 +806,22 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     if ('result' in planned) return planned.result;
     const { plan } = planned;
 
-    const suffix = randomBytes(6).toString('hex');
-    const network = `bf-${suffix}-net`;
-    const app = `bf-${suffix}-app`;
-    const probe = `bf-${suffix}-probe`;
+    const resources = checkResources();
+    const { network, app, probe, labels } = resources;
     const username = `synthetic-${randomBytes(4).toString('hex')}`;
     const password = randomBytes(18).toString('base64url');
     const hardening = hardeningFlags(docker);
-    const labels = labelFlags(owner, suffix);
     const fail = (summary: string, reason: string) => noVerdictResult(check, 'assertion', 'error', summary, reason, elapsedMs(started));
-    // Whether creating something was cut short, so it may appear after cleanup.
-    let cutShort = false;
-    const create = async (args: string[], timeoutMs?: number): Promise<DockerRunResult> => {
-      cutShort = true;
-      const result = await cli(args, signal, timeoutMs);
-      cutShort = result.stderr.includes(CLI_STOPPED);
-      return result;
-    };
 
     try {
       const inputs = { signIn: plan.manifest.signIn, submissions: plan.submissions };
       await writeFile(path.join(probeMount, INPUT_PLAN_FILE), JSON.stringify(inputs), { mode: 0o644 });
       await chmod(path.join(probeMount, INPUT_PLAN_FILE), 0o644);
 
-      const net = await create(['network', 'create', ...NETWORK_ISOLATION_FLAGS, ...labels, network]);
+      const net = await resources.create(['network', 'create', ...NETWORK_ISOLATION_FLAGS, ...labels, network], signal);
       if (net.code !== 0) return fail('The lab could not prepare an isolated network, so the check did not run.', 'Creating the isolated lab network failed.');
 
-      const appRun = await create(
+      const appRun = await resources.create(
         [
           'run', '-d', '--pull', 'never',
           '--name', app,
@@ -723,11 +838,12 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
           docker.runtimeImage,
           'node', ...DRAIN_NODE_ARGS, 'server.js',
         ],
+        signal,
       );
       if (appRun.code !== 0) return fail('The app container could not be created, so the check did not run.', 'The container runtime refused to start the app container.');
 
       const limits = probeLimits(inputs, OUTPUT_WAIT_MAX_MS + DRAIN_WAIT_MS + LAST_READS_MS, time);
-      const probeRun = await create(
+      const probeRun = await resources.create(
         [
           'run', '--rm', '--pull', 'never',
           '--name', probe,
@@ -741,6 +857,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
           docker.runtimeImage,
           'node', `/probe/${PROBE_FILE}`, `http://app:${APP_PORT}`, '--inputs', `/probe/${INPUT_PLAN_FILE}`,
         ],
+        signal,
         limits.timeoutMs,
       );
       // Null: nothing is known of what the app was asked or answered. What it printed is read all the same.
@@ -819,7 +936,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
         durationMs: elapsedMs(started),
       });
     } finally {
-      await cleanupJob(suffix, app, probe, network, cutShort || signal.aborted);
+      await resources.remove(time.cleanupMs());
     }
   }
 
@@ -859,7 +976,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
         return { ok: false, detail: 'Files of an earlier job could not be removed from the lab\'s scratch directory. Cleanup is being retried.' };
       }
       const silent = entries.some((entry) => !entry.answered);
-      const rechecking = entries.every((entry) => entry.recheck);
+      const rechecking = entries.every((entry) => entry.settling);
       return {
         ok: false,
         detail: silent
@@ -875,7 +992,9 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
       // Too late to sweep around a running job: retried once it has finished.
       const none = { containers: 0, networks: 0 };
       const outcome: CleanupOutcome = { found: none, removed: none, confirmed: false, answered: true };
-      track(workerScope(owner), true, outcome);
+      pending.set(workerScope(owner).label, workerWide(true));
+      warnUnconfirmed(outcome);
+      scheduleRetry();
       return { docker: outcome, scratchRemoved: 0 };
     },
 
@@ -883,6 +1002,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
 
     close() {
       closed = true;
+      closing.abort(new Error('lab worker stopping'));
       if (retryTimer) clearTimeout(retryTimer);
       retryTimer = null;
     },
@@ -939,13 +1059,18 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
             }
           };
 
-        /** A check that needs a container, run only when the runtime can isolate it. */
+        /** A check that needs a container, run only when the runtime can isolate it and no earlier app may be left. */
         const appCheck =
           (handler: CheckHandler): CheckHandler =>
-          async (check, time) =>
-            appBlocked === null
-              ? handler(check, time)
-              : noVerdictResult(check, 'assertion', 'error', 'The lab could not start the app, so the check did not run.', appBlocked, 0);
+          async (check, time) => {
+            const started = performance.now();
+            const notRun = (reason: string) => noVerdictResult(check, 'assertion', 'error', 'The lab could not start the app, so the check did not run.', reason, elapsedMs(started));
+            if (appBlocked !== null) return notRun(appBlocked);
+            if (!(await earlierChecksGone(time))) {
+              return notRun('The lab could not confirm that the containers and the network of an earlier check of this review are gone, and it starts no other app until they are. It goes on removing them.');
+            }
+            return handler(check, time);
+          };
 
         const handlers = new Map<string, CheckHandler>([
           [checkRefKey(CHECK_SESSION_COOKIE_HTTPONLY), appCheck(guarded('assertion', (check, time) => sessionCookieCheck(check, appDir, probeMount, time)))],

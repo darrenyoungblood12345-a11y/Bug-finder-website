@@ -85,6 +85,8 @@ interface Fake {
   probe?: DockerRunResult;
   /** The app never finishes by itself. */
   neverDrains?: boolean;
+  /** Commands that do not come back at all, not even when they are stopped. */
+  silent?: (args: string[]) => boolean;
   reviewer?: SourceReviewer;
 }
 
@@ -101,6 +103,7 @@ async function setup(checks: CheckRef[], fake: Fake, revision = 'team-notes/rev-
   let values: string[] = [];
   let password = '';
   const docker = stateDocker((args, opts) => {
+    if (fake.silent?.(args)) return new Promise(() => {});
     if (args[0] === 'run' && args.includes('-d')) password = args.find((a) => a.startsWith('LAB_SYNTHETIC_PASSWORD='))!.split('=')[1]!;
     if (args[0] === 'wait' && fake.neverDrains) return hangs(opts);
     if (args[0] === 'logs') return fake.logs?.(values, password, args, opts.signal) ?? ok('listening\n');
@@ -214,6 +217,32 @@ describe('a check that runs out of time costs the job no other result', () => {
     expect(status.state).toBe('complete');
     expect(status.results!.map((r) => r.outcome)).toEqual(['pass', 'fail', 'nothing_flagged']);
     expect(status.results![1]!.summary).toContain('The output was incomplete');
+  }, 15_000);
+
+  it('regression: a cleanup that Docker does not answer takes no more than its part, and no other app is started after it', async () => {
+    const status = await runJob(6000, MIXED, { silent: (args) => args[0] === 'rm' });
+    expect(status).toMatchObject({ state: 'complete', failure: null });
+    expect(status.results!.map((r) => r.outcome)).toEqual(['pass', 'error', 'nothing_flagged']);
+    expect(status.results![1]!.reason).toContain('of an earlier check of this review are gone');
+  }, 15_000);
+
+  it('regression: a leak it read is kept when Docker answers nothing after that', async () => {
+    let read = false;
+    const status = await runJob(6000, [CHECK_INPUT_NOT_LOGGED, CHECK_COOKIE_FLAGS_SOURCE], {
+      logs: (values) => ((read = true), ok(`saved ${values[0]}\n`)),
+      silent: () => read,
+    });
+    expect(status).toMatchObject({ state: 'complete', failure: null });
+    expect(status.results!.map((r) => r.outcome)).toEqual(['fail', 'nothing_flagged']);
+    expect(status.results![0]!.summary).toContain('The output was incomplete');
+  }, 15_000);
+
+  it.each([1000, 1500, 3000])('keeps every result of an app that never drains, in a job of %d ms', async (jobTimeoutMs) => {
+    const quiet = await runJob(jobTimeoutMs, MIXED, { neverDrains: true });
+    expect(quiet).toMatchObject({ state: 'complete', failure: null });
+    expect(quiet.results!.map((r) => r.outcome)).toEqual(['pass', 'error', 'nothing_flagged']);
+    const leaking = await runJob(jobTimeoutMs, MIXED, { neverDrains: true, logs: (values) => ok(`saved ${values[0]}\n`) });
+    expect(leaking.results!.map((r) => r.outcome)).toEqual(['pass', 'fail', 'nothing_flagged']);
   }, 15_000);
 
   it('keeps a password it read when there is no time left to find out where it came from', async () => {

@@ -468,8 +468,10 @@ Every request carries `Authorization: Bearer <shared secret>`.
 - **Time**: a job has one time limit (`LAB_JOB_TIMEOUT_MS`), and each check gets a part of what
   is left of it, so that the checks after it can still run and what it started can be removed.
   A check that uses up its part ends with no verdict of its own and the job keeps its other
-  results. Within a short part the lab asks the app less than usual: what it did not get to is
-  not evaluated, and a leak that it did see still counts.
+  results, also when the whole job runs out of time. Within a short part the lab asks the app
+  less than usual: what it did not get to is not evaluated, and a leak that it did see still
+  counts. While the containers of one check are not confirmed gone, the next check that starts
+  the app waits a little for that, then ends with no verdict.
 - **Health**: `ok` is `false`, with a `detail`, while the worker cannot safely take a job: a
   timed-out job has not stopped, a job's result could not be saved to disk yet, or the executor
   reports that it is not ready. Queued jobs wait meanwhile. A job's state only becomes

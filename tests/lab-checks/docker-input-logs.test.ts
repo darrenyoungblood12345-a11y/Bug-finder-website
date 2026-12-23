@@ -82,6 +82,15 @@ describe('docker executor: app output larger than the lab reads', () => {
     expect(quiet).toEqual({ code: 0, stdout: 'ok', stderr: '' });
   });
 
+  it('regression: the runner ends at its time limit also when the command pays no attention to a stop signal', async () => {
+    // As `docker run` in the foreground, which passes the signal on to the container and waits.
+    const stubborn = "process.on('SIGTERM', () => {}); setTimeout(() => {}, 10_000); process.stdout.write('up');";
+    const started = performance.now();
+    const result = await defaultDockerRun(process.execPath)(['-e', stubborn], { timeoutMs: 1000 });
+    expect(result).toMatchObject({ code: 1, cutOff: true });
+    expect(performance.now() - started).toBeLessThan(5000);
+  });
+
   it('fails on a leak found in the part that was kept when multibyte output overflowed', async () => {
     const { result } = await runCheck((_args, plan) => {
       const leak = `saved ${JSON.stringify(plan.submissions[0]!.fields)}\n`;

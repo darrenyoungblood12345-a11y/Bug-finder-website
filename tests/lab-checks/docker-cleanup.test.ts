@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { CHECK_COOKIE_FLAGS_SOURCE, CHECK_INPUT_NOT_LOGGED, CHECK_SESSION_COOKIE_HTTPONLY } from '../../src/checks/catalog.ts';
 import type { CheckRef } from '../../src/lab/contract.ts';
 import { createDockerExecutor, dockerVersionSupported } from '../../src/lab/executors/docker.ts';
-import type { DockerExecutor, DockerRun } from '../../src/lab/executors/docker.ts';
+import type { DockerExecutor, DockerRun, DockerRunResult } from '../../src/lab/executors/docker.ts';
 import { JobFailure } from '../../src/lab/ports.ts';
 import { expectValidResult, makeContext, makeJob } from './helpers.ts';
 import { fakeWriters } from './traffic-helpers.ts';
@@ -42,11 +42,14 @@ async function setup(run: DockerRun, options: { checks?: CheckRef[]; revision?: 
 
 describe('docker executor: cleanup is confirmed, not assumed', () => {
   it('starts ready, and stays ready after a cleanup Docker confirmed', async () => {
-    const docker = stateDocker();
+    const meanwhile: boolean[] = [];
+    const docker = stateDocker((args) => void (args[0] === 'rm' && meanwhile.push(executor.readiness().ok)));
     const { executor, job } = await setup(docker.run);
     expect(executor.readiness()).toEqual({ ok: true, detail: null });
     const [result] = await executor.execute(job, makeContext().ctx);
     expect(result?.outcome).toBe('pass');
+    // An ordinary cleanup under way is no reason to call the worker not ready.
+    expect(meanwhile).toEqual([true, true, true]);
     expect(docker.containers.size).toBe(0);
     expect(docker.networks.size).toBe(0);
     expect(executor.readiness()).toEqual({ ok: true, detail: null });
@@ -173,6 +176,91 @@ describe('docker executor: cleanup is confirmed, not assumed', () => {
     expect(result?.outcome).toBe('error');
     await expect.poll(() => docker.networks.size, { timeout: 2000, interval: 10 }).toBe(0);
     await expect.poll(() => executor.readiness().ok, { timeout: 2000, interval: 10 }).toBe(true);
+  });
+
+  it('regression: a network whose creation is still going on long after the job was stopped is waited for, then removed', async () => {
+    const controller = new AbortController();
+    let finish!: () => void;
+    let looks = 0;
+    const docker = stateDocker((args, opts) => {
+      if (args[0] === 'network' && args[1] === 'ls') looks++;
+      if (args[0] !== 'network' || args[1] !== 'create') return undefined;
+      controller.abort(new Error('stopped'));
+      return new Promise<DockerRunResult>((resolve, reject) => {
+        // The daemon goes on, whatever happens to its client.
+        finish = () => {
+          docker.networks.set('eeeeeeeeeeee', labelsOf(args));
+          resolve(ok('eeeeeeeeeeee\n'));
+        };
+        if (opts.signal?.aborted) reject(opts.signal.reason);
+        opts.signal?.addEventListener('abort', () => reject(opts.signal!.reason), { once: true });
+      });
+    });
+    const { executor, job } = await setup(docker.run, { abortRecheckMs: 20 });
+    await expect(executor.execute(job, makeContext(controller.signal).ctx)).rejects.toThrow('stopped');
+    // Looked for again and again, and never taken as gone while its command is not over.
+    const before = looks;
+    await expect.poll(() => looks, { timeout: 2000, interval: 5 }).toBeGreaterThan(before + 4);
+    expect(executor.readiness()).toMatchObject({ ok: false, detail: expect.stringContaining('making sure a stopped check left nothing running') });
+
+    finish();
+    expect(docker.networks.size).toBe(1);
+    await expect.poll(() => executor.readiness().ok, { timeout: 2000, interval: 5 }).toBe(true);
+    expect(docker.networks.size).toBe(0);
+  });
+
+  it('a creation Docker refused leaves nothing to wait for; one whose connection was lost is looked for again', async () => {
+    for (const [stderr, ready] of [['Error response from daemon: all predefined address pools have been fully subnetted', true], ['error during connect: EOF', false]] as const) {
+      const docker = stateDocker((args) => (args[0] === 'network' && args[1] === 'create' ? { code: 1, stdout: '', stderr } : undefined));
+      const { executor, job } = await setup(docker.run);
+      expect((await executor.execute(job, makeContext().ctx))[0]?.outcome).toBe('error');
+      expect(executor.readiness().ok).toBe(ready);
+    }
+  });
+
+  describe('the next check of the same job', () => {
+    const BOTH = [CHECK_SESSION_COOKIE_HTTPONLY, CHECK_INPUT_NOT_LOGGED, CHECK_COOKIE_FLAGS_SOURCE];
+    const NOTES = 'team-notes/rev-2-quiet-logs';
+    const cutOff = { code: 1, stdout: '', stderr: '\n[stopped: time limit or output limit reached]', cutOff: true };
+    const starts = (docker: ReturnType<typeof stateDocker>) => docker.calls.filter((args) => args[0] === 'run' && args.includes('-d')).length;
+    const jobOf = (ms: number) => {
+      const endsAt = performance.now() + ms;
+      return { ...makeContext().ctx, timeLeftMs: () => Math.max(0, endsAt - performance.now()) };
+    };
+
+    it.each<[string, (args: string[]) => DockerRunResult | undefined]>([
+      ['a container could not be removed', (args) => (args[0] === 'rm' ? { code: 1, stdout: '', stderr: 'removal of container is already in progress' } : undefined)],
+      ['Docker may still be creating a container', (args) => (args[0] === 'run' && args.includes('-d') ? cutOff : undefined)],
+      ['Docker did not answer', (args) => (args[0] === 'ps' ? { code: 1, stdout: '', stderr: 'Cannot connect to the Docker daemon' } : undefined)],
+    ])('regression: starts no other app while %s; a source check still runs', async (_name, answer) => {
+      const docker = stateDocker(answer);
+      const { executor, job } = await setup(docker.run, { checks: BOTH, revision: NOTES });
+      const results = await executor.execute(job, jobOf(3000));
+      results.forEach(expectValidResult);
+      expect(starts(docker)).toBe(1);
+      expect(results[1]).toMatchObject({ outcome: 'error', observations: [], summary: 'The lab could not start the app, so the check did not run.' });
+      expect(results[1]!.reason).toContain('of an earlier check of this review are gone');
+      expect(results[2]!.outcome).toBe('nothing_flagged');
+      expect(executor.readiness().ok).toBe(false);
+    });
+
+    it('waits a little for that cleanup, and runs once it is confirmed', async () => {
+      let first = true;
+      const docker = stateDocker((args) => {
+        if (args[0] !== 'run' || !args.includes('-d') || !first) return undefined;
+        first = false;
+        // It appears although its command was stopped.
+        docker.containers.set('dddddddddddd', labelsOf(args));
+        return cutOff;
+      });
+      const { executor, job } = await setup(docker.run, { checks: BOTH, revision: NOTES, abortRecheckMs: 50 });
+      const results = await executor.execute(job, makeContext().ctx);
+      expect(results[0]!.outcome).toBe('error');
+      expect(results[1]!.reason ?? '').not.toContain('earlier check');
+      expect(starts(docker)).toBe(2);
+      expect(docker.containers.size).toBe(0);
+      expect(executor.readiness().ok).toBe(true);
+    });
   });
 
   it('regression: the startup sweep counts as removed only what a later listing confirms gone', async () => {
