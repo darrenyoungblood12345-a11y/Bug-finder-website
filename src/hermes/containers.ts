@@ -77,7 +77,7 @@ export function defaultDockerRun(bin: string, source: NodeJS.ProcessEnv = proces
 }
 
 export class ContainerError extends Error {
-  readonly code: 'invalid_name' | 'docker_unavailable' | 'door_unavailable' | 'start_failed' | 'storage_missing' | 'storage_full' | 'at_capacity' | 'instructions_missing' | 'create_failed' | 'not_set_up' | 'has_memory' | 'memory_conflict' | 'import_partial' | 'import_failed' | 'read_failed';
+  readonly code: 'invalid_name' | 'docker_unavailable' | 'door_unavailable' | 'start_failed' | 'storage_missing' | 'storage_full' | 'at_capacity' | 'instructions_missing' | 'create_failed' | 'not_set_up' | 'has_memory' | 'memory_conflict' | 'import_partial' | 'import_failed' | 'read_failed' | 'not_owner';
   constructor(code: ContainerError['code'], message: string) {
     super(message);
     this.name = 'ContainerError';
@@ -128,6 +128,11 @@ export interface ContainerProvisionerOptions {
   sweepTimer?: boolean;
   /** How recently a container must have been asked something to be safe from making room. */
   evictGraceMs?: number;
+  /**
+   * Whether this process may still change what Docker runs for this install: false once another
+   * one has taken the storage folder over (src/hermes/manager-startup.ts). Always, when left out.
+   */
+  owned?: () => boolean;
 }
 
 /** A read for the stats page: what was read, when (ms), and the most storage the user may hold. */
@@ -244,6 +249,11 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     }
   }
 
+  /** Two managers must never start and stop the same containers under each other's hands. */
+  function requireOwned(): void {
+    if (options.owned?.() === false) throw new ContainerError('not_owner', 'Another agent manager has taken over the storage of the agents.');
+  }
+
   // ---- the manager's own index: which agents were set up for which user -------------------
   // The storage of a container belongs to the container's own user, which the manager's
   // account cannot read. What the website needs to know without starting a container, whether
@@ -341,6 +351,7 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
   }
 
   async function tearDown(container: string): Promise<void> {
+    requireOwned();
     running.delete(container);
     await docker(['stop', '--time', '10', container]);
     await docker(['rm', '--force', container]);
@@ -352,6 +363,7 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     const wanted = doorConfig();
     const seen = await docker(['inspect', '--format', `{{.State.Running}} {{index .Config.Labels "${CONFIG_LABEL}"}}`, DOOR_CONTAINER]);
     const agents = (await listed('ps', 'agent')).filter(isUserContainerName);
+    requireOwned();
     if (seen.code === 0 && seen.stdout.trim() === `true ${wanted}` && (await doorAnswers())) {
       // The door of an earlier manager, unchanged. The containers behind it may be in the
       // middle of an answer: they are taken over as they are, and stopped once they are idle.
@@ -561,6 +573,7 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
 
   /** Makes sure the container is started. True when it was started just now. Changes containers, so it runs in the one turn. */
   async function ensureStarted(container: string): Promise<boolean> {
+    requireOwned();
     // Without the door no container can be reached or counted. A door that has gone is
     // started again, which also clears what was behind it.
     if (!(await doorAnswersSoon())) {
@@ -732,6 +745,7 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
 
   async function sweepNow(): Promise<void> {
     if (running.size === 0) return;
+    requireOwned();
     const used = await lastUsed();
     if (used === null) return;
     for (const [name, at] of used) {
@@ -747,6 +761,7 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     } catch {
       return { ok: false, problem: 'the folder in AGENT_DATA_DIR is not there (is its drive mounted?)' };
     }
+    if (options.owned?.() === false) return { ok: false, problem: 'another agent manager has taken over the folder in AGENT_DATA_DIR: stop one of the two' };
     for (const image of [settings.agentImage, settings.doorImage]) {
       const seen = await docker(['image', 'inspect', '--format', '{{.Id}}', image], { timeoutMs: 10_000 });
       if (seen.code !== 0) return { ok: false, problem: /no such image/i.test(seen.stderr) ? `the image ${image} is not built on this machine` : 'Docker does not answer' };

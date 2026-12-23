@@ -284,6 +284,12 @@ containers' storage). Remove the old homes only when you are sure you will not g
   while an agent is set up in it keeps its own user waiting, not the rest. Starting and
   stopping containers is still done one at a time. If the door is lost, the manager starts
   it again with the next question, which stops every running container once.
+- **One manager per storage folder.** The manager, and `npm run agents:move -- --apply`, hold
+  the lock file `manager.lock` in `AGENT_DATA_DIR` while they run. A second one started on the
+  same folder says who holds it and stops before it asks Docker anything; one whose port is
+  taken stops at the same point. A lock left by a crash is taken over by itself. While a
+  manager starts it answers already: `GET /v1/health` says `"ok":false` and everything else
+  gets 503, until it knows what Docker runs and the door is up.
 - **All containers run as the same unprivileged user id.** They are kept apart by Docker, not
   by that id: a way out of a container that gives its user id on the machine would reach
   every user's storage. Rootless Docker maps that id to one of the account's subordinate ids,

@@ -22,8 +22,12 @@ import net from 'node:net';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { ConfigError, loadAgentManagerConfig } from '../config.ts';
+import type { AgentManagerConfig } from '../config.ts';
+import { ProcessLockError } from '../core/process-lock.ts';
+import type { LockProbe } from '../core/process-lock.ts';
 import { ContainerError, createContainerProvisioner, defaultDockerRun } from './containers.ts';
-import type { ContainerProvisioner } from './containers.ts';
+import type { ContainerProvisioner, DockerRun } from './containers.ts';
+import { assertStillHeld, lockAgentStorage, notTakenOver } from './manager-startup.ts';
 import { AGENT_MARKER_FILE } from './manager.ts';
 import { agentKindOf, agentNameFor, personalAgentNameFor, userContainerNameFor } from './names.ts';
 
@@ -169,6 +173,47 @@ function listening(host: string, port: number): Promise<boolean> {
   });
 }
 
+/**
+ * Moves the agents of a plan. The agent manager's lock is held meanwhile, so neither a manager
+ * nor a second run of this starts and stops the same containers under its hands.
+ */
+export async function applyMove(options: {
+  config: AgentManagerConfig;
+  moves: Plan['moves'];
+  logger: { info(msg: string): void; warn(msg: string): void };
+  say: { info(line: string): void; error(line: string): void };
+  /** For tests, as in manager-startup.ts. */
+  run?: DockerRun;
+  fetch?: typeof fetch;
+  lockProbe?: LockProbe;
+}): Promise<MoveResult> {
+  const { config, logger } = options;
+  const settings = config.containers;
+  if (settings === null) throw new Error('the container settings are missing');
+  const lock = lockAgentStorage(settings.dataDir, options.lockProbe);
+  const releaseOnExit = () => lock.release();
+  process.once('exit', releaseOnExit);
+  // Nobody is asking anything while this runs, so a container makes room as soon as it is done with.
+  const containers = createContainerProvisioner({
+    settings,
+    run: options.run ?? defaultDockerRun(settings.dockerBin),
+    fetch: options.fetch,
+    logger,
+    sweepTimer: false,
+    evictGraceMs: 0,
+    owned: notTakenOver(lock),
+  });
+  try {
+    assertStillHeld(lock);
+    await containers.start();
+    return await moveAll({ moves: options.moves, containers, memory: (agent) => memoryOf(config.hermesHome, agent), say: options.say });
+  } finally {
+    await containers.stop();
+    process.removeListener('exit', releaseOnExit);
+    lock.release();
+  }
+}
+
 async function main(argv: string[]): Promise<number> {
   const apply = argv.includes('--apply');
   const at = argv.indexOf('--database');
@@ -199,23 +244,15 @@ async function main(argv: string[]): Promise<number> {
     console.log('There is nothing to move.');
     return 0;
   }
-  // Two managers would start and stop the same containers under each other's hands.
+  // A manager from before the lock that applyMove takes shows itself only by its port.
   if (await listening(config.host, config.port)) {
     console.error(`Something answers on ${config.host}:${config.port}: stop the agent manager first, and start it again when this is done.`);
     return 1;
   }
 
   const logger = { info: (msg: string) => console.log(`[move] ${msg}`), warn: (msg: string) => console.warn(`[move] ${msg}`) };
-  // Nobody is asking anything while this runs, so a container makes room as soon as it is done with.
-  const containers = createContainerProvisioner({ settings: config.containers, run: defaultDockerRun(config.containers.dockerBin), logger, sweepTimer: false, evictGraceMs: 0 });
-  await containers.start();
-  const result = await moveAll({
-    moves: plan.moves,
-    containers,
-    memory: (agent) => memoryOf(config.hermesHome, agent),
-    say: { info: (line) => console.log(line), error: (line) => console.error(line) },
-  });
-  await containers.stop();
+  const say = { info: (line: string) => console.log(line), error: (line: string) => console.error(line) };
+  const result = await applyMove({ config, moves: plan.moves, logger, say });
   console.log(
     `${result.complete} moved, ${result.already} moved before, ${result.partial} moved in part, ${result.conflicting} with other memory in the way, ${result.unclear} that cannot be told, ${result.failed} failed. The old homes under ${config.hermesHome} were not changed.`,
   );
@@ -230,7 +267,10 @@ if (process.argv[1] !== undefined && path.resolve(process.argv[1]) === import.me
       process.exitCode = code;
     },
     (error: unknown) => {
-      console.error(error instanceof ConfigError ? `Configuration error: ${error.message}` : error);
+      if (error instanceof ConfigError) console.error(`Configuration error: ${error.message}`);
+      else if (error instanceof ContainerError) console.error(`Nothing was moved: ${error.message} (${error.code}; see the warnings above)`);
+      else if (error instanceof ProcessLockError) console.error(`Nothing was moved: ${error.message}`);
+      else console.error(error);
       process.exitCode = 1;
     },
   );
