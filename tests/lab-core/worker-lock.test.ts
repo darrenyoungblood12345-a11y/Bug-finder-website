@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import fs, { mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -73,6 +74,29 @@ describe('worker lock', () => {
     writeFileSync(path.join(dir, 'worker.lock'), 'not json');
     expect(() => acquireWorkerLock(dir, probe(200, { 200: '6000' }))).toThrow(/cannot be read/);
     expect(readFileSync(path.join(dir, 'worker.lock'), 'utf8')).toBe('not json');
+  });
+
+  it('regression: says that a lock it may not even open cannot be read, and not that others keep starting', () => {
+    const dir = tempDir();
+    fs.mkdirSync(path.join(dir, 'worker.lock')); // cannot be read, also by root; in practice it is another account's file
+    expect(() => acquireWorkerLock(dir, probe(100, { 100: 'a' }))).toThrow(/exists but cannot be read/);
+  });
+
+  it.skipIf(process.platform !== 'linux')('regression: takes over from a killed process that its parent has not collected yet', async () => {
+    const dir = tempDir();
+    // `sleep` takes the place of the shell and never asks after the shell's child.
+    const parent = spawn('sh', ['-c', 'sleep 0.01 & echo $!; exec sleep 30'], { stdio: ['ignore', 'pipe', 'ignore'] });
+    try {
+      const pid = Number(await new Promise((resolve) => parent.stdout.once('data', (data) => resolve(String(data)))));
+      await vi.waitFor(() => expect(readFileSync(`/proc/${pid}/stat`, 'utf8')).toContain(') Z '));
+      const left = { pid, token: 'a'.repeat(32), bootId: systemProbe.bootId(), procStart: systemProbe.procStart(pid), startedAt: '' };
+      fs.writeFileSync(path.join(dir, 'worker.lock'), JSON.stringify(left));
+      const lock = acquireWorkerLock(dir, systemProbe);
+      expect(lock.held()).toBe(true);
+      lock.release();
+    } finally {
+      parent.kill();
+    }
   });
 
   it('release leaves a lock that another worker has since taken', () => {

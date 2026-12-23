@@ -59,7 +59,7 @@ export interface LockProbe {
   pid: number;
   bootId(): string | null;
   procStart(pid: number): string | null;
-  /** True when a process with this pid exists (whoever owns it). */
+  /** True when a process with this pid runs (whoever owns it). */
   pidExists(pid: number): boolean;
 }
 
@@ -71,18 +71,21 @@ function readText(file: string): string | null {
   }
 }
 
+/** What /proc says of a process, from its state on. Linux only; null elsewhere, and when there is no such process. */
+function procFields(pid: number): string[] | null {
+  const stat = readText(`/proc/${pid}/stat`);
+  // "pid (comm) state ppid ...": comm may hold spaces or parentheses, so split after the last ')'.
+  return stat ? stat.slice(stat.lastIndexOf(')') + 2).split(' ') : null;
+}
+
 export const systemProbe: LockProbe = {
   pid: process.pid,
   bootId: () => readText('/proc/sys/kernel/random/boot_id')?.trim() || null,
-  procStart(pid) {
-    const stat = readText(`/proc/${pid}/stat`);
-    if (!stat) return null;
-    // "pid (comm) state ppid ...": comm may hold spaces or parentheses, so split after the last ')'.
-    // Field 22 overall (starttime) is the 20th field after the command name.
-    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-    return fields[19] ?? null;
-  },
+  // Field 22 overall (starttime) is the 20th field after the command name.
+  procStart: (pid) => procFields(pid)?.[19] ?? null,
   pidExists(pid) {
+    // Ended, but its parent has not asked after it yet (it may never do): only the number is left.
+    if (procFields(pid)?.[0] === 'Z') return false;
     try {
       process.kill(pid, 0);
       return true;
@@ -175,8 +178,12 @@ export function acquireProcessLock(dir: string, subject: LockSubject, probe: Loc
       return lock;
     }
 
-    const text = readText(lockPath);
-    if (text === null) continue; // Removed between our attempt and the read: try again.
+    let text = '';
+    try {
+      text = fs.readFileSync(lockPath, 'utf8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue; // Removed between our attempt and the read: try again.
+    }
     const existing = parseRecord(text);
     if (!existing) {
       throw new ProcessLockError(
