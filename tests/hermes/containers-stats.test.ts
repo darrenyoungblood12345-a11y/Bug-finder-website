@@ -63,7 +63,7 @@ function setup(overrides: Partial<ContainerSettings> = {}) {
   };
 
   const settings: ContainerSettings = {
-    instance: 'bftest',
+    instance: 'bugfinder',
     dataDir,
     agentImage: 'bugfinder-agent:test',
     doorImage: 'bugfinder-door:test',
@@ -184,7 +184,7 @@ describe('container manager: reading for the stats page', () => {
     await containers.start();
     const before = docker.commands.length;
     for (const [container, agents] of [
-      ['bftest-door', [ALICE_OWN]],
+      ['bugfinder-door', [ALICE_OWN]],
       [ALICE_OWN, [ALICE_OWN]],
       [ALICE, []],
       [ALICE, ['--volume', '/:/data']],

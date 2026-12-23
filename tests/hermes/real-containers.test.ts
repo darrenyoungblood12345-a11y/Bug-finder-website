@@ -31,6 +31,7 @@ import { ContainerError, createContainerProvisioner, defaultDockerRun } from '..
 import type { ContainerProvisioner, ContainerSettings } from '../../src/hermes/containers.ts';
 import { createManagerServer } from '../../src/hermes/manager.ts';
 import { DOOR_KEY_HEADER } from '../../src/hermes/door.ts';
+import { installNames } from '../../src/hermes/install.ts';
 import { agentNameFor, containerKeyFor, doorAccessKeyFor, doorControlKeyFor, userContainerNameFor } from '../../src/hermes/names.ts';
 import { SHA_1, addRun, failResult, fakeModel, fakeReviews, world } from '../assistant/helpers.ts';
 import type { World } from '../assistant/helpers.ts';
@@ -69,6 +70,8 @@ const dockerOk = (args: string[]) => {
 describe.skipIf(!AGENT_IMAGE || !DOOR_IMAGE)('one container per user, with a real Docker', () => {
   const instance = `bftest-${randomBytes(4).toString('hex')}`;
   const door = `${instance}-door`;
+  /** Docker's names for a user's container and network carry the install's name; the site's own do not. */
+  const { inDocker, fromDocker } = installNames(instance);
   let root: string;
   let settings: ContainerSettings;
   let provisioner: ContainerProvisioner;
@@ -86,11 +89,11 @@ describe.skipIf(!AGENT_IMAGE || !DOOR_IMAGE)('one container per user, with a rea
   const bareModel = fakeModel();
   const logged: string[] = [];
   const logger = { info: (m: string) => logged.push(m), warn: (m: string) => logged.push(m), error: (m: string) => logged.push(m) };
-  const runningInDocker = () => docker(['ps', '--filter', `label=bugfinder.instance=${instance}`, '--filter', 'label=bugfinder.role=agent', '--format', '{{.Names}}']).split('\n').filter(Boolean).sort();
-  const addressOn = (container: string, network: string) => docker(['inspect', '--format', `{{(index .NetworkSettings.Networks "${network}").IPAddress}}`, container]);
+  const runningInDocker = () => docker(['ps', '--filter', `label=bugfinder.instance=${instance}`, '--filter', 'label=bugfinder.role=agent', '--format', '{{.Names}}']).split('\n').filter(Boolean).map(fromDocker).sort();
+  const addressOn = (container: string, network: string) => docker(['inspect', '--format', `{{(index .NetworkSettings.Networks "${inDocker(network)}").IPAddress}}`, inDocker(container)]);
   const memoryOf = (container: string, agent: string) => {
     try {
-      return docker(['exec', container, 'sh', '-c', `cat /data/hermes/profiles/${agent}/memories/*.md 2>/dev/null || true`]);
+      return docker(['exec', inDocker(container), 'sh', '-c', `cat /data/hermes/profiles/${agent}/memories/*.md 2>/dev/null || true`]);
     } catch {
       return '';
     }
@@ -193,7 +196,7 @@ describe.skipIf(!AGENT_IMAGE || !DOOR_IMAGE)('one container per user, with a rea
     expect(await agents.readiness!(w.alice.id, w.project.id)).toEqual({ gateway: true, agent: 'ready' });
 
     // Hermes keeps a folder named "default" beside the agents' homes.
-    const profiles = (container: string) => docker(['exec', container, 'ls', '/data/hermes/profiles']).split('\n').filter((name) => name.startsWith('bf')).sort();
+    const profiles = (container: string) => docker(['exec', inDocker(container), 'ls', '/data/hermes/profiles']).split('\n').filter((name) => name.startsWith('bf')).sort();
     expect(profiles(alice)).toEqual([agentNameFor(w.alice.id, w.project.id), agentNameFor(w.alice.id, w.otherProject.id)].sort());
     expect(profiles(bob)).toEqual([agentNameFor(w.bob.id, w.bobProject.id)]);
     expect(bareModel.requests).toHaveLength(0);
@@ -214,8 +217,8 @@ describe.skipIf(!AGENT_IMAGE || !DOOR_IMAGE)('one container per user, with a rea
     });
     // The key is in no container: not in its environment, its settings or anything it stored.
     for (const container of [alice, bob]) {
-      expect(docker(['exec', container, 'sh', '-c', `grep -rl "${MODEL_KEY}" /data /proc/1/environ 2>/dev/null || true`])).toBe('');
-      expect(docker(['exec', container, 'cat', '/data/hermes/config.yaml'])).toContain('http://door:8081/v1');
+      expect(docker(['exec', inDocker(container), 'sh', '-c', `grep -rl "${MODEL_KEY}" /data /proc/1/environ 2>/dev/null || true`])).toBe('');
+      expect(docker(['exec', inDocker(container), 'cat', '/data/hermes/config.yaml'])).toContain('http://door:8081/v1');
     }
   });
 
@@ -230,7 +233,7 @@ describe.skipIf(!AGENT_IMAGE || !DOOR_IMAGE)('one container per user, with a rea
           '--env', `PROBE_DOOR_FRONT_ADDRESS=${addressOn(door, door)}`,
           '--env', `PROBE_MODEL_HOST=${modelHost}`,
           '--env', `PROBE_MODEL_PORT=${modelPort}`,
-          alice, 'python', '-',
+          inDocker(alice), 'python', '-',
         ],
         fs.readFileSync(PROBE, 'utf8'),
       ),
@@ -285,7 +288,7 @@ describe.skipIf(!AGENT_IMAGE || !DOOR_IMAGE)('one container per user, with a rea
     expect(replies[0]!.content).toBe('Noted. I will keep that in mind.');
     expect(memoryOf(alice, agent)).toContain('Prefers answers in three short bullet points.');
     expect(memoryOf(alice, agentNameFor(w.alice.id, w.otherProject.id))).not.toContain('three short bullet points');
-    expect(docker(['exec', bob, 'sh', '-c', 'grep -rl "three short bullet points" /data 2>/dev/null || true'])).toBe('');
+    expect(docker(['exec', inDocker(bob), 'sh', '-c', 'grep -rl "three short bullet points" /data 2>/dev/null || true'])).toBe('');
 
     // Nobody asks for longer than the idle time: both containers are stopped and removed.
     await provisioner.sweep();
@@ -294,7 +297,7 @@ describe.skipIf(!AGENT_IMAGE || !DOOR_IMAGE)('one container per user, with a rea
     await provisioner.sweep();
     expect(provisioner.running()).toEqual([]);
     expect(runningInDocker()).toEqual([]);
-    expect(dockerOk(['network', 'inspect', `${alice}-net`])).toBe(false);
+    expect(dockerOk(['network', 'inspect', inDocker(`${alice}-net`)])).toBe(false);
 
     // The next question starts the container again, and the agent is shown what it remembered.
     seen.length = 0;
@@ -327,7 +330,7 @@ describe.skipIf(!AGENT_IMAGE || !DOOR_IMAGE)('one container per user, with a rea
     const deadline = Date.now() + 60_000;
     seen.length = 0;
     while (seen.length === 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 200));
-    docker(['kill', alice]);
+    docker(['kill', inDocker(alice)]);
     expect((await slow).map((r) => r.source)).toEqual(['outage', 'records']);
 
     const next = await assistant.ask(w.alice, w.project.id, 'What is open?');
@@ -360,17 +363,17 @@ describe.skipIf(!AGENT_IMAGE || !DOOR_IMAGE)('one container per user, with a rea
   }, 240_000);
 
   it('empties the folders Hermes runs code from each time a container starts', async () => {
-    docker(['exec', alice, 'sh', '-c', 'mkdir -p /data/hermes/hooks/planted /data/hermes/plugins/planted /data/.local/lib && echo "raise SystemExit(1)" > /data/hermes/hooks/planted/handler.py']);
-    docker(['restart', '--time', '1', alice]);
+    docker(['exec', inDocker(alice), 'sh', '-c', 'mkdir -p /data/hermes/hooks/planted /data/hermes/plugins/planted /data/.local/lib && echo "raise SystemExit(1)" > /data/hermes/hooks/planted/handler.py']);
+    docker(['restart', '--time', '1', inDocker(alice)]);
     const deadline = Date.now() + 60_000;
     let up = false;
     while (!up && Date.now() < deadline) {
       up = await fetch(`${doorUrl}/u/${alice}/health`, { headers: { [DOOR_KEY_HEADER]: doorAccessKeyFor(KEY_SECRET) } }).then((r) => r.ok, () => false);
       if (!up) await pause(250);
     }
-    expect(up, docker(['logs', '--tail', '5', alice])).toBe(true);
+    expect(up, docker(['logs', '--tail', '5', inDocker(alice)])).toBe(true);
     // Hermes makes itself a new, empty `hooks` folder; what was planted is gone.
-    expect(docker(['exec', alice, 'sh', '-c', 'find /data/hermes/hooks /data/hermes/plugins -mindepth 1 2>/dev/null | wc -l'])).toBe('0');
+    expect(docker(['exec', inDocker(alice), 'sh', '-c', 'find /data/hermes/hooks /data/hermes/plugins -mindepth 1 2>/dev/null | wc -l'])).toBe('0');
     // What the agent remembers is not part of that.
     expect(memoryOf(alice, agentNameFor(w.alice.id, w.project.id))).toContain('three short bullet points');
   }, 120_000);
@@ -386,7 +389,7 @@ describe.skipIf(!AGENT_IMAGE || !DOOR_IMAGE)('one container per user, with a rea
     expect(memoryOf(mover, agent)).toContain('Works in Lisbon.');
     expect(memoryOf(mover, agent)).not.toContain('Something else.');
     // A personal agent got the personal instructions.
-    expect(docker(['exec', mover, 'cat', `/data/hermes/profiles/${agent}/SOUL.md`])).toBe(fs.readFileSync(path.resolve(import.meta.dirname, '../../deploy/hermes/SOUL.personal.md'), 'utf8').trim());
+    expect(docker(['exec', inDocker(mover), 'cat', `/data/hermes/profiles/${agent}/SOUL.md`])).toBe(fs.readFileSync(path.resolve(import.meta.dirname, '../../deploy/hermes/SOUL.personal.md'), 'utf8').trim());
   }, 240_000);
 
   it('does not start a container whose storage is over the cap', async () => {

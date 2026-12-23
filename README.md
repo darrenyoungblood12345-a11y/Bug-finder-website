@@ -588,6 +588,7 @@ Every value in `.env.example` is a placeholder.
 | `HERMES_CREATE_TIMEOUT_MS` | agent manager | Time limit for creating one agent home |
 | `AGENT_ISOLATION` | website, agent manager | How users' agents are kept apart: `profiles` (default: Hermes profiles under one account) or `containers` (one Docker container per user). The same value on both. See [deploy/hermes](deploy/hermes/README.md#one-container-per-user) |
 | `AGENT_DATA_DIR` | agent manager | With containers: the folder every user's agent storage is under. Required, must exist, never created by the manager |
+| `AGENT_INSTANCE` | agent manager | With containers: names what this install makes in Docker. Default `bugfinder`. Every further install on the same Docker needs a name of its own: at most 31 lowercase letters, digits and dashes |
 | `AGENT_STORAGE_CAP_MB` | agent manager | With containers: most storage one user's agents may hold, checked when their container starts. Default 3,072 |
 | `AGENT_IDLE_MS`, `AGENT_MAX_RUNNING` | agent manager | With containers: a container nobody asked anything for this long is stopped (default 600,000), and how many may run at once (default 3) |
 | `AGENT_MEMORY_MB`, `AGENT_CPUS`, `AGENT_PIDS_LIMIT` | agent manager | With containers: limits of one user's container. Defaults 400, 1, 256 |

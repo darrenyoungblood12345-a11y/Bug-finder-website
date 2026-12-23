@@ -17,6 +17,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createContainerProvisioner, defaultDockerRun } from '../../src/hermes/containers.ts';
 import type { ContainerProvisioner } from '../../src/hermes/containers.ts';
+import { installNames } from '../../src/hermes/install.ts';
 import { agentNameFor, personalAgentNameFor, userContainerNameFor } from '../../src/hermes/names.ts';
 import { KEY_SECRET } from './helpers.ts';
 
@@ -27,6 +28,8 @@ describe.skipIf(!AGENT_IMAGE)('stats read of a stopped container, with a real Do
   const instance = `bftest-${randomBytes(4).toString('hex')}`;
   const user = `usr_${randomBytes(6).toString('hex')}`;
   const container = userContainerNameFor(user);
+  /** The volume has the install's name before the container's. */
+  const volume = installNames(instance).inDocker(container);
   const own = personalAgentNameFor(user);
   const shop = agentNameFor(user, 'prj_shop');
   const never = agentNameFor(user, 'prj_never_asked');
@@ -37,7 +40,7 @@ describe.skipIf(!AGENT_IMAGE)('stats read of a stopped container, with a real Do
   const logged: string[] = [];
 
   /** Runs a shell script in the storage as the agents' own user, the only one that can write there. */
-  const inStorage = (script: string) => docker(['run', '--rm', '-i', '--label', label, '--network', 'none', '--user', '10001:10001', '--volume', `${container}:/data`, '--entrypoint', 'sh', AGENT_IMAGE as string, '-s'], script);
+  const inStorage = (script: string) => docker(['run', '--rm', '-i', '--label', label, '--network', 'none', '--user', '10001:10001', '--volume', `${volume}:/data`, '--entrypoint', 'sh', AGENT_IMAGE as string, '-s'], script);
 
   beforeAll(() => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'bf-real-stats-'));
@@ -45,7 +48,7 @@ describe.skipIf(!AGENT_IMAGE)('stats read of a stopped container, with a real Do
     home = path.join(dataDir, 'homes', container);
     fs.mkdirSync(home, { recursive: true, mode: 0o700 });
     // As the manager makes it: a volume that is this folder.
-    docker(['volume', 'create', '--driver', 'local', '--opt', 'type=none', '--opt', 'o=bind', '--opt', `device=${home}`, '--label', 'bugfinder.role=agent-data', '--label', label, container]);
+    docker(['volume', 'create', '--driver', 'local', '--opt', 'type=none', '--opt', 'o=bind', '--opt', `device=${home}`, '--label', 'bugfinder.role=agent-data', '--label', label, volume]);
     inStorage(
       [
         'set -e',
@@ -130,7 +133,7 @@ describe.skipIf(!AGENT_IMAGE)('stats read of a stopped container, with a real Do
 
   it('cannot write to the storage or reach a network from the container it reads with', () => {
     // The same limits as the read, with a shell in place of the script.
-    const limits = ['--network', 'none', '--read-only', '--tmpfs', '/tmp:size=16m', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--user', '10001:10001', '--volume', `${container}:/data:ro`];
+    const limits = ['--network', 'none', '--read-only', '--tmpfs', '/tmp:size=16m', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--user', '10001:10001', '--volume', `${volume}:/data:ro`];
     const out = docker(
       ['run', '--rm', '-i', '--label', label, ...limits, '--entrypoint', 'sh', AGENT_IMAGE as string, '-s'],
       [

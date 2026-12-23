@@ -213,6 +213,40 @@ Hermes gateway of the set-up above nor a template profile is needed in this mode
 A website and a manager that disagree about `AGENT_ISOLATION` do not half work: the manager
 answers 409 to requests meant for the other way, and users get the outage notice.
 
+### Moving the storage
+
+The manager keeps an id of its own in `AGENT_DATA_DIR/install-id` and puts it on what it makes
+in Docker (label `bugfinder.install`), so that it knows its own things again.
+
+1. Stop the agent manager, and the users' containers:
+   `docker rm --force $(docker ps -aq --filter label=bugfinder.instance=bugfinder)`.
+2. Copy **all** of the old folder, as root and keeping the owners: `cp -a /old/agents /new/agents`.
+3. Set `AGENT_DATA_DIR` to the new folder and start the manager. Each user's volume is made anew
+   on the new folder with their next question. Remove the old folder when you are satisfied.
+
+A container that was left running on the old folder is stopped when the manager starts, so that
+nothing more is written there. A user whose folder was not copied gets the outage notice and not
+an agent with an empty memory; the log names the old folder. If nothing was copied at all, or the
+old folder's manager still runs, the manager does not start and changes nothing. To give a user
+an empty memory on purpose, remove their volume by hand: `docker volume rm <bfu-name>`.
+
+### Two installs on one Docker
+
+Everything on a Docker daemon shares one set of names. Give every install but one a name with
+`AGENT_INSTANCE` (lowercase letters, digits and dashes; the default is `bugfinder`), and its own
+`AGENT_DATA_DIR`, `AGENT_DOOR_PORT`, `AGENT_MANAGER_PORT` and secrets. With `AGENT_INSTANCE=staging`
+the door is `staging-door`, and a user's container, volume and network are `staging-bfu-…`. With
+the default name they are `bugfinder-door` and `bfu-…`, as they always were. Put the prefix before
+`<bfu-name>` in the commands on this page, and the name in the place of `bugfinder` in the label.
+The networks' interfaces are `bfu…` for every install, so the one firewall rule below covers them all.
+
+A manager that finds another install's id under its name, or only storage that is in other
+folders, does not start: it changes nothing, and its log says what to do. What a version without
+ids left behind is taken over when it is this install's by its settings or by where its storage is.
+
+Before you change the name of an install that has run, stop its manager and remove its containers
+as in step 1 above. Its storage folder stays as it is: the names in it do not change.
+
 ### Moving existing agents into containers
 
 Agents that were created as profiles keep their names, so the website finds them again once

@@ -16,7 +16,7 @@ import type { FastifyInstance } from 'fastify';
 import type { AgentManagerConfig } from '../config.ts';
 import { ProcessLockError, acquireProcessLock } from '../core/process-lock.ts';
 import type { LockProbe, ProcessLock } from '../core/process-lock.ts';
-import { ContainerError, createContainerProvisioner, defaultDockerRun } from './containers.ts';
+import { ContainerError, MANAGER_LOCK_FILE, createContainerProvisioner, defaultDockerRun } from './containers.ts';
 import type { ContainerProvisioner, DockerRun } from './containers.ts';
 import { createManagerServer } from './manager.ts';
 
@@ -29,7 +29,7 @@ export function lockAgentStorage(dataDir: string, probe?: LockProbe): ProcessLoc
   if (fs.statSync(dataDir, { throwIfNoEntry: false })?.isDirectory() !== true) {
     throw new ContainerError('storage_missing', 'The folder for the storage of the agents is not there.');
   }
-  return acquireProcessLock(dataDir, { file: 'manager.lock', holder: 'agent manager or agents:move run', guards: 'storage folder' }, probe);
+  return acquireProcessLock(dataDir, { file: MANAGER_LOCK_FILE, holder: 'agent manager or agents:move run', guards: 'storage folder' }, probe);
 }
 
 /** Another starter can take the lock over just after we took it (see breakStaleLock in process-lock.ts). Checked before Docker is touched. */
