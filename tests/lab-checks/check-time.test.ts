@@ -8,7 +8,7 @@ import type { ModelClient } from '../../src/core/ports.ts';
 import { startCheckTime } from '../../src/lab/check-time.ts';
 import { createModelSourceReviewer } from '../../src/lab/checks/model-source-review.ts';
 import { checkRefKey } from '../../src/lab/contract.ts';
-import type { CheckRef, JobStatusV1 } from '../../src/lab/contract.ts';
+import type { CheckRef, CheckResultV1, JobStatusV1 } from '../../src/lab/contract.ts';
 import { createLabEngine } from '../../src/lab/engine.ts';
 import { runChecksInOrder } from '../../src/lab/executors/common.ts';
 import type { CheckHandler } from '../../src/lab/executors/common.ts';
@@ -16,8 +16,8 @@ import { createDockerExecutor } from '../../src/lab/executors/docker.ts';
 import type { DockerExecutor, DockerRunResult } from '../../src/lab/executors/docker.ts';
 import { runFixtureInputs } from '../../src/lab/executors/fixture.ts';
 import { createMemoryJobStore } from '../../src/lab/job-store.ts';
-import type { SourceReviewer } from '../../src/lab/ports.ts';
-import { makeTempDirs, ok, PROBE_PASS_LINE, stateDocker, TEST_DOCKER, writeProbeDir, writeSnapshot } from './docker-fakes.ts';
+import type { JobExecutor, SourceReviewer } from '../../src/lab/ports.ts';
+import { makeTempDirs, mountedAt, ok, PROBE_PASS_LINE, stateDocker, TEST_DOCKER, writeProbeDir, writeSnapshot } from './docker-fakes.ts';
 import { expectValidResult, makeContext, makeJob } from './helpers.ts';
 import { fakeWriters } from './traffic-helpers.ts';
 
@@ -76,6 +76,25 @@ describe('the time one check may use', () => {
     setTimeout(() => controller.abort(new Error('job stopped')), 20);
     await expect(runChecksInOrder(job, jobOf(60_000, controller.signal), handlers)).rejects.toThrow('job stopped');
   });
+
+  it('hands each result to the engine at once, so a later check that does not stop cannot lose it', async () => {
+    const job = makeJob({ repository: 'a/b', commitSha: 'a'.repeat(40), snapshotId: 'b'.repeat(64), checks: [CHECK_COOKIE_FLAGS_SOURCE, CHECK_MODEL_SOURCE_REVIEW] });
+    let release = (_result: CheckResultV1) => {};
+    const quick: CheckHandler = async (check) => ({ check, kind: 'source_review', outcome: 'nothing_flagged', summary: 'ok', reason: null, observations: [], duration_ms: 1 });
+    const stuck: CheckHandler = () => new Promise((resolve) => (release = resolve));
+    const handlers = new Map([[checkRefKey(CHECK_COOKIE_FLAGS_SOURCE), quick], [checkRefKey(CHECK_MODEL_SOURCE_REVIEW), stuck]]);
+    const executor: JobExecutor = { runner: 'fixture', modes: ['fixture'], supportedChecks: () => job.checks, execute: (request, ctx) => runChecksInOrder(request, ctx, handlers) };
+    const engine = createLabEngine({ executor, jobs: createMemoryJobStore(), workerId: 'lab-test', maxAttempts: 1, jobTimeoutMs: 60 });
+    engine.start();
+    try {
+      const { job_id } = engine.submit(job);
+      await expect.poll(() => engine.status(job_id)!.state, { timeout: 5000, interval: 5 }).toBe('complete');
+      expect(engine.status(job_id)!.results!.map((r) => r.outcome)).toEqual(['nothing_flagged', 'error']);
+    } finally {
+      release(await quick(CHECK_MODEL_SOURCE_REVIEW, startCheckTime(jobOf(60), 0)));
+      await engine.stop();
+    }
+  });
 });
 
 interface Fake {
@@ -112,7 +131,7 @@ async function setup(checks: CheckRef[], fake: Fake, revision = 'team-notes/rev-
     const seen = { timeoutMs: opts.timeoutMs, endsInMs: endsAt - Date.now(), submissions: 0 };
     probes.push(seen);
     if (!args.includes('--inputs')) return undefined;
-    const plan = JSON.parse(readFileSync(path.join(args[args.indexOf('-v') + 1]!.replace(/:\/probe:ro$/, ''), 'inputs.json'), 'utf8')) as { submissions: Array<{ fields: Record<string, string> }> };
+    const plan = JSON.parse(readFileSync(path.join(mountedAt(args, '/probe'), 'inputs.json'), 'utf8')) as { submissions: Array<{ fields: Record<string, string> }> };
     values = plan.submissions.flatMap((s) => Object.values(s.fields));
     seen.submissions = plan.submissions.length;
     if (fake.probe) return fake.probe;

@@ -10,7 +10,7 @@ import { createDockerExecutor } from '../../src/lab/executors/docker.ts';
 import type { DockerExecutor, DockerRunResult } from '../../src/lab/executors/docker.ts';
 import { runFixtureInputs } from '../../src/lab/executors/fixture.ts';
 import { expectValidResult, makeContext, makeJob } from '../lab-checks/helpers.ts';
-import { makeTempDirs, ok, stateDocker, TEST_DOCKER, writeProbeDir, writeSnapshot } from '../lab-checks/docker-fakes.ts';
+import { makeTempDirs, mountedAt, ok, stateDocker, TEST_DOCKER, writeProbeDir, writeSnapshot } from '../lab-checks/docker-fakes.ts';
 import { fakeWriters } from '../lab-checks/traffic-helpers.ts';
 
 const temps = makeTempDirs();
@@ -190,7 +190,7 @@ async function runDocker(answer: (args: string[], body: () => string) => DockerR
   let body = '';
   const docker = stateDocker((args) => {
     if (args[0] === 'run' && args.includes('--rm')) {
-      const dir = args[args.indexOf('-v') + 1]!.replace(/:\/probe:ro$/, '');
+      const dir = mountedAt(args, '/probe');
       const plan = JSON.parse(readFileSync(path.join(dir, 'inputs.json'), 'utf8')) as { submissions: Array<{ fields: Record<string, string> }> };
       body = JSON.stringify(plan.submissions[0]!.fields);
       return ok(`${JSON.stringify({ reachable: true, signIn: { status: 302, cookieCount: 1 }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, signedInAgain: { status: 302, page: 200 }, submissions: plan.submissions.map(() => ({ status: 303 })), error: null })}\n`);

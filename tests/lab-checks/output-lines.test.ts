@@ -87,4 +87,20 @@ describe('a stored line of output', () => {
     startupDiagnostics(`error ${piece.repeat(50_000)}\n`.repeat(3));
     expect(performance.now() - started).toBeLessThan(1500);
   });
+
+  // Regression: a file with such a line in a template kept the worker from doing anything else for minutes.
+  it.each([
+    ['letters and then a digit', `${'a'.repeat(200_000)}.1`],
+    ['digits only', '1'.repeat(200_000)],
+    ['dashes and digits', '1-'.repeat(100_000)],
+    ['quotes, with a backslash at the end', '"\\'.repeat(100_000)],
+  ])('takes time in proportion to its length: %s', (_, line) => {
+    const started = performance.now();
+    hideOutputValues(line);
+    expect(performance.now() - started).toBeLessThan(1500);
+  });
+
+  it('hides a quoted text that ends in a backslash', () => {
+    expect(hideOutputValues("signer 'swordfish\\")).toBe("signer '[redacted]");
+  });
 });
