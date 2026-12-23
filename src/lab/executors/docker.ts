@@ -9,7 +9,7 @@ import { checkRefKey, checkResultSchema } from '../contract.ts';
 import type { CheckKind, CheckRef, CheckResultV1, JobRequestV1 } from '../contract.ts';
 import { JobFailure } from '../ports.ts';
 import type { ExecutionContext, JobExecutor, SourceReviewer } from '../ports.ts';
-import { clipTail, elapsedMs, noVerdictResult } from '../checks/common.ts';
+import { elapsedMs, noVerdictResult } from '../checks/common.ts';
 import { cookieFlagsSourceResult } from '../checks/cookie-flags-source.ts';
 import { inputLoggingResult, parseInputProbeOutput, planInputLogging } from '../checks/input-logging.ts';
 import { parseProbeOutput, sessionCookieResult } from '../checks/session-cookie.ts';
@@ -615,9 +615,10 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
         const state = await cli(['inspect', '--format', '{{.State.Status}} {{.State.ExitCode}}', app], signal);
         const match = /^(\w+) (-?\d+)\s*$/.exec(state.stdout.trim());
         if (match && match[1] === 'exited') exitCode = Number(match[2]);
-        const logs = await cli(['logs', '--tail', '20', app], signal);
-        const text = `${logs.stdout}\n${logs.stderr}`.trim();
-        logTail = text ? clipTail(text, 500) : null;
+        // Far more than is shown: the check redacts first and clips after, and a secret such as a
+        // private key is recognized by its first line. A read that was cut off lacks the last lines.
+        const logs = await cli(['logs', '--tail', '500', app], signal);
+        logTail = logs.cutOff ? null : `${logs.stdout}\n${logs.stderr}`.trim() || null;
       }
       return sessionCookieResult({ probe: result, startupTimeoutMs: docker.startupTimeoutMs, exitCode, logTail, durationMs: elapsedMs(started) });
     } finally {

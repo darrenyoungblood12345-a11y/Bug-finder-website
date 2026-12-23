@@ -369,9 +369,9 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     let reason = `The app did not start within ${seconds} seconds`;
     if (typeof input.exitCode === 'number') reason += ` (it exited with code ${input.exitCode})`;
     reason += '.';
-    // Only the last lines are shown; the first of them is dropped when it would be cut in two.
-    const recent = input.output.length > 4000 ? input.output.slice(input.output.indexOf('\n', input.output.length - 4000) + 1 || input.output.length) : input.output;
-    const tail = clipTail(mask(recent).trim(), 500);
+    // Only the end is shown, but all of it is redacted first: a secret such as a private key is
+    // recognized by its first line, which may be far above.
+    const tail = clipTail(mask(input.output).trim(), 500);
     if (tail) reason += ` Last output (secret-like values removed): ${tail}`;
     return noVerdictResult(check, KIND, 'error', 'The app could not be started, so the check did not run.', clipText(reason, 1000), durationMs);
   }

@@ -3,7 +3,7 @@ import { CHECK_SESSION_COOKIE_HTTPONLY, SCENARIO_SYNTHETIC_SIGN_IN } from '../..
 import type { CheckResultV1, EvidenceV1, JsonValue } from '../contract.ts';
 import type { ProbeResult, ProbeSession, ProbeWrongPassword } from '../../../lab-probe/probe.mjs';
 import { redactText } from '../redact.ts';
-import { clipText, noVerdictResult, plainText } from './common.ts';
+import { clipTail, clipText, noVerdictResult, plainText } from './common.ts';
 
 export type { ProbeResult, ProbeCookie, ProbeSession } from '../../../lab-probe/probe.mjs';
 
@@ -103,8 +103,8 @@ function safeText(text: string): string {
 }
 
 /**
- * App output for a reason: redacted, as plain text, and without a first line that clipping cut
- * in two (its start, perhaps a name that marks a secret, is gone).
+ * App output for a reason: redacted, as plain text, and without a first line that was cut
+ * in two before it got here (its start, perhaps a name that marks a secret, is gone).
  */
 function safeLogTail(tail: string): string {
   let text = tail;
@@ -136,7 +136,10 @@ export interface SessionCookieInput {
   durationMs: number;
   /** Exit code of the app process, when it had exited. */
   exitCode?: number | null;
-  /** Last lines the app wrote, already clipped by the caller. */
+  /**
+   * Last lines the app wrote, many more than are shown. They are redacted and only then clipped
+   * here: clipped first, a secret could lose the start it is recognized by.
+   */
   logTail?: string | null;
 }
 
@@ -193,7 +196,7 @@ export function sessionCookieResult(input: SessionCookieInput): CheckResultV1 {
     if (typeof input.exitCode === 'number') reason += ` (it exited with code ${input.exitCode})`;
     reason += '.';
     const tail = input.logTail ? safeLogTail(input.logTail) : '';
-    if (tail) reason += ` Last output (secret-like values removed): ${clipText(tail, 500)}`;
+    if (tail) reason += ` Last output (secret-like values removed): ${clipTail(tail, 500)}`;
     return noVerdictResult(check, KIND, 'error', 'The app could not be started, so the check did not run.', reason, durationMs);
   }
 

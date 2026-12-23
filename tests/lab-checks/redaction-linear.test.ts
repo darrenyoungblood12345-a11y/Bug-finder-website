@@ -46,6 +46,11 @@ const HOSTILE: Record<string, string> = {
   // Private keys, URLs and schemes.
   'private key header run': rep('A ', '-----BEGIN '),
   'private key end markers': rep('-----END A', '-----BEGIN PRIVATE KEY-----'),
+  'key ends': rep('-----END PRIVATE KEY-----'),
+  'key ends on lines': rep('\n-----END PRIVATE KEY-----'),
+  'key lines without a start': rep('abc\n', '', '-----END PRIVATE KEY-----'),
+  'a key line that does not end': rep('n+', '', '!\n-----END PRIVATE KEY-----'),
+  'escapes in a key line': rep('\\n', 'a', '!\n-----END PRIVATE KEY-----'),
   'url, long userinfo': rep('x', 'a://'),
   'url schemes': rep('a://'),
   'bearer then spaces': rep(' ', 'Bearer'),

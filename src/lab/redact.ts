@@ -56,6 +56,9 @@ const KIND_TEXT: Record<Kind, [string, string]> = {
  * times each pattern on about 1 MB of input shaped against it.
  */
 const PRIVATE_KEY = /-----BEGIN [A-Z0-9 ]{0,64}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,64}PRIVATE KEY-----|$)/g;
+const PRIVATE_KEY_END = /-----END [A-Z0-9 ]{0,64}PRIVATE KEY-----/g;
+/** One line (trimmed) of the inside of a key block, perhaps quoted or joined to the next in code. */
+const KEY_BODY_LINE = /^["'`]?[A-Za-z0-9+/=]+(?:\\[nr]|["'`,\\ ])*\+?$/;
 /** `scheme://userinfo@`: whatever is before the `@` is a user name, a password or a token. */
 const URL_CREDENTIALS = /\b([a-z][a-z0-9+.-]{0,20}:\/\/)([^\s/@'"`]+)@/gi;
 const AUTH_SCHEME = /\b(Bearer|Basic|Digest|Token)(\s{1,20})([A-Za-z0-9._~+/-]{6,}=*)/g;
@@ -242,6 +245,34 @@ function isMarker(value: string): boolean {
   return /^\[(?:redacted|marker|password)\b/.test(value);
 }
 
+/**
+ * Removes the end of a private key block whose BEGIN line is missing, because the text starts
+ * after it (a log tail): the END line, the lines of key characters just above it, and any key
+ * characters before it on its own line (a key printed as JSON).
+ */
+function removeKeyEnds(text: string, found: (value: string) => void): string {
+  let out = '';
+  let from = 0;
+  for (const match of text.matchAll(PRIVATE_KEY_END)) {
+    const before = text.slice(from, match.index);
+    let start = before.length;
+    while (start > 0 && /[A-Za-z0-9+/=\\]/.test(before[start - 1] as string)) start--;
+    // The END line may be indented or quoted like the lines above it.
+    let line = start;
+    while (line > 0 && /[ \t"'`]/.test(before[line - 1] as string)) line--;
+    while (line > 0 && before[line - 1] === '\n') {
+      const above = line < 2 ? 0 : before.lastIndexOf('\n', line - 2) + 1;
+      if (!KEY_BODY_LINE.test(before.slice(above, line - 1).trim())) break;
+      start = line = above;
+    }
+    const end = match.index + match[0].length;
+    found(text.slice(from + start, end));
+    out += `${before.slice(0, start)}[redacted private key]`;
+    from = end;
+  }
+  return out + text.slice(from);
+}
+
 export function redactText(input: string, mode: RedactionMode = 'output'): Redacted {
   const counts = new Map<Kind, number>();
   const removed: string[] = [];
@@ -255,6 +286,7 @@ export function redactText(input: string, mode: RedactionMode = 'output'): Redac
     note('private_key', whole);
     return '[redacted private key]';
   });
+  text = removeKeyEnds(text, (value) => note('private_key', value));
   text = text.replace(URL_CREDENTIALS, (_whole, scheme: string, userinfo: string) => {
     note('url_credentials', userinfo);
     return `${scheme}${MARK}@`;
