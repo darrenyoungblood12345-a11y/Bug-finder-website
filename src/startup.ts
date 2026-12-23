@@ -73,7 +73,7 @@ export async function startWebsite(config: AppConfig, options: { overrides?: Ser
   let app: FastifyInstance | null = null;
   try {
     stillHeld();
-    services = composeServices(config, options.overrides);
+    services = composeServices(config, options.overrides, { identity: lock.identity, probe: options.lockProbe });
     app = buildApp(services);
     const { start } = services;
     const { server } = app;

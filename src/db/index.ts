@@ -103,7 +103,8 @@ function isDuplicateIdempotencyKey(err: unknown): boolean {
   );
 }
 
-export function openStore(options: { path: string; clock?: Clock }): Store {
+/** `owner` names this process in the runs it records (see AgentRun). */
+export function openStore(options: { path: string; clock?: Clock; owner?: string }): Store {
   const clock = options.clock ?? systemClock;
   const inMemory = options.path === ':memory:';
   if (!inMemory) mkdirSync(dirname(options.path), { recursive: true });
@@ -388,10 +389,10 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       `INSERT INTO project_notes (id, user_id, project_id, body, author, created_at)
        VALUES (@id, @userId, @projectId, @body, @author, @createdAt)`,
     ),
-    insertAgentRun: db.prepare('INSERT INTO agent_runs (id, agent_name, run_id, started_at) VALUES (?, ?, NULL, ?)'),
+    insertAgentRun: db.prepare('INSERT INTO agent_runs (id, agent_name, run_id, started_at, owner) VALUES (?, ?, NULL, ?, ?)'),
     setAgentRunId: db.prepare('UPDATE agent_runs SET run_id = ? WHERE id = ?'),
     deleteAgentRun: db.prepare('DELETE FROM agent_runs WHERE id = ?'),
-    listAgentRuns: db.prepare('SELECT id, agent_name AS agentName, run_id AS runId, started_at AS startedAt FROM agent_runs ORDER BY started_at, rowid'),
+    listAgentRuns: db.prepare('SELECT id, agent_name AS agentName, run_id AS runId, started_at AS startedAt, owner FROM agent_runs ORDER BY started_at, rowid'),
     insertTokenUse: db.prepare(
       `INSERT INTO token_use (id, user_id, mode, source, project_id, model, input_tokens, output_tokens, total_tokens, created_at)
        VALUES (@id, @userId, @mode, @source, @projectId, @model, @inputTokens, @outputTokens, @totalTokens, @createdAt)`,
@@ -1104,7 +1105,7 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     // ---- runs on the agent host ---------------------------------------------------------
     beginAgentRun(agentName) {
       const id = randomUUID();
-      q.insertAgentRun.run(id, agentName, now());
+      q.insertAgentRun.run(id, agentName, now(), options.owner ?? null);
       return id;
     },
     setAgentRunId(id, runId) {
@@ -1115,6 +1116,27 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     },
     listAgentRuns() {
       return q.listAgentRuns.all() as AgentRun[];
+    },
+    soleUser() {
+      if (inMemory) return true;
+      // Every connection to a database in WAL mode keeps a shared lock on the file for as long as
+      // it is open, and leaving that mode takes the whole file. So it works only when no other
+      // process has it open. It is tried without waiting, and WAL mode is taken up again at once.
+      db.pragma('busy_timeout = 0');
+      try {
+        // Only leaving it is a proof, so this starts in it, also when it could not be taken up again the last time.
+        if (db.pragma('journal_mode = WAL', { simple: true }) !== 'wal') return false;
+        return db.pragma('journal_mode = DELETE', { simple: true }) === 'delete';
+      } catch {
+        return false;
+      } finally {
+        db.pragma('busy_timeout = 5000');
+        try {
+          db.pragma('journal_mode = WAL');
+        } catch {
+          // Somebody has begun to read in that moment. The database works in either mode.
+        }
+      }
     },
 
     // ---- token use ------------------------------------------------------------------------

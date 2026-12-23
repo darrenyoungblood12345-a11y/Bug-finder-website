@@ -70,6 +70,10 @@ export interface FakeHost {
   runs: Map<string, FakeRun>;
   stops: string[];
   deletedSessions: string[];
+  /** Sessions that are stored without a run the gateway knows: of runs from before it restarted, or somebody's own. */
+  storedSessions: Array<{ agent: string; id: string }>;
+  /** When set, listing the sessions answers with this HTTP status instead. */
+  sessionListFails: number | null;
   /** The key each agent accepts; by default every agent accepts SHARED_KEY. */
   keyFor: (agent: string) => string;
   runStarts(): Call[];
@@ -98,6 +102,8 @@ export function fakeHost(): FakeHost {
     runs: new Map(),
     stops: [],
     deletedSessions: [],
+    storedSessions: [],
+    sessionListFails: null,
     keyFor: () => SHARED_KEY,
     runStarts: () => host.calls.filter((c) => c.method === 'POST' && c.path.endsWith('/v1/runs')),
     managerCalls: () => host.calls.filter((c) => c.url.startsWith(MANAGER)),
@@ -184,6 +190,11 @@ export function fakeHost(): FakeHost {
             if (host.statusReadFails !== null) return json({ error: 'unavailable' }, host.statusReadFails);
             return json({ object: 'hermes.run', run_id: run.id, status: run.status, session_id: run.id, ...(run.output !== undefined ? { output: run.output } : {}), ...(run.error !== undefined ? { error: run.error } : {}), ...(host.usage !== undefined && ['completed', 'failed', 'cancelled'].includes(run.status) ? { usage: host.usage } : {}) });
           }
+        }
+        if (call.method === 'GET' && route === '/api/sessions') {
+          if (host.sessionListFails !== null) return json({ error: 'unavailable' }, host.sessionListFails);
+          const stored = [...host.runs.values(), ...host.storedSessions].filter((s) => s.agent === agent && !host.deletedSessions.includes(s.id));
+          return json({ object: 'list', data: stored.map((s) => ({ object: 'hermes.session', id: s.id })) });
         }
         const session = /^\/api\/sessions\/([^/]+)$/.exec(route);
         if (session && call.method === 'DELETE') {

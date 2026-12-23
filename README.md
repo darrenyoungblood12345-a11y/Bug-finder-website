@@ -579,7 +579,8 @@ Notes from a first install on a small Linux machine:
   before this lock does not hold it, so stop the old website before you start a new version. If
   the old one still has the port, the new one gives up without ending an answer or a review, but
   by then it has upgraded the database: the old one works on until it is stopped, what it still
-  stores is kept and shown, and it cannot be started on that database again.
+  stores is kept and shown, and it cannot be started on that database again. On another port both
+  run, and the new one leaves an answer that an agent is giving to the old one alone.
 - Live mode needs `ALLOWED_GITHUB_LOGINS`: the invite list, or `*` to let any GitHub account
   sign in. Read [docs/testers.md](docs/testers.md) before inviting people.
 - A live database belongs to one GitHub instance. The first live start records

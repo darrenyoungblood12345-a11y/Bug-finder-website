@@ -1,10 +1,11 @@
 import { z } from 'zod';
 import type { HermesConfig, ModelConfig } from '../config.ts';
 import { orAborted } from '../core/abort.ts';
-import { InferenceUnavailableError } from '../core/errors.ts';
+import { AgentBusyError, InferenceUnavailableError } from '../core/errors.ts';
+import { holderGone } from '../core/process-lock.ts';
 import type { Logger } from '../compose.ts';
-import type { AgentClient, AgentDirectory, AgentReadiness, AgentRun, ModelChatRequest, ModelChatResponse } from '../core/ports.ts';
-import { AgentHttpError, AgentRunAbandonedError, SHORT_ANSWER_BYTES, agentPath, createHermesAgentClient, readJson } from './client.ts';
+import type { AgentClient, AgentDirectory, AgentReadiness, AgentRun, ModelChatRequest, ModelChatResponse, Store } from '../core/ports.ts';
+import { AgentHttpError, AgentRunAbandonedError, HERMES_SETTLE_MS, SHORT_ANSWER_BYTES, agentPath, createHermesAgentClient, readJson } from './client.ts';
 import type { AgentRunJournal, HermesAgentClient, HermesClientDeps } from './client.ts';
 import { createAgentLine } from './line.ts';
 import type { Place } from './line.ts';
@@ -57,6 +58,15 @@ const ALLOWED_TOOLSET = 'memory';
  */
 export const CANARY_AGENT = 'bf-canary-not-an-agent';
 const CHECK_TIMEOUT_MS = 5000;
+/** How long a question itself waits for an earlier run of its agent to be confirmed over. */
+const EARLIER_RUN_WAIT_MS = 10_000;
+/** How long apart what is left over is tried again: first soon, for one that only waits for a passing reader of the database. */
+const RETRY_FIRST_MS = 1000;
+const RETRY_MAX_MS = 60_000;
+/** No site is still following a run after this long: MODEL_TIMEOUT_MS is an hour at most. */
+const NO_SITE_FOLLOWS_MS = 2 * 3_600_000;
+/** Whom the site's own turns with an agent count for. No user has this id. */
+const SITE_ITSELF = '';
 
 export interface HermesAgentsOptions {
   hermes: HermesConfig;
@@ -64,7 +74,9 @@ export interface HermesAgentsOptions {
   fetch?: typeof fetch;
   logger?: Logger;
   /** Where runs are recorded until they are over, so that a restart can clean up what it left behind. */
-  runs?: AgentRunJournal & { listAgentRuns(): AgentRun[] };
+  runs?: AgentRunJournal & Pick<Store, 'listAgentRuns' | 'soleUser'>;
+  /** This process as its runs are recorded, and whether another that recorded one is known to be gone. */
+  process?: { identity: string; gone(other: string): boolean };
   /** Longest a question waits for its turn before it is turned away as busy. By default as long as an answer may take. */
   waitMs?: number;
   /** Test hooks: the wait between attempts on a new agent, and the client's own timing. */
@@ -373,6 +385,7 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
         fresh = await ensure(where);
         await requireSeparation(where.container);
       }
+      await requireEarlierRunsOver(where);
       let restarted = false;
       for (let attempt = 1; ; attempt++) {
         try {
@@ -439,30 +452,136 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
           () => undefined,
           (error: unknown) => (error instanceof AgentRunAbandonedError ? error.settled : undefined),
         );
-        place.free(runOver, runOver.then(() => inner.cleanupDone()));
+        place.free(runOver, runOver.then(() => inner.cleanupDone()).then(() => afterTurn(where)));
         return orAborted(result, stopping.signal, siteStopping);
       },
     };
   }
 
-  // Runs an earlier process of the site left behind (it was killed, or did not have the time to
-  // clean up). Their agents are not asked anything before that is made up for. The records do not
-  // say whose run it is: to a site that still runs, this would end the answers it is working on.
+  // ---- runs that are recorded and that nobody follows any more --------------------------------
+  //
+  // Left by a process of the site that was killed or did not have the time to clean up, by a run
+  // whose id never arrived, or by one whose end was not confirmed. Their agents are asked nothing
+  // before that is made up for, or until no answer can be under way any more.
+
+  const settleMs = options.client?.settleMs ?? HERMES_SETTLE_MS;
+  const now = options.client?.now ?? Date.now;
+  /** Longest an answer can go on: what the site allows it, and then the time it is given to stop. */
+  const longestMs = options.model.timeoutMs + settleMs;
+  const firstSeen = new Map<string, number>();
+  const followed = new Set<string>();
+
+  /** This agent's recorded runs. At the start of its turn none is of the question that has the turn. */
+  const recordsOf = (where: Address): AgentRun[] => options.runs?.listAgentRuns().filter((run) => run.agentName === recordedAs(where)) ?? [];
+
+  /**
+   * Whether no other process can be following this run. A site that is still running ends its own
+   * runs, and stopping one of those would end an answer that somebody waits for.
+   */
+  function abandoned(run: AgentRun): boolean {
+    if (run.owner !== null && (run.owner === options.process?.identity || (options.process?.gone ?? holderGone)(run.owner))) return true;
+    if (run.owner === null && Date.now() - Date.parse(run.startedAt) > NO_SITE_FOLLOWS_MS) return true;
+    return options.runs?.soleUser() ?? false;
+  }
+
+  /** Whether the run can be under way, going by the time alone. A start that lies ahead (the clock was set back) counts from when it was first seen. */
+  function mayBeGoing(run: AgentRun): boolean {
+    const seen = firstSeen.get(run.id) ?? now();
+    firstSeen.set(run.id, seen);
+    return Math.min(Date.parse(run.startedAt), seen) + longestMs > now();
+  }
+
+  /**
+   * Stops and removes what is left over of this agent's runs, and resolves to those that could not
+   * be confirmed over. Only for the agent's own turn, or before its first one. Never rejects.
+   */
+  async function settleLeft(where: Address, within: number): Promise<AgentRun[]> {
+    const left = recordsOf(where).filter(abandoned);
+    if (left.length === 0) return recordsOf(where);
+    // With containers, the one it ran in may have stopped since: nothing can be removed from it
+    // before it runs again.
+    if (where.container !== null && !(await ensure(where).then(() => true, () => false))) return recordsOf(where);
+    // A gateway that gives every name the same home would show, and lose, somebody else's sessions.
+    if ((await keepsAgentsApart(where.container)) !== 'yes') return recordsOf(where);
+    for (const run of left) {
+      const others = () => {
+        const beside = recordsOf(where).filter((other) => other.id !== run.id);
+        if (beside.some((other) => other.runId === null && !abandoned(other))) return null;
+        return new Set(beside.flatMap((other) => other.runId ?? []));
+      };
+      if (stopping.signal.aborted) break;
+      await gatewayClient(where).cleanUp(run, { within, others, signal: stopping.signal });
+    }
+    return stopping.signal.aborted ? [] : recordsOf(where);
+  }
+
+  /** Turns the question away while an earlier run of its agent may still write to the agent's home. */
+  async function requireEarlierRunsOver(where: Address): Promise<void> {
+    if (recordsOf(where).length === 0) return;
+    const left = await settleLeft(where, Math.min(EARLIER_RUN_WAIT_MS, settleMs));
+    if (left.some(mayBeGoing)) {
+      options.logger?.warn(`hermes: agent ${where.name}: a question was turned away, because an earlier run could not be confirmed over. The agent is asked again once it is, or ${Math.ceil(longestMs / 60_000)} minutes after that run began`);
+      throw new AgentBusyError('An earlier answer of this agent may still be under way');
+    }
+    if (left.length > 0) options.logger?.warn(`hermes: agent ${where.name}: an earlier run was never confirmed over; it is too long ago to be still going, and the agent is asked again`);
+  }
+
+  /** After a question: a run whose id never arrived is looked for at once, and what stays recorded is looked after later. */
+  async function afterTurn(where: Address): Promise<void> {
+    if (stopping.signal.aborted) return;
+    if (recordsOf(where).some((run) => run.runId === null)) await settleLeft(where, settleMs);
+    if (!stopping.signal.aborted && recordsOf(where).length > 0) follow(where);
+  }
+
+  /** Tries again in the background, in turns of the agent's own, for as long as one of its answers may be under way. */
+  function follow(where: Address): void {
+    const key = recordedAs(where);
+    if (followed.has(key)) return;
+    followed.add(key);
+    const later = options.client?.sleep ?? ((ms: number) => new Promise<void>((resolve) => void setTimeout(resolve, ms).unref()));
+    const until = now() + longestMs;
+    void (async () => {
+      for (let wait = RETRY_FIRST_MS; now() < until; wait = Math.min(wait * 2, RETRY_MAX_MS)) {
+        await orAborted(later(wait), stopping.signal, siteStopping);
+        if (recordsOf(where).length === 0) return;
+        const place = await line.enter(where.name, SITE_ITSELF, waitMs).catch(() => null);
+        if (place === null) continue; // the line is full
+        const attempt = settleLeft(where, settleMs);
+        // The model has nothing to do with it: others may be answered meanwhile.
+        place.free(Promise.resolve(), attempt);
+        if ((await attempt).length === 0) return;
+      }
+      options.logger?.warn(`hermes: agent ${where.name}: a run could still not be confirmed over; it is looked for again with the agent's next question, or at the next start`);
+    })()
+      .catch(() => undefined) // the site is stopping: the next start goes on with it
+      .finally(() => followed.delete(key));
+  }
+
   function recover(): void {
     if (!configured || !options.runs) return;
+    const leftOver = new Map<string, Address>();
     for (const run of options.runs.listAgentRuns()) {
       const where = addressFromRecord(run.agentName);
-      if (where === null || (where.container !== null) !== containers) {
+      if (where !== null && (where.container !== null) === containers) {
+        leftOver.set(run.agentName, where);
+      } else if (abandoned(run)) {
         // Started before AGENT_ISOLATION was changed: where it ran is not served any more.
         options.logger?.warn(`hermes: a run recorded as ${run.agentName.slice(0, 80)} was left over from another way of keeping agents apart; its record is dropped`);
         options.runs.endAgentRun(run.id);
-        continue;
       }
-      options.logger?.warn(`hermes: agent ${where.name}: a run was left over when the site last stopped; cleaning it up`);
-      // With containers, the one it ran in may have stopped since: nothing can be removed from
-      // it before it runs again. When that fails, the clean-up still ends the record.
-      const reachable = where.container === null ? Promise.resolve() : ensure(where).then(() => undefined, () => undefined);
-      line.hold(where.name, reachable.then(() => gatewayClient(where).cleanUpAfterRestart(run)));
+    }
+    for (const where of leftOver.values()) {
+      options.logger?.warn(
+        recordsOf(where).some(abandoned)
+          ? `hermes: agent ${where.name}: a run was left over when the site last stopped; cleaning it up`
+          : `hermes: agent ${where.name}: a run is recorded that another process of the site may be working on; it is left alone until that one is known to be gone`,
+      );
+      line.hold(
+        where.name,
+        settleLeft(where, settleMs).then((left) => {
+          if (left.length > 0) follow(where);
+        }),
+      );
     }
   }
 

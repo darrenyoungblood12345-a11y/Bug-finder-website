@@ -9,6 +9,7 @@ import type { AppConfig } from '../../src/config.ts';
 import { ConfigError } from '../../src/config.ts';
 import type { LockProbe } from '../../src/core/process-lock.ts';
 import type { LabAdapter } from '../../src/core/ports.ts';
+import { openStore } from '../../src/db/index.ts';
 import { agentNameFor } from '../../src/hermes/names.ts';
 import type { TrafficWriter } from '../../src/lab/traffic.ts';
 import { WebsiteStartError, startWebsite } from '../../src/startup.ts';
@@ -208,6 +209,59 @@ describe('starting the website on a port that is taken', () => {
     expect(jobs()).toEqual(before);
     expect(asked.second).toBe(0);
     expect(await ends()).toMatchObject({ state: 'complete' });
+  });
+});
+
+describe('starting the website beside one that the lock does not know of', () => {
+  it('leaves the answer in progress to the site that is giving it, and cleans up once that site is gone', async () => {
+    const dir = dataDir();
+    const host = fakeHost();
+    const services = composeServices(live(dir), { lab, fetch: host.fetch, logger: silentLogger });
+    cleanups.push(() => services.close());
+    const { answers, finish, recorded } = await askedOn({ services }, host);
+
+    // Another port, so nothing keeps the second one from starting.
+    const second = await started(live(dir), { lab, fetch: host.fetch }, asProcess(1002));
+    await moment();
+    expect(host.stops).toEqual([]);
+    expect(host.deletedSessions).toEqual([]);
+    expect(second.services.store.listAgentRuns()).toEqual(recorded);
+    finish();
+    expect((await answers).map((m) => m.source)).toContain('agent');
+    await until('the first site to end its own run', () => second.services.store.listAgentRuns().length === 0);
+
+    // This time it is killed while the agent answers.
+    services.store.setAgentRunId(services.store.beginAgentRun(recorded[0]!.agentName), 'run_left0001');
+    host.runs.set('run_left0001', { id: 'run_left0001', agent: recorded[0]!.agentName, body: {}, status: 'running', stopRequested: false });
+    await stop(second);
+    const third = await started(live(dir), { lab, fetch: host.fetch }, asProcess(1002));
+    await moment();
+    expect(host.stops).toEqual([]);
+    services.store.close();
+    await until('the run to be cleaned up', () => third.services.store.listAgentRuns().length === 0);
+    expect(host.stops).toEqual(['run_left0001']);
+    expect(host.deletedSessions).toContain('run_left0001');
+  });
+
+  it('knows a run by the process that recorded it, whoever else reads the database', async () => {
+    const dir = dataDir();
+    const host = fakeHost();
+    const agent = agentNameFor('usr_alice', 'prj_shop');
+    host.homes.add(agent);
+    host.served.add(agent);
+    for (const [id, pid] of [['run_gone0001', 1001], ['run_here0001', 1003]] as const) {
+      const owner = JSON.stringify({ pid, token: 'a'.repeat(32), bootId: 'boot', procStart: '1', startedAt: '' });
+      const store = openStore({ path: path.join(dir, 'app.db'), owner });
+      host.runs.set(id, { id, agent, body: {}, status: 'running', stopRequested: false });
+      store.setAgentRunId(store.beginAgentRun(agent), id);
+      store.close();
+    }
+    const reader = openStore({ path: path.join(dir, 'app.db') });
+    cleanups.push(() => reader.close());
+    const site = await started(live(dir), { lab, fetch: host.fetch }, asProcess(1002, [1002, 1003]));
+    await until('the run of the process that is gone to be cleaned up', () => site.services.store.listAgentRuns().length === 1);
+    expect(host.stops).toEqual(['run_gone0001']);
+    expect(site.services.store.listAgentRuns()).toMatchObject([{ runId: 'run_here0001' }]);
   });
 });
 

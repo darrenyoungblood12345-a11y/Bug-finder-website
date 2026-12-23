@@ -282,8 +282,8 @@ export const MIGRATIONS: readonly string[] = [
   CREATE INDEX personal_agent_messages_user ON personal_agent_messages (user_id, created_at);
   `,
   // Runs on the agent host that are not known to be over: written before a run is started and
-  // removed once it has ended and its session is deleted. What is left at a start was left behind
-  // by the process before, and is stopped and cleaned up (src/hermes/agents.ts). `run_id` is NULL
+  // removed once it has ended and its session is deleted. What a process left behind is stopped and
+  // cleaned up by the next one (src/hermes/agents.ts). `run_id` is NULL
   // until the host has said it. No question and no user is in here, only the agent's name.
   `
   CREATE TABLE agent_runs (
@@ -461,6 +461,12 @@ export const MIGRATIONS: readonly string[] = [
     UPDATE chats SET last_message_at = MAX(last_message_at, NEW.created_at)
       WHERE id = (SELECT chat_id FROM assistant_messages WHERE id = NEW.id);
   END;
+  `,
+  // Which process of the site recorded a run on the agent host, as its lock names it
+  // (src/core/process-lock.ts), so that another one can tell whether it is gone. NULL in what
+  // versions before this one recorded, whose process may still be running.
+  `
+  ALTER TABLE agent_runs ADD COLUMN owner TEXT;
   `,
 ];
 
