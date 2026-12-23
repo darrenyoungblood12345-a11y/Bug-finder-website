@@ -266,11 +266,14 @@ describe('what a run changed in findings', () => {
     };
     return {
       changes,
+      store: world.services.store,
+      findingPage: async () => (await alex.get(`/findings/${world.services.store.listFindings(userIdOf(world, alex), projectId)[0]!.id}`)).body,
+      finding: () => world.services.store.listFindings(userIdOf(world, alex), projectId)[0]!,
       relationsKnown(known: boolean) {
         github.compareCommits = known ? compare : async () => { throw new Error('compare failed'); };
       },
-      async review(sha: string, outcome: 'pass' | 'fail') {
-        lab.nextResults = [cookieResult(outcome)];
+      async review(sha: string, outcome: 'pass' | 'fail', result = cookieResult(outcome)) {
+        lab.nextResults = [result];
         const runId = await startReview(alex, projectId, sha, ['session-cookie-httponly@1']);
         await changes(runId);
         clock.advance(60_000);
@@ -306,5 +309,32 @@ describe('what a run changed in findings', () => {
     const [withdrawn] = await changes(fixed);
     expect(withdrawn).toContain('</a>: Verified fixed. ');
     expect(withdrawn).toContain('Recorded 2026-12-19 12:01:00 UTC. State now: Open.');
+  });
+
+  it('names a finding that older records credit to this run without an event, as its export does', async () => {
+    const { review, changes, store, finding } = await shop();
+    await review(C1, 'fail');
+    await review(C2, 'pass');
+    const later = await review(C3, 'pass');
+    expect(await changes(later)).toEqual([]);
+    store.updateFinding(finding().id, { resolvedRunId: later });
+    const [item] = await changes(later);
+    expect(item).toContain('</a>: Verified fixed. The records name this run as the one that settled it, but not when.');
+  });
+
+  it('says, as the page of the finding does, when a fix rests on a result that is not evidence any more', async () => {
+    const { review, changes, store, finding, findingPage } = await shop();
+    await review(C1, 'fail');
+    const unconfirmed = cookieResult('pass');
+    unconfirmed.observations[0]!.evidence[0]!.data = { attributes: ['Path=/'] };
+    const old = await review(C2, 'pass', unconfirmed);
+    expect(finding().status).toBe('open');
+    store.updateFinding(finding().id, { status: 'verified_fixed', resolvedRunId: old }); // as the site of that time did
+    expect((await changes(old))[0]).toContain('It no longer counts as evidence of a fix');
+    expect(await findingPage()).toContain('It no longer counts as evidence of a fix');
+
+    const confirmed = await review(C3, 'pass');
+    expect((await changes(confirmed))[0]).not.toContain('no longer counts');
+    expect(await findingPage()).not.toContain('no longer counts');
   });
 });

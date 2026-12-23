@@ -79,6 +79,8 @@ describe('a session-cookie pass that does not show a confirmed session', () => {
     w.store.updateFinding(finding().id, { status: 'verified_fixed', resolvedRunId: old.id });
     run(C2, cookieResult('fail'));
     expect(finding().status).toBe('open');
+    // It did pass on a descendant, so the history must not say that no run did.
+    expect(eventsOf(w.store, w.alex.id, finding().id).at(-1)).toMatchObject({ type: 'reopened', detail: expect.stringContaining('no run where the check "Session cookie is HttpOnly" passed with a confirmed sign-in is known to descend') });
   });
 
   it('what the check stores today resolves the finding it opened', () => {
