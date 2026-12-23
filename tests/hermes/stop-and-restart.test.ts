@@ -216,6 +216,35 @@ describe('starting the site after it was killed', () => {
     expect(asked).toHaveLength(450);
     store.close();
   });
+
+  it('regression: keeps a user from their agent no longer than an answer can go on, and costs their questions no time after that', async () => {
+    const host = fakeHost();
+    const began = Date.now();
+    // A clock a hundred times as fast. The run was begun 250 seconds ago, by it.
+    const now = () => began + (Date.now() - began) * 100;
+    const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms / 100));
+    const store = openStore({ path: ':memory:', clock: { now: () => new Date(began - 250_000) } });
+    leftBehind(host, store, null);
+    host.sessionListFails = 500; // it can never be told what became of it
+    const { agents } = site(host, store, { model: { ...MODEL_LIMITS, timeoutMs: 200_000 }, client: { now, sleep } });
+    const client = await agents.clientFor('usr_alice', 'prj_shop');
+    const ask = () => client.chat(CHAT).then(() => 'answered', (error: unknown) => (error instanceof AgentBusyError ? 'busy' : String(error)));
+
+    // An answer goes on for 200 seconds at most, and is given 120 more to stop.
+    let turnedAway = 0;
+    while ((await ask()) === 'busy') turnedAway += 1;
+    expect(turnedAway).toBeGreaterThan(0);
+    expect(now() - began).toBeGreaterThan(70_000);
+    expect(now() - began).toBeLessThan(160_000);
+    for (let i = 0; i < 3; i++) {
+      const asked = now();
+      expect(await ask()).toBe('answered');
+      expect(now() - asked).toBeLessThan(60_000);
+    }
+    await agents.stop!();
+    expect(store.listAgentRuns()).toHaveLength(1);
+    store.close();
+  });
 });
 
 describe('a run whose start or end the site did not see', () => {

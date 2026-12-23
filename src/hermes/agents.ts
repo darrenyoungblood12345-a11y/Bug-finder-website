@@ -58,7 +58,7 @@ const ALLOWED_TOOLSET = 'memory';
  */
 export const CANARY_AGENT = 'bf-canary-not-an-agent';
 const CHECK_TIMEOUT_MS = 5000;
-/** How long a question itself waits for an earlier run of its agent to be confirmed over. */
+/** How long a question itself waits for an earlier run of its agent to be confirmed over, and for the site's own next try at that. */
 const EARLIER_RUN_WAIT_MS = 10_000;
 /** How long apart what is left over is tried again: first soon, for one that only waits for a passing reader of the database. */
 const RETRY_FIRST_MS = 1000;
@@ -499,6 +499,7 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
   // before that is made up for, or until no answer can be under way any more.
 
   const settleMs = options.client?.settleMs ?? HERMES_SETTLE_MS;
+  const shortly = Math.min(EARLIER_RUN_WAIT_MS, settleMs);
   const now = options.client?.now ?? Date.now;
   /** Longest an answer can go on: what the site allows it, and then the time it is given to stop. */
   const longestMs = options.model.timeoutMs + settleMs;
@@ -526,6 +527,17 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
   }
 
   /**
+   * How much of `within` to wait for the end of a run, while questions to its agent wait too: nothing
+   * for one that cannot be under way any more, and little for one without an id that would have
+   * shown up by now. What cannot be read of the host then does not get readable by waiting.
+   */
+  function worthWaiting(run: AgentRun, within: number): number {
+    if (!mayBeGoing(run)) return 0;
+    if (run.runId !== null) return within;
+    return Math.min(within, Math.max(shortly, Math.min(Date.parse(run.startedAt), now()) + settleMs - now()));
+  }
+
+  /**
    * Stops and removes what is left over of this agent's runs, and resolves to those that could not
    * be confirmed over. Only for the agent's own turn, or before its first one. Never rejects.
    */
@@ -544,7 +556,7 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
         return new Set(beside.flatMap((other) => other.runId ?? []));
       };
       if (stopping.signal.aborted) break;
-      await gatewayClient(where).cleanUp(run, { within, others, signal: stopping.signal });
+      await gatewayClient(where).cleanUp(run, { within: worthWaiting(run, within), others, signal: stopping.signal });
     }
     return stopping.signal.aborted ? [] : recordsOf(where);
   }
@@ -552,7 +564,7 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
   /** Turns the question away while an earlier run of its agent may still write to the agent's home. */
   async function requireEarlierRunsOver(where: Address): Promise<void> {
     if (recordsOf(where).length === 0) return;
-    const left = await settleLeft(where, Math.min(EARLIER_RUN_WAIT_MS, settleMs));
+    const left = await settleLeft(where, shortly);
     if (left.some(mayBeGoing)) {
       options.logger?.warn(`hermes: agent ${where.name}: a question was turned away, because an earlier run could not be confirmed over. The agent is asked again once it is, or ${Math.ceil(longestMs / 60_000)} minutes after that run began`);
       throw new AgentBusyError('An earlier answer of this agent may still be under way');
@@ -580,7 +592,8 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
         if (recordsOf(where).length === 0) return;
         const place = await line.enter(where.name, SITE_ITSELF, waitMs).catch(() => null);
         if (place === null) continue; // the line is full
-        const attempt = settleLeft(where, settleMs);
+        // A question to this agent that comes meanwhile waits for this, so it is short: there are more tries.
+        const attempt = settleLeft(where, shortly);
         // The model has nothing to do with it: others may be answered meanwhile.
         place.free(Promise.resolve(), attempt);
         if ((await attempt).length === 0) return;
