@@ -59,6 +59,13 @@ export interface Services {
   stats: StatsService;
   /** The in-process lab engine. Present in fixture mode only (unless the lab was overridden). */
   labEngine: LabEngine | null;
+  /**
+   * Takes up what an earlier process of the site left unfinished: its runs on the agent host are
+   * stopped and cleaned up, and the in-process lab runs its interrupted jobs again. Not done by
+   * composing the services, because done beside another site that still runs it would hit that
+   * one's live work. src/startup.ts calls it once that is ruled out, before the first request.
+   */
+  start(): void;
   /** Starts polling the lab for active runs. Safe to call once. */
   startPolling(): void;
   /**
@@ -116,7 +123,6 @@ export function composeServices(config: AppConfig, overrides: ServiceOverrides =
       clock,
       logger,
     });
-    labEngine.start();
     lab = createInProcessLabAdapter(labEngine);
   } else {
     if (!config.lab.url || !config.lab.sharedSecret) throw new Error('Live mode needs LAB_URL and LAB_SHARED_SECRET');
@@ -194,6 +200,10 @@ export function composeServices(config: AppConfig, overrides: ServiceOverrides =
     personalAgent,
     stats,
     labEngine,
+    start() {
+      agents?.recover?.();
+      labEngine?.start();
+    },
     startPolling() {
       if (timer) return;
       timer = setInterval(() => {

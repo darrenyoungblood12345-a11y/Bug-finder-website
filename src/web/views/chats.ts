@@ -1,4 +1,4 @@
-import { MAX_CHAT_SEARCH, MAX_CHAT_TITLE } from '../../chats/index.ts';
+import { CHAT_LIST_LIMIT, MAX_CHAT_SEARCH, MAX_CHAT_TITLE } from '../../chats/index.ts';
 import type { Chat, ChatSummary } from '../../core/types.ts';
 import { html } from '../html.ts';
 import type { SafeHtml } from '../html.ts';
@@ -27,6 +27,14 @@ export interface ChatListView {
   all: boolean;
   /** Chats with a question that has no answer yet. */
   answering: ReadonlySet<string>;
+}
+
+/** The chats to choose from for a question that came without one. */
+export interface ChatChoiceView {
+  /** The one with the newest message first. */
+  chats: ChatSummary[];
+  /** More chats exist than are listed. */
+  more: boolean;
 }
 
 /** The list of chats: public/waiting.js replaces it with a fresh copy while a question waits. */
@@ -133,6 +141,31 @@ export function newChatIntro(ctx: PageContext, base: string, options: { heading:
       )}
     </div>
   </div>`;
+}
+
+/**
+ * The form of a question that came without saying which chat it is for: what the person typed,
+ * and a button for each chat it can go into. The list of chats is not beside it on purpose,
+ * since following a link would lose the text.
+ */
+export function whichChatForm(ctx: PageContext, base: string, view: ChatChoiceView, options: { label: string; question: string; waiting: string }): SafeHtml {
+  const into = (chat: ChatSummary) => html`<li><button type="submit" class="button" formaction="${askAction(base, chat)}">${chat.title}</button>
+    <span class="muted">${shortTime(chat.lastMessageAt)} · ${count(chat.messageCount, 'msg', 'msgs')}</span></li>`;
+  const newest = view.chats.slice(0, CHAT_LIST_LIMIT);
+  const older = view.chats.slice(CHAT_LIST_LIMIT);
+  // The newline after <textarea> is dropped by the browser, so one the person typed first is kept.
+  return html`<section class="card">
+    <h2>Which chat is this question for?</h2>
+    <form method="post" action="${askAction(base, null)}" class="stack-form" data-waiting="${options.waiting}">
+      ${csrfField(ctx)}
+      <label class="field">${options.label} <textarea name="question" rows="3" maxlength="2000" required>
+${options.question}</textarea></label>
+      <button type="submit" class="button button--primary">Ask in a new chat</button>
+      ${newest.length > 0 ? html`<p>Or ask in one of your chats:</p><ul class="plain-list">${newest.map(into)}</ul>` : ''}
+      ${older.length > 0 ? html`<details><summary>Older chats</summary><ul class="plain-list">${older.map(into)}</ul></details>` : ''}
+      ${view.more ? html`<p class="muted">Only the chats with the newest messages are listed.</p>` : ''}
+    </form>
+  </section>`;
 }
 
 /** The list of chats beside the open chat. */

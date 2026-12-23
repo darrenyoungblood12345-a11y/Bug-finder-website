@@ -248,7 +248,7 @@ export interface Store {
     source: AssistantSource;
     /** Shared by a question and its answers. */
     turnId?: string | null;
-    /** The chat the message is part of: one of this user's chats of this project, or NotFoundError is thrown. */
+    /** The chat the message is part of: one of this user's chats of this project, or NotFoundError is thrown. Without one it joins the earlier conversation, or the chat of its turn's question. */
     chatId?: string | null;
   }): AssistantMessage;
   /** Oldest first. Scoped by BOTH user and project; with `chatId`, the messages of that chat only. */
@@ -268,7 +268,7 @@ export interface Store {
     source: AssistantSource;
     /** Shared by a question and its answers. */
     turnId?: string | null;
-    /** The chat the message is part of: one of this user's personal agent chats, or NotFoundError is thrown. */
+    /** The chat the message is part of: one of this user's personal agent chats, or NotFoundError is thrown. Without one it joins the earlier conversation, or the chat of its turn's question. */
     chatId?: string | null;
   }): PersonalAgentMessage;
   /** Oldest first; with a limit, the newest `limit` messages, still oldest first. Scoped by user; with `chatId`, the messages of that chat only. */
@@ -279,6 +279,11 @@ export interface Store {
   createChat(input: { userId: string; projectId: string | null; title: string }): Chat;
   /** Null when there is no such chat or it is someone else's. */
   getChat(userId: string, chatId: string): Chat | null;
+  /**
+   * The chat that holds what this user said here before chats existed. Null when nothing was
+   * said then; with `chatId` null when that chat was deleted, or may have been.
+   */
+  getEarlierChat(userId: string, projectId: string | null): { chatId: string | null } | null;
   /**
    * The user's chats with the personal agent (`projectId` null) or with one project's assistant,
    * the one with the newest message first. `search` keeps the chats whose title or whose
@@ -529,6 +534,12 @@ export interface AgentDirectory {
   personalClientFor(userId: string): Promise<AgentClient>;
   /** As `readiness`, for the user's personal agent. Never creates anything and never throws. */
   personalReadiness?(userId: string): Promise<AgentReadiness>;
+  /**
+   * For when the site starts, before the first question: stops and cleans up the runs that an
+   * earlier process of the site left on the agent host. Only for the one site that serves the
+   * database (src/startup.ts): it takes every recorded run for abandoned.
+   */
+  recover?(): void;
   /**
    * For when the site stops: turns every waiting and later question away, gives up on the one
    * being answered, and resolves when its run is stopped and cleaned up. The caller bounds the wait.

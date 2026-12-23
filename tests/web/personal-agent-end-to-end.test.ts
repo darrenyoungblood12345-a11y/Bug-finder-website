@@ -14,7 +14,7 @@ const labelled = (runId: string, repository: string) => `<a href="/runs/${runId}
 
 /** The page with the real personal agent service behind it: nothing here is replaced by a fake of the service. */
 async function ask(client: Client, question: string) {
-  const res = await client.post('/agent/ask', { _csrf: await client.csrf(), question });
+  const res = await client.post('/agent/chats/new/ask', { _csrf: await client.csrf(), question });
   expect(res.status, res.body).toBe(303);
   // The page opens the chat the question went into, at its newest message.
   expect(res.location).toMatch(/^\/agent\/chats\/chat_[0-9a-z]+#newest$/);
@@ -184,9 +184,11 @@ describe('personal agent, live mode, real service with a stand-in agent host', (
     const owner = liveUser(world, 4242, 'example-user');
 
     // The stand-in agent has not answered, and both posts are back already.
+    let action = '/agent/chats/new/ask';
     for (const question of ['First question', 'Second question']) {
-      const res = await owner.client.post('/agent/ask', { _csrf: await owner.client.csrf(), question });
+      const res = await owner.client.post(action, { _csrf: await owner.client.csrf(), question });
       expect(res.status, res.body).toBe(303);
+      action = res.location!.replace('#newest', '/ask');
     }
     const waiting = await owner.client.get('/agent');
     expect(waiting.body).toContain('data-pending="true"');

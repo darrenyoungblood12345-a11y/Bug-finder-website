@@ -97,9 +97,8 @@ describe.each(PLACES)('chats of the $name', (place) => {
     const two = await alex.get(`${base}/chats/${second}`);
     expect(questionsShown(two.body)).toEqual(['second chat, first question']);
     expect(listed(two.body).map((c) => c.current)).toEqual([false, true]);
-    // The address without a chat opens the one asked in last, and a question sent there goes on in it.
+    // The address without a chat opens the one asked in last.
     expect(questionsShown((await alex.get(base)).body)).toEqual(['first chat, first question', 'first chat, second question']);
-    expect(await ask(alex, `${base}/ask`, 'sent without a chat')).toBe(first);
     // A new chat is still one click away, and empty.
     const fresh = await alex.get(`${base}/chats/new`);
     expect(questionsShown(fresh.body)).toEqual([]);
@@ -347,7 +346,7 @@ describe('chats that were there before chats existed', () => {
     const page = await alex.get('/agent');
     expect(page.body).toContain(`<h2 class="chat__title">${EARLIER_CHAT_TITLE}</h2>`);
     expect(questionsShown(page.body)).toEqual(['asked long ago']);
-    expect(await ask(alex, '/agent/ask', 'asked today')).toBe(chat.id);
+    expect(await ask(alex, `/agent/chats/${chat.id}/ask`, 'asked today')).toBe(chat.id);
     expect(questionsShown((await alex.get(`/agent/chats/${chat.id}`)).body)).toEqual(['asked long ago', 'asked today']);
   });
 });

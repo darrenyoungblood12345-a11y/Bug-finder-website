@@ -20,13 +20,11 @@ export const CHAT_LIST_LIMIT = 30;
 export const MAX_CHAT_SEARCH = 100;
 
 /**
- * Which chat a question is asked in: the id of one of the user's chats, "new" for a chat that
- * starts with this question, or "latest" for the chat with the newest message (a new one when
- * the user has none yet).
+ * Which chat a question is asked in: the id of one of the user's chats, or "new" for a chat that
+ * starts with this question.
  */
 export type ChatChoice = string;
 export const NEW_CHAT = 'new';
-export const LATEST_CHAT = 'latest';
 
 /** A chat is named after its first question: one line, cut at a word where that keeps most of it. */
 export function titleFromQuestion(question: string): string {
@@ -65,14 +63,26 @@ export function latestChat(store: Store, userId: string, projectId: string | nul
 }
 
 /**
- * The chat a question goes into, made when the choice asks for a new one. Throws NotFoundError
+ * The chat meant by a page from before chats existed, which knew one conversation and cannot say
+ * which chat its question is for: the chat that conversation became, or a new one when there was
+ * no conversation. Null when that is not certain. The question must then be neither stored nor
+ * sent: in another chat it would be answered from exchanges the person was not looking at.
+ */
+export function chatOfOldPage(store: Store, userId: string, projectId: string | null): ChatChoice | null {
+  const earlier = store.getEarlierChat(userId, projectId);
+  return earlier === null ? NEW_CHAT : earlier.chatId;
+}
+
+/**
+ * The chat a question goes into, made when the choice asks for a new one; without a choice, the
+ * chat with the newest message (a new one when the user has none yet). Throws NotFoundError
  * for an id that is not one of this user's chats here. Call it only once the question is known
  * to be acceptable, so that a refused question never leaves an empty chat behind.
  */
 export function chatForQuestion(store: Store, userId: string, projectId: string | null, choice: ChatChoice | undefined, question: string): Chat {
   const start = () => store.createChat({ userId, projectId, title: titleFromQuestion(question) });
   if (choice === NEW_CHAT) return start();
-  if (choice === undefined || choice === LATEST_CHAT) return latestChat(store, userId, projectId) ?? start();
+  if (choice === undefined) return latestChat(store, userId, projectId) ?? start();
   const chat = ownedChat(store, userId, projectId, choice);
   if (!chat) throw new NotFoundError('Chat not found');
   return chat;

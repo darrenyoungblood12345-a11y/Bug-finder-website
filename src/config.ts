@@ -277,7 +277,7 @@ function githubUrl(env: Env, key: string): string | null {
 }
 
 /** Where a path really leads: links are followed, also a link to something that does not exist yet. */
-function realTarget(target: string, linksLeft = 40): string {
+export function realTarget(target: string, linksLeft = 40): string {
   const absolute = path.resolve(target);
   try {
     return fs.realpathSync(absolute);

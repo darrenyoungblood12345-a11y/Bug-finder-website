@@ -54,6 +54,7 @@ export function liveConfig(dir: string): AppConfig {
 export function makeWorld(overrides: ServiceOverrides = {}, config?: (dir: string) => AppConfig): World {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bf-web-'));
   const services = composeServices((config ?? fixtureConfig)(dir), { logger: silentLogger, ...overrides });
+  services.start();
   const app = buildApp(services);
   const world = { services, app, dir };
   worlds.push(world);

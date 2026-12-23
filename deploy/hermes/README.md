@@ -465,8 +465,9 @@ Docker.**
   everything there: MCP servers added with an `mcp_servers` section, and a few built-in
   toolsets, do not show up. The shipped template gives memory only and turns MCP servers off
   (`no_mcp`); keep it that way, because the check will not catch every change to it.
-- **One writer, with exceptions.** The one-at-a-time rule is kept by the website process, so
-  it holds for a single website process. When the website stops, it stops the run in progress;
+- **One writer, with exceptions.** The one-at-a-time rule is kept by the website process, and a
+  lock next to the database lets only one website run on it (one of a version from before the
+  lock does not take it). When the website stops, it stops the run in progress;
   if it was killed, or the agent host did not confirm the stop within 15 seconds, the next start
   stops that run and deletes its session before the same agent is asked anything else. The rule
   does not cover a run that Hermes accepted but whose acknowledgement never reached the website,

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { LATEST_CHAT, MAX_CHAT_SEARCH, MAX_CHAT_TITLE, NEW_CHAT, chatForQuestion, createAskingCount, latestChat, ownedChat, requireTitle, searchText, titleFromQuestion } from '../../src/chats/index.ts';
+import { MAX_CHAT_SEARCH, MAX_CHAT_TITLE, NEW_CHAT, chatForQuestion, createAskingCount, latestChat, ownedChat, requireTitle, searchText, titleFromQuestion } from '../../src/chats/index.ts';
 import { NotFoundError, ValidationError } from '../../src/core/errors.ts';
 import { world } from '../db/helpers.ts';
 
@@ -50,17 +50,16 @@ describe('the chat a question goes into', () => {
     expect(latestChat(w.store, w.alice.id, null)).toBeNull();
     const made = chatForQuestion(w.store, w.alice.id, null, undefined, 'First ever');
     expect(made.title).toBe('First ever');
-    expect(chatForQuestion(w.store, w.alice.id, null, LATEST_CHAT, 'Next').id).toBe(made.id);
     expect(chatForQuestion(w.store, w.alice.id, null, undefined, 'Next').id).toBe(made.id);
 
     w.clock.advance(1000);
     const newer = w.store.createChat({ userId: w.alice.id, projectId: null, title: 'newer' });
-    expect(chatForQuestion(w.store, w.alice.id, null, LATEST_CHAT, 'Next').id).toBe(newer.id);
+    expect(chatForQuestion(w.store, w.alice.id, null, undefined, 'Next').id).toBe(newer.id);
     w.clock.advance(1000);
     w.store.addPersonalAgentMessage({ userId: w.alice.id, chatId: made.id, role: 'user', content: 'again', citations: [], source: 'user' });
-    expect(chatForQuestion(w.store, w.alice.id, null, LATEST_CHAT, 'Next').id).toBe(made.id);
+    expect(chatForQuestion(w.store, w.alice.id, null, undefined, 'Next').id).toBe(made.id);
     // The newest chat of a project is found among that project's chats only.
-    expect(chatForQuestion(w.store, w.alice.id, w.aliceProject.id, LATEST_CHAT, 'About the shop').projectId).toBe(w.aliceProject.id);
+    expect(chatForQuestion(w.store, w.alice.id, w.aliceProject.id, undefined, 'About the shop').projectId).toBe(w.aliceProject.id);
   });
 
   it('is the named one only when it is this user\'s chat in this place', () => {

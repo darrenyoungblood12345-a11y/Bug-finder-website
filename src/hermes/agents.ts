@@ -446,8 +446,10 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
   }
 
   // Runs an earlier process of the site left behind (it was killed, or did not have the time to
-  // clean up). Their agents are not asked anything before that is made up for.
-  if (configured && options.runs) {
+  // clean up). Their agents are not asked anything before that is made up for. The records do not
+  // say whose run it is: to a site that still runs, this would end the answers it is working on.
+  function recover(): void {
+    if (!configured || !options.runs) return;
     for (const run of options.runs.listAgentRuns()) {
       const where = addressFromRecord(run.agentName);
       if (where === null || (where.container !== null) !== containers) {
@@ -466,6 +468,7 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
 
   return {
     describe: () => ({ configured, kind: 'hermes' }),
+    recover,
 
     async available() {
       if (!configured) return false;

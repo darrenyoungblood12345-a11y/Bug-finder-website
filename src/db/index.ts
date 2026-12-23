@@ -357,6 +357,8 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
        VALUES (@id, @userId, @projectId, @title, @createdAt, @createdAt)`,
     ),
     chatOwned: db.prepare('SELECT * FROM chats WHERE id = ? AND user_id = ?'),
+    earlierPersonalChat: db.prepare('SELECT chat_id AS chatId FROM earlier_chats WHERE user_id = ? AND project_id IS NULL'),
+    earlierProjectChat: db.prepare('SELECT chat_id AS chatId FROM earlier_chats WHERE user_id = ? AND project_id = ?'),
     touchChat: db.prepare('UPDATE chats SET last_message_at = ? WHERE id = ?'),
     renameChat: db.prepare('UPDATE chats SET title = ? WHERE id = ? AND user_id = ?'),
     deleteChat: db.prepare('DELETE FROM chats WHERE id = ? AND user_id = ?'),
@@ -1072,6 +1074,11 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     getChat(userId, chatId) {
       const row = q.chatOwned.get(chatId, userId) as ChatRow | undefined;
       return row ? toChat(row) : null;
+    },
+
+    getEarlierChat(userId, projectId) {
+      const row = projectId === null ? q.earlierPersonalChat.get(userId) : q.earlierProjectChat.get(userId, projectId);
+      return (row as { chatId: string | null } | undefined) ?? null;
     },
 
     listChats(userId, projectId, options) {
