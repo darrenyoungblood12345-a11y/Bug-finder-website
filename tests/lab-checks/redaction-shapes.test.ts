@@ -16,6 +16,7 @@ describe('secret shapes the redactor removes', () => {
     ['pg_dump --pass "rootpw2" app', 'pg_dump --pass "[redacted]" app'],
     ['secret: s3cr3t pass with spaces', 'secret: [redacted]'],
     ['connecting with password hunter2-Correct-Horse', 'connecting with password [redacted]'],
+    ['password 2024-Su#mmer was refused', 'password [redacted] was refused'],
     ['the password is p@ssword!, port 5432', 'the password is [redacted], port 5432'],
     ['Access denied for user svc using password "letmein now"', 'Access denied for user svc using password "[redacted]"'],
     ["bad api key 'letmein'; token password abc123x", "bad api key '[redacted]'; token password [redacted]"],

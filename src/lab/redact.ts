@@ -252,8 +252,11 @@ function looksLikeValue(word: string): boolean {
 }
 
 /** Words with a digit in them that say how a secret is made or kept, and versions and amounts. */
-const TECHNICAL_WORD =
-  /^(?:sha-?\d+|md5|h?mac|hs\d+|rs\d+|es\d+|aes-?\d+|rsa-?\d+|scrypt|argon2(?:id?)?|pbkdf2|base-?\d+(?:url)?|utf-?\d+|latin1|x509|oauth-?\d|http-?\d|v?\d+(?:\.\d+)*|\d+(?:ms|sec|min|kb|mb|px|bits?|st|nd|rd|th))(?![A-Za-z0-9])/i;
+const TECHNICAL =
+  'sha-?\\d+|md5|hs\\d+|rs\\d+|es\\d+|aes-?\\d+|rsa-?\\d+|argon2(?:id?)?|pbkdf2|base-?\\d+(?:url)?|utf-?\\d+|latin1|x509|oauth-?\\d|http-?\\d|v?\\d+(?:\\.\\d+)*|\\d+(?:ms|sec|min|kb|mb|px|bits?|st|nd|rd|th)';
+const TECHNICAL_WORD = new RegExp(`^(?:${TECHNICAL})$`, 'i');
+/** The same with plain words joined to it: `sha256-hashed`, `12-character`. */
+const TECHNICAL_COMPOUND = new RegExp(`^(?:${TECHNICAL})(?:[-_][a-z]+)*$`, 'i');
 
 /**
  * Whether a bare word right after "password" or "token" in a sentence is the value itself. Only a
@@ -264,9 +267,9 @@ const TECHNICAL_WORD =
 function isSpokenValue(word: string): boolean {
   const bare = word.slice(0, 200).replace(/[.,!?:]+$/, '');
   if (bare.length < 6 || !/[A-Za-z]/.test(bare) || !/[0-9@#$%^*!]/.test(bare)) return false;
-  // A placeholder, something in brackets, a path, a URL, `name=value`, `12-character`.
-  if (/^[$%#{([<./~]|:\/\/|^[A-Za-z_-]+=|^\d+-[a-z]+$/i.test(bare)) return false;
-  return !TECHNICAL_WORD.test(bare) && !FILE_LINE_NAME.test(bare.replace(/(?::\d+){1,2}$/, ''));
+  // A placeholder, something in brackets, a path, a URL, `name=value`.
+  if (/^[$%#{([<./~]|:\/\/|^[A-Za-z_-]+=/i.test(bare)) return false;
+  return !TECHNICAL_COMPOUND.test(bare) && !FILE_LINE_NAME.test(bare.replace(/(?::\d+){1,2}$/, ''));
 }
 
 /** A value that is a marker put there by the redactor or by a check (`[redacted]`, `[password]`): nothing left to remove. */
@@ -739,6 +742,7 @@ const SQL = /^\s*(?:select\s|insert\s+into\s|update\s+\S+\s+set\s|delete\s+from\
 /** An apostrophe inside a word of a comment (`don't`): it opens no string, so another character stands in for it. */
 const APOSTROPHE = /(?<=[a-z]{2}|\bI)'(?=(?:t|s|re|ll|ve|d|m)\b(?!'))/gi;
 const APOSTROPHE_STAND_IN = '\ue000';
+const UNQUOTED_SETTING = /^(\s*(?:export\s+|-\s+)?[\w.-]{1,100}\s{0,20}[=:]\s{0,20})([^\s"'`#]+)(?=\s|$)/;
 
 /** Whether a quoted text in code can be shown: it is a route or a name, or made of words that hold no value. */
 function isHarmlessLiteral(inner: string): boolean {
@@ -749,7 +753,7 @@ function isHarmlessLiteral(inner: string): boolean {
   if (text.length > 200) return false;
   if (isMarker(text) || KEPT_WORDS.has(text.toLowerCase()) || TYPE_NAMES.has(text) || FIXED_WORD.test(text) || /^[-=_*.,:;|/<>()[\]{}+\s]+$/.test(text)) return true;
   // A number alone can be a PIN; `sha256` and `utf-8` say how something is done.
-  if (/^[a-z]{2}/i.test(text) && TECHNICAL_WORD.exec(text)?.[0].length === text.length) return true;
+  if (/^[a-z]{2}/i.test(text) && TECHNICAL_WORD.test(text)) return true;
   if (/^(?:<\/?[a-z][a-z0-9]{0,20}>\s*)+$/i.test(text)) return true;
   if (/^\.{0,2}\/[\w.:*/-]*$/.test(text)) return !text.split('/').some(isTokenLike);
   const words = text.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
@@ -794,7 +798,9 @@ export function hideLiterals(line: string, mode: RedactionMode): { text: string;
   // A quote inside a regular expression or a comment shifts which quotes belong together: a
   // single word left between two quotes is then the inside of a literal.
   const rest = text.replace(/(?<=(["'`]))(?![.+=:?&|<>!*$])[^\s"'`(),;[\]{}]+(?=\1)/g, (inner) => (kept.has(inner) ? inner : hide(inner)));
-  return { text: restore(rest), hidden };
+  // `SIGNER=abc123` in a settings file has no quotes.
+  const settled = mode === 'output' ? rest.replace(UNQUOTED_SETTING, (whole, head: string, value: string) => (isSpokenValue(value) ? `${head}${hide(value)}` : whole)) : rest;
+  return { text: restore(settled), hidden };
 }
 
 /** Files whose lines are code, where an unquoted value after a name is an expression. */

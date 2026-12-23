@@ -70,6 +70,8 @@ describe('model source review keeps no secret of the file it cites', () => {
     ['settings.xml', `<password>${VALUE}</password>`],
     ['settings.xml', `<password type="plain">${VALUE}</password>`],
     ['page.html', `<token>${VALUE}</token>`],
+    ['.env', `SIGNER=${VALUE}`],
+    ['config/app.yml', `  - signer: ${VALUE} # do not share`],
     ['Dockerfile', `ENV DB_PASSWORD ${VALUE}`],
     ['Dockerfile', `  env API_TOKEN ${VALUE}`],
   ])('%s: %s', async (path, line) => {
@@ -115,6 +117,7 @@ describe('model source review keeps no secret of the file it cites', () => {
     ['server.js', 'db.query(`SELECT * FROM orders WHERE owner = \'${req.query.owner}\'`);'],
     ['server.js', "el.innerHTML = '<b>' + location.hash + '</b>';"],
     ['config.json', '"allowOrigins": "*", "debug": true'],
+    ['compose.yml', '    privileged: true'],
   ])('keeps names, routes and fixed words: %s: %s', async (path, line) => {
     const result = await review(path, line, line);
     expect(result.observations[0]!.evidence[0]!.data.text).toBe(line);
