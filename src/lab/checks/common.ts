@@ -67,6 +67,13 @@ export const EXPORT_IGNORE = 'export-ignore in .gitattributes';
 /** What a source check's summary says about them. */
 export const EXPORT_IGNORE_NOTE = "The repository's .gitattributes keeps some files out of its archives (export-ignore), so they could not be reviewed.";
 
+/**
+ * Why a symbolic link is among what was left out when it leads to a regular file of the same
+ * repository (`CLAUDE.md -> AGENTS.md`). That file is read under its own path, so only the
+ * link's own path was not reviewed.
+ */
+export const LINK_TO_FILE = 'symbolic link to a file of the repository (not followed)';
+
 export function isExportIgnore(entry: { reason?: string }): boolean {
   return entry.reason === EXPORT_IGNORE;
 }
@@ -75,10 +82,11 @@ export function isExportIgnore(entry: { reason?: string }): boolean {
  * Which files the snapshot reader left out count against a review's coverage. Directories the
  * reader always skips (.git, node_modules) and lock files are never reviewed by any check, so
  * they are out of scope. Every other entry is in scope when `inScope` accepts its path. A
- * symbolic link is taken for a file only when `linkedFile` accepts its path (a source file
- * name); any other link may stand for a directory of unknown files, and so may any export-ignore
- * pattern but the full path of one source file. That, and a reader that
- * stopped at its source budget without listing what came after, make the coverage indeterminate.
+ * symbolic link is taken for a file only when it is known to lead to one (LINK_TO_FILE) or
+ * `linkedFile` accepts its path (a source file name); any other link may stand for a directory of
+ * unknown files, and so may any export-ignore pattern but the full path of one source file. That,
+ * and a reader that stopped at its source budget without listing what came after, make the
+ * coverage indeterminate.
  */
 export function omittedCoverage(
   omitted: ReadonlyArray<{ path: string; reason?: string }>,
@@ -96,7 +104,7 @@ export function omittedCoverage(
       else paths.push(entry.path);
       continue;
     }
-    if (reason.startsWith('symbolic link') && !linkedFile(entry.path)) indeterminate = true;
+    if (reason.startsWith('symbolic link') && reason !== LINK_TO_FILE && !linkedFile(entry.path)) indeterminate = true;
     if (inScope(entry.path)) paths.push(entry.path);
   }
   return { paths, indeterminate };

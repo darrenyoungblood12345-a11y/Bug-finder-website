@@ -57,6 +57,12 @@ describe('symbolic links left out of an unpacked snapshot', () => {
   it.each([
     ['a link named like a source file is listed', { 'lib/shared.js': '-> ../../elsewhere.js' }, { complete: false, unreviewed_paths: ['lib/shared.js'], indeterminate: false }],
     ['a link that may be a directory makes the coverage indeterminate', { packages: '-> ../elsewhere' }, { complete: false, unreviewed_paths: [], indeterminate: true }],
+    // Regression: `CLAUDE.md -> AGENTS.md` kept every source finding of the repository open.
+    ['a link to another file of the repository hides nothing', { 'AGENTS.md': '# Notes', 'CLAUDE.md': '-> AGENTS.md', LICENSE: 'MIT', 'packages/a/LICENSE': '-> ../../LICENSE', 'bin/shop': '-> .././app.js' }, { complete: true, unreviewed_paths: [], indeterminate: false }],
+    ['a link named like a source file is listed wherever it leads', { 'index.js': '-> app.js' }, { complete: false, unreviewed_paths: ['index.js'], indeterminate: false }],
+    ['a link to a directory of the repository', { 'shared/a.js': '', 'app/shared': '-> ../shared' }, { complete: false, unreviewed_paths: [], indeterminate: true }],
+    ['a link through another link', { 'shared/deep/a.txt': '', 'b/a.txt': '', link: '-> shared/deep', 'x.txt': '-> link/../a.txt' }, { complete: false, unreviewed_paths: [], indeterminate: true }],
+    ['links that lead nowhere, outside or in a circle', { 'no.md': '-> gone.md', 'out.md': '-> ../../AGENTS.md', 'abs.md': '-> /etc/passwd', a: '-> b', b: '-> a' }, { complete: false, unreviewed_paths: [], indeterminate: true }],
     ['links inside node_modules are out of scope', { 'node_modules/.bin/tool': '-> ../tool/cli' }, { complete: true, unreviewed_paths: [], indeterminate: false }],
   ])('%s, unpacked or read in place', async (_, entries, coverage) => {
     const top = tree(entries);

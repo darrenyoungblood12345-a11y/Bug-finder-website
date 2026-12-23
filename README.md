@@ -691,7 +691,7 @@ Every value in `.env.example` is a placeholder.
   so it can miss cookies built in unusual ways, and in code written without semicolons a
   nearby statement that mentions `HttpOnly` can suppress a flag. It says so in every result.
 - A source finding is only shown as no longer flagged when the review read its file in full. A
-  symbolic link that may lead to a directory, and files that `.gitattributes` keeps out of
+  symbolic link to a directory or out of the repository, and files that `.gitattributes` keeps out of
   GitHub's archives (`export-ignore`), can hide any file, so in a repository with them source
   findings stay open unless the pattern names one source file. A `.gitattributes` that also keeps
   itself out of the archive cannot be noticed: files it hides then look deleted.
