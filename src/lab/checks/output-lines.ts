@@ -16,7 +16,8 @@ const MARK_STAND_IN = '\ue001';
 /** An apostrophe inside a word (`can't`) opens no quoted text. */
 const APOSTROPHE = /(?<=[A-Za-z])'(?=(?:t|s|re|ll|ve|d|m)\b)/g;
 const APOSTROPHE_STAND_IN = '\ue000';
-const QUOTED = /"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|`(?:\\.|[^`\\])*(?:`|$)/g;
+/** One that never closes goes to the end, also when the last character is a backslash: a pattern that then fails is tried again from every quote. */
+const QUOTED = /"(?:\\[^]|[^"\\])*(?:"|\\?$)|'(?:\\[^]|[^'\\])*(?:'|\\?$)|`(?:\\[^]|[^`\\])*(?:`|\\?$)/g;
 const UNQUOTED_WORD = /[^\s,;()[\]{}<>&\ue001]+/g;
 /** What stands before the quoted name of a module, a file or a property. */
 const NAMES_SOMETHING = /(?:\b(?:module|package|file|directory|folder|property|reading|setting|named|variable|command|open|scandir|stat|mkdir|spawn|import|from)|^)\s{0,3}$/i;
@@ -26,13 +27,17 @@ const FILE_PLACE = /^(?:(?:file:\/\/)?[\w@.+$/-]{0,300}\.[a-z]{1,6}|node:[a-z_/]
 const TIME = /^(?:\d{4}-\d\d-\d\d(?:t[\d:.]{4,18}(?:z|[+-]\d\d:?\d\d)?)?|\d\d:\d\d:\d\d(?:[.,]\d{1,9})?z?)$/i;
 const PORT = /^:{1,3}\d{1,5}$/;
 const COUNTED_BEFORE = /\b(?:port|line|column|pid|errno|code|status|node(?:\.js)?)[ :=]{1,3}$/i;
-/** A piece of a path as long and as mixed as a key. */
-const OPAQUE = /(?=[A-Za-z_-]*\d)(?=[\d_-]*[A-Za-z])[\w-]{20,}/;
+const LONG_PIECE = /[\w-]{20,}/g;
+
+/** Whether a piece of `text` is as long and as mixed as a key. Letters and digits are looked for apart, so that takes time in proportion to it. */
+function isOpaque(text: string): boolean {
+  return (text.match(LONG_PIECE) ?? []).some((piece) => /\d/.test(piece) && /[A-Za-z]/.test(piece));
+}
 
 function wordMayStay(word: string, before: string): boolean {
   if (!/\d/.test(word)) return true;
   const text = word.replace(/[.:!?]+$/, '');
-  if (OPAQUE.test(text)) return false;
+  if (isOpaque(text)) return false;
   if (isHarmlessLiteral(text) || FILE_PLACE.test(text) || TIME.test(text) || PORT.test(text)) return true;
   return /^-?\d{1,5}$/.test(text) && COUNTED_BEFORE.test(before);
 }
@@ -58,12 +63,12 @@ export function hideOutputValues(line: string): string {
     const closed = match[0].length > 1 && match[0].endsWith(q);
     const inner = match[0].slice(1, closed ? -1 : undefined);
     const isKey = /^\s{0,5}:/.test(text.slice(from, from + 6)) && !/\d/.test(inner);
-    const isName = (isKey || NAMES_SOMETHING.test(text.slice(Math.max(0, match.index - 20), match.index))) && NAME.test(inner) && !OPAQUE.test(inner);
+    const isName = (isKey || NAMES_SOMETHING.test(text.slice(Math.max(0, match.index - 20), match.index))) && NAME.test(inner) && !isOpaque(inner);
     const kept = isName
       ? inner
       : inner
           .split(MARK_STAND_IN)
-          .map((part) => (part.trim() === '' || isHarmlessLiteral(part) || (FILE_PLACE.test(part) && !OPAQUE.test(part)) ? part : MARK))
+          .map((part) => (part.trim() === '' || isHarmlessLiteral(part) || (FILE_PLACE.test(part) && !isOpaque(part)) ? part : MARK))
           .join(MARK_STAND_IN);
     shown += `${q}${kept}${closed ? q : ''}`;
   }
