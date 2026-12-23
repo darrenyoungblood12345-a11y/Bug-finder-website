@@ -199,6 +199,23 @@ describe('starting the site after it was killed', () => {
     expect(store.listAgentRuns()).toEqual([]);
     store.close();
   });
+
+  it('regression: finds the lost run when Hermes has more sessions than it lists at a time', async () => {
+    const host = fakeHost();
+    const store = openStore({ path: ':memory:' });
+    for (let i = 0; i < 450; i++) host.storedSessions.push({ agent: NAME, id: `20261222_1015${String(i).padStart(3, '0')}_by_hand` });
+    leftBehind(host, store, null);
+    host.storedSessions.push({ agent: NAME, id: 'run_lost0001' });
+    const { agents } = site(host, store, { client: { settleMs: 60 } });
+    expect((await (await agents.clientFor('usr_alice', 'prj_shop')).chat(CHAT)).content).toBe(`answer from ${NAME}`);
+    await agents.stop!();
+    expect(host.deletedSessions).toEqual(['run_lost0001', 'run_test0001']);
+    expect(store.listAgentRuns()).toEqual([]);
+    // Each of the sessions that are no run's was asked after once, however often the list was read.
+    const asked = host.calls.map((c) => c.path).filter((path) => path.includes('_by_hand'));
+    expect(asked).toHaveLength(450);
+    store.close();
+  });
 });
 
 describe('a run whose start or end the site did not see', () => {

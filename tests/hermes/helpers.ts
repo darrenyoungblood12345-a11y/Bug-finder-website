@@ -194,7 +194,10 @@ export function fakeHost(): FakeHost {
         if (call.method === 'GET' && route === '/api/sessions') {
           if (host.sessionListFails !== null) return json({ error: 'unavailable' }, host.sessionListFails);
           const stored = [...host.runs.values(), ...host.storedSessions].filter((s) => s.agent === agent && !host.deletedSessions.includes(s.id));
-          return json({ object: 'list', data: stored.map((s) => ({ object: 'hermes.session', id: s.id })) });
+          const page = new URL(url).searchParams;
+          const [limit, offset] = [Math.min(Number(page.get('limit') ?? 50), 200), Number(page.get('offset') ?? 0)];
+          const data = stored.slice(offset, offset + limit).map((s) => ({ object: 'hermes.session', id: s.id }));
+          return json({ object: 'list', data, limit, offset, has_more: data.length === limit });
         }
         const session = /^\/api\/sessions\/([^/]+)$/.exec(route);
         if (session && call.method === 'DELETE') {
