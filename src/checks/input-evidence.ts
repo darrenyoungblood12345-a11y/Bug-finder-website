@@ -1,5 +1,6 @@
 import type { JsonValue } from '../lab/contract.ts';
-import type { EvidenceRecord } from '../core/types.ts';
+import type { CheckResultWithObservations, EvidenceRecord, ObservationWithEvidence } from '../core/types.ts';
+import { CHECK_INPUT_NOT_LOGGED } from './catalog.ts';
 
 /**
  * What a stored result of the input-logging check shows, and the words for it. The lab submits
@@ -43,6 +44,20 @@ export function textSearched(data: Record<string, JsonValue>): TextSearched {
   const longStart = typed.length >= OLDER_PIECE && distinctive(typed.slice(0, OLDER_PIECE).join(''));
   if (searched !== true) return longStart ? 'start' : 'none';
   return longStart && typed.length > OLDER_PIECE ? 'start' : 'whole';
+}
+
+/** What is said of an entry of which nothing was found. */
+export function entryNotFoundWords(data: Record<string, JsonValue>): string {
+  switch (textSearched(data)) {
+    case 'whole':
+      return 'Marker and text not found in the captured output';
+    case 'most':
+      return 'Marker and text not found in the captured output (runs of symbols in the text were not looked for)';
+    case 'start':
+      return `Marker and the first ${OLDER_PIECE} characters of the text not found in the captured output (the rest was not looked for)`;
+    case 'none':
+      return 'Marker not found in the captured output (the text was not looked for)';
+  }
 }
 
 interface Counts extends Record<TextSearched, number> {
@@ -102,4 +117,83 @@ export function inputEvidence(key: string, checkVersion: string, commit: string,
     none > 0 ? `; the text of ${none === total ? 'the entries' : `the other ${none}`} was not looked for (too short, or mostly symbols)` : '',
   ];
   return `${markers}${parts.join('')}. ${caveat}`;
+}
+
+/** Said after an entry was not found, so that this is not read as more than it is. */
+const ABSENCE_NOTE =
+  'This is evidence about these test entries, not proof about all user input: content the app logs shortened, changed or outside this output is not detected.';
+const REWORDED_NOTE = 'This sentence was written from the stored evidence: the one of the lab version that ran the check said more than it shows.';
+
+/** `total` entries were submitted; `counts` are of those that have a note, which older versions kept for four at most. */
+function notFoundSentence(total: number, counts: Counts, nor: string, where: string): string {
+  const { whole, start, none } = { whole: counts.whole + counts.most, start: counts.start, none: counts.none };
+  const unknown = Math.max(0, total - counts.total);
+  const things = ['their markers'];
+  if (whole > 0) things.push(whole === total ? 'their text' : `the text of ${whole} of them`);
+  if (start > 0) things.push(start === total ? `the first ${OLDER_PIECE} characters of their texts` : `the first ${OLDER_PIECE} characters of the text of ${start} of them`);
+  const found = things.length === 1 && !nor ? `Their markers were not found in ${where}` : `Neither ${things.join(' nor ')}${nor ? `, nor ${nor},` : ''} were found in ${where}`;
+  const rest = [
+    start > 0 ? `the rest of ${start === 1 ? 'that text' : start === total ? 'each text' : 'those texts'} was not looked for` : '',
+    none > 0 ? `the text of ${none === total ? 'the entries' : `the other ${none}`} was not looked for (too short, or mostly symbols)` : '',
+    unknown > 0 ? `what was looked for of the text of ${unknown === total ? 'the entries' : `the other ${unknown}`} is not on record` : '',
+  ].filter(Boolean);
+  return `${[found, ...rest].join('; ')}.`;
+}
+
+/** The sentences of lab versions that said more of a pass, or of a satisfied item, than their evidence shows. */
+const OLDER = {
+  title: /^(?:(Input "[\s\S]*"|Sign-in password) kept out of the logs|(Input "[\s\S]*"): test (?:entries|markers) not found in the app output)$/,
+  password: /^(The synthetic password sent to POST \S+) did not appear in the (\d+) characters the app printed\.$/,
+  observed: /^(?:None of the (\d+) test entries submitted in this field appeared in the (\d+) characters|(\d+) generated test entries were submitted in this field\. Neither their markers nor (?:their text|the text of \d+ of them) were found in the (\d+) characters)/,
+  summary: /^(?:None of the (\d+) entries written by (.+?) for (\d+ declared fields?)|The lab submitted (\d+) test entries written by (.+?) for (\d+ declared fields?)\. Neither their markers nor (?:their text|the text of \d+ of them))(, nor the sign-in password,)?/,
+};
+
+/** Whether the lab version that stored the entries counted what it looked for: its own words go by that then. */
+function countsStored(entries: ReadonlyArray<Record<string, JsonValue>>): boolean {
+  return entries.length > 0 && entries.every((data) => typeof data.text_searched_chars === 'number');
+}
+
+/**
+ * A stored result with its words brought down to what its evidence shows. Lab versions before the
+ * present one called an input "kept out of the logs", or said that no text was found when they had
+ * looked for the start of it only. Everything that shows a result (pages, exports, the API, the
+ * assistant) gets it through here; what is stored stays as it was. Words that already say what
+ * the evidence shows come out as they went in, and so does every other check.
+ */
+export function wordedByEvidence(result: CheckResultWithObservations): CheckResultWithObservations {
+  if (result.checkId !== CHECK_INPUT_NOT_LOGGED.id) return result;
+  const read = result.checkVersion === '1' ? 'output that was read, which could be cut off' : 'captured output';
+  const observations = result.observations.map((o) => (o.status === 'satisfied' ? observationByEvidence(o, read) : o));
+  const satisfied = observations.filter((o) => o.status === 'satisfied' && o.key !== PASSWORD_ITEM);
+  const entries = satisfied.flatMap((o) => entriesOf(o.evidence));
+  const said = result.outcome === 'pass' ? OLDER.summary.exec(result.summary) : null;
+  if (!said || countsStored(entries)) return { ...result, observations };
+  const total = Number(said[1] ?? said[4]);
+  const where = result.checkVersion === '1' ? `the ${read}` : 'the captured app output';
+  const summary =
+    `The lab submitted ${total} test entries written by ${said[2] ?? said[5]} for ${said[3] ?? said[6]}. ` +
+    `${notFoundSentence(total, countEntries(entries), said[7] ? 'the sign-in password' : '', where)} ${ABSENCE_NOTE}`;
+  return { ...result, observations, summary: summary === result.summary ? summary : `${summary} ${REWORDED_NOTE}` };
+}
+
+function observationByEvidence(o: ObservationWithEvidence, read: string): ObservationWithEvidence {
+  const entries = entriesOf(o.evidence);
+  const [, keptOut, notFound] = OLDER.title.exec(o.title) ?? [];
+  if (o.key === PASSWORD_ITEM) {
+    return {
+      ...o,
+      title: keptOut === undefined ? o.title : `${keptOut} not found in the app output`,
+      observed: o.observed.replace(OLDER.password, (_all, sent: string, chars: string) => `${sent} was not found in the ${chars} characters of ${read}.`),
+    };
+  }
+  if (countsStored(entries)) return o;
+  const counts = countEntries(entries);
+  const name = keptOut ?? notFound;
+  const missing = counts.none > 0 || counts.total === 0 ? 'test markers' : counts.start > 0 ? 'test markers and the start of the texts' : 'test entries';
+  const title = name === undefined ? o.title : `${name}: ${missing} not found in the app output`;
+  const said = OLDER.observed.exec(o.observed);
+  if (!said) return { ...o, title };
+  const total = Number(said[1] ?? said[3]);
+  const observed = `${total} generated test entries were submitted in this field. ${notFoundSentence(total, counts, '', `the ${said[2] ?? said[4]} characters of ${read}`)} ${ABSENCE_NOTE}`;
+  return { ...o, title, observed };
 }

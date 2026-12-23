@@ -5,6 +5,7 @@
  * states and events use the site's own words, and what was not checked is part of the report.
  */
 import { CHECK_CATALOG, catalogTitle, findCatalogEntry } from '../checks/catalog.ts';
+import { entryNotFoundWords } from '../checks/input-evidence.ts';
 import type { Store } from '../core/ports.ts';
 import type {
   CheckRef,
@@ -345,7 +346,7 @@ function otherFields(data: Record<string, JsonValue>): string[] {
 function entryWords(data: Record<string, JsonValue>): string | null {
   if (!('in_logs' in data)) return null;
   if (data.in_logs === true) return 'Found in the captured output.';
-  if (data.in_logs === false) return data.text_searched === true ? 'Marker and text not found in the captured output.' : 'Marker not found in the captured output.';
+  if (data.in_logs === false) return `${entryNotFoundWords(data)}.`;
   return 'Not evaluated.';
 }
 

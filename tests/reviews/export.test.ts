@@ -6,7 +6,7 @@ import { code, fenced, inline } from '../../src/reviews/markdown.ts';
 import { noModelUsageLine } from '../../src/reviews/model-use.ts';
 import { collectProjectExport, collectRunExport, exportFileName, modelUsageLines, projectExportMarkdown, runExportMarkdown } from '../../src/reviews/export.ts';
 import type { RunExport } from '../../src/reviews/export.ts';
-import { ALL_CHECKS, C1, C2, C3, COOKIE, MODEL, SOURCE, cookieResult, scriptedLab, service, sourceResult, token, world } from './helpers.ts';
+import { ALL_CHECKS, C1, C2, C3, COOKIE, MODEL, SOURCE, cookieResult, scriptedLab, service, sourceResult, testEntry, token, world } from './helpers.ts';
 import type { Script } from './helpers.ts';
 
 const NOW = '2026-12-20T09:00:00.000Z';
@@ -403,6 +403,17 @@ describe('evidence', () => {
     expect(text).toContain('Stored with it: model `m`, user_type `New user`, in_logs `null`, text_searched `true`.');
     expect(text).toContain('"status": 500');
     expect(text).toContain('"details": {');
+  });
+
+  it('says how much of the text of an entry was looked for when it was not found', async () => {
+    const ctx = setup();
+    const result = cookieResult('fail');
+    const long = 'my card pin is 4711, please do not tell anybody about it';
+    result.observations[0]!.evidence = [testEntry(), testEntry({ text: long }), testEntry({ text: 'hi there', text_searched: false })];
+    const text = textOf(ctx, await review(ctx, C1, [result]));
+    expect(text).toContain('Written by m as New user. Marker and text not found in the captured output.\n');
+    expect(text).toContain('Written by m as New user. Marker and the first 24 characters of the text not found in the captured output (the rest was not looked for).\n');
+    expect(text).toContain('Written by m as New user. Marker not found in the captured output (the text was not looked for).\n');
   });
 });
 

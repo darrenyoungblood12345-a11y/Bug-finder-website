@@ -3,7 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import Database from 'better-sqlite3';
 import { CHECK_INPUT_NOT_LOGGED, CHECK_SESSION_COOKIE_HTTPONLY } from '../checks/catalog.ts';
-import { ENTRY_START } from '../checks/input-evidence.ts';
+import { ENTRY_START, wordedByEvidence } from '../checks/input-evidence.ts';
 import { githubIssuer } from '../config.ts';
 import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
@@ -514,7 +514,7 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     const withCoverage = coverageReader(run.projectId);
     const checks: CheckResultWithObservations[] = (q.checkResultsForRun.all(run.id) as CheckResultRow[]).map((row) => {
       const record = withCoverage(toCheckResult(row), run.commitSha);
-      return { ...record, observations: observationsByCheck.get(record.id) ?? [] };
+      return wordedByEvidence({ ...record, observations: observationsByCheck.get(record.id) ?? [] });
     });
     return { run, project: toProject(projectRow), checks };
   }

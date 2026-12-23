@@ -362,9 +362,12 @@ When the website starts, the stored findings are brought in line with this once.
 result had closed is open again; its history says why, and that the problem was not seen again.
 Run the check on the newest commit to settle it. Problems such results reported still count.
 
-An older worker refuses version 2 jobs, so the website offers `input-not-logged` only once the
-worker is updated too (see "Upgrade order" under the job contract). Results of version 1 jobs
-that finish after the website was updated are still stored, under version 1 and with its limits.
+Results keep the words of the lab version that ran the check. Where an older version of
+`input-not-logged` said more than it had looked for, pages and exports show a sentence written
+from the stored evidence instead. An older worker refuses version 2 jobs, so the website offers
+this check only once the worker is updated too (see "Upgrade order" under the job contract).
+Results of version 1 jobs that finish after the website was updated are still stored, under
+version 1 and with its limits.
 
 Supported stack for the assertions: `node-server-js@1`, a `server.js` at the repository root
 with no dependencies to install. Anything else is reported as unsupported.

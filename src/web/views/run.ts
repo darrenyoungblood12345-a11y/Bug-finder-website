@@ -1,4 +1,5 @@
 import { CHECK_INPUT_NOT_LOGGED, catalogTitle, findCatalogEntry } from '../../checks/catalog.ts';
+import { entryNotFoundWords } from '../../checks/input-evidence.ts';
 import type { CheckResultWithObservations, EvidenceRecord, FindingWithEvents, ModelUsage, ObservationWithEvidence, Run, RunReport } from '../../core/types.ts';
 import { dispositionOf } from '../../reviews/disposition.ts';
 import { whyUnproven } from '../../reviews/ledger.ts';
@@ -51,7 +52,7 @@ function writingBlock(e: EvidenceRecord): SafeHtml | null {
       ${inLogs === true
         ? html`<span class="badge badge--fail">Found in the captured output</span>`
         : inLogs === false
-          ? html`<span class="badge badge--neutral">${e.data.text_searched === true ? 'Marker and text not found in the captured output' : 'Marker not found in the captured output'}</span>`
+          ? html`<span class="badge badge--neutral">${entryNotFoundWords(e.data)}</span>`
           : html`<span class="badge badge--noverdict">Not evaluated</span>`}
     </p>
     <blockquote class="writing" dir="auto">${text}</blockquote>
