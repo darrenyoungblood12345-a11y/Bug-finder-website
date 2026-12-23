@@ -324,8 +324,9 @@ report as one block of Markdown to paste into a chat, an issue or a document.
 - Each earlier finding stands in one place of a run export, by what the records say at that
   moment. A pass that counted as a fix only once GitHub confirmed how the commits relate is
   listed as a fix, with the date of what was recorded before. A fix that was withdrawn (the
-  finding was opened again, or an earlier review settles it) is not counted, and is listed with
-  its date and the state now. The run page follows the same rule.
+  finding was opened again, an earlier review settles it, or its evidence turned out not to show
+  a fix) is not counted, and is listed with its date and the state now. The run page follows the
+  same rule.
 - Addresses in the text begin with `PUBLIC_BASE_URL`, so they work outside the site.
 - A project export has every finding, open ones first, with the evidence of the review that last
   saw it, and the limits of the latest finished review.
@@ -349,22 +350,21 @@ report as one block of Markdown to paste into a chat, an issue or a document.
 
 Only an assertion can pass or fail. A source review can only flag or not flag.
 
-**Upgrading from input-logging version 1:** Version 1 could incorrectly mark a finding fixed
-when output was truncated or a field was no longer tested. Old results and finding statuses
-are not automatically repaired, and old evidence can affect later projections. For disposable
-demo data, configure a fresh `DATA_DIR` and rerun reviews; do not rely on old version 1 reports
-as evidence of fixes. This does not delete old data. An older worker
-refuses version 2 jobs, so the website offers this check only once the worker is updated too (see
-"Upgrade order" under the job contract). Results of version 1 jobs that finish after the website
-was updated are still stored, under version 1 and with its limits.
+**Findings closed by an older version:** a pass closes a finding only when its stored evidence
+shows that the item was looked at. These do not, and a comparison calls them "not evaluated":
 
-**Older session-cookie results:** the first releases of `session-cookie-httponly@1` passed a
-sign-in response without confirming that the sign-in had succeeded. A pass whose evidence does
-not show that confirmation (stored back then, or sent by a lab worker that is not updated yet)
-no longer resolves a finding, and a comparison calls it "not evaluated"; its failures count as
-before. As above, statuses are not repaired: a finding such a pass already closed stays closed
-until the check fails again. The page of such a finding, the page of the run that closed it and
-the exports say so. Run the check again on the newest commit to be sure.
+- a result of version 1 of `input-not-logged`, which could pass on output that was cut off;
+- a result of version 2 that looked only for the markers of an entry and not for its text;
+- a pass of the first releases of `session-cookie-httponly@1`, which did not confirm the sign-in;
+- a source review that does not say which files it read, or that did not read the file.
+
+When the website starts, the stored findings are brought in line with this once. One that such a
+result had closed is open again; its history says why, and that the problem was not seen again.
+Run the check on the newest commit to settle it. Problems such results reported still count.
+
+An older worker refuses version 2 jobs, so the website offers `input-not-logged` only once the
+worker is updated too (see "Upgrade order" under the job contract). Results of version 1 jobs
+that finish after the website was updated are still stored, under version 1 and with its limits.
 
 Supported stack for the assertions: `node-server-js@1`, a `server.js` at the repository root
 with no dependencies to install. Anything else is reported as unsupported.

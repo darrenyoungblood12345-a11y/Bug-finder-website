@@ -61,7 +61,8 @@ export interface Services {
   labEngine: LabEngine | null;
   /**
    * Takes up what an earlier process of the site left unfinished: its runs on the agent host are
-   * stopped and cleaned up, and the in-process lab runs its interrupted jobs again. Not done by
+   * stopped and cleaned up, and the in-process lab runs its interrupted jobs again. Findings an
+   * earlier version recorded by another rule are brought in line with their evidence. Not done by
    * composing the services, because done beside another site that still runs it would hit that
    * one's live work. src/startup.ts calls it once that is ruled out, before the first request.
    */
@@ -81,6 +82,14 @@ export interface Services {
 
 /** Longest a stopping site waits for the agent host to confirm that a run was stopped and cleaned up. */
 export const AGENT_STOP_LIMIT_MS = 15_000;
+
+/**
+ * How long a starting site brings stored findings in line with their evidence before it answers
+ * its first request, and how long at each poll after that. A project whose turn has not come by
+ * the time its owner opens a page is done then (see requireAuth in src/web/context.ts).
+ */
+const SETTLE_AT_START_MS = 15_000;
+const SETTLE_PER_POLL_MS = 200;
 
 /** Replace real parts with fakes. Used by tests. */
 export interface ServiceOverrides {
@@ -203,10 +212,12 @@ export function composeServices(config: AppConfig, overrides: ServiceOverrides =
     start() {
       agents?.recover?.();
       labEngine?.start();
+      reviews.settleFindings?.({ budgetMs: SETTLE_AT_START_MS });
     },
     startPolling() {
       if (timer) return;
       timer = setInterval(() => {
+        reviews.settleFindings?.({ budgetMs: SETTLE_PER_POLL_MS });
         if (ticking) return;
         ticking = true;
         reviews.syncActiveRuns().finally(() => {

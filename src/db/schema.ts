@@ -462,6 +462,50 @@ export const MIGRATIONS: readonly string[] = [
       WHERE id = (SELECT chat_id FROM assistant_messages WHERE id = NEW.id);
   END;
   `,
+
+  // The status of a finding follows from what is stored, so it has to be worked out again when the
+  // rule changes or more evidence comes in (see settleProject in src/reviews/reconcile.ts).
+  // settled_findings has the projects whose findings are in line with their evidence, and under
+  // which version of the rule. New evidence takes the row away, whoever stores it: a site of an
+  // earlier version that is still running on the database, too.
+  // archive_files has what GitHub said about a file that a source review did not mention: whether
+  // the commit still has it, and whether the archive the review read could have held it.
+  `
+  CREATE TABLE settled_findings (
+    project_id TEXT PRIMARY KEY REFERENCES projects (id) ON DELETE CASCADE,
+    rule       INTEGER NOT NULL
+  );
+
+  CREATE TABLE archive_files (
+    project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+    commit_sha TEXT NOT NULL,
+    path       TEXT NOT NULL,
+    state      TEXT NOT NULL CHECK (state IN ('deleted', 'in_archive', 'left_out', 'unknown')),
+    checked_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, commit_sha, path)
+  );
+
+  CREATE TRIGGER settled_findings_new_result AFTER INSERT ON check_results
+  BEGIN
+    DELETE FROM settled_findings WHERE project_id = NEW.project_id;
+  END;
+  CREATE TRIGGER settled_findings_new_relation AFTER INSERT ON commit_relations
+  BEGIN
+    DELETE FROM settled_findings WHERE project_id = NEW.project_id;
+  END;
+  CREATE TRIGGER settled_findings_other_relation AFTER UPDATE OF relation ON commit_relations WHEN NEW.relation <> OLD.relation
+  BEGIN
+    DELETE FROM settled_findings WHERE project_id = NEW.project_id;
+  END;
+  CREATE TRIGGER settled_findings_new_file AFTER INSERT ON archive_files
+  BEGIN
+    DELETE FROM settled_findings WHERE project_id = NEW.project_id;
+  END;
+  CREATE TRIGGER settled_findings_other_file AFTER UPDATE OF state ON archive_files WHEN NEW.state <> OLD.state
+  BEGIN
+    DELETE FROM settled_findings WHERE project_id = NEW.project_id;
+  END;
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

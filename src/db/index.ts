@@ -2,14 +2,16 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import Database from 'better-sqlite3';
-import { CHECK_SESSION_COOKIE_HTTPONLY } from '../checks/catalog.ts';
+import { CHECK_INPUT_NOT_LOGGED, CHECK_SESSION_COOKIE_HTTPONLY } from '../checks/catalog.ts';
+import { ENTRY_START } from '../checks/input-evidence.ts';
 import { githubIssuer } from '../config.ts';
 import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
 import { NotFoundError, ValidationError } from '../core/errors.ts';
 import { newId } from '../core/ids.ts';
-import type { AgentRun, FindingPatch, ItemObservation, NewFinding, NewFindingEvent, NewProject, NewRun, ReviewModelUse, RunPatch, Store, StoredCommitRelation } from '../core/ports.ts';
+import type { AgentRun, ArchiveFileRecord, ArchiveFileState, FindingPatch, ItemObservation, NewFinding, NewFindingEvent, NewProject, NewRun, ReviewModelUse, RunPatch, Store, StoredCommitRelation } from '../core/ports.ts';
 import type {
+  CheckResultRecord,
   CheckResultWithObservations,
   CommitRelation,
   EvidenceRecord,
@@ -23,7 +25,7 @@ import type {
   TokenSum,
   User,
 } from '../core/types.ts';
-import type { CheckRef, CheckResultV1, JobRequestV1 } from '../lab/contract.ts';
+import type { CheckRef, CheckResultV1, JobRequestV1, JsonValue } from '../lab/contract.ts';
 import {
   parseModelUsage,
   toAssistantMessage,
@@ -120,7 +122,7 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
   }
 
   const now = (): string => clock.now().toISOString();
-  const tx = <T>(fn: () => T): T => db.transaction(fn)();
+  const tx = <T>(fn: () => T, options?: { immediate: boolean }): T => (options?.immediate ? db.transaction(fn).immediate() : db.transaction(fn)());
 
   const q = {
     userById: db.prepare('SELECT * FROM users WHERE id = ?'),
@@ -261,9 +263,18 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     itemObservationsForCheck: db.prepare(
       `SELECT o.id, o.check_result_id, o.key, o.status,
               CASE WHEN json_extract(o.location, '$.type') = 'source' THEN json_extract(o.location, '$.path') END AS path,
-              c.check_id = '${CHECK_SESSION_COOKIE_HTTPONLY.id}' AND EXISTS (
-                SELECT 1 FROM evidence e WHERE e.observation_id = o.id AND json_extract(e.data, '$.session_check.after_wrong_password') IS NOT NULL
-              ) AS session_confirmed
+              CASE WHEN c.check_id = '${CHECK_SESSION_COOKIE_HTTPONLY.id}' THEN (
+                SELECT json_extract(e.data, '$.session_check') FROM evidence e
+                WHERE e.observation_id = o.id AND json_type(e.data, '$.session_check') = 'object'
+                ORDER BY e.position, e.rowid LIMIT 1
+              ) END AS session_check,
+              CASE WHEN c.check_id = '${CHECK_INPUT_NOT_LOGGED.id}' AND o.status = 'satisfied' THEN (
+                SELECT json_group_array(json_object(
+                  'text', substr(e.data ->> '$.text', 1, ${ENTRY_START}), 'text_searched', e.data -> '$.text_searched',
+                  'text_searched_chars', e.data -> '$.text_searched_chars', 'text_chars', e.data -> '$.text_chars'
+                )) FROM evidence e
+                WHERE e.observation_id = o.id AND e.type = 'note'
+              ) END AS test_entries
        FROM check_results c
        JOIN observations o ON o.check_result_id = c.id
        WHERE c.project_id = ? AND c.check_id = ?
@@ -309,6 +320,19 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     putCommitRelation: db.prepare(
       `INSERT INTO commit_relations (project_id, base_sha, head_sha, relation, checked_at) VALUES (?, ?, ?, ?, ?)
        ON CONFLICT (project_id, base_sha, head_sha) DO UPDATE SET relation = excluded.relation, checked_at = excluded.checked_at`,
+    ),
+    projectsWithFindings: db.prepare(
+      `SELECT p.id, p.user_id, p.mode FROM projects p
+       WHERE (@userId IS NULL OR p.user_id = @userId)
+         AND EXISTS (SELECT 1 FROM findings f WHERE f.project_id = p.id)
+         AND (@rule IS NULL OR NOT EXISTS (SELECT 1 FROM settled_findings s WHERE s.project_id = p.id AND s.rule = @rule))
+       ORDER BY p.created_at, p.rowid`,
+    ),
+    markFindingsSettled: db.prepare('INSERT INTO settled_findings (project_id, rule) VALUES (?, ?) ON CONFLICT (project_id) DO UPDATE SET rule = excluded.rule'),
+    archiveFilesForProject: db.prepare('SELECT commit_sha, path, state FROM archive_files WHERE project_id = ?'),
+    putArchiveFile: db.prepare(
+      `INSERT INTO archive_files (project_id, commit_sha, path, state, checked_at) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (project_id, commit_sha, path) DO UPDATE SET state = excluded.state, checked_at = excluded.checked_at WHERE excluded.state <> 'unknown'`,
     ),
     eventsForRunOwned: db.prepare(
       `SELECT e.* FROM finding_events e
@@ -449,6 +473,27 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     return row ? toRun(row) : null;
   }
 
+  /**
+   * Adds what GitHub said about files a source review did not mention (see putArchiveFile) to the
+   * coverage the lab reported, so that whoever reads the result is told the same.
+   */
+  function coverageReader(projectId: string): (result: CheckResultRecord, commitSha: string) => CheckResultRecord {
+    const notRead = new Map<string, string[]>();
+    for (const file of archiveFiles(projectId)) {
+      if (file.state === 'left_out' || file.state === 'unknown') notRead.set(file.commitSha, [...(notRead.get(file.commitSha) ?? []), file.path]);
+    }
+    return (result, commitSha) => {
+      const paths = notRead.get(commitSha);
+      if (!paths || !result.coverage) return result;
+      return { ...result, coverage: { ...result.coverage, complete: false, unreviewed_paths: [...new Set([...result.coverage.unreviewed_paths, ...paths])].sort() } };
+    };
+  }
+
+  function archiveFiles(projectId: string): ArchiveFileRecord[] {
+    const rows = q.archiveFilesForProject.all(projectId) as Array<{ commit_sha: string; path: string; state: ArchiveFileState }>;
+    return rows.map((row) => ({ commitSha: row.commit_sha, path: row.path, state: row.state }));
+  }
+
   function buildReport(run: Run): RunReport | null {
     const projectRow = q.projectById.get(run.projectId) as ProjectRow | undefined;
     if (!projectRow) return null;
@@ -466,8 +511,9 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       list.push({ ...record, evidence: evidenceByObservation.get(record.id) ?? [] });
       observationsByCheck.set(record.checkResultId, list);
     }
+    const withCoverage = coverageReader(run.projectId);
     const checks: CheckResultWithObservations[] = (q.checkResultsForRun.all(run.id) as CheckResultRow[]).map((row) => {
-      const record = toCheckResult(row);
+      const record = withCoverage(toCheckResult(row), run.commitSha);
       return { ...record, observations: observationsByCheck.get(record.id) ?? [] };
     });
     return { run, project: toProject(projectRow), checks };
@@ -953,6 +999,7 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       const rows = q.checkResultsForProjectCheck.all(projectId, checkId) as Array<
         CheckResultRow & { run_commit_sha: string; run_state: string; run_created_at: string; run_checks_requested: string }
       >;
+      const withCoverage = coverageReader(projectId);
       return rows.map((row) => ({
         run: {
           id: row.run_id,
@@ -961,20 +1008,36 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
           createdAt: row.run_created_at,
           checksRequested: JSON.parse(row.run_checks_requested) as Run['checksRequested'],
         },
-        result: toCheckResult(row),
+        result: withCoverage(toCheckResult(row), row.run_commit_sha),
       }));
     },
 
     listItemObservations(projectId, checkId) {
-      const rows = q.itemObservationsForCheck.all(projectId, checkId) as Array<Pick<ObservationRow, 'id' | 'check_result_id' | 'key' | 'status'> & { path: string | null; session_confirmed: number }>;
+      const rows = q.itemObservationsForCheck.all(projectId, checkId) as Array<Pick<ObservationRow, 'id' | 'check_result_id' | 'key' | 'status'> & { path: string | null; session_check: string | null; test_entries: string | null }>;
       return rows.map((row) => ({
         id: row.id,
         checkResultId: row.check_result_id,
         key: row.key,
         status: row.status as ItemObservation['status'],
-        path: typeof row.path === 'string' ? row.path.replace(/^\.\//, '') : null,
-        sessionConfirmed: row.session_confirmed === 1,
+        path: typeof row.path === 'string' ? row.path : null,
+        sessionCheck: row.session_check === null ? null : (JSON.parse(row.session_check) as JsonValue),
+        testEntries: row.test_entries === null ? [] : (JSON.parse(row.test_entries) as ItemObservation['testEntries']),
       }));
+    },
+
+    listProjectsWithFindings(options) {
+      const rows = q.projectsWithFindings.all({ userId: options?.userId ?? null, rule: options?.notSettledUnder ?? null }) as Array<Pick<ProjectRow, 'id' | 'user_id' | 'mode'>>;
+      return rows.map((row) => ({ id: row.id, userId: row.user_id, mode: row.mode as Project['mode'] }));
+    },
+
+    markFindingsSettled(projectId, rule) {
+      q.markFindingsSettled.run(projectId, rule);
+    },
+
+    listArchiveFiles: archiveFiles,
+
+    putArchiveFile(projectId, file) {
+      q.putArchiveFile.run(projectId, file.commitSha, file.path, file.state, now());
     },
 
     // ---- assistant --------------------------------------------------------------------

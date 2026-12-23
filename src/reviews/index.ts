@@ -17,8 +17,9 @@ import {
 import type { AccessRecheck, CatalogEntry, GitHubProvider, LabAdapter, ReviewService, RunPatch, StartedReview, StartReviewInput, Store } from '../core/ports.ts';
 import type { CommitRelation, Mode, ModelUsage, Project, Run, User } from '../core/types.ts';
 import { compareReports } from './compare.ts';
+import { FINDING_RULE } from './ledger.ts';
 import { createRelationResolver } from './relations.ts';
-import { observedCommitsSinceResolved, reconcileCompletedRun, reconcileFailedRun } from './reconcile.ts';
+import { observedCommitsSinceResolved, reconcileCompletedRun, reconcileFailedRun, settleProject } from './reconcile.ts';
 
 export interface ReviewLogger {
   info(msg: string): void;
@@ -172,6 +173,9 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
   const logger = deps.logger ?? silentLogger;
   const now = (): string => clock.now().toISOString();
   const relations = createRelationResolver({ store, github, logger });
+  const warn = (message: string): void => logger.warn(`reviews: ${message}`);
+  /** Brings the findings of one project in line with what is stored, all of them or, if that fails, none. */
+  const settle = (project: Pick<Project, 'id' | 'userId'>): void => store.transaction(() => settleProject(store, project, warn), { immediate: true });
 
   /*
    * Snapshots are stored by digest, so runs of the same commit share one file. A snapshot is
@@ -571,7 +575,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       const current = store.getRunUnscoped(run.id);
       if (!current || current.state === 'complete' || current.state === 'failed' || current.reconciled) return null;
       store.saveRunResults(run.id, status.results ?? []);
-      reconcileCompletedRun(store, current);
+      reconcileCompletedRun(store, current, warn);
       return store.updateRun(run.id, {
         state: 'complete',
         reconciled: true,
@@ -724,6 +728,18 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       const pending = run.labJobId === null ? inFlight.get(run.idempotencyKey) : undefined;
       if (pending) pending.shown = true;
       return syncSerialized(run);
+    },
+
+    settleFindings(options: { userId?: string; budgetMs?: number } = {}): void {
+      try {
+        const until = performance.now() + (options.budgetMs ?? Infinity);
+        for (const project of store.listProjectsWithFindings({ userId: options.userId, notSettledUnder: FINDING_RULE })) {
+          settle(project);
+          if (performance.now() >= until) break;
+        }
+      } catch (err) {
+        logger.error(`reviews: the stored findings could not be brought in line with their evidence: ${errorLabel(err)}`);
+      }
     },
 
     async syncActiveRuns(): Promise<void> {

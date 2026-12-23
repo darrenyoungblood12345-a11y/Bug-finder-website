@@ -74,6 +74,7 @@ export const FINDING_EVENT_LABELS: Record<FindingEventType, string> = {
   verified_fixed: 'Verified fixed',
   no_longer_flagged: 'No longer flagged',
   reopened: 'Reopened',
+  resolution_withdrawn: 'Open again: the evidence on record does not show a fix',
   not_evaluated: 'Not evaluated (status unchanged)',
   passed_same_commit: 'Check passed on the same commit (not counted as a fix)',
   passed_unrelated_commit: 'Check passed on a commit that is not newer (not counted as a fix)',

@@ -1,7 +1,7 @@
 import { catalogTitle, CHECK_INPUT_NOT_LOGGED } from '../checks/catalog.ts';
+import { inputEvidence } from '../checks/input-evidence.ts';
 import type { ChangeSummary, CheckComparison, ReviewService, Store } from '../core/ports.ts';
 import type { Citation, Finding, Run } from '../core/types.ts';
-import { inputEvidence } from '../reviews/reconcile.ts';
 import { checkTitle, cite, describeOutcome, describeRunState, isNonVerdict, isSourceReviewCheck, relationPhrase, shortSha } from './wording.ts';
 
 export type SummaryLine = ChangeSummary['lines'][number];

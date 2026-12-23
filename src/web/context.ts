@@ -27,9 +27,15 @@ export function getAuth(services: Services, request: FastifyRequest): Authentica
   return auth;
 }
 
+/**
+ * The signed-in user of a request. Every page and every API answer about their records starts here,
+ * so this is where findings that are not in line with the evidence on record yet are brought
+ * there: none is shown with a status nothing on record supports. There is hardly ever one.
+ */
 export function requireAuth(services: Services, request: FastifyRequest): AuthenticatedRequest {
   const auth = getAuth(services, request);
   if (!auth) throw new AuthRequiredError();
+  services.reviews.settleFindings?.({ userId: auth.user.id });
   return auth;
 }
 

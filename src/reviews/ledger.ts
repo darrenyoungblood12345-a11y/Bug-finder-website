@@ -1,8 +1,9 @@
 import { NON_VERDICT_OUTCOMES, checkRefKey } from '../lab/contract.ts';
-import type { SourceCoverageV1 } from '../lab/contract.ts';
+import type { JsonValue, SourceCoverageV1 } from '../lab/contract.ts';
 import { CHECK_INPUT_NOT_LOGGED, CHECK_SESSION_COOKIE_HTTPONLY } from '../checks/catalog.ts';
+import { entriesOf, whyInputUnproven } from '../checks/input-evidence.ts';
 import type { ItemObservation, StoredCheckResult, Store } from '../core/ports.ts';
-import type { CheckResultRecord, CheckResultWithObservations, CommitRelation, Finding, ObservationRecord, ObservationWithEvidence, Run } from '../core/types.ts';
+import type { CheckResultRecord, CheckResultWithObservations, CommitRelation, EvidenceRecord, Finding, ObservationRecord, ObservationWithEvidence, Run } from '../core/types.ts';
 
 /**
  * The evidence behind a finding, read from the stored results rather than from the order in
@@ -19,9 +20,18 @@ import type { CheckResultRecord, CheckResultWithObservations, CommitRelation, Fi
  * on a commit whose relation to any of them is not confirmed, resolves nothing.
  * When several results qualify, the earliest run (by creation time, then id) resolves it.
  *
+ * The rule holds for every stored finding, not only for those a new run touches: one that an
+ * earlier version closed on less is opened again (see settleProject in reconcile.ts).
+ *
  * Evidence is read with targeted queries for one check and one item of a project, with no
  * window: however many other runs the project has, a finding's own evidence stays in reach.
  */
+
+/**
+ * The version of this rule. Raise it whenever a change here can give a stored finding another
+ * status, resolving run or resolving event: every project is then settled again when the site starts.
+ */
+export const FINDING_RULE = 1;
 
 /** One stored result of a requested check, with its observation of one item (if any). */
 export interface Sample {
@@ -38,9 +48,20 @@ export function hasVerdict(result: Pick<CheckResultRecord, 'outcome'>): boolean 
   return !NON_VERDICT_OUTCOMES.includes(result.outcome);
 }
 
+/** The longest path an observation can hold. The source checks shorten a longer one, to end in "...". */
+const MAX_OBSERVED_PATH = 400;
+
 /** The file an observation points at, for source locations; null for scenario steps. */
 export function observationPath(o: Pick<ObservationRecord, 'location'>): string | null {
-  return o.location.type === 'source' ? o.location.path.replace(/^\.\//, '') : null;
+  return o.location.type === 'source' ? wholePath(o.location.path) : null;
+}
+
+/**
+ * The path as coverage lists it, or null when it was shortened: that one is in no list of unread
+ * files, whether or not the file was read.
+ */
+function wholePath(path: string): string | null {
+  return path.length >= MAX_OBSERVED_PATH && path.endsWith('...') ? null : path.replace(/^\.\//, '');
 }
 
 /**
@@ -56,25 +77,51 @@ export function coverageReviewed(coverage: SourceCoverageV1 | null | undefined, 
 }
 
 /** An item's own observation, as the ledger's samples carry it or as a whole stored result does. */
-type OwnObservation = Pick<ItemObservation, 'status' | 'sessionConfirmed'> | Pick<ObservationWithEvidence, 'status' | 'evidence'>;
+type OwnObservation = Pick<ItemObservation, 'key' | 'status' | 'sessionCheck' | 'testEntries'> | Pick<ObservationWithEvidence, 'key' | 'status' | 'evidence'>;
+
+/** What the evidence of an observation says about how the sign-in was confirmed. The query of listItemObservations takes the same one. */
+export function sessionCheckOf(evidence: ReadonlyArray<Pick<EvidenceRecord, 'data'>>): JsonValue {
+  return evidence.map(({ data }) => data.session_check).find((check) => typeof check === 'object' && check !== null && !Array.isArray(check)) ?? null;
+}
 
 /**
- * Whether the evidence shows that the session-cookie check confirmed the sign-in: a page opened
- * only with the cookies it set, and not after a wrong password. The check gives no verdict
- * without that now, but its first releases, under the same version, passed any response that set
- * a cookie, also a refused sign-in's. The database query of listItemObservations looks for the same.
+ * Whether the evidence shows that the session-cookie check confirmed the sign-in: a page accepted
+ * the cookies it set, and turned the request away without them and with those of a sign-in with a
+ * wrong password. The check gives no verdict without that now, but its first releases, under the
+ * same version, passed any response that set a cookie, also a refused sign-in's. So the recorded
+ * answers count, not that something was recorded. A second sign-in with the right password was
+ * added later: where it was tried, the page must have accepted it.
  */
 export function sessionConfirmed(own: OwnObservation): boolean {
-  if (!('evidence' in own)) return own.sessionConfirmed;
-  return own.evidence.some(({ data }) => {
-    const check = data.session_check;
-    return typeof check === 'object' && check !== null && !Array.isArray(check) && (check.after_wrong_password ?? null) !== null;
-  });
+  const check = 'evidence' in own ? sessionCheckOf(own.evidence) : own.sessionCheck;
+  if (typeof check !== 'object' || check === null || Array.isArray(check)) return false;
+  const { with_cookies: inside, without_cookies: outside, after_wrong_password: refused, after_right_password_again: again } = check;
+  return isLetIn(inside) && isTurnedAway(outside) && isTurnedAway(refused) && (again === undefined || isLetIn(again));
+}
+
+function isLetIn(status: JsonValue | undefined): boolean {
+  return typeof status === 'number' && status >= 200 && status <= 299;
+}
+
+/** A redirect, 401 or 403: how a page answers somebody who is not signed in. */
+function isTurnedAway(status: JsonValue | undefined): boolean {
+  return typeof status === 'number' && ((status >= 300 && status <= 399) || status === 401 || status === 403);
 }
 
 /** Whether a satisfied observation comes from a session-cookie check that may never have seen a session. */
 export function isUnconfirmedSession(result: Pick<CheckResultRecord, 'checkId' | 'checkVersion'>, own: OwnObservation | null): boolean {
   return own?.status === 'satisfied' && result.checkId === CHECK_SESSION_COOKIE_HTTPONLY.id && result.checkVersion === '1' && !sessionConfirmed(own);
+}
+
+/**
+ * Why a satisfied observation does not show that its item is in order, as a clause; null when it
+ * does, and for one that is not satisfied. Some results say satisfied without having shown it.
+ */
+export function whyUnproven(result: Pick<CheckResultRecord, 'checkId' | 'checkVersion'>, own: OwnObservation | null): string | null {
+  if (own?.status !== 'satisfied') return null;
+  if (isUnconfirmedSession(result, own)) return 'its result does not show that the sign-in was confirmed';
+  if (result.checkId !== CHECK_INPUT_NOT_LOGGED.id) return null;
+  return whyInputUnproven(result.checkVersion, own.key, 'evidence' in own ? entriesOf(own.evidence) : own.testEntries);
 }
 
 /**
@@ -85,13 +132,8 @@ export function isUnconfirmedSession(result: Pick<CheckResultRecord, 'checkId' |
 export function speaksForItem(result: CheckResultRecord, own: OwnObservation | null, path: string | null): boolean {
   if (!hasVerdict(result)) return false;
   if (own?.status === 'violated' || own?.status === 'suspected') return false;
-  // Version 1 could mark a field satisfied in a failed mixed result without proving it was
-  // absent from the full log. Ignore that negative evidence, but retain its violations.
-  // The same goes for a session cookie that was never shown to belong to a session.
-  // This does not automatically repair statuses already persisted by older versions.
-  if (own?.status === 'satisfied') {
-    return !(result.checkId === CHECK_INPUT_NOT_LOGGED.id && result.checkVersion === '1' && result.outcome === 'fail') && !isUnconfirmedSession(result, own);
-  }
+  // A result that says satisfied without having shown it does not count; the problems it reports do.
+  if (own?.status === 'satisfied') return whyUnproven(result, own) === null;
   if (result.kind === 'assertion') return false; // it did not report on this item, whatever its outcome
   return coverageReviewed(result.coverage, path);
 }
@@ -230,11 +272,12 @@ function byCreation(a: Sample, b: Sample): number {
 /**
  * Reads the stored evidence of one project. Only finished runs count, plus `current` (the run
  * being reconciled, whose results are stored but whose state is not yet complete). A result
- * for a check its run did not request is never evidence. Everything is read once per reader.
+ * for a check its run did not request is never evidence. Everything is read once per reader; the
+ * samples of an item are put together when asked for and not kept, because a project has as many
+ * of them as it has findings times results.
  */
 export function evidenceReader(store: Store, projectId: string, current: Pick<Run, 'id'> | null = null) {
   const results = new Map<string, StoredCheckResult[]>();
-  const items = new Map<string, Sample[]>();
   const observations = new Map<string, Map<string, Map<string, ItemObservation>>>();
 
   function resultsOf(checkId: string): StoredCheckResult[] {
@@ -258,7 +301,7 @@ export function evidenceReader(store: Store, projectId: string, current: Pick<Ru
       for (const o of store.listItemObservations(projectId, checkId)) {
         let byResult = byKey.get(o.key);
         if (!byResult) byKey.set(o.key, (byResult = new Map()));
-        if (!byResult.has(o.checkResultId)) byResult.set(o.checkResultId, o);
+        if (!byResult.has(o.checkResultId)) byResult.set(o.checkResultId, { ...o, path: o.path === null ? null : wholePath(o.path) });
       }
       observations.set(checkId, byKey);
     }
@@ -268,18 +311,14 @@ export function evidenceReader(store: Store, projectId: string, current: Pick<Ru
   return {
     /** Every usable stored result of this check, oldest run first. */
     results: resultsOf,
+    /** Every stored observation of this check, by item key and then by result. */
+    observations: observationsOf,
     /** Every usable stored result of this check, with its observation of `key`, oldest run first. */
     samples(checkId: string, key: string): Sample[] {
-      const id = `${checkId}\u0000${key}`;
-      let list = items.get(id);
-      if (!list) {
-        const byResult = observationsOf(checkId).get(key) ?? new Map<string, ItemObservation>();
-        list = resultsOf(checkId)
-          .map(({ run, result }) => ({ run, result, observation: byResult.get(result.id) ?? null }))
-          .sort(byCreation);
-        items.set(id, list);
-      }
-      return list;
+      const byResult = observationsOf(checkId).get(key);
+      return resultsOf(checkId)
+        .map(({ run, result }) => ({ run, result, observation: byResult?.get(result.id) ?? null }))
+        .sort(byCreation);
     },
   };
 }
@@ -294,6 +333,8 @@ export interface Projection {
    * one the finding's own events record.
    */
   problems: Sample[];
+  /** The commits of `problems`, oldest first; when there are none, those the finding itself names (see projectFinding). */
+  commits: string[];
   /** Results that speak for the item for every problem (satisfied, or reviewed and not flagged), oldest first. */
   candidates: Sample[];
   resolved: boolean;
@@ -301,14 +342,18 @@ export interface Projection {
   resolver: Sample | null;
 }
 
-/** Projects the status of one item from its samples (see the rule at the top of this file). */
-export function project(samples: Sample[], relation: Relation): Projection {
+/**
+ * Projects the status of one item from its samples (see the rule at the top of this file).
+ * `recorded`: commits the problem is known to have been on, for when no result on record says so.
+ */
+export function project(samples: Sample[], relation: Relation, recorded: string[] = []): Projection {
   const problems = samples.filter((s) => hasVerdict(s.result) && isProblemObservation(s.observation));
-  if (problems.length === 0) return { problems, candidates: [], resolved: false, resolver: null };
-  const paths = [...new Set(problems.map((p) => p.observation!.path))];
+  const commits = [...new Set(problems.length > 0 ? problems.map((s) => s.run.commitSha) : recorded)];
+  if (commits.length === 0) return { problems, commits, candidates: [], resolved: false, resolver: null };
+  const paths = problems.length > 0 ? [...new Set(problems.map((p) => p.observation!.path))] : [null];
   const candidates = samples.filter((s) => paths.every((path) => speaksForItem(s.result, s.observation, path)));
   // Newest problem commit first: an older candidate fails on it at once.
-  const shas = problemCommits({ problems }).reverse();
+  const shas = [...commits].reverse();
   const verdicts = new Map<string, boolean>();
   const aheadOfAll = (sha: string): boolean => {
     let ok = verdicts.get(sha);
@@ -319,12 +364,7 @@ export function project(samples: Sample[], relation: Relation): Projection {
     return ok;
   };
   const resolver = candidates.find((c) => aheadOfAll(c.run.commitSha)) ?? null;
-  return { problems, candidates, resolved: resolver !== null, resolver };
-}
-
-/** Distinct commits where the problem was observed, oldest first. */
-export function problemCommits(p: Pick<Projection, 'problems'>): string[] {
-  return [...new Set(p.problems.map((s) => s.run.commitSha))];
+  return { problems, commits, candidates, resolved: resolver !== null, resolver };
 }
 
 /**
@@ -332,15 +372,15 @@ export function problemCommits(p: Pick<Projection, 'problems'>): string[] {
  * from all of them: those that are not a proven ancestor of another problem commit, oldest
  * first. On one line of history that is the newest one, however many there are.
  */
-export function problemFrontier(p: Pick<Projection, 'problems'>, relation: Relation): string[] {
-  const shas = problemCommits(p);
+export function problemFrontier(p: Pick<Projection, 'commits'>, relation: Relation): string[] {
+  const shas = p.commits;
   if (relation.frontier) return relation.frontier(shas);
   return shas.filter((sha) => !shas.some((other) => other !== sha && relation(sha, other) === 'ahead'));
 }
 
 /** Distinct problem commits that `headSha` is not a proven descendant of, oldest first. */
 export function commitsNotBehind(p: Projection, headSha: string, relation: Relation): string[] {
-  return problemCommits(p).filter((sha) => relation(sha, headSha) !== 'ahead');
+  return p.commits.filter((sha) => relation(sha, headSha) !== 'ahead');
 }
 
 /**
@@ -349,20 +389,32 @@ export function commitsNotBehind(p: Projection, headSha: string, relation: Relat
  * file its result does not show was reviewed (`uncoveredPath`).
  */
 export function blockerFor(p: Projection, head: Sample, relation: Relation): { sha: string; relation: CommitRelation; uncoveredPath: string | null } | null {
-  const identical = p.problems.find((c) => c.run.commitSha === head.run.commitSha);
-  if (identical) return { sha: identical.run.commitSha, relation: 'identical', uncoveredPath: null };
-  for (const c of p.problems) {
-    const r = relation(c.run.commitSha, head.run.commitSha);
-    if (r !== 'ahead') return { sha: c.run.commitSha, relation: r, uncoveredPath: null };
+  const headSha = head.run.commitSha;
+  if (p.commits.includes(headSha)) return { sha: headSha, relation: 'identical', uncoveredPath: null };
+  for (const sha of p.commits) {
+    const r = relation(sha, headSha);
+    if (r !== 'ahead') return { sha, relation: r, uncoveredPath: null };
   }
-  for (const c of p.problems) {
-    const path = c.observation!.path;
-    if (!speaksForItem(head.result, head.observation, path)) return { sha: c.run.commitSha, relation: 'ahead', uncoveredPath: path ?? '(not tied to a file)' };
+  for (const sample of p.problems.length > 0 ? p.problems : [null]) {
+    const path = sample?.observation?.path ?? null;
+    if (!speaksForItem(head.result, head.observation, path)) return { sha: sample?.run.commitSha ?? p.commits[0]!, relation: 'ahead', uncoveredPath: path ?? '(not tied to a file)' };
   }
   return null;
 }
 
-/** Projects one stored finding, for comparison and the assistant. */
+/**
+ * Projects one stored finding. When the results that reported its problem are not on record any
+ * more, the commits the finding itself names stand in for them: something that is not known to be
+ * newer than those is not a fix.
+ */
 export function projectFinding(store: Store, reader: EvidenceReader, finding: Finding, relation: Relation = relationLookup(store, finding.projectId)): Projection {
-  return project(reader.samples(finding.checkId, finding.key), relation);
+  return projectSamples(store, reader.samples(finding.checkId, finding.key), finding, relation);
+}
+
+/** As projectFinding, for a caller that has the samples of the finding already. */
+export function projectSamples(store: Store, samples: Sample[], finding: Finding, relation: Relation): Projection {
+  const projection = project(samples, relation);
+  if (projection.problems.length > 0) return projection;
+  const first = store.getRunUnscoped(finding.firstRunId)?.commitSha;
+  return project(samples, relation, first === undefined ? [finding.lastSeenCommitSha] : [first, finding.lastSeenCommitSha]);
 }

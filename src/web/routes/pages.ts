@@ -19,7 +19,6 @@ import { checkRefKey } from '../../lab/contract.ts';
 import type { RepoRef } from '../../core/ports.ts';
 import type { Chat, ChatSummary, CheckRef, Citation, Project, Run, User } from '../../core/types.ts';
 import { GITHUB_UNAVAILABLE } from '../errors.ts';
-import { resolverOf, restsOnWeakResult } from '../../reviews/disposition.ts';
 import { collectProjectExport, collectRunExport, exportFileName, projectExportMarkdown, runExportMarkdown } from '../../reviews/export.ts';
 import { formField, idParam, newRequestToken, pageContext, requireAuth, requirePost, sendHtml, textField } from '../context.ts';
 import { formatTime, shortSha } from '../labels.ts';
@@ -491,9 +490,7 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
     const { user } = requireAuth(services, request);
     const finding = store.getFinding(user.id, idParam(params(request)['findingId'], 'fnd'));
     if (!finding) throw new NotFoundError();
-    const resolver = resolverOf(finding);
-    const weak = resolver !== null && restsOnWeakResult(finding, store.getRunReport(user.id, resolver));
-    return sendHtml(reply, renderFinding(pageContext(services, request), finding, weak));
+    return sendHtml(reply, renderFinding(pageContext(services, request), finding));
   });
 
   app.get('/projects/:projectId/compare', async (request, reply) => {
