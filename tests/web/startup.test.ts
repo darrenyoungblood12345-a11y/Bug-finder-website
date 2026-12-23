@@ -63,7 +63,8 @@ async function startedWithoutLock(config: AppConfig, overrides: ServiceOverrides
   return { app, services };
 }
 
-const lockFiles = (dir: string) => fs.readdirSync(dir).filter((name) => name.includes('.lock'));
+/** The guard beside each one stays, so that it is always the same file. */
+const lockFiles = (dir: string) => fs.readdirSync(dir).filter((name) => name.endsWith('.lock'));
 const moment = () => new Promise<void>((resolve) => setTimeout(resolve, 30));
 async function until(what: string, test: () => boolean): Promise<void> {
   for (let i = 0; i < 400; i++) {

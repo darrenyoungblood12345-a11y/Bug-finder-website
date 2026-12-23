@@ -191,6 +191,7 @@ export async function applyMove(options: {
   const settings = config.containers;
   if (settings === null) throw new Error('the container settings are missing');
   const lock = lockAgentStorage(settings.dataDir, options.lockProbe);
+  if (lock.warning) logger.warn(lock.warning);
   const releaseOnExit = () => lock.release();
   process.once('exit', releaseOnExit);
   // Nobody is asking anything while this runs, so a container makes room as soon as it is done with.

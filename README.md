@@ -566,7 +566,10 @@ Notes from a first install on a small Linux machine:
   checks that start the app.
 - Only one worker may use a jobs directory. The worker holds `worker.lock` in `LAB_JOBS_DIR`
   while it runs and refuses to start if another live worker holds it; a lock left by a crashed
-  worker is taken over. At start-up the worker removes only its own leftover containers
+  worker is taken over. The empty file `worker.lock.guard` beside it stays (the website and the
+  agent manager have such files too): the process that runs keeps it locked, which is how several
+  that start at the same moment are told apart. Delete it only when nothing runs. On a file system
+  that cannot lock files the log says so, and nothing may be started twice there. At start-up the worker removes only its own leftover containers
   (label `bug-finder-worker`, plus unlabelled ones from versions before it) and its own stale
   scratch directories in `LAB_WORK_DIR`. If Docker does not confirm a cleanup, the worker
   reports itself not ready and retries until it can.

@@ -332,7 +332,8 @@ containers' storage). Remove the old homes only when you are sure you will not g
   stopping containers is still done one at a time. If the door is lost, the manager starts
   it again with the next question, which stops every running container once.
 - **One manager per storage folder.** The manager, and `npm run agents:move -- --apply`, hold
-  the lock file `manager.lock` in `AGENT_DATA_DIR` while they run. A second one started on the
+  the lock file `manager.lock` in `AGENT_DATA_DIR` while they run (the empty `manager.lock.guard`
+  beside it belongs to it and stays). A second one started on the
   same folder says who holds it and stops before it asks Docker anything; one whose port is
   taken stops at the same point. A lock left by a crash is taken over by itself. While a
   manager starts it answers already: `GET /v1/health` says `"ok":false` and everything else

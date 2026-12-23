@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentManagerConfig } from '../../src/config.ts';
-import { ProcessLockError, acquireProcessLock, systemProbe } from '../../src/core/process-lock.ts';
+import { ProcessLockError, systemProbe } from '../../src/core/process-lock.ts';
 import type { LockProbe } from '../../src/core/process-lock.ts';
 import { ContainerError } from '../../src/hermes/containers.ts';
 import type { ContainerSettings } from '../../src/hermes/containers.ts';
@@ -24,6 +24,9 @@ const auth = { authorization: `Bearer ${MANAGER_SECRET}` };
 const quiet = { info: () => undefined, warn: () => undefined };
 /** Both managers of a test live in this process: the second one poses as another. */
 const otherProcess: LockProbe = { ...systemProbe, pid: process.pid + 1_000_000 };
+
+/** The lock file as another process writes it. */
+const recordOf = (probe: LockProbe) => JSON.stringify({ pid: probe.pid, token: 'c'.repeat(32), bootId: probe.bootId(), procStart: null, startedAt: '' });
 
 const dirs: string[] = [];
 const started: RunningManager[] = [];
@@ -111,7 +114,7 @@ describe('starting the agent manager with containers', () => {
     await expect(start(first.docker, config, otherProcess)).rejects.toThrow(/EADDRINUSE|address already in use/);
 
     first.untouched();
-    expect(fs.readdirSync(other)).toEqual([]);
+    expect(fs.readdirSync(other)).toEqual(['manager.lock.guard']); // which is empty, and stays
   });
 
   it('regression: a second manager on the same storage stops before it asks Docker anything', async () => {
@@ -223,7 +226,7 @@ describe('starting the agent manager with containers', () => {
     await start(docker, configFor(dataDir));
   });
 
-  it('stops before Docker when another starter took the lock over in the same moment', async () => {
+  it('stops before Docker when a starter that knows the lock file only took it over in the same moment', async () => {
     const docker = fakeDocker(DOOR_PORT, Date.now);
     const dataDir = folder();
     const lockFile = path.join(dataDir, 'manager.lock');
@@ -232,8 +235,7 @@ describe('starting the agent manager with containers', () => {
       link(from, to);
       if (to !== lockFile) return;
       vi.mocked(fs.linkSync).mockRestore();
-      fs.rmSync(lockFile);
-      acquireProcessLock(dataDir, { file: 'manager.lock', holder: 'agent manager', guards: 'storage folder' }, otherProcess);
+      fs.writeFileSync(lockFile, recordOf(otherProcess));
     });
     await expect(start(docker, configFor(dataDir))).rejects.toThrow(ProcessLockError);
     expect(docker.commands).toEqual([]);
@@ -246,14 +248,14 @@ describe('starting the agent manager with containers', () => {
     // Deleted by hand under a running manager, which alone is no reason to stop serving.
     fs.rmSync(lockFile);
     expect(await first.manager.containers.ensure(ALICE, ALICE_OWN)).toEqual({ created: false });
-    // Then somebody started a second one.
-    const second = lockAgentStorage(first.dataDir, otherProcess);
+    expect(() => lockAgentStorage(first.dataDir, otherProcess)).toThrow(ProcessLockError);
+    // Then somebody started a second one, of a version that knows the lock file only.
+    fs.writeFileSync(lockFile, recordOf(otherProcess));
     first.docker.containers.get('bugfinder-door')!.running = false;
     first.docker.commands.length = 0;
 
     await expect(first.manager.containers.ensure(ALICE, ALICE_OWN)).rejects.toMatchObject({ code: 'not_owner' });
     await expect(first.manager.containers.sweep()).rejects.toMatchObject({ code: 'not_owner' });
     expect(first.docker.commands).toEqual([]);
-    second.release();
   });
 });

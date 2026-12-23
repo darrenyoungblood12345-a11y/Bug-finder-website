@@ -52,12 +52,13 @@ export async function startWorker(options: WorkerStartOptions): Promise<RunningW
   for (const dir of [config.jobsDir, config.workDir]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 
   const lock = acquireWorkerLock(config.jobsDir, options.lockProbe);
+  if (lock.warning) logger.warn(lock.warning);
   // A crash leaves the file behind; the next start sees that its process is gone.
   const releaseOnExit = () => lock.release();
   process.once('exit', releaseOnExit);
 
-  // Another starter can take the lock over just after we took it (see breakStaleLock in
-  // worker-lock.ts). Checked before each step that touches job records or Docker.
+  // Another starter that does not know the guard can take the lock over just after we took it (see
+  // breakStaleLock in src/core/process-lock.ts). Checked before each step that touches job records or Docker.
   const stillHeld = () => {
     if (!lock.held()) throw new WorkerLockError(`Another lab worker took over the lock ${lock.path} while this one was starting; this one is not starting.`);
   };
