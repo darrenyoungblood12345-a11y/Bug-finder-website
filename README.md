@@ -21,7 +21,7 @@ The styling in `public/style.css` is a deliberate placeholder.
 | Built, and run against a real Hermes with a stand-in model | Project agents, behind the per-project assistant: one Hermes agent per user and project, each with its own home and memory. Twelve more tests drive a real Hermes Agent 0.19.0 gateway (run them with `REAL_HERMES_BIN`); a thirteenth, for a personal agent, is written but has not been run. Not yet run against a real model. See [deploy/hermes](deploy/hermes/README.md). |
 | Built, and run with real Docker and a real Hermes with a stand-in model | One container per user for the Hermes agents (`AGENT_ISOLATION=containers`, off by default): each user's agents in a container of their own with its own storage, key and private network, behind an agent door that is the only way in and the only way out to the model. Twelve tests drive real containers (run them with `REAL_AGENT_IMAGE` and `REAL_DOOR_IMAGE`), including a look from inside one user's container for a way to another's, to the machine or around the door. Needs Docker 28 or later. Not yet run under rootless Docker or with a real model. See [deploy/hermes](deploy/hermes/README.md#one-container-per-user). |
 | Built and tested here, the agent host's part not yet run on a real install | The Stats page (`/stats`): each user's agent memory (read-only), storage used and token use. The token counts of agent answers rest on what Hermes Agent 0.19.0 reports with a finished run, which was read in its source and not yet seen from a real run with a real model. The read of a stopped container's storage ran against a real Docker with the real agent image (`tests/hermes/real-stats-read.test.ts`). |
-| Not built | Deployment scripts, a reverse proxy or TLS setup, clean-up of old snapshots, any check beyond the four listed below. |
+| Not built | Deployment scripts, a reverse proxy or TLS setup, any check beyond the four listed below. |
 
 ## Requirements
 
@@ -704,7 +704,10 @@ Every value in `.env.example` is a placeholder.
   itself out of the archive cannot be noticed: files it hides then look deleted.
 - A finding that has been observed on more than about 60 different commits can no longer be
   resolved automatically, because commit relations are only computed for a bounded set.
-- Old snapshots are not cleaned up yet.
+- Each review has a snapshot archive of its own, which the website removes when the review ends, or
+  at its next start after a crash. Archives from earlier versions and unfinished downloads
+  (`.download-*.part`) stay in `SNAPSHOT_DIR`: another website may be using them. Delete them by
+  hand while no website that uses the directory has a review waiting or running.
 - Only one application stack is supported by the assertion checks.
 - The session-cookie check gives a verdict only when the page the sign-in leads to (its
   redirect target, else `/`) accepts the request with the sign-in's cookies and turns it away

@@ -193,7 +193,8 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
   const relations = createRelationResolver({ store, github, logger });
 
   /*
-   * Snapshots are stored by digest, so runs of the same commit share one file. A snapshot is
+   * Snapshots go by their digest, and runs of the same commit can share one (those recorded by an
+   * earlier version of the website do, and demo snapshots are always shared). A snapshot is
    * protected by every active run row that names it, and from the start of a preparation
    * until its run row exists (the digest is unknown until the archive is written). While a
    * preparation is in progress discards wait; a preparation waits for discards already
@@ -824,6 +825,9 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
           markUnreachable(run);
         });
       }
+      // What a crash left behind: the snapshot of a review that ended, or that was never recorded.
+      // Those that active runs still need are kept.
+      for (const snapshotId of github.listSnapshots?.() ?? []) void discardSnapshot(snapshotId);
     },
 
     async syncRun(userId: string, runId: string): Promise<Run | null> {

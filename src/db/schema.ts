@@ -476,6 +476,8 @@ export const MIGRATIONS: readonly string[] = [
   // trigger, because a site of an earlier version records a new name too.
   // lab_job_missing_since: since when the lab has said that it does not know the job it took. NULL
   // while it knows it.
+  // snapshot_archives names the archives this site wrote into the snapshot directory. Another site,
+  // with a database of its own, may use the same directory: only what is listed here is removed.
   `
   ALTER TABLE runs ADD COLUMN lab_job_missing_since TEXT;
 
@@ -504,6 +506,8 @@ export const MIGRATIONS: readonly string[] = [
   BEGIN
     INSERT INTO project_former_names (project_id, full_name) VALUES (OLD.id, OLD.repo_full_name) ON CONFLICT DO NOTHING;
   END;
+
+  CREATE TABLE snapshot_archives (snapshot_id TEXT PRIMARY KEY);
   `,
 ];
 

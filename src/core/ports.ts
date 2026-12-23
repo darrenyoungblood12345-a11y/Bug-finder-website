@@ -217,6 +217,12 @@ export interface Store {
   endSubmissions(runId: string): void;
   /** System use: every run with an attempt on record. */
   listRunsBeingSubmitted(): Run[];
+  /** System use: this website is about to put a snapshot archive with this id into the snapshot directory. */
+  addSnapshotArchive(snapshotId: string): void;
+  /** System use: that archive is gone. Safe to call twice. */
+  removeSnapshotArchive(snapshotId: string): void;
+  /** System use: the ids of the archives this website wrote and has not removed. */
+  listSnapshotArchives(): string[];
   updateRun(runId: string, patch: RunPatch): Run;
   /** Stores the lab's results for a run (check results, observations, evidence). Replaces any earlier results for the run. */
   saveRunResults(runId: string, results: CheckResultV1[]): void;
@@ -446,8 +452,13 @@ export interface GitHubProvider {
    * and returns its snapshot id (sha256). The token never leaves this module.
    */
   prepareSnapshot(userId: string, repo: RepoRef, sha: string): Promise<{ snapshotId: string }>;
-  /** Removes a prepared snapshot. Safe to call twice. */
+  /**
+   * Removes a snapshot that this website prepared. Any other one stays: another website may use the
+   * same directory. Safe to call twice.
+   */
   discardSnapshot(snapshotId: string): Promise<void>;
+  /** The snapshots this website prepared and has not removed. Absent when none are written. */
+  listSnapshots?(): string[];
 }
 
 // =======================================================================================

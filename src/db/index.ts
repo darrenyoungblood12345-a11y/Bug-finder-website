@@ -204,6 +204,9 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     setInconclusive: db.prepare('UPDATE run_submissions SET inconclusive = 1 WHERE run_id = (SELECT run_id FROM run_submissions WHERE id = ?)'),
     deleteSubmission: db.prepare('DELETE FROM run_submissions WHERE id = ?'),
     deleteSubmissionsForRun: db.prepare('DELETE FROM run_submissions WHERE run_id = ?'),
+    insertSnapshotArchive: db.prepare('INSERT INTO snapshot_archives (snapshot_id) VALUES (?) ON CONFLICT DO NOTHING'),
+    deleteSnapshotArchive: db.prepare('DELETE FROM snapshot_archives WHERE snapshot_id = ?'),
+    snapshotArchives: db.prepare('SELECT snapshot_id FROM snapshot_archives ORDER BY rowid').pluck(),
     runsWithSubmissions: db.prepare('SELECT * FROM runs WHERE id IN (SELECT run_id FROM run_submissions) ORDER BY created_at, rowid'),
     // Everywhere a name of the project's repository can be on record: renames, the projects of other
     // users, the requests of other runs, and the operator's approvals (which are in lower case).
@@ -806,6 +809,18 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
 
     listRunsBeingSubmitted() {
       return (q.runsWithSubmissions.all() as RunRow[]).map(toRun);
+    },
+
+    addSnapshotArchive(snapshotId) {
+      q.insertSnapshotArchive.run(snapshotId);
+    },
+
+    removeSnapshotArchive(snapshotId) {
+      q.deleteSnapshotArchive.run(snapshotId);
+    },
+
+    listSnapshotArchives() {
+      return q.snapshotArchives.all() as string[];
     },
 
     updateRun(runId, patch: RunPatch) {
