@@ -4,6 +4,7 @@ import { CHECK_INPUT_NOT_LOGGED, CHECK_SESSION_COOKIE_HTTPONLY } from '../checks
 import { entriesOf, whyInputUnproven } from '../checks/input-evidence.ts';
 import type { ItemObservation, StoredCheckResult, Store } from '../core/ports.ts';
 import type { CheckResultRecord, CheckResultWithObservations, CommitRelation, EvidenceRecord, Finding, ObservationRecord, ObservationWithEvidence, Run } from '../core/types.ts';
+import { SEEN_EVENTS } from './history.ts';
 
 /**
  * The evidence behind a finding, read from the stored results rather than from the order in
@@ -15,13 +16,14 @@ import type { CheckResultRecord, CheckResultWithObservations, CommitRelation, Ev
  * own satisfied observation for an assertion: a pass that did not report the item says nothing
  * about it; for a source review, satisfied, or not
  * flagged with coverage showing the flagged file was reviewed) on a commit that is a proven
- * descendant of every commit on which the problem was observed (proven by a relation GitHub
+ * descendant of every commit on which the problem was observed, by the observations on record and
+ * by the finding's own history (proven by a relation GitHub
  * confirmed, or by a chain of them: see relationLookup). A result on one of those commits, or
  * on a commit whose relation to any of them is not confirmed, resolves nothing.
  * When several results qualify, the earliest run (by creation time, then id) resolves it.
  *
  * The rule holds for every stored finding, not only for those a new run touches: one that an
- * earlier version closed on less is opened again (see settleProject in reconcile.ts).
+ * earlier version closed on less requires verification again (see settleProject in reconcile.ts).
  *
  * Evidence is read with targeted queries for one check and one item of a project, with no
  * window: however many other runs the project has, a finding's own evidence stays in reach.
@@ -333,8 +335,15 @@ export interface Projection {
    * one the finding's own events record.
    */
   problems: Sample[];
-  /** The commits of `problems`, oldest first; when there are none, those the finding itself names (see projectFinding). */
+  /**
+   * The commits the problem is known to have been on: those of `problems`, oldest first, then those
+   * that only the finding's own history names, because what was observed there is not on record.
+   */
   commits: string[];
+  /** The file of each problem; null for one that is tied to no file, or that only the history names. */
+  paths: Array<string | null>;
+  /** False when a run that the history names cannot be read: then no result is known to be newer than every problem. */
+  commitsKnown: boolean;
   /** Results that speak for the item for every problem (satisfied, or reviewed and not flagged), oldest first. */
   candidates: Sample[];
   resolved: boolean;
@@ -342,15 +351,26 @@ export interface Projection {
   resolver: Sample | null;
 }
 
+/** The runs a finding's own history says the problem was seen in, and their commits. */
+export interface Recorded {
+  runIds: string[];
+  commits: string[];
+  /** Whether every one of those runs could be read. */
+  known: boolean;
+}
+
 /**
  * Projects the status of one item from its samples (see the rule at the top of this file).
- * `recorded`: commits the problem is known to have been on, for when no result on record says so.
+ * What `recorded` names counts as a problem too, whether or not an observation still says so.
  */
-export function project(samples: Sample[], relation: Relation, recorded: string[] = []): Projection {
+export function project(samples: Sample[], relation: Relation, recorded: Recorded = { runIds: [], commits: [], known: true }): Projection {
   const problems = samples.filter((s) => hasVerdict(s.result) && isProblemObservation(s.observation));
-  const commits = [...new Set(problems.length > 0 ? problems.map((s) => s.run.commitSha) : recorded)];
-  if (commits.length === 0) return { problems, commits, candidates: [], resolved: false, resolver: null };
-  const paths = problems.length > 0 ? [...new Set(problems.map((p) => p.observation!.path))] : [null];
+  const commits = [...new Set([...problems.map((s) => s.run.commitSha), ...recorded.commits])];
+  const seenIn = new Set(problems.map((s) => s.run.id));
+  const paths = [...new Set(problems.map((p) => p.observation!.path))];
+  if (!paths.includes(null) && (problems.length === 0 || recorded.runIds.some((id) => !seenIn.has(id)))) paths.push(null);
+  const known = { problems, commits, paths, commitsKnown: recorded.known };
+  if (commits.length === 0) return { ...known, candidates: [], resolved: false, resolver: null };
   const candidates = samples.filter((s) => paths.every((path) => speaksForItem(s.result, s.observation, path)));
   // Newest problem commit first: an older candidate fails on it at once.
   const shas = [...commits].reverse();
@@ -363,8 +383,8 @@ export function project(samples: Sample[], relation: Relation, recorded: string[
     }
     return ok;
   };
-  const resolver = candidates.find((c) => aheadOfAll(c.run.commitSha)) ?? null;
-  return { problems, commits, candidates, resolved: resolver !== null, resolver };
+  const resolver = recorded.known ? (candidates.find((c) => aheadOfAll(c.run.commitSha)) ?? null) : null;
+  return { ...known, candidates, resolved: resolver !== null, resolver };
 }
 
 /**
@@ -395,17 +415,18 @@ export function blockerFor(p: Projection, head: Sample, relation: Relation): { s
     const r = relation(sha, headSha);
     if (r !== 'ahead') return { sha, relation: r, uncoveredPath: null };
   }
-  for (const sample of p.problems.length > 0 ? p.problems : [null]) {
-    const path = sample?.observation?.path ?? null;
-    if (!speaksForItem(head.result, head.observation, path)) return { sha: sample?.run.commitSha ?? p.commits[0]!, relation: 'ahead', uncoveredPath: path ?? '(not tied to a file)' };
+  for (const path of p.paths) {
+    if (speaksForItem(head.result, head.observation, path)) continue;
+    const seen = p.problems.find((problem) => problem.observation!.path === path);
+    return { sha: seen?.run.commitSha ?? p.commits[0]!, relation: 'ahead', uncoveredPath: path ?? '(not tied to a file)' };
   }
   return null;
 }
 
 /**
- * Projects one stored finding. When the results that reported its problem are not on record any
- * more, the commits the finding itself names stand in for them: something that is not known to be
- * newer than those is not a fix.
+ * Projects one stored finding. The commits that its own history names count as well as those of the
+ * observations on record: an observation that is gone does not make a result newer than the
+ * problem, and something that is not known to be newer than every one of them is not a fix.
  */
 export function projectFinding(store: Store, reader: EvidenceReader, finding: Finding, relation: Relation = relationLookup(store, finding.projectId)): Projection {
   return projectSamples(store, reader.samples(finding.checkId, finding.key), finding, relation);
@@ -413,8 +434,25 @@ export function projectFinding(store: Store, reader: EvidenceReader, finding: Fi
 
 /** As projectFinding, for a caller that has the samples of the finding already. */
 export function projectSamples(store: Store, samples: Sample[], finding: Finding, relation: Relation): Projection {
-  const projection = project(samples, relation);
-  if (projection.problems.length > 0) return projection;
-  const first = store.getRunUnscoped(finding.firstRunId)?.commitSha;
-  return project(samples, relation, first === undefined ? [finding.lastSeenCommitSha] : [first, finding.lastSeenCommitSha]);
+  return project(samples, relation, recordedRuns(store, samples, finding));
+}
+
+function recordedRuns(store: Store, samples: Sample[], finding: Finding): Recorded {
+  // Nearly every run is among the samples, so few are read one by one.
+  const commitOf = new Map<string, string>(samples.map((s) => [s.run.id, s.run.commitSha]));
+  const owner = (store.getRunUnscoped(finding.firstRunId) ?? store.getRunUnscoped(finding.lastSeenRunId))?.userId;
+  const events = (owner === undefined ? null : store.getFinding(owner, finding.id))?.events ?? null;
+  const runIds = [...new Set([finding.firstRunId, ...(events ?? []).filter((e) => SEEN_EVENTS.has(e.type)).map((e) => e.runId), finding.lastSeenRunId])];
+  const commits = new Set<string>();
+  let known = events !== null;
+  for (const id of runIds) {
+    let sha = commitOf.get(id);
+    if (sha === undefined) {
+      const run = store.getRunUnscoped(id);
+      if (run?.projectId === finding.projectId) sha = run.commitSha;
+    }
+    if (sha === undefined) known = false;
+    else commits.add(sha);
+  }
+  return { runIds, commits: [...commits.add(finding.lastSeenCommitSha)], known };
 }

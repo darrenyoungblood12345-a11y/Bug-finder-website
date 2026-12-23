@@ -5,9 +5,9 @@ import { speaksForItem } from '../reviews/ledger.ts';
  * What a stored result shows, for everything the assistant says or lets through: its own
  * sentences, the records it sends to a model, and the check of what the model replied. Which
  * results are evidence is the ledger's to say (src/reviews/ledger.ts), and a pass that is not
- * evidence is not told as a pass by any of the three. Findings need no such care: one that was
- * closed on such a result is opened again before anybody reads it (settleProject in
- * src/reviews/reconcile.ts).
+ * evidence is not told as a pass by any of the three. Findings are brought in line before anybody
+ * reads them: one that was closed on such a result requires verification again (settleProject in
+ * src/reviews/reconcile.ts). What weak-result.ts says is for one that could not be.
  */
 
 /** "unconfirmed": stored as a pass, or as satisfied, by a version of the check that could report it without proving it. */

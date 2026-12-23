@@ -3,6 +3,7 @@ import type { RunReport } from '../core/types.ts';
 import { RESOLVED_EVENTS } from '../reviews/reconcile.ts';
 import { FUNCTION_WORDS } from './claim-words.ts';
 import { eitherWay, shownOutcome } from './shown.ts';
+import { isLegacyInputPass } from './legacy-input.ts';
 
 /**
  * The strict half of the claim check: which clauses of a reply the records show to be true.
@@ -27,20 +28,23 @@ export interface VerifiableFinding {
   firstRunId?: string;
   lastSeenRunId?: string;
   /** Its whole history, oldest first. Without it nothing is known of what the finding was before. */
-  events?: ReadonlyArray<{ type: string; runId: string }>;
+  events?: ReadonlyArray<{ type: string; runId: string; invalidated?: boolean }>;
 }
 
 /**
  * Whether the finding's history shows it resolved at some time, or by one of these runs. Null
- * when the history is not at hand. The status alone never says: a finding that is open can have
- * been resolved and opened again.
+ * when the history is not at hand, and when all it has is a resolution that was withdrawn because
+ * the evidence did not show it: that is neither a fix nor the lack of one. The status alone never
+ * says: a finding that is open can have been resolved and opened again.
  */
 export function everResolved(f: VerifiableFinding, inRuns: readonly string[] = []): boolean | null {
   if (!f.events || f.events.length === 0) return null;
-  const resolved = f.events.filter((e) => (RESOLVED_EVENTS as ReadonlySet<string>).has(e.type));
+  const recorded = f.events.filter((e) => (RESOLVED_EVENTS as ReadonlySet<string>).has(e.type));
+  const resolved = recorded.filter((e) => e.invalidated !== true);
+  if (resolved.length === 0 && (recorded.length > 0 || f.status === 'verification_required')) return null;
   if (resolved.length > 0) return inRuns.length === 0 || resolved.some((e) => inRuns.includes(e.runId));
   // Resolved or opened again without an event that says by which run.
-  return f.status !== 'open' || f.events.some((e) => e.type === 'reopened' || e.type === 'resolution_withdrawn') ? (inRuns.length === 0 ? true : null) : false;
+  return f.status !== 'open' || f.events.some((e) => e.type === 'reopened') ? (inRuns.length === 0 ? true : null) : false;
 }
 
 /** What a verified clause claims, and the ids of every record it was held against. */
@@ -291,6 +295,7 @@ export function createVerifier(reports: readonly RunReport[], findingList: reado
     const everyRunIs = (...ids: Array<string | null | undefined>) => inRuns.every((id) => ids.includes(id));
     switch (p.says) {
       case 'open':
+        if (f.status === 'verification_required') return inRuns.length === 0 ? true : null;
         if (f.status !== 'open') return false;
         return everyRunIs(f.firstRunId, f.lastSeenRunId) ? true : null;
       case 'was_open':
@@ -352,6 +357,7 @@ export function createVerifier(reports: readonly RunReport[], findingList: reado
   };
 
   const ofWholeRun = (report: RunReport, says: Predicate): boolean | null => {
+    if (report.checks.some(isLegacyInputPass) && ['pass', 'well', 'no_failures'].includes(says)) return null;
     const outcomes = report.checks.map(shownOutcome);
     switch (says) {
       case 'pass':
@@ -421,16 +427,17 @@ export function createVerifier(reports: readonly RunReport[], findingList: reado
       if (every) {
         const group = every.lab ? report.checks.filter((c) => c.kind === 'assertion') : report.checks;
         if (every.two && group.length !== 2) return null;
-        const each = group.map((c) => ofOutcome(says, shownOutcome(c), c.kind));
+        const shown = (c: (typeof group)[number]) => (isLegacyInputPass(c) ? 'unconfirmed' : shownOutcome(c));
+        const each = group.map((c) => ofOutcome(says, shown(c), c.kind));
         // "None passed" is said to be so only when every one of them was seen not to, and "none
         // failed" only when every one of them came to a verdict that is not a failure.
-        if (every.of === 'none' && says === 'fail') return together(group.map((c) => ofOutcome('not_fail', shownOutcome(c), c.kind)));
+        if (every.of === 'none' && says === 'fail') return together(group.map((c) => ofOutcome('not_fail', shown(c), c.kind)));
         return every.of === 'all' ? together(each) : each.length > 0 && each.every((v) => v === false) ? true : null;
       }
       const found = check ? theCheck(report, check, says) : null;
       if (!found || (mustBe ?? found.checkId) !== found.checkId || (checkId ?? found.checkId) !== found.checkId) return null;
       checkId = found.checkId;
-      return ofOutcome(says, shownOutcome(found), found.kind);
+      return ofOutcome(says, isLegacyInputPass(found) ? 'unconfirmed' : shownOutcome(found), found.kind);
     });
     const truth = together(verdicts);
     return truth === null ? null : { truth, restsOn: [...inRuns], next: { subject: { findings: [], check, every, ofRun }, says: p.says, checkId } };
@@ -441,7 +448,7 @@ export function createVerifier(reports: readonly RunReport[], findingList: reado
   const recorded = (text: string, ids: readonly string[], ofCheck: string | null): boolean => {
     const said = plain(text);
     if (said.length < MIN_RECORDED || ids.length === 0) return false;
-    return ids.every((id) => runs.get(id)?.checks.some((c) => shownOutcome(c) !== 'unconfirmed' && (ofCheck === null || c.checkId === ofCheck) && [c.summary, c.reason ?? ''].some((t) => plain(t) === said)));
+    return ids.every((id) => runs.get(id)?.checks.some((c) => shownOutcome(c) !== 'unconfirmed' && !isLegacyInputPass(c) && (ofCheck === null || c.checkId === ofCheck) && [c.summary, c.reason ?? ''].some((t) => plain(t) === said)));
   };
   const recordedIn = (text: string): string[] | null => {
     const m = /^(?:- )?in \[?(run_[0-9a-z]+)\]?[,:]? (.+)$/i.exec(text.trim()) ?? /^(?:- )?\[?(run_[0-9a-z]+)\]?: (.+)$/i.exec(text.trim());

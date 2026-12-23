@@ -47,6 +47,14 @@ function setup() {
 }
 
 describe('a run stored before an upgrade that replaced a check version', () => {
+  it('stores an in-flight v2 result without treating its satisfied item as a fix', async () => {
+    const { w, storedRun } = setup();
+    await storedRun(C1, [INPUT_V2], [input(INPUT_V2, 'fail', BODY)]);
+    const result = await storedRun(C2, [INPUT_V2], [input(INPUT_V2, 'pass', BODY)]);
+    expect(result.run.state).toBe('complete');
+    expect(result.report.checks[0]!.checkVersion).toBe('2');
+    expect(w.store.findFinding(w.shop.id, INPUT_V2.id, BODY)!.status).toBe('open');
+  });
   it('keeps its results, including those of unrelated checks', async () => {
     const { w, storedRun } = setup();
     const { run, report } = await storedRun(C1, [INPUT_V1, SOURCE], [input(INPUT_V1, 'fail', BODY), sourceResult('flagged')]);
@@ -83,9 +91,11 @@ describe('a run stored before an upgrade that replaced a check version', () => {
   it('does not make the replaced version selectable again', async () => {
     const { w, lab, reviews } = setup();
     await expect(reviews.startReview(w.alex, w.shop.id, { commitSha: C1, checks: [INPUT_V1], requestToken: token() })).rejects.toBeInstanceOf(ValidationError);
+    await expect(reviews.startReview(w.alex, w.shop.id, { commitSha: C1, checks: [INPUT_V2], requestToken: token() })).rejects.toBeInstanceOf(ValidationError);
     expect(lab.submits).toBe(0);
     expect(reviews.listChecks().map((c) => c.ref)).toEqual(CHECK_CATALOG.map((c) => c.ref));
     expect(reviews.listChecks().map((c) => c.ref)).not.toContainEqual(INPUT_V1);
+    expect(reviews.listChecks().map((c) => c.ref)).not.toContainEqual(INPUT_V2);
   });
 
   it('every version that was ever released can still be read', () => {
@@ -96,6 +106,7 @@ describe('a run stored before an upgrade that replaced a check version', () => {
       ['model-source-review', '1', 'source_review'],
       ['input-not-logged', '1', 'assertion'],
       ['input-not-logged', '2', 'assertion'],
+      ['input-not-logged', '3', 'assertion'],
     ];
     for (const [id, version, kind] of released) expect(findCatalogEntry({ id, version })?.kind, `${id}@${version}`).toBe(kind);
     for (const { ref } of CHECK_CATALOG) expect(released.map(([id, version]) => ({ id, version })), 'list a new version above').toContainEqual(ref);

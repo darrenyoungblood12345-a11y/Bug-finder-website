@@ -3,9 +3,9 @@ import { NEUTRAL_WORDS } from '../../src/assistant/claim-words.ts';
 import { checkOutcomeClaims, markUnverified, withoutUnverifiedNote } from '../../src/assistant/citations.ts';
 import { CONTRADICTED_TEXT, createAssistantService } from '../../src/assistant/index.ts';
 import type { CheckResultV1 } from '../../src/lab/contract.ts';
-import { ASSERTION, SHA_1, SHA_2, SHA_3, SOURCE, addRun, fakeModel, fakeReviews, openFinding, world } from './helpers.ts';
+import { ASSERTION, SHA_1, SHA_2, SHA_3, SOURCE, addRun, fakeModel, fakeReviews, failResult, openFinding, passResult, world } from './helpers.ts';
 
-const INPUT = { id: 'input-not-logged', version: '1' };
+const INPUT = { id: 'input-not-logged', version: '3' };
 
 function result(check: { id: string; version: string }, outcome: CheckResultV1['outcome'], kind: CheckResultV1['kind'] = 'assertion'): CheckResultV1 {
   return { check, kind, outcome, summary: `${outcome}.`, reason: null, duration_ms: 1, observations: [] };
@@ -18,10 +18,10 @@ function result(check: { id: string; version: string }, outcome: CheckResultV1['
  */
 function project() {
   const w = world();
-  const A = addRun(w.store, w.project, { sha: SHA_1, results: [result(ASSERTION, 'fail'), result(INPUT, 'pass'), result(SOURCE, 'flagged', 'source_review')] });
+  const A = addRun(w.store, w.project, { sha: SHA_1, results: [failResult(), result(INPUT, 'pass'), result(SOURCE, 'flagged', 'source_review')] });
   const U = addRun(w.store, w.project, { sha: SHA_2, results: [result(ASSERTION, 'fail')] });
-  const B = addRun(w.store, w.project, { sha: SHA_3, results: [result(ASSERTION, 'pass'), result(INPUT, 'pass'), result(SOURCE, 'nothing_flagged', 'source_review')] });
-  const F = openFinding(w.store, w.project, A, 'Session cookie lacks HttpOnly');
+  const B = addRun(w.store, w.project, { sha: SHA_3, results: [passResult(), result(INPUT, 'pass'), result(SOURCE, 'nothing_flagged', 'source_review')] });
+  const F = openFinding(w.store, w.project, A, 'Session cookie lacks HttpOnly', 'cookie:session:httponly');
   w.store.updateFinding(F.id, { status: 'verified_fixed', resolvedRunId: B.id });
   const O = openFinding(w.store, w.project, A, 'Session cookie lacks Secure');
   w.store.updateFinding(O.id, { lastSeenRunId: U.id });
@@ -128,11 +128,11 @@ describe('claims that a cited record does not show', () => {
 function threeRuns() {
   const w = world();
   const run = (sha: string, cookie: CheckResultV1['outcome'], input: CheckResultV1['outcome'], source: CheckResultV1['outcome']) =>
-    addRun(w.store, w.project, { sha, results: [result(ASSERTION, cookie), result(INPUT, input), result(SOURCE, source, 'source_review')] });
+    addRun(w.store, w.project, { sha, results: [cookie === 'pass' ? passResult() : cookie === 'fail' ? failResult() : result(ASSERTION, cookie), result(INPUT, input), result(SOURCE, source, 'source_review')] });
   const A = run(SHA_1, 'fail', 'pass', 'flagged');
   const Z = run(SHA_2, 'fail', 'fail', 'flagged');
   const B = run(SHA_3, 'pass', 'pass', 'nothing_flagged');
-  const F = openFinding(w.store, w.project, A, 'Session cookie lacks HttpOnly');
+  const F = openFinding(w.store, w.project, A, 'Session cookie lacks HttpOnly', 'cookie:session:httponly');
   w.store.updateFinding(F.id, { status: 'verified_fixed', resolvedRunId: B.id });
   const O = openFinding(w.store, w.project, A, 'Session cookie lacks Secure');
   const ids = { A: A.id, Z: Z.id, B: B.id, F: F.id, O: O.id };

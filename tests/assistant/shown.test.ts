@@ -4,6 +4,7 @@ import type { SuppliedRecords } from '../../src/assistant/citations.ts';
 import { createAssistantService } from '../../src/assistant/index.ts';
 import { findingRecords, runRecord } from '../../src/assistant/prompt.ts';
 import { UNCONFIRMED_NOTE } from '../../src/assistant/shown.ts';
+import { WITHDRAWS_RESOLUTION } from '../../src/reviews/history.ts';
 import type { FindingEventType, Run } from '../../src/core/types.ts';
 import { ASSERTION, SHA_1, SHA_2, SHA_3, addRun, failResult, fakeModel, fakeReviews, openFinding, passResult, promptText, unconfirmedPassResult, world } from './helpers.ts';
 
@@ -19,8 +20,8 @@ function project() {
   const B = addRun(store, w.project, { sha: SHA_2, results: [passResult()] });
   const C = addRun(store, w.project, { sha: SHA_3, results: [failResult()] });
   const U = addRun(store, w.project, { sha: SHA_3, results: [unconfirmedPassResult()] });
-  const event = (finding: { id: string }, run: Run, type: FindingEventType) =>
-    store.addFindingEvent({ findingId: finding.id, projectId: w.project.id, runId: run.id, observationId: null, type, detail: type });
+  const event = (finding: { id: string }, run: Run, type: FindingEventType, detail: string = type) =>
+    store.addFindingEvent({ findingId: finding.id, projectId: w.project.id, runId: run.id, observationId: null, type, detail });
   const R = openFinding(store, w.project, A, 'Session cookie lacks HttpOnly');
   event(R, B, 'verified_fixed');
   event(R, C, 'reopened');
@@ -42,7 +43,8 @@ function project() {
   });
   event(W, A, 'opened');
   event(W, U, 'verified_fixed');
-  event(W, U, 'resolution_withdrawn');
+  event(W, U, 'verification_withdrawn', `${WITHDRAWS_RESOLUTION}the sign-in was not confirmed.`);
+  store.updateFinding(W.id, { status: 'verification_required' });
   const ids: Record<string, string> = { A: A.id, B: B.id, C: C.id, U: U.id, R: R.id, O: O.id, F: F.id, W: W.id };
   const supplied: SuppliedRecords = { reports: [U, C, B, A].map((r) => store.getRunReport(alice.id, r.id)!), findings: findingRecords(store, alice.id, w.project.id) };
   const fill = (text: string) => text.replace(/\[([ABCUROFW])\]/g, (_, id: string) => `[${ids[id]}]`);
@@ -68,14 +70,15 @@ describe('a pass that is no evidence of one', () => {
     ['There were no failures in [U].', 'noted'],
     ['[U]: Every cookie carries HttpOnly.', 'noted'],
     ['[B]: Every cookie carries HttpOnly.', 'checked'],
-    // The finding it once resolved is open again, and its history says that it was resolved.
-    ['[W] was fixed in [U].', 'noted'],
+    // The finding it once resolved requires verification, and its history says that the fix was never shown.
+    ['[W] was fixed in [U].', 'refused'],
+    ['[W] requires verification.', 'noted'],
     ['[W] is fixed.', 'refused'],
     ['[W] is not fixed.', 'checked'],
     ['[W] is open.', 'checked'],
     ['[F] and [W] are resolved.', 'refused'],
     ['[W] was fixed in [B].', 'refused'],
-    ['The cookie problem was fixed in [U].', 'noted'],
+    ['The cookie problem was fixed in [U].', 'refused'],
     ['[W] was first seen in [A].', 'checked'],
   ])('%s is %s', (text, expected) => {
     expect(project().kept(text)).toBe(expected);

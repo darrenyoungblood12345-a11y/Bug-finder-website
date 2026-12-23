@@ -127,8 +127,8 @@ describe('a resolving run and the event that names it', () => {
   it('an event that said more of an input check than its evidence shows is followed by one that does not', () => {
     const w = world();
     const r = records(w);
-    const problem = inputResult('2', 'fail', FIELD);
-    const passed = inputResult('2', 'pass', FIELD, [testEntry({ text: 'my card pin is 4711, please do not tell anybody about it' })]);
+    const problem = inputResult('3', 'fail', FIELD);
+    const passed = inputResult('3', 'pass', FIELD, [testEntry({ text: 'my card pin is 4711, please do not tell anybody about it' })]);
     const finding = r.finding(r.run(C1, problem), problem, r.run(C2, passed));
     r.settle();
     r.settle();
@@ -151,7 +151,7 @@ describe('a resolving run and the event that names it', () => {
   });
 });
 
-describe('a finding resolved on less than the rule asks for is open again', () => {
+describe('a finding resolved on less than the rule asks for requires verification again', () => {
   const covered = { complete: false, unreviewed_paths: ['server.js'], indeterminate: false };
   const cookie = cookieResult('fail');
   const mixed = inputResult('1', 'fail', OTHER_FIELD);
@@ -161,22 +161,23 @@ describe('a finding resolved on less than the rule asks for is open again', () =
     ['a page that also opened after a wrong password', cookie, cookiePass({ target: 'root', with_cookies: 200, without_cookies: 302, after_wrong_password: 200 }), 'does not show that the sign-in was confirmed'],
     ['a page that opened without cookies', cookie, cookiePass({ target: 'root', with_cookies: 200, without_cookies: 200, after_wrong_password: 302 }), 'does not show that the sign-in was confirmed'],
     ['a page that did not open again after another right sign-in', cookie, cookiePass({ target: 'root', with_cookies: 200, without_cookies: 302, after_wrong_password: 302, after_right_password_again: 302 }), 'does not show that the sign-in was confirmed'],
-    ['a pass that does not report the field', inputResult('2', 'fail', FIELD), inputResult('2', 'pass', OTHER_FIELD), 'its result says nothing about this item'],
+    ['a pass that does not report the field', inputResult('3', 'fail', FIELD), inputResult('3', 'pass', OTHER_FIELD), 'its result says nothing about this item'],
     ['version 1 of the input check, in a mixed result', inputResult('1', 'fail', FIELD), mixed, 'without having read all of the output'],
     ['version 1 of the input check, in a pass', inputResult('1', 'fail', FIELD), inputResult('1', 'pass', FIELD), 'without having read all of the output'],
+    ['version 2 of the input check', inputResult('2', 'fail', FIELD), inputResult('2', 'pass', FIELD), 'after a sign-in that the app had not completed'],
     [
       'an input check that looked for the markers alone of one entry',
-      inputResult('2', 'fail', FIELD),
-      inputResult('2', 'pass', FIELD, [testEntry(), testEntry({ text: 'hi there', text_searched: false })]),
+      inputResult('3', 'fail', FIELD),
+      inputResult('3', 'pass', FIELD, [testEntry(), testEntry({ text: 'hi there', text_searched: false })]),
       'the text of 1 of the 2 test entries was not looked for, only its markers',
     ],
     [
       'an input check that did not record what it looked for, of a short text',
-      inputResult('2', 'fail', FIELD),
-      inputResult('2', 'pass', FIELD, [testEntry({ text_searched: null })]),
+      inputResult('3', 'fail', FIELD),
+      inputResult('3', 'pass', FIELD, [testEntry({ text_searched: null })]),
       'the text of the test entries was not looked for, only its markers',
     ],
-    ['an input check without a record of its entries', inputResult('2', 'fail', FIELD), inputResult('2', 'pass', FIELD, []), 'its result does not say what was looked for'],
+    ['an input check without a record of its entries', inputResult('3', 'fail', FIELD), inputResult('3', 'pass', FIELD, []), 'its result does not say what was looked for'],
     ['a source review that does not say what it read', sourceResult('flagged'), clean(), 'does not show that server.js was reviewed in full'],
     ['a source review that did not read the file', sourceResult('flagged'), clean(covered), 'does not show that server.js was reviewed in full'],
     ['a check without a verdict', cookie, cookieResult('error'), 'ended in an error in that run'],
@@ -190,9 +191,9 @@ describe('a finding resolved on less than the rule asks for is open again', () =
     const old = r.run(C2, closedBy, [problem.check, closedBy?.check ?? problem.check]);
     const finding = r.finding(seen, problem, old);
     r.settle();
-    expect(r.now(finding)).toMatchObject({ status: 'open', resolvedRunId: null, lastSeenRunId: seen.id, lastSeenCommitSha: C1 });
+    expect(r.now(finding)).toMatchObject({ status: 'verification_required', resolvedRunId: null, lastSeenRunId: seen.id, lastSeenCommitSha: C1 });
     const last = r.events(finding).at(-1)!;
-    expect(last).toMatchObject({ type: 'resolution_withdrawn', runId: old.id, observationId: null });
+    expect(last).toMatchObject({ type: 'verification_withdrawn', runId: old.id, observationId: null });
     expect(last.detail).toContain(why);
     expect(last.detail).toContain('The problem was not seen again; run the check');
   });
@@ -202,11 +203,11 @@ describe('a finding resolved on less than the rule asks for is open again', () =
     const enough: Array<[CheckResultV1, CheckResultV1]> = [
       [cookie, cookiePass({ target: 'root', with_cookies: 200, without_cookies: 302, after_wrong_password: 401 })],
       [cookie, cookiePass({ target: 'root', with_cookies: 200, without_cookies: 302, after_wrong_password: 401, after_right_password_again: 200 })],
-      [inputResult('2', 'fail', FIELD), inputResult('2', 'pass', FIELD, [testEntry(), testEntry({ text: long })])],
-      [inputResult('2', 'fail', FIELD), inputResult('2', 'pass', FIELD, [testEntry({ text: long, text_searched_chars: 50, text_chars: 58 })])],
+      [inputResult('3', 'fail', FIELD), inputResult('3', 'pass', FIELD, [testEntry(), testEntry({ text: long })])],
+      [inputResult('3', 'fail', FIELD), inputResult('3', 'pass', FIELD, [testEntry({ text: long, text_searched_chars: 50, text_chars: 58 })])],
       // Before entries recorded it, the start of every longer text was looked for.
-      [inputResult('2', 'fail', FIELD), inputResult('2', 'pass', FIELD, [testEntry({ text: long, text_searched: null })])],
-      [inputResult('2', 'fail', 'sign-in-password'), inputResult('2', 'pass', 'sign-in-password', [])],
+      [inputResult('3', 'fail', FIELD), inputResult('3', 'pass', FIELD, [testEntry({ text: long, text_searched: null })])],
+      [inputResult('3', 'fail', 'sign-in-password'), inputResult('3', 'pass', 'sign-in-password', [])],
     ];
     for (const [problem, closedBy] of enough) {
       const w = world();
@@ -226,7 +227,7 @@ describe('a finding resolved on less than the rule asks for is open again', () =
     const seen = r.run(C1, cookieResult('fail'));
     const finding = r.finding(seen, cookieResult('fail'), r.run(sha, cookieResult('pass')));
     r.settle();
-    expect(r.now(finding).status).toBe('open');
+    expect(r.now(finding).status).toBe('verification_required');
     expect(r.events(finding).at(-1)!.detail).toContain(why);
   });
 
@@ -249,8 +250,8 @@ describe('a finding resolved on less than the rule asks for is open again', () =
     const finding = r.finding(seen, cookieResult('fail'), null);
     w.store.updateFinding(finding.id, { status: 'verified_fixed' });
     r.settle();
-    expect(r.now(finding).status).toBe('open');
-    expect(r.events(finding).at(-1)).toMatchObject({ type: 'resolution_withdrawn', runId: seen.id, detail: expect.stringContaining('no run is named for it') });
+    expect(r.now(finding).status).toBe('verification_required');
+    expect(r.events(finding).at(-1)).toMatchObject({ type: 'verification_withdrawn', runId: seen.id, detail: expect.stringContaining('no run is named for it') });
   });
 });
 
@@ -259,12 +260,12 @@ describe('a finding whose own evidence is gone', () => {
     const w = world();
     const r = records(w);
     const kept = r.finding(r.run(C1, null), cookieResult('fail'), r.run(C2, cookieResult('pass')));
-    const doubtful = inputResult('2', 'fail', FIELD);
-    const other = r.finding(r.run(C2, null), doubtful, r.run(C2, inputResult('2', 'pass', FIELD)));
+    const doubtful = inputResult('3', 'fail', FIELD);
+    const other = r.finding(r.run(C2, null), doubtful, r.run(C2, inputResult('3', 'pass', FIELD)));
     r.settle();
     expect(r.now(kept).status).toBe('verified_fixed');
     expect(r.events(kept)).toHaveLength(2);
-    expect(r.now(other).status).toBe('open');
+    expect(r.now(other).status).toBe('verification_required');
     expect(r.events(other).at(-1)!.detail).toContain('seen on that same commit');
   });
 });
@@ -309,8 +310,8 @@ describe('settling', () => {
     expect(r.events(finding)).toHaveLength(2);
     w.store.markFindingsSettled = real;
     r.settle();
-    expect(r.now(finding).status).toBe('open');
-    expect(r.events(finding).map((e) => e.type)).toEqual(['opened', 'verified_fixed', 'resolution_withdrawn']);
+    expect(r.now(finding).status).toBe('verification_required');
+    expect(r.events(finding).map((e) => e.type)).toEqual(['opened', 'verified_fixed', 'verification_withdrawn']);
   });
 
   it('goes on past a finding whose records cannot be used', () => {
@@ -325,7 +326,7 @@ describe('settling', () => {
     };
     r.settle();
     expect(r.now(broken).status).toBe('verified_fixed'); // not changed without the event that says why
-    expect(r.now(source).status).toBe('open');
+    expect(r.now(source).status).toBe('verification_required');
     expect(w.store.listProjectsWithFindings({ notSettledUnder: FINDING_RULE })).toEqual([]);
   });
 
@@ -336,11 +337,11 @@ describe('settling', () => {
     const first = make(w.shop.id);
     const second = make(w.notes.id);
     r.reviews.settleFindings!({ budgetMs: 0 });
-    expect([r.now(first).status, r.now(second).status]).toEqual(['open', 'verified_fixed']);
+    expect([r.now(first).status, r.now(second).status]).toEqual(['verification_required', 'verified_fixed']);
     r.reviews.settleFindings!({ userId: w.blake.id });
     expect(r.now(second).status).toBe('verified_fixed');
     r.reviews.settleFindings!({ userId: w.alex.id });
-    expect(r.now(second).status).toBe('open');
+    expect(r.now(second).status).toBe('verification_required');
   });
 });
 
@@ -412,7 +413,7 @@ describe('the database of an earlier version', () => {
     const { store, reviews } = site(file);
     reviews.settleFindings!();
     expect(store.getFinding('usr_old', 'fnd_cookie')!.finding.status).toBe('open');
-    expect(store.getFinding('usr_old', 'fnd_source')!.finding).toMatchObject({ status: 'open', resolvedRunId: null });
+    expect(store.getFinding('usr_old', 'fnd_source')!.finding).toMatchObject({ status: 'verification_required', resolvedRunId: null });
 
     // The other site's connection is still open, and stores a pass by its own rule.
     oldReview(db, 'run_pass', C2, cookieResult('pass'));

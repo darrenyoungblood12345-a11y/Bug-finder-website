@@ -1,9 +1,75 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { C1, C2, SHOP, addProject, closeWorlds, finishRun, makeWorld, signIn, startReview } from './helpers.ts';
+import { cookieResult } from '../reviews/helpers.ts';
 
 afterEach(closeWorlds);
 
 describe('JSON API', () => {
+  it('exposes legacy reliability on comparison sides even without observations and enforces ownership', async () => {
+    const world = makeWorld();
+    const alex = await signIn(world.app);
+    const projectId = await addProject(alex, SHOP.id);
+    const originalId = await startReview(alex, projectId, C1);
+    const original = world.services.store.getRunReportUnscoped(originalId)!.run;
+    const check = { id: 'input-not-logged', version: '1' };
+    const create = (sha: string, token: string) => {
+      const run = world.services.store.createRun({ projectId, userId: original.userId, mode: original.mode, commitSha: sha, commitSummary: 'x', commitCommittedAt: null, checksRequested: [check], idempotencyKey: token, snapshotId: 'e'.repeat(64), commitRelations: {} });
+      world.services.store.saveRunResults(run.id, [{ check, kind: 'assertion', outcome: 'pass', summary: 'historical summary', reason: null, observations: [], duration_ms: 1 }]);
+      world.services.store.updateRun(run.id, { state: 'complete', reconciled: true });
+      return run.id;
+    };
+    const base = create(C1, 'comparison-legacy-base-token');
+    const head = create(C2, 'comparison-legacy-head-token');
+    const url = `/api/v1/projects/${projectId}/compare?base=${base}&head=${head}`;
+    const response = await alex.get(url);
+    expect(response.status).toBe(200);
+    const result = response.json().checks[0];
+    expect(result.observations).toEqual([]);
+    expect(result.base).toMatchObject({ outcome: 'pass', summary: 'historical summary', reliability: 'unreliable_legacy_pass', reliabilityWarning: expect.stringContaining('satisfied') });
+    expect(result.head.reliability).toBe('unreliable_legacy_pass');
+    const blake = await signIn(world.app, 'fixture-blake');
+    expect((await blake.get(url)).status).toBe(404);
+  });
+
+  it.each(['1', '2', '3'])('labels mixed input observations for v%s without changing stored data', async (version) => {
+    const world = makeWorld();
+    const alex = await signIn(world.app);
+    const projectId = await addProject(alex, SHOP.id);
+    const run = await startReview(alex, projectId, C1);
+    await finishRun(world, alex, run);
+    const mixed = cookieResult('fail');
+    mixed.check = { id: 'input-not-logged', version };
+    mixed.observations.push({ ...cookieResult('pass').observations[0]!, key: 'another-input' });
+    world.services.store.saveRunResults(run, [mixed]);
+    const response = await alex.get(`/api/v1/runs/${run}`);
+    const result = response.json().checks.find((c: { checkId: string }) => c.checkId === 'input-not-logged');
+    expect(result.outcome).toBe('fail');
+    expect(result.summary).toBe(mixed.summary);
+    expect(result.reliability).toBe(version === '3' ? 'normal' : 'unreliable_legacy_negative_evidence');
+    expect(result.reliabilityWarning).toEqual(version === '3' ? null : expect.stringContaining('satisfied'));
+    expect(result.observations.map((o: { reliable: boolean }) => o.reliable)).toEqual([true, version === '3']);
+    const blake = await signIn(world.app, 'fixture-blake');
+    expect((await blake.get(`/api/v1/runs/${run}`)).status).toBe(404);
+  });
+
+  it.each(['1', '2', '3'])('adds reliability to stored input pass version %s without altering the report', async (version) => {
+    const world = makeWorld();
+    const alex = await signIn(world.app);
+    const projectId = await addProject(alex, SHOP.id);
+    const run = await startReview(alex, projectId, C1);
+    await finishRun(world, alex, run);
+    world.services.store.saveRunResults(run, [{ check: { id: 'input-not-logged', version }, kind: 'assertion', outcome: 'pass', summary: 'Historical pass', reason: null, observations: [], duration_ms: 1 }]);
+    const response = await alex.get(`/api/v1/runs/${run}`);
+    expect(response.status).toBe(200);
+    const report = response.json();
+    expect(report.run.id).toBe(run);
+    expect(report.project.id).toBe(projectId);
+    const result = report.checks.find((c: { checkId: string }) => c.checkId === 'input-not-logged');
+    expect(result.outcome).toBe('pass');
+    expect(result.observations).toEqual([]);
+    expect(result.reliability).toEqual(version === '3' ? 'normal' : 'unreliable_legacy_pass');
+  });
+
   it('serves runs, comparisons and starts reviews with the CSRF header', async () => {
     const world = makeWorld();
     const alex = await signIn(world.app);
@@ -26,6 +92,7 @@ describe('JSON API', () => {
     expect(report.project.id).toBe(projectId);
     const cookieCheck = report.checks.find((c: { checkId: string }) => c.checkId === 'session-cookie-httponly');
     expect(cookieCheck.outcome).toBe('fail');
+    expect(cookieCheck.reliability).toBe('normal');
     const evidenceId = cookieCheck.observations[0].evidence[0].id;
     const evidence = await alex.get(`/api/v1/evidence/${evidenceId}`);
     expect(evidence.status).toBe(200);

@@ -38,7 +38,7 @@ The styling in `public/style.css` is a deliberate placeholder.
 
 ```sh
 npm ci --ignore-scripts
-npm run check:sqlite # prints "SQLite loads on this machine"
+npm run check:runtime # verifies Node, TypeScript support, and SQLite
 npm start            # http://127.0.0.1:3000, fixture mode, no configuration needed
 ```
 
@@ -47,6 +47,25 @@ even when a prebuilt binary is present. On a host with Python and a compiler tha
 nothing, but without Python it fails and stops the install. The only other package with an
 install script is `fsevents`, an optional macOS file watcher used by development tools in
 watch mode; neither the site nor `npm test` uses it.
+
+The Node version alone is not enough: some Linux distribution builds omit Node's native
+TypeScript support, so even a sufficiently new Node cannot run the site's `.ts` entrypoints.
+`npm run check:runtime` tests actual execution and SQLite before startup. The npm website,
+development and agent-migration commands run this check automatically; the worker, agent
+manager and traffic preflight check TypeScript without requiring SQLite. Direct `node` commands
+bypass these checks.
+
+As a temporary alternative, the following explicitly downloads or reuses a pinned Node binary
+through npm and uses it only for that command; it does not replace system Node. It requires
+network access if the package is not cached and uses npm's package cache:
+
+```sh
+npx --yes --package=node@22.24.0 -c 'npm run check:runtime && npm start'
+```
+
+For a long-running deployment, use an appropriately installed, trusted Node build with native
+TypeScript support instead of relying on a one-off download. The runtime check never downloads
+or installs Node itself.
 
 If `npm run check:sqlite` fails (for example `GLIBC_2.34' not found` on an older Linux), build
 SQLite on the machine instead. This needs Python 3, `make` and a C++ compiler that accepts
@@ -326,10 +345,10 @@ report as one block of Markdown to paste into a chat, an issue or a document.
   exported too, and the text says so. It also says so when the lab could not be reached.
 - Each earlier finding stands in one place of a run export, by what the records say at that
   moment. A pass that counted as a fix only once GitHub confirmed how the commits relate is
-  listed as a fix, with the date of what was recorded before. A fix that was withdrawn (the
-  finding was opened again, an earlier review settles it, or its evidence turned out not to show
-  a fix) is not counted, and is listed with its date and the state now. The run page follows the
-  same rule.
+  listed as a fix, with the date of what was recorded before. A fix that does not stand any more
+  (the finding was opened again, or an earlier review settles it) is not counted, and is listed
+  with its date and the state now. One whose evidence turned out not to show a fix stands under
+  "Withdrawn verification history". The run page follows the same rule.
 - Addresses in the text begin with `PUBLIC_BASE_URL`, so they work outside the site.
 - A project export has every finding, open ones first, with the evidence of the review that last
   saw it, and the limits of the latest finished review.
@@ -347,7 +366,7 @@ report as one block of Markdown to paste into a chat, an issue or a document.
 | Id | Kind | What it does |
 |---|---|---|
 | `session-cookie-httponly@1` | assertion (runs the app) | Starts the app from the snapshot, signs in with a synthetic account (`POST /login`), and checks that every cookie set by the sign-in response carries `HttpOnly`. It gives a verdict only when the sign-in is confirmed: the page the sign-in redirects to (else `/`) must accept the request with those cookies and turn it away (redirect, 401 or 403) without them, and also with the cookies of a second sign-in made with a wrong password. After that the right password must open the page once more, so that a locked account is not read as a refused password. Otherwise the result is an error, never a pass. Cookie values are never stored. |
-| `input-not-logged@2` | assertion (runs the app, needs local models) | Local models play four kinds of users (new user, power user, messy paste, other language) and write text for every form field declared in `bugfinder.json`. The lab signs in with a synthetic account, posts that text with a unique marker in each entry, and fails the check if a marker or the sign-in password appears in the app's stdout or stderr. The text of an entry found without its marker gives no verdict. A pass is evidence about these entries only, not proof about all user input. |
+| `input-not-logged@3` | assertion (runs the app, needs local models) | Local models play four kinds of users (new user, power user, messy paste, other language) and write text for every form field declared in `bugfinder.json`. The lab signs in with a synthetic account, posts that text with a unique marker in each entry, and fails the check if a marker or the sign-in password appears in the app's stdout or stderr. The text of an entry found without its marker gives no verdict. A pass is evidence about these entries only, not proof about all user input. |
 | `cookie-flags-source@1` | source review (rule based) | Reads JavaScript and TypeScript files and flags places where a cookie appears to be set without `HttpOnly`. |
 | `model-source-review@1` | source review (local model) | Asks the local model for concerns, and keeps only those whose file and line match the real source. |
 
@@ -356,21 +375,25 @@ Only an assertion can pass or fail. A source review can only flag or not flag.
 **Findings closed by an older version:** a pass closes a finding only when its stored evidence
 shows that the item was looked at. These do not, and a comparison calls them "not evaluated":
 
-- a result of version 1 of `input-not-logged`, which could pass on output that was cut off;
-- a result of version 2 that looked only for the markers of an entry and not for its text;
+- a result of version 1 or 2 of `input-not-logged`, which could report a field satisfied after a
+  sign-in redirect that the app had not completed (version 1 also on output that was cut off);
+- a result of version 3 that looked only for the markers of an entry and not for its text;
 - a pass of the first releases of `session-cookie-httponly@1`, which did not confirm the sign-in;
 - a source review that does not say which files it read, or that did not read the file.
 
 When the website starts, the stored findings are brought in line with this once. One that such a
-result had closed is open again; its history says why, and that the problem was not seen again.
-Run the check on the newest commit to settle it. Problems such results reported still count.
+result had closed is shown as "Verification required": its history keeps the old event, marked as
+invalidated, and says why it was withdrawn and that this is not a new failure (see the database
+upgrade instructions below). Run the check on the newest commit to settle it. Problems such
+results reported still count.
 
 Results keep the words of the lab version that ran the check. Where an older version of
 `input-not-logged` said more than it had looked for, pages and exports show a sentence written
-from the stored evidence instead. An older worker refuses version 2 jobs, so the website offers
+from the stored evidence instead. An older worker refuses version 3 jobs, so the website offers
 this check only once the worker is updated too (see "Upgrade order" under the job contract).
-Results of version 1 jobs that finish after the website was updated are still stored, under
-version 1 and with its limits.
+Results of version 1 and 2 jobs that finish after the website was updated are still stored, under
+their own version and with its limits. For disposable demo data, a fresh `DATA_DIR` and new
+reviews are simpler; that does not delete the old data.
 
 Supported stack for the assertions: `node-server-js@1`, a `server.js` at the repository root
 with no dependencies to install. Anything else is reported as unsupported.
@@ -460,6 +483,18 @@ Every request carries `Authorization: Bearer <shared secret>`.
   way round, an older website may ask for a check version the updated worker no longer runs, and
   the worker refuses that review. Let running reviews finish before updating the worker: it
   cannot run a check version it no longer has.
+- **Database upgrade for withdrawn verification**: this is a coordinated shutdown, not a live
+  migration. Stop all old website instances and all old maintenance processes that can open or
+  write the database before opening it with the new version, and back up the database first.
+  Do not restart any of those old processes against it while the newer store is in use. The new
+  website's database lock does not protect against versions from before the lock, and there is
+  no automatic detection of all old writers. Opening the new store audits historical input-logging
+  resolutions, and starting the website then goes through all other findings. Unsupported fix
+  claims become verification required; the original history is retained and the withdrawal is not
+  a new observed failure. The audit also runs when the standalone
+  `src/github/forget-approval.ts` maintenance command opens the store; stop the website and other
+  database users before running that command. Deploy the compatible worker after the website; a
+  reliable newer check can subsequently verify a fix.
 - **Going back to an older worker**: a worker from before `model_usage` can read every job file
   this release writes: the usage of a finished job is in a file of its own next to it
   (`<job_id>.model-usage`), which the older worker leaves alone. So a finished job that the
@@ -599,11 +634,13 @@ Notes from a first install on a small Linux machine:
 - Only one website may use a database. The website holds `app.db.lock` (`fixture.db.lock` in
   fixture mode) next to the database while it runs, and a second one refuses to start, on any
   port, without touching anything; a lock left by a crashed website is taken over. A version from
-  before this lock does not hold it, so stop the old website before you start a new version. If
-  the old one still has the port, the new one gives up without ending an answer or a review, but
-  by then it has upgraded the database: the old one works on until it is stopped, what it still
-  stores is kept and shown, and it cannot be started on that database again. On another port both
-  run, and the new one leaves an answer that an agent is giving to the old one alone.
+  before this lock does not hold it. Stop all old website and maintenance processes before you
+  start a new version, as described under "Database upgrade for withdrawn verification". A port
+  conflict is not an upgrade guard: the new website opens and upgrades the database before it
+  attempts to bind the port. If an old one still has the port, the new one then gives up without
+  ending an answer or a review; the old one works on until it is stopped, what it still stores is
+  kept and shown, and it cannot be started on that database again. On another port both run, and
+  the new one leaves an answer that an agent is giving to the old one alone.
 - Live mode needs `ALLOWED_GITHUB_LOGINS`: the invite list, or `*` to let any GitHub account
   sign in. Read [docs/testers.md](docs/testers.md) before inviting people.
 - A live database belongs to one GitHub instance. The first live start records

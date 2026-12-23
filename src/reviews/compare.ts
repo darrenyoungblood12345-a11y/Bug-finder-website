@@ -5,6 +5,7 @@ import type { CheckComparison, ComparisonSideState, ObservationChange, RunCompar
 import type { CheckRef, CheckResultWithObservations, CommitRelation, Finding, ObservationWithEvidence, Run, RunReport } from '../core/types.ts';
 import { commitsNotBehind, evidenceReader, isUnconfirmedSession, observationPath, projectFinding, relationLookup, speaksFor, speaksForItem, whyUnproven } from './ledger.ts';
 import type { EvidenceReader, Relation } from './ledger.ts';
+import { observationReliability, resultReliability } from './reliability.ts';
 import { clause, outcomeWords, relationWords, shortSha } from './text.ts';
 
 /**
@@ -155,13 +156,13 @@ function judge(
     if (relation === 'ahead') {
       return { change: 'fixed', explanation: inputItem
         ? `This item was violated on commit ${baseShort}, and the head run reported that this item was satisfied on commit ${headShort}, a newer descendant commit.${evidence}`
-        : `Failed on commit ${baseShort} and passed on commit ${headShort}, a newer descendant commit.` };
+        : `This item was violated on commit ${baseShort} and satisfied on commit ${headShort}, a newer descendant commit.` };
     }
     return {
       change: 'passed_not_newer',
       explanation: inputItem
         ? `The head run reported that this item was satisfied on commit ${headShort}, but this does not count as a fix because ${relationWords(relation)}.${evidence}`
-        : `Passed on commit ${headShort}, but this does not count as a fix because ${relationWords(relation)}.`,
+        : `This item was satisfied on commit ${headShort}, but this does not count as a fix because ${relationWords(relation)}.`,
     };
   }
   if (bObs?.status === 'suspected') {
@@ -216,14 +217,14 @@ function stillOpenExplanation(store: Store, reader: EvidenceReader, relation: Re
     if (unsettled.length === 0) return `${intro} (last seen on ${shortSha(finding.lastSeenCommitSha)}).`;
     return `${intro} because it was also violated on ${unsettled.map(shortSha).join(', ')}, which commit ${headShort} is not known to descend from, and no run where this item was satisfied is known to descend from every commit where it was violated.`;
   }
-  const verb = change === 'fixed' ? 'Passed' : 'Not flagged';
-  const seen = change === 'fixed' ? 'failed' : 'been flagged';
-  const settled = change === 'fixed' ? 'passed' : 'did not flag it';
+  const verb = change === 'fixed' ? 'This item was satisfied' : 'Not flagged';
+  const seen = change === 'fixed' ? 'been violated' : 'been flagged';
+  const settled = change === 'fixed' ? 'reported this item satisfied' : 'did not flag it';
   if (unsettled.length === 0) {
     return `${verb} on commit ${headShort}, a newer commit than the base run's, but the finding is still open (last seen on ${shortSha(finding.lastSeenCommitSha)}).`;
   }
-  const where = change === 'fixed' ? 'failed' : 'was flagged';
-  return `${verb} on commit ${headShort}, a newer commit than the base run's, but the finding is still open because it has also ${seen} on ${unsettled.map(shortSha).join(', ')}, which commit ${headShort} is not known to descend from, and no run where the check ${settled} is known to descend from every commit where it ${where}.`;
+  const where = change === 'fixed' ? 'was violated' : 'was flagged';
+  return `${verb} on commit ${headShort}, a newer commit than the base run's, but the finding is still open because it has also ${seen} on ${unsettled.map(shortSha).join(', ')}, which commit ${headShort} is not known to descend from, and no run where the check ${settled} is known to descend from every commit where this item ${where}.`;
 }
 
 function findResult(report: RunReport, ref: CheckRef): CheckResultWithObservations | null {
@@ -258,7 +259,7 @@ export function compareReports(store: Store, baseReport: RunReport, headReport: 
         if (f.checkId !== ref.id || titles.has(f.key)) continue;
         const related = ref.id === CHECK_INPUT_NOT_LOGGED.id
           ? f.createdAt < (base.createdAt < head.createdAt ? base.createdAt : head.createdAt) || runIds.has(f.firstRunId)
-          : f.status === 'open' || runIds.has(f.firstRunId) || runIds.has(f.lastSeenRunId) || (f.resolvedRunId !== null && runIds.has(f.resolvedRunId));
+          : f.status === 'open' || f.status === 'verification_required' || runIds.has(f.firstRunId) || runIds.has(f.lastSeenRunId) || (f.resolvedRunId !== null && runIds.has(f.resolvedRunId));
         if (!related) continue;
         keys.push(f.key);
         titles.set(f.key, f.title);
@@ -276,17 +277,27 @@ export function compareReports(store: Store, baseReport: RunReport, headReport: 
       const finding = store.findFinding(base.projectId, ref.id, key);
       let { change, explanation } = judged;
       // The pairwise result never stands in for the finding's status: an open finding is not fixed.
-      if (finding && finding.status === 'open' && (change === 'fixed' || change === 'no_longer_flagged')) {
+      if (finding && (finding.status === 'open' || finding.status === 'verification_required') && (change === 'fixed' || change === 'no_longer_flagged')) {
         const inputItem = ref.id === CHECK_INPUT_NOT_LOGGED.id && hObs?.status === 'satisfied';
         explanation = stillOpenExplanation(store, reader, lookup, head, finding, change, inputItem);
+        if (finding.status === 'verification_required') explanation = explanation.replace('the finding is still open', 'the finding still requires verification');
         change = change === 'fixed' ? 'passed_finding_open' : 'not_flagged_finding_open';
+      }
+      if (finding && (change === 'fixed' || change === 'no_longer_flagged') && finding.status !== 'open' && finding.status !== 'verification_required') {
+        const projection = projectFinding(store, reader, finding, lookup);
+        if (!projection.commitsKnown || commitsNotBehind(projection, head.commitSha, lookup).length > 0 ||
+            !projection.candidates.some(s => s.result.id === headSide.result?.id)) {
+          const assertion = change === 'fixed';
+          change = assertion ? 'passed_not_newer' : 'not_flagged_not_newer';
+          explanation = `The head run ${assertion ? 'reported this item satisfied' : 'did not flag this item'}, but its evidence is not known to resolve every recorded problem; the stored finding status may require review.`;
+        }
       }
       return {
         key,
         title: titles.get(key) ?? key,
         change,
-        base: bObs,
-        head: hObs,
+        base: bObs && baseSide.result ? observationReliability(baseSide.result, bObs) : null,
+        head: hObs && headSide.result ? observationReliability(headSide.result, hObs) : null,
         findingId: finding?.id ?? null,
         findingStatus: finding?.status ?? null,
         explanation,
@@ -294,7 +305,7 @@ export function compareReports(store: Store, baseReport: RunReport, headReport: 
     });
 
     const summarize = (side: Side) =>
-      side.result ? { outcome: side.result.outcome, summary: side.result.summary, reason: side.result.reason } : null;
+      side.result ? { outcome: side.result.outcome, summary: side.result.summary, reason: side.result.reason, ...resultReliability(side.result) } : null;
 
     return {
       check: { id: ref.id, version: ref.version },

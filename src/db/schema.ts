@@ -462,6 +462,28 @@ export const MIGRATIONS: readonly string[] = [
       WHERE id = (SELECT chat_id FROM assistant_messages WHERE id = NEW.id);
   END;
   `,
+  // Rebuild only findings: SQLite cannot alter a CHECK constraint in place. Foreign keys
+  // are disabled around this migration, then checked before the transaction commits.
+  `
+  CREATE TABLE findings_new (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+    check_id TEXT NOT NULL, key TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('failed_assertion', 'source_suspicion')),
+    title TEXT NOT NULL, severity TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('open', 'verified_fixed', 'no_longer_flagged', 'verification_required')),
+    first_run_id TEXT NOT NULL, last_seen_run_id TEXT NOT NULL, last_seen_commit_sha TEXT NOT NULL,
+    resolved_run_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    UNIQUE (project_id, check_id, key), UNIQUE (id, project_id),
+    FOREIGN KEY (first_run_id, project_id) REFERENCES runs (id, project_id),
+    FOREIGN KEY (last_seen_run_id, project_id) REFERENCES runs (id, project_id),
+    FOREIGN KEY (resolved_run_id, project_id) REFERENCES runs (id, project_id)
+  );
+  INSERT INTO findings_new SELECT * FROM findings;
+  DROP TABLE findings;
+  ALTER TABLE findings_new RENAME TO findings;
+  CREATE INDEX findings_project_status ON findings (project_id, status, updated_at);
+  CREATE TABLE audit_versions (name TEXT PRIMARY KEY, version INTEGER NOT NULL);
+  `,
   // Which process of the site recorded a run on the agent host, as its lock names it
   // (src/core/process-lock.ts), so that another one can tell whether it is gone. NULL in what
   // versions before this one recorded, whose process may still be running.
@@ -629,6 +651,17 @@ export const MIGRATIONS: readonly string[] = [
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;
+const FINDINGS_MIGRATION_INDEX = 13;
+
+// Version 12 was briefly used by a branch with the findings migration instead of
+// earlier_chats. Recognize only that exact table definition, never guess from a version alone.
+function isInterimFindings(db: Database.Database): boolean {
+  const table = db.prepare("SELECT sql FROM main.sqlite_schema WHERE type = 'table' AND name = 'findings'").get() as { sql: string } | undefined;
+  const expected = MIGRATIONS[FINDINGS_MIGRATION_INDEX]?.match(/CREATE TABLE findings_new \([\s\S]*?\n  \)/)?.[0]
+    .replace('CREATE TABLE findings_new', 'CREATE TABLE "findings"');
+  const audit = db.prepare("SELECT sql FROM main.sqlite_schema WHERE type = 'table' AND name = 'audit_versions'").get() as { sql: string } | undefined;
+  return !!expected && table?.sql === expected && audit?.sql === 'CREATE TABLE audit_versions (name TEXT PRIMARY KEY, version INTEGER NOT NULL)';
+}
 
 /** Brings the database up to SCHEMA_VERSION. Refuses a database written by a newer version. */
 export function migrate(db: Database.Database): void {
@@ -636,12 +669,79 @@ export function migrate(db: Database.Database): void {
   if (current > SCHEMA_VERSION) {
     throw new Error(`Database schema version ${current} is newer than this code supports (${SCHEMA_VERSION})`);
   }
+  // SQLite ignores foreign_keys changes inside a transaction; rebuilding there could
+  // therefore cascade-delete dependent rows. Require control of the outer transaction.
+  if (current < SCHEMA_VERSION && db.inTransaction) {
+    throw new Error('Cannot migrate within an existing transaction');
+  }
   for (let version = current; version < SCHEMA_VERSION; version++) {
     const sql = MIGRATIONS[version];
     if (sql === undefined) throw new Error(`Missing migration ${version + 1}`);
-    db.transaction(() => {
-      db.exec(sql);
-      db.pragma(`user_version = ${version + 1}`);
-    })();
+    const rebuild = version === FINDINGS_MIGRATION_INDEX;
+    const foreignKeys = rebuild ? db.pragma('foreign_keys', { simple: true }) as number : 0;
+    if (rebuild) db.pragma('foreign_keys = OFF');
+    try {
+      db.transaction(() => {
+        // The version read before acquiring the write lock may already be stale.
+        const lockedVersion = db.pragma('user_version', { simple: true }) as number;
+        if (lockedVersion > SCHEMA_VERSION) {
+          throw new Error(`Database schema version ${lockedVersion} is newer than this code supports (${SCHEMA_VERSION})`);
+        }
+        if (lockedVersion !== version) return;
+        if (version === 12 && !db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'earlier_chats'").get()) {
+          if (!isInterimFindings(db)) throw new Error('Unsupported version 12 schema; migration requires manual intervention');
+          db.exec(MIGRATIONS[11]!);
+        }
+        if (rebuild && isInterimFindings(db)) {
+          if ((db.pragma('foreign_key_check') as unknown[]).length > 0) throw new Error('Foreign key check failed during findings migration');
+          db.pragma(`user_version = ${version + 1}`);
+          return;
+        }
+        // A reconstruction from a fixed CREATE statement cannot preserve arbitrary table
+        // constraints, generated columns or table options. Accept only the exact shipped
+        // definition; even harmless customizations must be handled manually rather than lost.
+        let objects: { type: string; name: string; sql: string }[] = [];
+        if (rebuild) {
+          const expected = MIGRATIONS[0]?.match(/CREATE TABLE findings \([\s\S]*?\n  \)/)?.[0];
+          const table = db.prepare("SELECT sql FROM main.sqlite_schema WHERE type = 'table' AND name = 'findings'").get() as { sql: string } | undefined;
+          if (!expected || table?.sql !== expected) throw new Error('Unsupported custom findings table schema; migration requires manual intervention');
+          // Temporary objects may shadow main names or depend on the table, and are not
+          // represented in main.sqlite_schema. Do not attempt a rebuild in their presence.
+          if (db.prepare('SELECT 1 FROM sqlite_temp_schema LIMIT 1').get()) {
+            throw new Error('Unsupported temporary schema objects during findings migration');
+          }
+          // Views and triggers on other tables may reference findings (directly or through
+          // other views), making ALTER TABLE fail while findings is absent. Save and remove
+          // all of them transactionally instead of guessing dependencies from SQL text.
+          objects = db.prepare(`SELECT type, name, sql FROM main.sqlite_schema
+            WHERE sql IS NOT NULL AND (type IN ('view', 'trigger') OR (type = 'index' AND tbl_name = 'findings'))
+            ORDER BY rowid`).all() as typeof objects;
+          for (const object of objects) {
+            if (object.type === 'view' || object.type === 'trigger') {
+              const name = '"' + object.name.replaceAll('"', '""') + '"';
+              db.exec(`DROP ${object.type === 'view' ? 'VIEW' : 'TRIGGER'} main.${name}`);
+            }
+          }
+        }
+        // Restore even a deliberately removed or repurposed standard index exactly as found.
+        const migrationSql = rebuild ? sql
+          .replace('  CREATE INDEX findings_project_status ON findings (project_id, status, updated_at);', '')
+          .replace('INSERT INTO findings_new SELECT * FROM findings;', `INSERT INTO findings_new
+            (rowid, id, project_id, check_id, key, kind, title, severity, status, first_run_id,
+             last_seen_run_id, last_seen_commit_sha, resolved_run_id, created_at, updated_at)
+            SELECT rowid, * FROM findings;`) : sql;
+        db.exec(migrationSql);
+        if (rebuild) {
+          // SQLite permits views to refer to views created later. Restore triggers last.
+          for (const type of ['index', 'view', 'trigger']) {
+            for (const object of objects.filter(object => object.type === type)) db.prepare(object.sql).run();
+          }
+          if ((db.pragma('foreign_key_check') as unknown[]).length > 0) throw new Error('Foreign key check failed during findings migration');
+        }
+        db.pragma(`user_version = ${version + 1}`);
+      }).immediate();
+    } finally {
+      if (rebuild && foreignKeys) db.pragma('foreign_keys = ON');
+    }
   }
 }

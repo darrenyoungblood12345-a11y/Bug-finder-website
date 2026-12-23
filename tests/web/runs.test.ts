@@ -323,7 +323,7 @@ describe('what a run changed in findings', () => {
     expect(item).toContain('</a>: Verified fixed. The records name this run as the one that settled it, but not when.');
   });
 
-  it('shows a finding as open on every page once the evidence on record turns out not to show the fix', async () => {
+  it('shows on every page that a finding requires verification once the evidence on record turns out not to show the fix', async () => {
     const { review, changes, store, finding, findingPage, get } = await shop();
     await review(C1, 'fail');
     const unconfirmed = cookieResult('pass');
@@ -335,18 +335,18 @@ describe('what a run changed in findings', () => {
     store.addFindingEvent({ findingId: id, projectId, runId: old, observationId: null, type: 'verified_fixed', detail: 'The check passed, so this is verified fixed.' });
     store.putCommitRelation(projectId, C1, 'd'.repeat(40), 'ahead');
 
-    const label = 'Open again: the evidence on record does not show a fix';
+    const label = 'Verification withdrawn (not a new failure)';
     const page = await findingPage(); // the first page anybody opens is right already
-    expect(page).toContain('<dt>Status</dt><dd><span class="badge badge--fail">Open</span></dd>');
+    expect(page).toContain('<dt>Status</dt><dd><span class="badge badge--noverdict">Verification required</span></dd>');
     expect(page).not.toContain('<dt>Resolved by</dt>');
     expect(page).toContain(`<strong>${label}</strong>`);
     expect(page).toContain('does not show that the sign-in was confirmed');
     const [item] = await changes(old);
     expect(item).toContain(`</a>: ${label}. `);
-    expect(item).toMatch(/State now: Open\.<\/span> <span class="muted">Recorded before that: .*Verified fixed\.<\/span>/);
+    expect(item).toMatch(/State now: Verification required\.<\/span> <span class="muted">Recorded before that: .*Verified fixed \(invalidated\)/);
     expect(await get(`/projects/${projectId}`)).not.toContain('Verified fixed');
-    expect(JSON.parse(await get(`/api/v1/findings/${id}`))).toMatchObject({ finding: { status: 'open', resolvedRunId: null } });
-    expect(await get(`/projects/${projectId}/export.md`)).toMatch(/\*\*State now:\*\* Open$/m);
+    expect(JSON.parse(await get(`/api/v1/findings/${id}`))).toMatchObject({ finding: { status: 'verification_required', resolvedRunId: null } });
+    expect(await get(`/projects/${projectId}/export.md`)).toMatch(/\*\*State now:\*\* Verification required$/m);
 
     const confirmed = await review(C3, 'pass');
     expect((await changes(confirmed))[0]).toContain('</a>: Verified fixed. ');

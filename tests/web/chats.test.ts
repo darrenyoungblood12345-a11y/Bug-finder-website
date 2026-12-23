@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { CHAT_BUSY_TEXT, CHAT_LIST_LIMIT, EARLIER_CHAT_TITLE } from '../../src/chats/index.ts';
+import { fixedClock } from '../../src/core/clock.ts';
 import { ValidationError } from '../../src/core/errors.ts';
 import type { Chat, ChatSummary } from '../../src/core/types.ts';
 import { ASSISTANT_STARTERS } from '../../src/web/views/assistant.ts';
@@ -80,7 +81,8 @@ describe.each(PLACES)('chats of the $name', (place) => {
   });
 
   it('keeps each chat to its own questions, and lists the one asked in last first', async () => {
-    const world = makeWorld();
+    // All messages can arrive within the clock's millisecond resolution.
+    const world = makeWorld({ clock: fixedClock() });
     const alex = await signIn(world.app);
     const base = await place.open(world, alex);
     const first = await ask(alex, `${base}/chats/new/ask`, 'first chat, first question');

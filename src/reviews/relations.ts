@@ -150,17 +150,9 @@ export function createRelationResolver(deps: { store: Store; github: GitHubProvi
     const findings = store.listFindingsForProject(projectId).filter((f) => checkIds === null || checkIds.includes(f.checkId));
     const full = (): boolean => pairs.length >= budget;
     // Whether `head` may still turn out to descend from `sha`: confirmed, or not asked recently.
-    const descent = new Map<string, Map<string, boolean>>();
     const mayDescend = (sha: string, head: string): boolean => {
-      let byHead = descent.get(sha);
-      if (!byHead) descent.set(sha, (byHead = new Map()));
-      let ok = byHead.get(head);
-      if (ok === undefined) {
-        const r = relation(sha, head);
-        ok = r === 'ahead' || (r === 'unknown' && !heldBack(sha, head));
-        byHead.set(head, ok);
-      }
-      return ok;
+      const r = relation(sha, head);
+      return r === 'ahead' || (r === 'unknown' && !heldBack(sha, head));
     };
     // Projections and viable candidates are worked out only while there is room for more pairs.
     const projected = findings.map((f) => {
@@ -174,7 +166,7 @@ export function createRelationResolver(deps: { store: Store; github: GitHubProvi
         return cached;
       };
       return {
-        open: f.status === 'open',
+        open: f.status === 'open' || f.status === 'verification_required',
         projection,
         viable(): string[] {
           if (viable) return viable;
@@ -201,7 +193,12 @@ export function createRelationResolver(deps: { store: Store; github: GitHubProvi
     for (const f of projected) {
       if (full()) return { pairs, later: true };
       if (!f.open || f.projection().projection.resolved) continue;
-      for (const head of f.viable()) for (const sha of f.projection().problems) add(sha, head);
+      for (const head of f.viable()) {
+        for (const sha of f.projection().problems) {
+          add(sha, head);
+          if (full() && later) return { pairs, later };
+        }
+      }
     }
     if (!run) return { pairs, later };
     for (const f of projected) {
@@ -215,9 +212,9 @@ export function createRelationResolver(deps: { store: Store; github: GitHubProvi
     return { pairs, later };
   }
 
-  /** The run that settles each finding of a project now; null for an open one. */
+  /** The run that settles each finding of a project now; null for one that is not settled. */
   function resolversOf(projectId: string): Map<string, string | null> {
-    return new Map(store.listFindingsForProject(projectId).map((f) => [f.id, f.status === 'open' ? null : f.resolvedRunId]));
+    return new Map(store.listFindingsForProject(projectId).map((f) => [f.id, f.status === 'open' || f.status === 'verification_required' ? null : f.resolvedRunId]));
   }
 
   /**
@@ -230,7 +227,7 @@ export function createRelationResolver(deps: { store: Store; github: GitHubProvi
     const { before } = options;
     const findings = store
       .listFindingsForProject(projectId)
-      .filter((f) => f.kind === 'source_suspicion' && f.status !== 'open' && (f.resolvedRunId === null || before?.get(f.id) !== f.resolvedRunId));
+      .filter((f) => f.kind === 'source_suspicion' && f.status !== 'open' && f.status !== 'verification_required' && (f.resolvedRunId === null || before?.get(f.id) !== f.resolvedRunId));
     if (findings.length === 0) return [];
     const reader = evidenceReader(store, projectId);
     const relation = relationLookup(store, projectId);

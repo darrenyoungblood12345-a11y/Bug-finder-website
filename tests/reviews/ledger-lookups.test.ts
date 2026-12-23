@@ -187,7 +187,7 @@ describe('a source review that does not mention a file its archive may not have 
     expect(source()).toMatchObject({ status: 'no_longer_flagged', resolvedRunId: silent.id });
   });
 
-  it('is asked about for a finding that an earlier version closed, and opens it when the file was left out', async () => {
+  it('is asked about for a finding that an earlier version closed, and has it verified again when the file was left out', async () => {
     const { w, reviews, review, source, events, asked } = withArchive('left_out');
     const ask = w.github.filesInArchive;
     delete w.github.filesInArchive;
@@ -197,8 +197,8 @@ describe('a source review that does not mention a file its archive may not have 
     w.github.filesInArchive = ask;
     await reviews.catchUp!();
     expect(asked).toHaveLength(1);
-    expect(source()).toMatchObject({ status: 'open', resolvedRunId: null });
-    expect(events(source()).at(-1)).toMatchObject({ type: 'resolution_withdrawn', runId: silent.id, detail: expect.stringContaining('may have been made without server.js') });
+    expect(source()).toMatchObject({ status: 'verification_required', resolvedRunId: null });
+    expect(events(source()).at(-1)).toMatchObject({ type: 'verification_withdrawn', runId: silent.id, detail: expect.stringContaining('may have been made without server.js') });
   });
 
   it.each<[string, ArchiveFileState | (() => Promise<never>), string]>([
@@ -214,8 +214,8 @@ describe('a source review that does not mention a file its archive may not have 
     w.github.filesInArchive = ask;
     await reviews.catchUp!();
     expect(asked.map((a) => a.sha)).toEqual([C2, C3]);
-    expect(source()).toMatchObject({ status: 'open', resolvedRunId: null });
-    expect(events(source()).map((e) => e.type)).toEqual(['opened', 'no_longer_flagged', 'resolution_withdrawn']);
+    expect(source()).toMatchObject({ status: 'verification_required', resolvedRunId: null });
+    expect(events(source()).map((e) => e.type)).toEqual(['opened', 'no_longer_flagged', 'verification_withdrawn']);
     expect(events(source()).at(-1)).toMatchObject({ runId: first.id, detail: expect.stringContaining(why) });
   });
 
@@ -254,7 +254,7 @@ describe('a source review that does not mention a file its archive may not have 
     };
     await reviews.syncRun(w.alex.id, run.id);
     expect(asked.map((a) => a.sha)).toEqual([C2]);
-    expect(source()).toMatchObject({ status: 'open', resolvedRunId: null });
+    expect(source()).toMatchObject({ status: 'verification_required', resolvedRunId: null });
   });
 
   it('is asked about in turn when there are many, without longer waits as long as GitHub answers', async () => {

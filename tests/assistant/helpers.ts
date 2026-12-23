@@ -125,11 +125,11 @@ export function errorResult(reason = 'The app did not start within 20 seconds.')
   return { check: ASSERTION, kind: 'assertion', outcome: 'error', summary: 'No verdict.', reason, duration_ms: 10, observations: [] };
 }
 
-export function openFinding(store: Store, project: Project, run: Run, title = 'Session cookie lacks HttpOnly') {
+export function openFinding(store: Store, project: Project, run: Run, title = 'Session cookie lacks HttpOnly', key = `cookie:${title.length}:${run.id}`) {
   const finding = store.insertFinding({
     projectId: project.id,
     checkId: ASSERTION.id,
-    key: `cookie:${title.length}:${run.id}`,
+    key,
     kind: 'failed_assertion',
     title,
     severity: 'high',

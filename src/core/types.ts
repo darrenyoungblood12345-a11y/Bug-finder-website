@@ -239,10 +239,11 @@ export type FindingKind = 'failed_assertion' | 'source_suspicion';
 
 /**
  * open              - seen and not resolved
+ * verification_required - what resolved it was withdrawn, and it was not seen again since
  * verified_fixed    - failed_assertion only: the same check passed on a newer commit
  * no_longer_flagged - source_suspicion only: the same check completed on a newer commit and did not flag it
  */
-export type FindingStatus = 'open' | 'verified_fixed' | 'no_longer_flagged';
+export type FindingStatus = 'open' | 'verification_required' | 'verified_fixed' | 'no_longer_flagged';
 
 export interface Finding {
   id: string; // fnd_…
@@ -257,7 +258,7 @@ export interface Finding {
   /** Latest run in which the observation was violated/suspected. */
   lastSeenRunId: string;
   lastSeenCommitSha: string;
-  /** Run that resolved it, when status is not open. */
+  /** Run that resolved it, when the finding has a valid resolution. */
   resolvedRunId: string | null;
   createdAt: string;
   updatedAt: string;
@@ -269,7 +270,7 @@ export type FindingEventType =
   | 'verified_fixed' // same check passed on a newer commit
   | 'no_longer_flagged' // same source check completed on a newer commit without flagging it
   | 'reopened' // seen again after being resolved
-  | 'resolution_withdrawn' // open again without being seen again: the evidence on record does not show the recorded fix
+  | 'verification_withdrawn' // what resolved it was taken back, because the evidence on record does not show it; not a new observation
   | 'not_evaluated' // the check was requested but skipped/unsupported/error, or the run failed: status unchanged
   | 'passed_same_commit' // the check passed on the very commit it failed on: status unchanged
   | 'passed_unrelated_commit'; // the check passed on a commit that is not a descendant: status unchanged

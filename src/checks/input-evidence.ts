@@ -77,13 +77,15 @@ export function entriesOf(evidence: ReadonlyArray<Pick<EvidenceRecord, 'type' | 
 
 /**
  * Why a satisfied item of the check is no evidence that its problem is gone, as a clause; null when
- * it is evidence. Version 1 could call an item satisfied without having read all of the output,
- * and without making sure that the app had taken the entry at all. Later versions could do so for
- * entries of which only the markers were looked for; an app can log a text without its marker, so
- * such an entry was not evaluated, and the other entries of the field do not answer for it.
+ * it is evidence. Version 1 could call an item satisfied without having read all of the output, and
+ * versions 1 and 2 after a sign-in that the app had not completed, so without the entries having
+ * reached the form. Later results can do so for entries of which only the markers were looked for;
+ * an app can log a text without its marker, so such an entry was not evaluated, and the other
+ * entries of the field do not answer for it.
  */
 export function whyInputUnproven(checkVersion: string, key: string, entries: ReadonlyArray<Record<string, JsonValue>>): string | null {
   if (checkVersion === '1') return 'version 1 of this check could report that without having read all of the output';
+  if (checkVersion === '2') return 'version 2 of this check could report that after a sign-in that the app had not completed';
   if (key === PASSWORD_ITEM) return null;
   if (entries.length === 0) return 'its result does not say what was looked for';
   const { none, total } = countEntries(entries);

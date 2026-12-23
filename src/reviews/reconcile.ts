@@ -2,14 +2,13 @@ import { NON_VERDICT_OUTCOMES, checkRefKey } from '../lab/contract.ts';
 import { catalogTitle, CHECK_INPUT_NOT_LOGGED, CHECK_SESSION_COOKIE_HTTPONLY } from '../checks/catalog.ts';
 import { entriesOf, inputEvidence } from '../checks/input-evidence.ts';
 import type { Store } from '../core/ports.ts';
-import type { CheckResultWithObservations, Finding, FindingEvent, FindingEventType, FindingKind, FindingStatus, Project, Run, RunReport } from '../core/types.ts';
+import type { CheckResultWithObservations, Finding, FindingEvent, FindingEventType, FindingKind, Project, Run, RunReport } from '../core/types.ts';
 import { FINDING_RULE, blockerFor, evidenceReader, hasVerdict, isProblemObservation, isUnconfirmedSession, observationPath, projectSamples, relationLookup, sessionCheckOf, speaksForItem, whyUnproven } from './ledger.ts';
 import type { EvidenceReader, Projection, Relation, Sample } from './ledger.ts';
+import { RESOLVED_EVENTS, SEEN_EVENTS, WITHDRAWS_RESOLUTION, endsResolutions, eventInvalidated, resolutionInHistory } from './history.ts';
 import { clause, outcomeWords, shortSha } from './text.ts';
 
-const OBSERVED_EVENTS: ReadonlySet<FindingEventType> = new Set<FindingEventType>(['opened', 'observed_again', 'reopened']);
-/** The events that say a run resolved the finding. */
-export const RESOLVED_EVENTS: ReadonlySet<FindingEventType> = new Set<FindingEventType>(['verified_fixed', 'no_longer_flagged']);
+export { RESOLVED_EVENTS, resolverInHistory } from './history.ts';
 
 /**
  * Every distinct commit on which the finding was observed since it was last resolved (or
@@ -19,24 +18,16 @@ export const RESOLVED_EVENTS: ReadonlySet<FindingEventType> = new Set<FindingEve
  */
 export function observedCommitsSinceResolved(store: Store, userId: string, finding: Finding): string[] {
   const events = store.getFinding(userId, finding.id)?.events ?? [];
+  // A resolution that was withdrawn ended nothing.
   let start = 0;
-  // Where it was before the finding was resolved: a resolution that was withdrawn ended nothing.
-  let before: number | null = null;
   events.forEach((event, index) => {
-    if (RESOLVED_EVENTS.has(event.type)) {
-      before ??= start;
-      start = index + 1;
-    } else if (event.type === 'resolution_withdrawn') {
-      start = before ?? start;
-      before = null;
-    } else if (event.type === 'reopened') {
-      before = null;
-    }
+    if (RESOLVED_EVENTS.has(event.type) && !eventInvalidated(event, events)) start = index + 1;
+    else if (event.type === 'verification_withdrawn' && endsResolutions(event) && !event.detail.startsWith(WITHDRAWS_RESOLUTION)) start = 0;
   });
   const shas: string[] = [];
   const runShas = new Map<string, string | null>();
   for (const event of events.slice(start)) {
-    if (!OBSERVED_EVENTS.has(event.type)) continue;
+    if (!SEEN_EVENTS.has(event.type)) continue;
     if (!runShas.has(event.runId)) runShas.set(event.runId, store.getRunUnscoped(event.runId)?.commitSha ?? null);
     const sha = runShas.get(event.runId);
     if (sha && !shas.includes(sha)) shas.push(sha);
@@ -47,7 +38,11 @@ export function observedCommitsSinceResolved(store: Store, userId: string, findi
 }
 
 function openFindingsOf(store: Store, projectId: string, checkId: string): Finding[] {
-  return store.listFindingsForProject(projectId).filter((f) => f.checkId === checkId && f.status === 'open');
+  return store.listFindingsForProject(projectId).filter((f) => f.checkId === checkId && (f.status === 'open' || f.status === 'verification_required'));
+}
+
+function unresolvedWords(finding: Finding): string {
+  return finding.status === 'verification_required' ? 'still requires verification' : 'stays open';
 }
 
 /** What the findings of one project are worked out from. Everything is read once: the evidence does not change meanwhile. */
@@ -106,7 +101,7 @@ export function reconcileCompletedRun(store: Store, run: Run, warn: Warn = () =>
           runId: run.id,
           observationId: null,
           type: 'not_evaluated',
-          detail: `The check "${title}" ${outcomeWords(result.outcome)} on commit ${short} (${clause(result.reason) || 'no reason given'}), so this finding was not evaluated and stays open.`,
+          detail: `The check "${title}" ${outcomeWords(result.outcome)} on commit ${short} (${clause(result.reason) || 'no reason given'}), so this finding was not evaluated and ${unresolvedWords(finding)}.`,
         });
       }
     } else {
@@ -117,7 +112,7 @@ export function reconcileCompletedRun(store: Store, run: Run, warn: Warn = () =>
   settleRecords(records, warn);
 }
 
-const RESOLVED_STATUS: Record<FindingKind, Exclude<FindingStatus, 'open'>> = {
+const RESOLVED_STATUS: Record<FindingKind, 'verified_fixed' | 'no_longer_flagged'> = {
   failed_assertion: 'verified_fixed',
   source_suspicion: 'no_longer_flagged',
 };
@@ -196,9 +191,13 @@ function reconcileVerdict(records: Records, run: Run, result: CheckResultWithObs
     const isLatest = projection.problems.at(-1)?.run.id === run.id;
     const seen = isLatest ? { lastSeenRunId: run.id, lastSeenCommitSha: run.commitSha, title: observation.title, severity: observation.severity } : {};
     const base = { findingId: existing.id, projectId: run.projectId, runId: run.id, observationId: observation.id };
-    if (existing.status === 'open') {
-      store.updateFinding(existing.id, seen);
-      store.addFindingEvent({ ...base, type: 'observed_again', detail: `"${observation.title}" ${word} again on commit ${short}.` });
+    if (existing.status === 'open' || existing.status === 'verification_required') {
+      const previous = store.getRunUnscoped(existing.lastSeenRunId);
+      const newer = previous && (run.createdAt.localeCompare(previous.createdAt) || run.id.localeCompare(previous.id)) > 0;
+      store.updateFinding(existing.id, existing.status === 'verification_required' && newer ? { ...seen, status: 'open', resolvedRunId: null } : seen);
+      store.addFindingEvent({ ...base, type: 'observed_again', detail: existing.status === 'verification_required' && previous && !newer
+        ? `"${observation.title}" ${word} on commit ${short}; this earlier observation does not change the finding's verification-required status.`
+        : `"${observation.title}" ${word} again on commit ${short}.` });
       continue;
     }
     if (projection.resolver) {
@@ -233,10 +232,10 @@ function reconcileVerdict(records: Records, run: Run, result: CheckResultWithObs
           findingId: finding.id, projectId: run.projectId, runId: run.id, observationId: null,
           type: 'not_evaluated',
           detail: isUnconfirmedSession(result, own)
-            ? `The check "${title}" passed on commit ${short}, but its result does not show that the sign-in was confirmed (an older lab worker did not check that), so this finding was not evaluated and stays open.`
+            ? `The check "${title}" passed on commit ${short}, but its result does not show that the sign-in was confirmed (an older lab worker did not check that), so this finding was not evaluated and ${unresolvedWords(finding)}.`
             : unproven !== null
-              ? `The check "${title}" reported this item satisfied on commit ${short}, but ${unproven}, so this finding was not evaluated and stays open.`
-              : `The check "${title}" did not report a satisfied observation for this item on commit ${short}, so this finding was not evaluated and stays open.`,
+              ? `The check "${title}" reported this item satisfied on commit ${short}, but ${unproven}, so this finding was not evaluated and ${unresolvedWords(finding)}.`
+              : `The check "${title}" did not report a satisfied observation for this item on commit ${short}, so this finding was not evaluated and ${unresolvedWords(finding)}.`,
         });
       }
       continue;
@@ -258,7 +257,7 @@ function reconcileVerdict(records: Records, run: Run, result: CheckResultWithObs
       store.addFindingEvent({
         ...base,
         type: 'not_evaluated',
-        detail: `The check "${title}" did not flag this on commit ${short}, but ${unreadWords(store, head, blocker.uncoveredPath)}, so this finding was not evaluated and stays open.`,
+        detail: `The check "${title}" did not flag this on commit ${short}, but ${unreadWords(store, head, blocker.uncoveredPath)}, so this finding was not evaluated and ${unresolvedWords(finding)}.`,
       });
     } else if (blocker.relation === 'identical') {
       store.addFindingEvent({
@@ -267,15 +266,15 @@ function reconcileVerdict(records: Records, run: Run, result: CheckResultWithObs
         detail:
           finding.kind === 'failed_assertion'
             ? mixedInput(result)
-              ? `The check "${title}" reported this item satisfied on commit ${short}, the same commit where this item failed, so this does not count as a fix and the finding stays open.`
-              : `The check "${title}" passed on commit ${short}, the same commit it failed on, so this does not count as a fix and the finding stays open.`
-            : `The check "${title}" did not flag this on commit ${short}, the same commit where it was flagged, so the finding stays open.`,
+              ? `The check "${title}" reported this item satisfied on commit ${short}, the same commit where this item failed, so this does not count as a fix and the finding ${unresolvedWords(finding)}.`
+              : `The check "${title}" passed on commit ${short}, the same commit it failed on, so this does not count as a fix and the finding ${unresolvedWords(finding)}.`
+            : `The check "${title}" did not flag this on commit ${short}, the same commit where it was flagged, so the finding ${unresolvedWords(finding)}.`,
       });
     } else {
       store.addFindingEvent({
         ...base,
         type: 'passed_unrelated_commit',
-        detail: `The check "${title}" ${verb} on commit ${short}, but ${mixedInput(result) && finding.kind === 'failed_assertion' ? 'this item also failed' : `it ${finding.kind === 'failed_assertion' ? 'also failed' : 'was also flagged'}`} on commit ${shortSha(blocker.sha)} and commit ${short} is not a known descendant of it (${blocker.relation}), so ${finding.kind === 'failed_assertion' ? 'this does not count as a fix and ' : ''}the finding stays open.`,
+        detail: `The check "${title}" ${verb} on commit ${short}, but ${mixedInput(result) && finding.kind === 'failed_assertion' ? 'this item also failed' : `it ${finding.kind === 'failed_assertion' ? 'also failed' : 'was also flagged'}`} on commit ${shortSha(blocker.sha)} and commit ${short} is not a known descendant of it (${blocker.relation}), so ${finding.kind === 'failed_assertion' ? 'this does not count as a fix and ' : ''}the finding ${unresolvedWords(finding)}.`,
       });
     }
   }
@@ -287,17 +286,6 @@ function unreadWords(store: Store, by: Sample, path: string): string {
   if (known === 'left_out') return `the archive it read may have been made without ${path} (export-ignore in .gitattributes, or a submodule)`;
   if (known === 'unknown') return `GitHub could not say yet whether the archive it read had ${path}`;
   return `its result does not show that ${path} was reviewed in full`;
-}
-
-/** The event that says what resolves the finding now; null when it was never resolved, or opened again since. */
-function resolutionInHistory(events: FindingEvent[]): FindingEvent | null {
-  const last = events.findLast((e) => RESOLVED_EVENTS.has(e.type) || e.type === 'reopened' || e.type === 'resolution_withdrawn');
-  return last && RESOLVED_EVENTS.has(last.type) ? last : null;
-}
-
-/** The run the finding's history says resolves it now; null when it was never resolved, or opened again since. */
-export function resolverInHistory(events: FindingEvent[]): string | null {
-  return resolutionInHistory(events)?.runId ?? null;
 }
 
 /**
@@ -330,21 +318,23 @@ function recordResolver(records: Records, finding: Finding, by: Sample, projecti
 }
 
 /**
- * Opens a finding again that no result on record resolves, though it was recorded as resolved: an
- * earlier version closed it on less than the rule asks for, or what it was closed on is gone.
- * This is not a new observation of the problem, and the event says so and why the run that was
- * named for the fix does not show it.
+ * Takes back what resolved a finding that no result on record resolves: an earlier version closed
+ * it on less than the rule asks for, or what it was closed on is gone. The finding requires
+ * verification then. This is not a new observation of the problem, and the event says so and why
+ * the run that was named for the fix does not show it.
  */
 function withdrawResolution(records: Records, finding: Finding, samples: Sample[], projection: Projection): void {
   const { store, project } = records;
   const last = resolutionInHistory(store.getFinding(project.userId, finding.id)?.events ?? []);
-  if (finding.status === 'open' && last === null) {
+  const unresolved = finding.status === 'open' || finding.status === 'verification_required';
+  if (unresolved && last === null) {
     if (finding.resolvedRunId !== null) store.updateFinding(finding.id, { resolvedRunId: null });
     return;
   }
   const named = finding.resolvedRunId ?? last?.runId ?? null;
   const closedBy = named === null ? null : store.getRunUnscoped(named);
-  store.updateFinding(finding.id, { status: 'open', resolvedRunId: null });
+  // One that is open was seen again since, whatever its history leaves out.
+  store.updateFinding(finding.id, { status: finding.status === 'open' ? 'open' : 'verification_required', resolvedRunId: null });
   // An event belongs to a run. The one that was named for the fix has it in its own report then.
   const run = closedBy ?? store.getRunUnscoped(finding.lastSeenRunId) ?? store.getRunUnscoped(finding.firstRunId);
   if (!run) return;
@@ -355,8 +345,8 @@ function withdrawResolution(records: Records, finding: Finding, samples: Sample[
     projectId: finding.projectId,
     runId: run.id,
     observationId: null,
-    type: 'resolution_withdrawn',
-    detail: `This was recorded as ${resolvedWords(finding.kind)}${closedBy ? ` by the run on commit ${shortSha(closedBy.commitSha)}` : ''}, but the evidence on record does not show it is: ${why}. So the finding is open again. The problem was not seen again; run the check "${title}" again on the newest commit to find out.`,
+    type: 'verification_withdrawn',
+    detail: `${WITHDRAWS_RESOLUTION}this was recorded as ${resolvedWords(finding.kind)}${closedBy ? ` by the run on commit ${shortSha(closedBy.commitSha)}` : ''}, but the evidence on record does not show it is: ${why}. So the finding is not settled any more. The problem was not seen again; run the check "${title}" again on the newest commit to find out.`,
   });
 }
 
@@ -396,7 +386,7 @@ function isStorageFailure(err: unknown): boolean {
  * learned since, and whatever an earlier version of the site recorded under another rule. It
  *  - resolves an open finding that a stored result resolves, and names the earliest one that does;
  *  - brings the status, the resolving run and the event that names it in line with each other;
- *  - opens a finding again that no stored result resolves, and says why;
+ *  - takes back a resolution that no stored result shows, and says why;
  *  - puts back what the latest run that saw the problem said, when an older one was stored over it.
  * It writes nothing where all that holds already, so it can be repeated at any time. Must run
  * inside a transaction. A finding whose records cannot be used is left as it is and reported:
@@ -457,7 +447,7 @@ export function reconcileFailedRun(store: Store, run: Run, failure: { code: stri
         runId: run.id,
         observationId: null,
         type: 'not_evaluated',
-        detail: `The run on commit ${short} did not finish (${failure.code}), so the check "${catalogTitle(checkId)}" was not evaluated and this finding stays open.`,
+        detail: `The run on commit ${short} did not finish (${failure.code}), so the check "${catalogTitle(checkId)}" was not evaluated and this finding ${unresolvedWords(finding)}.`,
       });
     }
   }

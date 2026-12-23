@@ -1,11 +1,13 @@
 import { catalogTitle } from '../../checks/catalog.ts';
 import type { FindingWithEvents } from '../../core/types.ts';
+import { WEAK_RESULT_NOTE } from '../../reviews/disposition.ts';
 import { html } from '../html.ts';
-import { FINDING_EVENT_LABELS, FINDING_KIND_LABELS, findingStatusBadge, formatTime, shortSha } from '../labels.ts';
+import { findingEventLabel, FINDING_KIND_LABELS, findingStatusBadge, formatTime, shortSha } from '../labels.ts';
 import { layout } from '../layout.ts';
 import type { PageContext } from '../layout.ts';
 
-export function renderFinding(ctx: PageContext, data: FindingWithEvents): string {
+/** `weak`: it is resolved by a result that is not evidence any more (see restsOnWeakResult). */
+export function renderFinding(ctx: PageContext, data: FindingWithEvents, weak: boolean | string = false, eventWarnings: ReadonlyMap<string, string> = new Map()): string {
   const { finding, events } = data;
   return layout(ctx, {
     section: 'projects',
@@ -21,14 +23,16 @@ export function renderFinding(ctx: PageContext, data: FindingWithEvents): string
           <dt>Last seen</dt><dd><a href="/runs/${finding.lastSeenRunId}">${finding.lastSeenRunId}</a> on commit <code>${shortSha(finding.lastSeenCommitSha)}</code></dd>
           ${finding.resolvedRunId ? html`<dt>Resolved by</dt><dd><a href="/runs/${finding.resolvedRunId}">${finding.resolvedRunId}</a></dd>` : ''}
         </dl>
+        ${weak ? html`<p>${typeof weak === 'string' ? weak : WEAK_RESULT_NOTE}</p>` : ''}
         <p><a href="/projects/${finding.projectId}">Back to the project</a></p>
       </section>
       <section class="card">
         <h2>History</h2>
         <ol class="events">
           ${events.map(
-            (e) => html`<li><strong>${FINDING_EVENT_LABELS[e.type]}</strong> <span class="muted">${formatTime(e.createdAt)}</span>
+            (e) => html`<li><strong>${findingEventLabel(e, events)}</strong> <span class="muted">${formatTime(e.createdAt)}</span>
               <p>${e.detail}</p>
+              ${eventWarnings.has(e.id) ? html`<p class="notice notice--warning">${eventWarnings.get(e.id)}</p>` : ''}
               <p><a href="/runs/${e.runId}">Run ${e.runId}</a></p></li>`,
           )}
         </ol>

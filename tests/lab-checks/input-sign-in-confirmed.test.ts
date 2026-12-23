@@ -116,6 +116,19 @@ describe('input-logging: a sign-in the lab cannot confirm gives no verdict', () 
     expect(result.summary).toBe('The lab could not confirm the declared sign-in, so the check did not run.');
   });
 
+  it('does not pass when every input redirects to the sign-in with a trailing slash', async () => {
+    const { result, probe } = await check((req, res) => {
+      if (req.method === 'POST' && req.path === '/login') {
+        if (!correctPassword(req)) return void (res.statusCode = 401);
+        return redirect(res, '/dashboard', `sid=${SESSION}; Path=/`);
+      }
+      if (req.method === 'GET' && req.path === '/dashboard' && !signedIn(req)) return redirect(res, '/login');
+      if (req.method === 'POST' && req.path === '/notes') return redirect(res, '/login/?error=1');
+    });
+    expect(result.outcome).toBe('error');
+    expect(probe.submissions[0]).toEqual({ status: 302, toSignIn: true });
+  });
+
   it('a working sign-in whose posts are still sent back to the sign-in page', async () => {
     const { result } = await check((req, res) => {
       if (req.method === 'POST' && req.path === '/login') return correctPassword(req) ? redirect(res, '/', `sid=${SESSION}; Path=/; HttpOnly`) : redirect(res, '/login?error=1');
@@ -141,6 +154,23 @@ describe('input-logging: a sign-in the lab cannot confirm gives no verdict', () 
     });
     expect(probe.session).toEqual({ target: 'redirect', withCookies: 200, withoutCookies: 200 });
     expect(probe.control).toEqual({ status: 302, toSignIn: true });
+    expect(result.outcome).toBe('pass');
+  });
+
+  it('passes legitimate inputs when the stranger is redirected to the slash variant of sign-in', async () => {
+    const { result, probe } = await check((req, res) => {
+      if (req.method === 'POST' && req.path === '/login') {
+        if (!correctPassword(req)) return void (res.statusCode = 401);
+        return redirect(res, '/', `sid=${SESSION}; Path=/; HttpOnly`);
+      }
+      if (req.method === 'POST' && req.path === '/notes') {
+        if (!signedIn(req)) return redirect(res, 'login/?next=notes');
+        res.statusCode = 201;
+      }
+    });
+    expect(probe.control).toEqual({ status: 302, toSignIn: true });
+    expect(probe.submissions.length).toBeGreaterThan(0);
+    for (const submission of probe.submissions) expect(submission).toEqual({ status: 201, toSignIn: false });
     expect(result.outcome).toBe('pass');
   });
 

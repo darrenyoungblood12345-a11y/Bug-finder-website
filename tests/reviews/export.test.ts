@@ -116,7 +116,87 @@ function outsideFences(text: string): string[] {
 }
 const headings = (text: string) => outsideFences(text).filter((line) => line.startsWith('#'));
 
+describe('withdrawn historical verification', () => {
+  it('retains an earlier weak event when a run was superseded', async () => {
+    const ctx = setup();
+    await review(ctx, C1, [cookieResult('fail')]);
+    const fixedRun = await review(ctx, C2, [cookieResult('pass')]);
+    const data = dataOf(ctx, fixedRun);
+    const record = data.findings[0]!;
+    const fixed = record.events.find((e) => e.type === 'verified_fixed')!;
+    const earlier = { ...fixed, id: 'fev_earlier', detail: 'Earlier weak recorded fix.' };
+    record.events.splice(record.events.indexOf(fixed), 0, earlier);
+    record.weakEventIds = [earlier.id];
+    record.finding.status = 'open';
+    record.finding.resolvedRunId = null;
+    const text = runExportMarkdown(data, SITE);
+    expect(text).toContain('Recorded for this review before that');
+    expect(text).toContain('result behind this could report the item satisfied without proving it');
+  });
+  it('does not present a withdrawn fix as settled when verification is required', async () => {
+    const ctx = setup();
+    await review(ctx, C1, [cookieResult('fail')]);
+    const fixedRun = await review(ctx, C2, [cookieResult('pass')]);
+    const data = dataOf(ctx, fixedRun);
+    const record = data.findings[0]!;
+    const fixed = record.events.find((e) => e.type === 'verified_fixed')!;
+    record.events.push({ ...fixed, id: 'fev_withdrawn', type: 'verification_withdrawn', detail: `Audit withdrawal of verification event ${fixed.id}: unsupported.` });
+    record.finding.status = 'verification_required';
+    record.finding.resolvedRunId = null;
+    const text = runExportMarkdown(data, SITE);
+    expect(text).toContain('0 verified fixed, 0 no longer flagged');
+    expect(text).toContain('Verified fixed (invalidated)');
+    expect(text).not.toContain('Settled by this review at first');
+  });
+  it('does not count the withdrawn event as a fix, even after a later resolution', async () => {
+    const ctx = setup();
+    await review(ctx, C1, [cookieResult('fail')]);
+    const fixedRun = await review(ctx, C2, [cookieResult('pass')]);
+    const data = dataOf(ctx, fixedRun);
+    const record = data.findings[0]!;
+    const fixed = record.events.find((e) => e.type === 'verified_fixed')!;
+    record.events.push({ ...fixed, id: 'fev_withdrawn', type: 'verification_withdrawn', detail: `Audit withdrawal of verification event ${fixed.id}: Audit withdrew verification.` });
+    record.finding.status = 'verified_fixed';
+    record.finding.resolvedRunId = 'run_later';
+    const text = runExportMarkdown(data, SITE);
+    expect(text).toContain('0 verified fixed, 0 no longer flagged');
+    expect(text).toContain('Verified fixed (invalidated)');
+    expect(text).toContain('Audit withdrew verification');
+    const project = collectProjectExport(ctx.w.store, ctx.w.alex.id, ctx.w.shop.id, NOW)!;
+    project.findings[0]!.events = record.events;
+    project.findings[0]!.finding = { ...record.finding, status: 'verification_required', resolvedRunId: null };
+    const projectText = projectExportMarkdown(project, SITE);
+    expect(projectText).toContain('1 verification required, 0 verified fixed');
+    expect(projectText).toContain('Verified fixed (invalidated)');
+    expect(projectText).toContain('Verification withdrawn (not a new failure)');
+  });
+});
+
 describe('the export of a run', () => {
+  it.each(['1', '2', '3'])('discloses input pass reliability for version %s without a finding', async (version) => {
+    const ctx = setup();
+    const data = dataOf(ctx, await review(ctx, C1, [cookieResult('pass')]));
+    data.report.run.checksRequested = [{ id: CHECK_INPUT_NOT_LOGGED.id, version }];
+    data.report.checks[0] = { ...data.report.checks[0]!, checkId: CHECK_INPUT_NOT_LOGGED.id, checkVersion: version, outcome: 'pass', observations: [] };
+    data.findings = [];
+    const text = runExportMarkdown(data, SITE);
+    const project = collectProjectExport(ctx.w.store, ctx.w.alex.id, ctx.w.shop.id, NOW)!;
+    project.latestFinished = data.report;
+    const projectMarkdown = projectExportMarkdown(project, SITE);
+    if (version !== '3') {
+      expect(text).toContain('**Checks without a reliable verdict:** 1 of 1');
+      expect(text).toContain('**Outcome:** Pass');
+      expect(text).toContain('unreliable historical pass');
+      expect(text).toContain('no check gave a reliable verdict');
+      expect(text).not.toContain('A pass means that the markers');
+      expect(projectMarkdown).toContain('unreliable historical pass');
+    } else {
+      expect(text).toContain('**Checks that gave no verdict:** 0 of 1');
+      expect(text).not.toContain('unreliable historical pass');
+      expect(projectMarkdown).not.toContain('unreliable historical pass');
+    }
+  });
+
   it('reads as one complete report (the whole text is in export-example.md)', async () => {
     const ctx = setup();
     await review(ctx, C1, [cookieResult('fail')]);
@@ -478,7 +558,7 @@ describe('the export of a project', () => {
     const failed = await follow(ctx, C3, { kind: 'failed', failure: { code: 'timeout', message: 'Too slow.' } }, [COOKIE]);
     const text = projectText(ctx);
     expect(text).toContain('- **Reviews:** 3');
-    expect(text).toContain('- **Findings:** 2: 1 open (1 medium), 1 verified fixed, 0 no longer flagged');
+    expect(text).toContain('- **Findings:** 2: 1 open (1 medium), 0 verification required, 1 verified fixed, 0 no longer flagged');
     expect(headings(text).filter((h) => h.startsWith('### Bug'))).toEqual(['### Bug 1: Cookie set without HttpOnly', '### Bug 2: Session cookie sid is HttpOnly']);
     expect(text).toContain('Set-Cookie header from sign-in');
     expect(text).toMatch(new RegExp(`limits of the latest finished review, run .*${C2}`));
@@ -616,17 +696,22 @@ describe('one statement per finding, by what the records say now', () => {
 
     const why = 'its result does not show that the sign-in was confirmed';
     const text = textOf(ctx, run);
-    expect(settledCount(text)).toBe('0 verified fixed, 0 no longer flagged. Not counted: 1 finding it settled at first, which is open again or settled by another review now');
-    expect(section(text, FIXES)).toContain('None now.');
-    expect(text).toMatch(new RegExp(`Open again: the evidence on record does not show a fix\\. .*${why}.* It is open now\\. Recorded for this review before that: .*Verified fixed\\.`));
+    expect(settledCount(text)).toBe('0 verified fixed, 0 no longer flagged');
+    expect(section(text, FIXES)).toContain('None.');
+    const withdrawn = section(text, '## Withdrawn verification history')!.split('\n');
+    expect(withdrawn).toHaveLength(2);
+    expect(withdrawn[0]).toMatch(/Verified fixed \(invalidated\)\. The check passed, so this is verified fixed\..*It no longer counts as evidence of a fix/);
+    expect(withdrawn[1]).toMatch(new RegExp(`Verification withdrawn \\(not a new failure\\)\\. The recorded resolution is withdrawn: .*${why}`));
     expect(textOf(ctx, skipped)).not.toContain(why); // it has nothing to do with this finding
     const project = projectText(ctx);
-    expect(project).toContain('1 open (1 high), 0 verified fixed, 0 no longer flagged');
-    expect(project).toMatch(/\*\*State now:\*\* Open$/m);
+    expect(project).toContain('0 open, 1 verification required, 0 verified fixed, 0 no longer flagged');
+    expect(project).toMatch(/\*\*State now:\*\* Verification required$/m);
     expect(project).toContain(why);
 
     const confirmed = await review(ctx, C3, [cookieResult('pass')]);
     expect(settledCount(textOf(ctx, confirmed))).toBe('1 verified fixed, 0 no longer flagged');
+    expect(textOf(ctx, run)).toContain('Verified fixed (invalidated)'); // superseded weak fixes remain qualified history
+    expect(projectText(ctx)).toContain('Verified fixed (invalidated)'); // historical events must also remain qualified
     expect(projectText(ctx)).toMatch(/\*\*State now:\*\* Verified fixed, by run /);
   });
 

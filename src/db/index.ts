@@ -63,6 +63,7 @@ import type {
   UserRow,
 } from './rows.ts';
 import { migrate } from './schema.ts';
+import { auditInputResolutions } from './input-resolution-audit.ts';
 
 export { MIGRATIONS, SCHEMA_VERSION } from './schema.ts';
 
@@ -91,7 +92,7 @@ const RUN_PATCH_KEYS = [
 
 const FINDING_PATCH_KEYS = ['title', 'severity', 'status', 'lastSeenRunId', 'lastSeenCommitSha', 'resolvedRunId'] as const;
 
-const FINDING_ORDER = `CASE f.status WHEN 'open' THEN 0 ELSE 1 END, f.updated_at DESC, f.rowid DESC`;
+const FINDING_ORDER = `CASE WHEN f.status IN ('open', 'verification_required') THEN 0 ELSE 1 END, f.updated_at DESC, f.rowid DESC`;
 
 function applyPatch<T extends object, K extends keyof T>(current: T, patch: Partial<Pick<T, K>>, keys: readonly K[]): T {
   const next = { ...current };
@@ -121,8 +122,8 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
   const db = new Database(options.path);
   try {
     db.pragma('foreign_keys = ON');
-    if (!inMemory) db.pragma('journal_mode = WAL');
     db.pragma('busy_timeout = 5000');
+    if (!inMemory) db.pragma('journal_mode = WAL');
     migrate(db);
   } catch (err) {
     db.close();
@@ -443,6 +444,8 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
     deleteChat: db.prepare('DELETE FROM chats WHERE id = ? AND user_id = ?'),
     // @search is the text in lower case, or NULL for every chat. Matching is by plain text, so
     // nothing in it is a pattern. Without a search no message is read: every page lists the chats.
+    // At equal timestamps, message insertion order (within each message table) breaks ties; chat
+    // creation order breaks remaining ties, including empty chats.
     listPersonalChats: db.prepare(
       `SELECT c.*, (SELECT COUNT(*) FROM personal_agent_messages m WHERE m.chat_id = c.id) AS message_count,
               CASE WHEN @search IS NOT NULL THEN
@@ -452,7 +455,9 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
        WHERE c.user_id = @userId AND c.project_id IS NULL
          AND (@search IS NULL OR instr(lower(c.title), @search) > 0
               OR EXISTS (SELECT 1 FROM personal_agent_messages m WHERE m.chat_id = c.id AND instr(lower(m.content), @search) > 0))
-       ORDER BY c.last_message_at DESC, c.rowid DESC LIMIT @limit`,
+       ORDER BY c.last_message_at DESC,
+         (SELECT m.rowid FROM personal_agent_messages m WHERE m.chat_id = c.id AND m.created_at = c.last_message_at ORDER BY m.rowid DESC LIMIT 1) DESC,
+         c.rowid DESC LIMIT @limit`,
     ),
     listProjectChats: db.prepare(
       `SELECT c.*, (SELECT COUNT(*) FROM assistant_messages m WHERE m.chat_id = c.id) AS message_count,
@@ -463,7 +468,9 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
        WHERE c.user_id = @userId AND c.project_id = @projectId
          AND (@search IS NULL OR instr(lower(c.title), @search) > 0
               OR EXISTS (SELECT 1 FROM assistant_messages m WHERE m.chat_id = c.id AND instr(lower(m.content), @search) > 0))
-       ORDER BY c.last_message_at DESC, c.rowid DESC LIMIT @limit`,
+       ORDER BY c.last_message_at DESC,
+         (SELECT m.rowid FROM assistant_messages m WHERE m.chat_id = c.id AND m.created_at = c.last_message_at ORDER BY m.rowid DESC LIMIT 1) DESC,
+         c.rowid DESC LIMIT @limit`,
     ),
     insertNote: db.prepare(
       `INSERT INTO project_notes (id, user_id, project_id, body, author, created_at)
@@ -1355,5 +1362,11 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
     },
   };
 
+  try {
+    auditInputResolutions(db, store);
+  } catch (err) {
+    db.close();
+    throw err;
+  }
   return store;
 }

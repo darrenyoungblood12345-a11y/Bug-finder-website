@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { CHECK_INPUT_NOT_LOGGED, CHECK_SESSION_COOKIE_HTTPONLY } from '../../src/checks/catalog.ts';
-import type { EvidenceRecord, RunReport } from '../../src/core/types.ts';
-import { evidenceBlock, renderRun } from '../../src/web/views/run.ts';
+import type { EvidenceRecord, ObservationWithEvidence, RunReport } from '../../src/core/types.ts';
+import { evidenceBlock, observationBlock, renderRun } from '../../src/web/views/run.ts';
 
 function record(type: EvidenceRecord['type'], data: EvidenceRecord['data'], redactions: string[] = []): EvidenceRecord {
   return { id: 'evd_1', observationId: 'obs_1', checkResultId: 'chk_1', runId: 'run_1', projectId: 'prj_1', type, summary: 'A summary', data, redactions, position: 0 };
@@ -58,6 +58,12 @@ describe('input-logging evidence on the run page', () => {
 });
 
 describe('an input-logging result on the run page', () => {
+  it('labels legacy satisfied observations without discrediting violations or current checks', () => {
+    const observation = { title: 'field', status: 'satisfied', severity: 'low', expected: '', observed: '', location: { type: 'scenario', scenario: 'input', step: 'submit' }, remediation: null, evidence: [] } as unknown as ObservationWithEvidence;
+    expect(observationBlock(observation, true).toString()).toContain('Unreliable negative evidence');
+    expect(observationBlock({ ...observation, status: 'violated' }, true).toString()).not.toContain('Unreliable negative evidence');
+    expect(observationBlock(observation).toString()).not.toContain('Unreliable negative evidence');
+  });
   function page(checkId: string, version: string): string {
     const report = {
       run: { id: 'run_1', commitSha: 'a'.repeat(40), commitSummary: '', mode: 'fixture', state: 'complete', attempt: 1, createdAt: '2026-01-01T00:00:00Z', checksRequested: [{ id: checkId, version }] },
@@ -68,11 +74,19 @@ describe('an input-logging result on the run page', () => {
   }
   const NOTE = 'Not finding them is evidence about those entries, not proof about all user input.';
 
-  it('says what entries that were not found do not prove, for results stored by an older version too', () => {
+  it('warns about unreliable historical passes even when no finding exists, while preserving the stored result', () => {
+    for (const version of ['1', '2']) {
+      const result = page(CHECK_INPUT_NOT_LOGGED.id, version);
+      expect(result).toContain('Historical warning');
+      expect(result).toContain('unreliable');
+      expect(result).toContain('Observed violations remain valid.');
+      expect(result).not.toContain(NOTE);
+      expect(result).toContain('Stored words.');
+      expect(result).toContain('Pass');
+      expect(result).toContain('<h3>Generated input not in captured output</h3>');
+    }
     expect(page(CHECK_INPUT_NOT_LOGGED.id, CHECK_INPUT_NOT_LOGGED.version)).toContain(NOTE);
-    expect(page(CHECK_INPUT_NOT_LOGGED.id, '1')).toContain(NOTE);
-    // Nor does the old version fall back to its id, which claims more than the check shows.
-    expect(page(CHECK_INPUT_NOT_LOGGED.id, '1')).toContain('<h3>Generated input not in captured output</h3>');
+    expect(page(CHECK_INPUT_NOT_LOGGED.id, CHECK_INPUT_NOT_LOGGED.version)).not.toContain('Historical warning');
   });
 
   it('says it for no other check', () => {

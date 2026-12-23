@@ -10,6 +10,7 @@ export interface ProjectSummary {
   project: Project;
   lastRun: Run | null;
   openFindings: number;
+  verificationRequired: number;
 }
 
 export type RepoListState =
@@ -27,13 +28,14 @@ export interface ProjectsView {
 function projectTable(projects: ProjectSummary[]): SafeHtml {
   if (projects.length === 0) return html`<p class="muted">No repositories added yet. Add one below to start a review.</p>`;
   return html`<table class="table">
-    <thead><tr><th>Repository</th><th>Last run</th><th>Open findings</th></tr></thead>
+    <thead><tr><th>Repository</th><th>Last run</th><th>Open findings</th><th>Verification required</th></tr></thead>
     <tbody>
       ${projects.map(
-        ({ project, lastRun, openFindings }) => html`<tr>
+        ({ project, lastRun, openFindings, verificationRequired }) => html`<tr>
           <td><a href="/projects/${project.id}">${project.repoFullName}</a>${project.accessState === 'revoked' ? html` <span class="badge badge--error">Access revoked</span>` : ''}</td>
           <td>${lastRun ? html`<a href="/runs/${lastRun.id}">${shortSha(lastRun.commitSha)}</a> ${runStateBadge(lastRun.state)} <span class="muted">${formatTime(lastRun.createdAt)}</span>` : html`<span class="muted">No runs yet</span>`}</td>
           <td>${openFindings}</td>
+          <td>${verificationRequired}</td>
         </tr>`,
       )}
     </tbody>

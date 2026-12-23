@@ -37,6 +37,31 @@ function setup() {
 }
 
 describe('legacy input evidence', () => {
+  it.each(['1', '2', '3'])('labels both comparison sides for a v%s pass without observations', (version) => {
+    const { w, reviews, run } = setup();
+    const result = input(version, 'pass', BODY);
+    result.observations = [];
+    const base = run(C1, result);
+    const head = run(C2, result);
+    const comparison = reviews.compareRuns(w.alex.id, base.id, head.id)!.checks[0]!;
+    expect(comparison.observations).toEqual([]);
+    expect(comparison.base!.reliability).toBe(version === '3' ? 'normal' : 'unreliable_legacy_pass');
+    expect(comparison.head!.reliabilityWarning).toEqual(version === '3' ? null : expect.stringContaining('satisfied'));
+  });
+
+  it.each(['1', '2', '3'])('labels comparison evidence reliability for v%s mixed results', (version) => {
+    const { w, reviews, run } = setup();
+    const base = run(C1, mixed(version));
+    const head = run(C2, mixed(version));
+    const comparison = reviews.compareRuns(w.alex.id, base.id, head.id)!.checks[0]!;
+    const legacy = version !== '3';
+    expect(comparison.base!.reliability).toBe(legacy ? 'unreliable_legacy_negative_evidence' : 'normal');
+    expect(comparison.head!.reliabilityWarning).toEqual(legacy ? expect.stringMatching(/satisfied|negative/i) : null);
+    expect(comparison.observations.find(o => o.key === BODY)!.base!.reliable).toBe(!legacy);
+    expect(comparison.observations.find(o => o.key === TITLE)!.head!.reliable).toBe(true);
+    expect(comparison.head!.outcome).toBe('fail');
+  });
+
   it('does not use a v1 mixed failure as a fix in reconciliation, projection, or comparison', () => {
     const { w, reviews, run } = setup();
     const base = run(C1, input('1', 'fail', BODY));
@@ -59,23 +84,18 @@ describe('legacy input evidence', () => {
     expect(reviews.compareRuns(base.userId, base.id, head.id)!.checks[0]!.observations.find(o => o.key === BODY)!.change).toBe('not_evaluated');
   });
 
-  it('does not use a v1 pass as a fix either: it could miss output that was cut off', () => {
+  it.each(['1', '2'])('does not use v%s satisfied observations in passing or mixed results', (version) => {
     const { w, reviews, run } = setup();
-    const base = run(C1, input('1', 'fail', BODY));
-    const head = run(C2, input('1', 'pass', BODY));
+    const base = run(C1, input(version, 'fail', BODY));
+    const head = run(C2, input(version, 'pass', BODY));
+    const mixedHead = run(C3, mixed(version));
     const finding = w.store.findFinding(w.shop.id, CHECK_INPUT_NOT_LOGGED.id, BODY)!;
     expect(finding).toMatchObject({ status: 'open', resolvedRunId: null });
-    expect(eventsOf(w.store, w.alex.id, finding.id).at(-1)).toMatchObject({ type: 'not_evaluated', detail: expect.stringContaining('without having read all of the output') });
+    expect(eventsOf(w.store, w.alex.id, finding.id).filter((e) => e.runId !== base.id)).toEqual([head, mixedHead].map((r) =>
+      expect.objectContaining({ type: 'not_evaluated', runId: r.id, detail: expect.stringContaining(version === '1' ? 'without having read all of the output' : 'after a sign-in that the app had not completed') })));
     expect(reviews.compareRuns(w.alex.id, base.id, head.id)!.checks[0]!.observations.find(o => o.key === BODY)!.change).toBe('not_evaluated');
-  });
-
-  it('continues to trust v2 mixed results for the satisfied field and the violated field', () => {
-    const { w, reviews, run } = setup();
-    const base = run(C1, input('2', 'fail', BODY));
-    const head = run(C2, mixed('2'));
-    expect(w.store.findFinding(w.shop.id, CHECK_INPUT_NOT_LOGGED.id, BODY)!.resolvedRunId).toBe(head.id);
+    expect(reviews.compareRuns(w.alex.id, base.id, mixedHead.id)!.checks[0]!.observations.find(o => o.key === BODY)!.change).toBe('not_evaluated');
     expect(w.store.findFinding(w.shop.id, CHECK_INPUT_NOT_LOGGED.id, TITLE)!.status).toBe('open');
-    expect(reviews.compareRuns(w.alex.id, base.id, head.id)!.checks[0]!.observations.find(o => o.key === BODY)!.change).toBe('fixed');
   });
 
   it('does not let an earlier-imported v1 mixed result resolve a later-imported failure', () => {
@@ -85,7 +105,7 @@ describe('legacy input evidence', () => {
     const finding = w.store.findFinding(w.shop.id, CHECK_INPUT_NOT_LOGGED.id, BODY)!;
     expect(finding.status).toBe('open');
     expect(finding.resolvedRunId).toBeNull();
-    const fix = run(C3, input('2', 'pass', BODY));
+    const fix = run(C3, input('3', 'pass', BODY));
     expect(w.store.findFinding(w.shop.id, CHECK_INPUT_NOT_LOGGED.id, BODY)!.resolvedRunId).toBe(fix.id);
   });
 
@@ -97,5 +117,15 @@ describe('legacy input evidence', () => {
     run(C1, failure);
     const fix = run(C2, head);
     expect(w.store.findFinding(w.shop.id, failure.check.id, failure.observations[0]!.key)!.resolvedRunId).toBe(fix.id);
+  });
+
+  it('does not let another assertion pass without an observation resolve its finding', () => {
+    const { w, run } = setup();
+    const failure = cookieResult('fail');
+    const pass = cookieResult('pass');
+    pass.observations = [];
+    run(C1, failure);
+    run(C2, pass);
+    expect(w.store.findFinding(w.shop.id, failure.check.id, failure.observations[0]!.key)!.status).toBe('open');
   });
 });

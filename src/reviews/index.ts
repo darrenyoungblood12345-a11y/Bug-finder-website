@@ -270,7 +270,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       if (shas.length >= MAX_RELATED_COMMITS) break;
     }
     for (const finding of store.listFindingsForProject(project.id)) {
-      if (finding.status !== 'open') continue;
+      if (finding.status !== 'open' && finding.status !== 'verification_required') continue;
       for (const sha of observedCommitsSinceResolved(store, user.id, finding).reverse()) {
         if (shas.length >= MAX_RELATION_COMMITS) return shas;
         if (!shas.includes(sha)) shas.push(sha);
