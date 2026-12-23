@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { checkModelCitations, MAX_REPLY_CHARS } from '../../src/assistant/citations.ts';
 import { completePairs, createAssistantService, OUTAGE_TEXT } from '../../src/assistant/index.ts';
+import { exchangesOf } from '../../src/chats/exchanges.ts';
 import { addRun, failResult, fakeModel, fakeReviews, openFinding, outage, world } from './helpers.ts';
 
 const FAKE_RUN = 'run_zzzzzzzzzzzzzzzzzzzzzzzzzz';
@@ -118,7 +119,7 @@ describe('chat history', () => {
   it('drops an unanswered question between two answered ones', () => {
     const base = { userId: 'u', projectId: 'p', citations: [], createdAt: '2026-01-01T00:00:00.000Z' };
     const m = (id: string, role: 'user' | 'assistant', source: 'user' | 'model' | 'outage' | 'records') => ({ ...base, id, role, source, content: id, turnId: `turn-${id.slice(1)}` });
-    const pairs = completePairs([
+    const pairs = completePairs(exchangesOf([
       m('q1', 'user', 'user'),
       m('a1', 'assistant', 'model'),
       m('q2', 'user', 'user'),
@@ -128,7 +129,7 @@ describe('chat history', () => {
       m('q4', 'user', 'user'),
       m('a4', 'assistant', 'model'),
       m('stray', 'assistant', 'model'),
-    ]);
+    ]));
     expect(pairs.map((p) => p.id)).toEqual(['q1', 'a1', 'q4', 'a4']);
   });
 });

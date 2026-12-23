@@ -363,13 +363,15 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     chatOwned: db.prepare('SELECT * FROM chats WHERE id = ? AND user_id = ?'),
     earlierPersonalChat: db.prepare('SELECT chat_id AS chatId FROM earlier_chats WHERE user_id = ? AND project_id IS NULL'),
     earlierProjectChat: db.prepare('SELECT chat_id AS chatId FROM earlier_chats WHERE user_id = ? AND project_id = ?'),
+    keepsLateMessages: db.prepare('SELECT 1 FROM earlier_chats WHERE user_id = ? AND late_chat_id = ?'),
     touchChat: db.prepare('UPDATE chats SET last_message_at = ? WHERE id = ?'),
     renameChat: db.prepare('UPDATE chats SET title = ? WHERE id = ? AND user_id = ?'),
     deleteChat: db.prepare('DELETE FROM chats WHERE id = ? AND user_id = ?'),
     // @search is the text in lower case, or NULL for every chat. Matching is by plain text, so
     // nothing in it is a pattern.
     listPersonalChats: db.prepare(
-      `SELECT c.*, (SELECT COUNT(*) FROM personal_agent_messages m WHERE m.chat_id = c.id) AS message_count
+      `SELECT c.*, (SELECT COUNT(*) FROM personal_agent_messages m WHERE m.chat_id = c.id) AS message_count,
+              (SELECT m.id FROM personal_agent_messages m WHERE m.chat_id = c.id AND instr(lower(m.content), @search) > 0 ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1) AS match_id
        FROM chats c
        WHERE c.user_id = @userId AND c.project_id IS NULL
          AND (@search IS NULL OR instr(lower(c.title), @search) > 0
@@ -377,7 +379,8 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
        ORDER BY c.last_message_at DESC, c.rowid DESC LIMIT @limit`,
     ),
     listProjectChats: db.prepare(
-      `SELECT c.*, (SELECT COUNT(*) FROM assistant_messages m WHERE m.chat_id = c.id) AS message_count
+      `SELECT c.*, (SELECT COUNT(*) FROM assistant_messages m WHERE m.chat_id = c.id) AS message_count,
+              (SELECT m.id FROM assistant_messages m WHERE m.chat_id = c.id AND instr(lower(m.content), @search) > 0 ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1) AS match_id
        FROM chats c
        WHERE c.user_id = @userId AND c.project_id = @projectId
          AND (@search IS NULL OR instr(lower(c.title), @search) > 0
@@ -1085,6 +1088,8 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       const row = projectId === null ? q.earlierPersonalChat.get(userId) : q.earlierProjectChat.get(userId, projectId);
       return (row as { chatId: string | null } | undefined) ?? null;
     },
+
+    keepsLateMessages: (userId, chatId) => q.keepsLateMessages.get(userId, chatId) !== undefined,
 
     listChats(userId, projectId, options) {
       const text = options?.search?.trim().toLowerCase();

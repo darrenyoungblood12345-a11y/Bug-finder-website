@@ -225,9 +225,10 @@ change a result.
   first, each with its title, the time of its last message and its number of messages. "+ New
   chat" starts an empty one, which is stored with its first question and named after it. A chat
   can be renamed, deleted with its messages, and found again with the search box, which looks
-  in titles and in message text. A question is sent with the earlier exchanges of its own chat
-  only. The agent, its memory and the line of questions stay one per user (or per user and
-  project), so a new chat is a fresh conversation, not a fresh agent. Conversations from before
+  in titles and in message text and opens the chat at the message it found. A chat shows its
+  newest 50 questions with their answers, and links to the ones before them. A question is sent
+  with the earlier exchanges of its own chat only. The agent, its memory and the line of
+  questions stay one per user (or per user and project), so a new chat is a fresh conversation, not a fresh agent. Conversations from before
   chats existed are kept as one chat called "Earlier conversation". A page that was already open
   when chats were added still works: its question goes to that chat, and if that chat was
   deleted, the page asks which chat is meant before anything is stored or sent. On a narrow

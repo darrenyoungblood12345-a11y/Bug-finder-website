@@ -336,6 +336,8 @@ export interface Chat {
 /** A chat as a list shows it. */
 export interface ChatSummary extends Chat {
   messageCount: number;
+  /** For a search: the newest message that contains the text. Missing when only the title does. */
+  match?: string;
 }
 
 /**

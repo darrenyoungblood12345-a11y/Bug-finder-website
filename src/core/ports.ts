@@ -6,6 +6,7 @@
  * when the record does not exist OR belongs to someone else. Callers cannot tell the
  * two apart, and neither can the person at the browser.
  */
+import type { ChatPage } from '../chats/exchanges.ts';
 import type { ChatChoice } from '../chats/index.ts';
 import type { CheckRef, CheckResultV1, JobAcceptedV1, JobRequestV1, JobStatusV1, LabHealthV1 } from '../lab/contract.ts';
 import type {
@@ -287,9 +288,14 @@ export interface Store {
    */
   getEarlierChat(userId: string, projectId: string | null): { chatId: string | null } | null;
   /**
+   * Whether this chat holds messages that came without a chat when the earlier conversation was
+   * gone. Those can be parts of exchanges whose other parts were deleted with it.
+   */
+  keepsLateMessages(userId: string, chatId: string): boolean;
+  /**
    * The user's chats with the personal agent (`projectId` null) or with one project's assistant,
    * the one with the newest message first. `search` keeps the chats whose title or whose
-   * messages contain the text, whatever its case.
+   * messages contain the text, whatever its case; `match` then names the newest such message.
    */
   listChats(userId: string, projectId: string | null, options?: { limit?: number; search?: string }): ChatSummary[];
   /** False when there is no such chat of this user. */
@@ -703,8 +709,10 @@ export interface AssistantService {
    * Throws NotFoundError when the project is not the user's.
    */
   ask(user: User, projectId: string, question: string, chat?: ChatChoice): Promise<AssistantMessage[]>;
-  /** The messages of one chat, oldest first; without `chatId`, of the chat with the newest message. Empty for a chat that is not this user's chat of this project. */
+  /** The newest messages of one chat (see `page`), oldest first; without `chatId`, of the chat with the newest message. Empty for a chat that is not this user's chat of this project. */
   history(userId: string, projectId: string, chatId?: string): AssistantMessage[];
+  /** The part of one chat that is shown at a time: the newest, or the one with the message `at`. Empty for a chat that is not this user's chat of this project. */
+  page(userId: string, projectId: string, chatId: string, at?: string): ChatPage<AssistantMessage>;
   /** The user's chats with this project's assistant, the one with the newest message first. Throws NotFoundError when not the user's project. */
   chats(userId: string, projectId: string, options?: { search?: string; limit?: number }): ChatSummary[];
   /** Null when it is not one of this user's chats of this project. */
@@ -792,10 +800,13 @@ export interface PersonalAgentService {
    */
   stop(): Promise<void>;
   /**
-   * One chat as it is shown: oldest first, each question followed by its own answers. Without
-   * `chatId`, the chat with the newest message. Empty for a chat that is not this user's.
+   * The newest messages of one chat as it is shown (see `page`): oldest first, each question
+   * followed by its own answers. Without `chatId`, the chat with the newest message. Empty for a
+   * chat that is not this user's.
    */
   history(userId: string, chatId?: string): PersonalAgentMessage[];
+  /** The part of one chat that is shown at a time: the newest, or the one with the message `at`. */
+  page(userId: string, chatId: string, at?: string): ChatPage<PersonalAgentMessage>;
   /** The user's chats with their personal agent, the one with the newest message first. */
   chats(userId: string, options?: { search?: string; limit?: number }): ChatSummary[];
   /** Null when it is not one of this user's chats with the personal agent. */
