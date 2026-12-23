@@ -459,18 +459,29 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
       // prose is built only for the results that are kept.
       const outcomes = new Map<string, boolean>();
       let unmatched = 0;
+      // What a dropped claim was about is not known to be absent: the model may have raised a
+      // real concern and copied its line wrongly. Its file is not counted as reviewed, and a
+      // claim that names none of the files leaves a gap that could be in any of them.
+      const doubtful = new Set<string>();
+      let unplaced = false;
+      const drop = (raw: unknown): void => {
+        unmatched += 1;
+        const path = (raw as { path?: unknown } | null)?.path;
+        if (typeof path === 'string' && fileLines.has(path)) doubtful.add(path);
+        else unplaced = true;
+      };
       let overCap = 0;
       let unchecked = 0;
       for (const raw of claims) {
         const parsed = claimSchema.safeParse(raw);
         const key = parsed.success ? claimKey(parsed.data, fileLines) : null;
         if (!parsed.success || key === null) {
-          unmatched += 1;
+          drop(raw);
           continue;
         }
         const known = outcomes.get(key);
         if (known !== undefined) {
-          if (!known) unmatched += 1;
+          if (!known) drop(raw);
           continue;
         }
         if (outcomes.size >= MAX_CLAIM_LOOKUPS) {
@@ -482,7 +493,7 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
         const matched = full ? quoteInFile(parsed.data, fileLines) : matchClaim(parsed.data, key, fileLines);
         outcomes.set(key, matched !== null && matched !== false);
         if (!matched) {
-          unmatched += 1;
+          drop(raw);
           continue;
         }
         if (matched === true) overCap += 1;
@@ -493,10 +504,10 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
       // Every file the reader passed in is in scope: unreadable, or dropped to fit the prompt, it
       // was not reviewed. So is every file the reader left out, except binary assets named as
       // such. A cut-off reply, or verified suspicions over the report cap, leave a gap that no
-      // file list describes.
+      // file list describes. A dropped claim counts against its file (see drop above).
       const left = omittedCoverage(input.omitted, inReviewScope, isSourceFileName);
       const unreadable = input.files.filter((f) => typeof f.content !== 'string').map((f) => f.path);
-      const coverage = sourceCoverage([...left.paths, ...unreadable, ...droppedPaths], left.indeterminate || truncated || overCap > 0 || unchecked > 0);
+      const coverage = sourceCoverage([...left.paths, ...unreadable, ...droppedPaths, ...doubtful], left.indeterminate || truncated || unplaced || overCap > 0 || unchecked > 0);
       const summary = clipText(
         [
           `The local model raised ${plural(observations.length, 'suspicion', 'suspicions')}.`,
@@ -504,6 +515,8 @@ export function createModelSourceReviewer(deps: { model: ModelClient }): SourceR
             ? [`${plural(overCap, 'further verified suspicion was', 'further verified suspicions were')} left out because a review reports at most ${MAX_OBSERVATIONS}.`]
             : []),
           `${plural(unmatched, 'model claim was', 'model claims were')} dropped because ${unmatched === 1 ? 'it' : 'they'} could not be matched to the source.`,
+          ...(doubtful.size > 0 ? [`Because of that, nothing is concluded from what was not flagged in ${plural(doubtful.size, 'file', 'files')}.`] : []),
+          ...(unplaced ? ['A dropped claim named no file of this review, so nothing is concluded from what was not flagged in any file.'] : []),
           ...(unchecked > 0
             ? [`${plural(unchecked, 'further model claim was', 'further model claims were')} not checked because a review checks at most ${MAX_CLAIM_LOOKUPS} distinct claims.`]
             : []),
