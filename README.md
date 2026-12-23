@@ -453,9 +453,8 @@ Every request carries `Authorization: Bearer <shared secret>`.
   this release writes: the usage of a finished job is in a file of its own next to it
   (`<job_id>.model-usage`), which the older worker leaves alone. So a finished job that the
   website has not fetched yet, or never linked to its run, is still there after such a rollback.
-  The exception is a job that finished under the one release that kept the usage inside the job
-  file: the older worker skips it, so let the website fetch those results (with that release or
-  this one) before going back.
+  Files of the one release that kept the usage inside the job file are rewritten this way when
+  this release starts.
 - **Duplicate submission**: the same `idempotency_key` returns the existing job. The same key
   with a different body is refused as `idempotency_conflict`.
 - **Worker interruption**: jobs are kept on disk. A job that was running when the worker

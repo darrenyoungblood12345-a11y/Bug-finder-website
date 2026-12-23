@@ -62,8 +62,9 @@ const storedJobSchema = z
     accepted_at: timestamp,
     started_at: timestamp.nullable(),
     finished_at: timestamp.nullable(),
-    // Only read here, from files of the release that kept it inside: see USAGE_SUFFIX.
-    model_usage: modelUsageListSchema.optional(),
+    // Only in files of the one release that kept it inside; see USAGE_SUFFIX. Read apart from the
+    // rest, so that numbers this worker cannot read do not cost the job.
+    model_usage: z.unknown().optional(),
   })
   .superRefine((job, ctx) => {
     if (job.state === 'complete') {
@@ -86,6 +87,9 @@ const storedJobSchema = z
  * It is written before the job file and names the ending it belongs to, so whatever a crash
  * leaves of the two, numbers are never shown for another attempt. They are only numbers: when
  * they are missing, damaged or cannot be saved, the job is reported without them.
+ *
+ * One release kept it inside the job file. The store takes it out of the files of finished jobs
+ * when it opens, so that going back to a worker from before that release forgets none of them.
  */
 const USAGE_SUFFIX = '.model-usage';
 const storedUsageSchema = z.strictObject({
@@ -190,6 +194,8 @@ export function createFileJobStore(dir: string, options: { logger?: JobStoreLogg
    */
   const tempTag = randomBytes(6).toString('hex');
   const loaded = new Map<string, StoredJob>();
+  /** Finished jobs whose file still has the model use inside. */
+  const usageInside = new Set<string>();
   const names = new Set(fs.readdirSync(dir).sort());
 
   for (const name of names) {
@@ -224,7 +230,16 @@ export function createFileJobStore(dir: string, options: { logger?: JobStoreLogg
         logger?.warn(`job store: skipping ${expectedId}: file name does not match its job id`);
         continue;
       }
-      const { format: _format, ...job } = parsed.data;
+      const { format: _format, model_usage: inside, ...record } = parsed.data;
+      const job: StoredJob = record;
+      if (inside !== undefined) {
+        const usage = modelUsageListSchema.safeParse(inside);
+        if (usage.success) job.model_usage = usage.data;
+        else logger?.warn(`job store: the model use of job ${expectedId} could not be read; the job is reported without it`);
+        // That release only wrote it with the ending. A finished job's file never changes again, so
+        // writing it anew cannot undo anybody's save.
+        if (job.finished_at !== null) usageInside.add(expectedId);
+      }
       if (names.has(`${expectedId}${USAGE_SUFFIX}`)) {
         const usage = readUsage(job);
         if (usage) job.model_usage = usage;
@@ -244,6 +259,28 @@ export function createFileJobStore(dir: string, options: { logger?: JobStoreLogg
     }
   }
   for (const job of loaded.values()) memory.save(job);
+  takeUsageOut([...loaded.values()].filter((job) => usageInside.has(job.job_id)));
+
+  /**
+   * Writes the files of these finished jobs again in the form an older worker reads. Best effort:
+   * a file that cannot be written stays as it was, is still read here, and is tried at the next start.
+   */
+  function takeUsageOut(jobs: readonly StoredJob[]): void {
+    for (const { model_usage, ...record } of jobs) {
+      try {
+        if (model_usage) replaceFile(record.job_id, USAGE_SUFFIX, { format: 1, attempt: record.attempt, finished_at: record.finished_at, model_usage });
+        // Never before the numbers have a file of their own: this drops them from the job file.
+        replaceFile(record.job_id, '.json', { format: 1, ...record });
+      } catch {
+        logger?.warn(`job store: could not write the file of job ${record.job_id} without its model use; a worker from before model use would skip that job`);
+      }
+    }
+    try {
+      if (jobs.length > 0) syncDirectory(dir);
+    } catch {
+      // Either form of each file is complete; the next start finds what is left.
+    }
+  }
 
   /** Best effort: one that stays is read again at the next start, and matches no job then either. */
   function removeUsage(jobId: string): void {
