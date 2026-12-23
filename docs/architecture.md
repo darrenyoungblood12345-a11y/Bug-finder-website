@@ -104,9 +104,10 @@ sits beside the per-project assistant (`/projects/:projectId/assistant`) and doe
   question with its own answers by turn id, before anything is cut: the page shows 50 exchanges at
   a time with links to the ones before and after (`?at=<message>`), and a pair of which it is not
   certain that it is one never goes into the prompt.
-  The migration that added the table put each existing conversation into one chat titled "Earlier conversation". Table `earlier_chats` says which chat that is, since a
-  title can be edited: `POST /agent/ask` and `POST /projects/:projectId/assistant/ask`, which only
-  pages from before chats send to, put their question there. With no earlier conversation they
+  The migration that added the table put each existing conversation into one chat titled "Earlier
+  conversation". Table `earlier_chats` says which chat that is, since a title can be edited:
+  `POST /agent/ask` and `POST /projects/:projectId/assistant/ask`, which only pages from before
+  chats send to, put their question there. With no earlier conversation they
   start a chat; when the earlier chat was deleted, or may have been, they store nothing and
   answer with the typed question and the chats to choose from.
   A site of the version before chats, still running after a newer one upgraded the database,

@@ -168,6 +168,13 @@ export interface Store {
    */
   bindApprovedRepo(instance: string, fullName: string, repoId: number): number;
   /**
+   * Binds each approved name (lower case) that has no binding yet, and that a live project is stored
+   * under, to that project's repository. To be called before any project's name is refreshed: a
+   * refresh writes a renamed repository's new name over the approved one, and with it goes the only
+   * record of which repository was meant.
+   */
+  bindApprovedProjects(instance: string, fullNames: string[]): void;
+  /**
    * Forgets the binding, so the next repository seen under that name is approved (existing projects
    * are not consulted again). True if a repository was bound.
    */

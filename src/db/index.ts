@@ -673,6 +673,16 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       });
     },
 
+    bindApprovedProjects(instance, fullNames) {
+      tx(() => {
+        for (const name of fullNames) {
+          const existing = q.oldestLiveProjectRepoId.get(name) as { repo_id: number } | undefined;
+          // A name that the operator forgot on purpose has a row, and waits for the next repository seen.
+          if (existing && approvedRepoBindings(instance, name).length === 0) q.bindApprovedRepo.run(instance, name, existing.repo_id, now());
+        }
+      });
+    },
+
     forgetApprovedRepo(instance, fullName) {
       return tx(() => {
         const bound = approvedRepoBindings(instance, fullName);

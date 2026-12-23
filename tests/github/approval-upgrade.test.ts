@@ -21,14 +21,21 @@ function oneInstallation(repos: unknown[]): Handler {
  * A database from before approvals were bound: a project made from the approved repository (id 11),
  * whose name has since been taken by another repository (id 33). No binding exists yet.
  */
-function upgraded(options: { approveAnyRepo?: boolean } = {}) {
+function upgraded(options: { approveAnyRepo?: boolean; repos?: unknown[] } = {}) {
   const { store, clock } = memoryStore();
   const config = testConfig({ mode: 'live', ...(options.approveAnyRepo ? { approveAnyRepo: true, approvedRepos: [], allowedLogins: ['example-dev'] } : {}) });
   const user = store.upsertGitHubUser({ githubUserId: 7, login: 'example-dev', displayName: 'Example' });
   createTokenVault({ config, store, clock }).save(user.id, { accessToken: 'ghu_FAKEaccess', refreshToken: null, accessExpiresAt: null, refreshExpiresAt: null });
-  store.createProject({ userId: user.id, mode: 'live', repoId: 11, repoFullName: 'example-org/approved-repo', installationId: 1, defaultBranch: 'main' });
-  const gh = fakeFetch(oneInstallation([repo(11, 'example-org/renamed-away'), repo(33, 'example-org/approved-repo')]));
-  return { store, config, user, provider: createRealGitHubProvider({ config, store, clock, fetch: gh.fetch }) };
+  const project = store.createProject({ userId: user.id, mode: 'live', repoId: 11, repoFullName: 'example-org/approved-repo', installationId: 1, defaultBranch: 'main' });
+  /** Starts the site, with these repositories to be seen on GitHub. */
+  const start = (repos = options.repos ?? [repo(11, 'example-org/renamed-away'), repo(33, 'example-org/approved-repo')]) =>
+    createRealGitHubProvider({ config, store, clock, fetch: fakeFetch(oneInstallation(repos)).fetch });
+  return {
+    store, config, user, project, start,
+    get provider() {
+      return start();
+    },
+  };
 }
 
 describe('an approved name with no binding yet, after an upgrade', () => {
@@ -57,8 +64,28 @@ describe('an approved name with no binding yet, after an upgrade', () => {
 
   it('forgetting before the name was ever seen also approves the next repository seen', async () => {
     const { provider, store, config, user } = upgraded();
-    expect(store.forgetApprovedRepo(approvalInstance(config), 'example-org/approved-repo')).toBe(false);
+    // The start of the site already bound it to the project's repository.
+    expect(store.forgetApprovedRepo(approvalInstance(config), 'example-org/approved-repo')).toBe(true);
     expect((await provider.checkRepoAccess(user.id, 33))?.id).toBe(33);
+  });
+
+  it('a start does not bind a name again that the operator had forgotten before it', async () => {
+    const { store, config, user, start } = upgraded();
+    expect(store.forgetApprovedRepo(approvalInstance(config), 'example-org/approved-repo')).toBe(false);
+    expect((await start().checkRepoAccess(user.id, 33))?.id).toBe(33);
+    await expect(start().checkRepoAccess(user.id, 11)).rejects.toThrow(RepoNotApprovedError);
+  });
+
+  it('keeps the approval with the original when its stored name is refreshed before the newcomer is seen', async () => {
+    const { store, user, config, project, start } = upgraded({ repos: [repo(11, 'example-org/renamed-away')] });
+    const { notApproved } = await start().listAuthorizedRepos(user.id);
+    expect(notApproved.map((r) => r.id)).toEqual([11]);
+    // As the projects page does with every repository it was told of, approved or not.
+    store.updateProjectRepo(project.id, { repoFullName: notApproved[0]!.fullName, defaultBranch: 'main', installationId: 1 });
+    const later = start([repo(11, 'example-org/renamed-away'), repo(33, 'example-org/approved-repo')]);
+    await expect(later.checkRepoAccess(user.id, 33)).rejects.toThrow(RepoNotApprovedError);
+    expect((await later.listAuthorizedRepos(user.id)).repos).toEqual([]);
+    expect(store.bindApprovedRepo(approvalInstance(config), 'example-org/approved-repo', 33)).toBe(11);
   });
 
   it('binds the first repository seen when no project has the name', () => {
