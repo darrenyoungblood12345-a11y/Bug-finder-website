@@ -579,6 +579,13 @@ function notSettledLine({ record, event }: Extract<Standing, { kind: 'not_settle
   return `- **${inline(finding.title)}** (${code(finding.id)}): ${findingEventLabel(event, record.events)}. ${inline(event.detail)}${since}`;
 }
 
+/** A withdrawal says that the finding is not settled. That was so when it was recorded, so its date and the state now go with it. */
+function withdrawnLine({ record, event }: { record: ExportedFinding; event: FindingEvent }, runs: ReadonlyMap<string, RunRef>): string {
+  const { finding } = record;
+  const weak = RESOLVED_EVENTS.has(event.type) && record.weakEventIds?.includes(event.id) ? ` ${WEAK_RESULT_NOTE}` : '';
+  return `- **${inline(finding.title)}** (${code(finding.id)}): ${findingEventLabel(event, record.events)}. ${sentence(inline(event.detail))}${weak} Recorded ${formatTime(event.createdAt)}. State now: ${sentence(stateText(record, runs))}`;
+}
+
 function bugsOf(data: RunExport): Bug[] {
   const byItem = new Map(data.findings.map((f) => [itemKey(f.finding.checkId, f.finding.key), f]));
   return sortBugs(
@@ -621,7 +628,7 @@ export function runExportMarkdown(data: RunExport, site: ExportSite): string {
   const settled = standings.filter((s) => s.kind === 'settled');
   const settledBefore = standings.filter((s) => s.kind === 'settled_before');
   // What was withdrawn has a section of its own.
-  const unsettled = standings.filter((s) => s.kind === 'not_settled').filter((s) => s.event.type !== 'verification_withdrawn');
+  const unsettled = standings.filter((s) => s.kind === 'not_settled').filter((s) => s.event.type !== 'verification_withdrawn' && !eventInvalidated(s.event, s.record.events));
   const corrected = data.findings.flatMap((record) => record.events.filter((event) => event.runId === run.id && (event.type === 'verification_withdrawn' || eventInvalidated(event, record.events))).map((event) => ({ record, event })));
   const unreliablePasses = rows.filter(({ result }) => result && result.outcome === 'pass' && resultReliability(result).reliability !== 'normal').length;
   const verdicts = rows.filter(({ result }) => result && hasVerdict(result) && !(result.outcome === 'pass' && resultReliability(result).reliability !== 'normal')).length;
@@ -679,7 +686,7 @@ export function runExportMarkdown(data: RunExport, site: ExportSite): string {
     '## Fixed or no longer flagged in this review',
     settled.length ? settled.map((s) => settledLine(s, site)).join('\n') : noneSettled,
     ...(settledBefore.length ? ['Settled by this review at first, but not by what the records say now:', settledBefore.map((s) => settledBeforeLine(s, runs, site)).join('\n')] : []),
-    ...(corrected.length ? ['## Withdrawn verification history', corrected.map(({ record, event }) => `- **${inline(record.finding.title)}** (${code(record.finding.id)}): ${findingEventLabel(event, record.events)}. ${sentence(inline(event.detail))}${RESOLVED_EVENTS.has(event.type) && record.weakEventIds?.includes(event.id) ? ` ${WEAK_RESULT_NOTE}` : ''}`).join('\n')] : []),
+    ...(corrected.length ? ['## Withdrawn verification history', corrected.map((c) => withdrawnLine(c, runs)).join('\n')] : []),
     '## Checks',
     ...rows.map((row, i) => checkSection(row, i, run)),
     '## Model use',

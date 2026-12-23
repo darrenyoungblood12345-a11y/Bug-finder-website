@@ -715,6 +715,32 @@ describe('one statement per finding, by what the records say now', () => {
     expect(projectText(ctx)).toMatch(/\*\*State now:\*\* Verified fixed, by run /);
   });
 
+  it('gives a withdrawn fix its date and the state now, also once another review settled the finding', async () => {
+    const ctx = setup();
+    await review(ctx, C1, [cookieResult('fail')]);
+    const pass = cookieResult('pass');
+    pass.observations[0]!.evidence[0]!.data = { attributes: ['Path=/'] };
+    const run = await review(ctx, C2, [pass]);
+    const [finding] = ctx.w.store.listFindings(ctx.w.alex.id, ctx.w.shop.id);
+    // A second run that an earlier version named before this one: its fix is withdrawn with the other.
+    const named = await review(ctx, C2, [pass]);
+    for (const by of [named, run]) {
+      ctx.w.store.addFindingEvent({ findingId: finding!.id, projectId: ctx.w.shop.id, runId: by.id, observationId: null, type: 'verified_fixed', detail: 'The check passed, so this is verified fixed.' });
+      ctx.w.store.updateFinding(finding!.id, { status: 'verified_fixed', resolvedRunId: by.id });
+    }
+    await review(ctx, C2, [cookieResult('skipped')]);
+    const withdrawn = (by: Run) => section(textOf(ctx, by), '## Withdrawn verification history')!.split('\n').filter((line) => line.startsWith('- '));
+
+    expect(withdrawn(run)).toHaveLength(2);
+    for (const line of [...withdrawn(run), ...withdrawn(named)]) expect(line).toMatch(/ Recorded 2026-12-19 [0-9:]+ UTC\. State now: Verification required\.$/);
+    expect(withdrawn(named)).toHaveLength(1);
+    expect(section(textOf(ctx, named), NOT_SETTLED) ?? '').not.toContain('so this is verified fixed');
+
+    const confirmed = await review(ctx, C3, [cookieResult('pass')]);
+    expect(withdrawn(run)[1]).toContain('So the finding is not settled any more.');
+    for (const line of withdrawn(run)) expect(line).toContain(`State now: Verified fixed, by run \`${confirmed.id}\``);
+  });
+
   it('follows the finding where older records moved it to this review without an event', async () => {
     const ctx = setup();
     await review(ctx, C1, [cookieResult('fail')]);
