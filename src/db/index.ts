@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import Database from 'better-sqlite3';
+import { CHECK_SESSION_COOKIE_HTTPONLY } from '../checks/catalog.ts';
 import { githubIssuer } from '../config.ts';
 import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
@@ -260,7 +261,10 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     ),
     itemObservationsForCheck: db.prepare(
       `SELECT o.id, o.check_result_id, o.key, o.status,
-              CASE WHEN json_extract(o.location, '$.type') = 'source' THEN json_extract(o.location, '$.path') END AS path
+              CASE WHEN json_extract(o.location, '$.type') = 'source' THEN json_extract(o.location, '$.path') END AS path,
+              c.check_id = '${CHECK_SESSION_COOKIE_HTTPONLY.id}' AND EXISTS (
+                SELECT 1 FROM evidence e WHERE e.observation_id = o.id AND json_extract(e.data, '$.session_check.after_wrong_password') IS NOT NULL
+              ) AS session_confirmed
        FROM check_results c
        JOIN observations o ON o.check_result_id = c.id
        WHERE c.project_id = ? AND c.check_id = ?
@@ -960,13 +964,14 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     },
 
     listItemObservations(projectId, checkId) {
-      const rows = q.itemObservationsForCheck.all(projectId, checkId) as Array<Pick<ObservationRow, 'id' | 'check_result_id' | 'key' | 'status'> & { path: string | null }>;
+      const rows = q.itemObservationsForCheck.all(projectId, checkId) as Array<Pick<ObservationRow, 'id' | 'check_result_id' | 'key' | 'status'> & { path: string | null; session_confirmed: number }>;
       return rows.map((row) => ({
         id: row.id,
         checkResultId: row.check_result_id,
         key: row.key,
         status: row.status as ItemObservation['status'],
         path: typeof row.path === 'string' ? row.path.replace(/^\.\//, '') : null,
+        sessionConfirmed: row.session_confirmed === 1,
       }));
     },
 

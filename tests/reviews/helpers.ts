@@ -185,6 +185,9 @@ export function scriptedLab(): ScriptedLab {
 export const COOKIE_KEY = 'sign-in:cookie:sid';
 export const SOURCE_KEY = 'server.js:12:cookie-httponly';
 
+/** What the session-cookie check stores with every verdict: the sign-in was confirmed. A pass without it proves nothing. */
+export const SESSION_CONFIRMED = { session_check: { target: 'redirect', with_cookies: 200, without_cookies: 302, after_wrong_password: 302 } };
+
 function cookieObservation(status: 'violated' | 'satisfied', key = COOKIE_KEY) {
   return {
     key,
@@ -195,7 +198,7 @@ function cookieObservation(status: 'violated' | 'satisfied', key = COOKIE_KEY) {
     observed: status === 'violated' ? 'HttpOnly is missing' : 'HttpOnly is set',
     location: { type: 'scenario' as const, scenario: 'synthetic-sign-in@1', step: 'sign-in' },
     remediation: status === 'violated' ? 'Set httpOnly: true on the session cookie.' : null,
-    evidence: [{ type: 'response_header' as const, summary: 'Set-Cookie header from sign-in', data: { attributes: ['Path=/'] }, redactions: ['cookie value (32 characters)'] }],
+    evidence: [{ type: 'response_header' as const, summary: 'Set-Cookie header from sign-in', data: { attributes: ['Path=/'], ...SESSION_CONFIRMED }, redactions: ['cookie value (32 characters)'] }],
   };
 }
 
