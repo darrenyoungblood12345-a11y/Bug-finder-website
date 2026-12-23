@@ -104,6 +104,7 @@ function site(host: ContainerHost, options: Partial<HermesAgentsOptions> = {}, o
     client: { sleep: time.sleep, now: time.now, settleMs: 3_600_000 },
     ...options,
   });
+  agents.recover!();
   return { agents, logged };
 }
 
@@ -391,7 +392,7 @@ describe('agents in one container per user: runs left over from an earlier proce
     // And back: with profiles, a run recorded in a container is not looked for on the one gateway.
     const profiles = fakeHost();
     store.setAgentRunId(store.beginAgentRun(`${ALICE}/${ALICE_SHOP}`), 'run_new');
-    createHermesAgents({ hermes: hermesConfig(), model: MODEL_LIMITS, fetch: profiles.fetch, logger: { info: () => undefined, warn: () => undefined, error: () => undefined }, runs: store });
+    createHermesAgents({ hermes: hermesConfig(), model: MODEL_LIMITS, fetch: profiles.fetch, logger: { info: () => undefined, warn: () => undefined, error: () => undefined }, runs: store }).recover!();
     await moment();
     expect(store.listAgentRuns()).toEqual([]);
     expect(profiles.calls).toEqual([]);

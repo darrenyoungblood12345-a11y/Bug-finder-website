@@ -29,7 +29,7 @@ personal agent, answers questions about all of the user's projects together.
 | Personal agent section | `src/personal-agent/` | One conversation per user about all of their projects, answered by the user's personal agent or from the records. Implements `PersonalAgentService`. |
 | Hermes agents | `src/hermes/`, `deploy/hermes/` | Optional. One project agent per user and project, behind the per-project assistant, and one personal agent per user: naming, the gateway client, and the agent manager that creates homes. Implements `AgentDirectory`. |
 | Web | `src/web/`, `public/` | Fastify pages and JSON API. No business rules of its own. |
-| Composition | `src/compose.ts`, `src/server.ts` | Wires real implementations together from `AppConfig`. |
+| Composition | `src/compose.ts`, `src/startup.ts`, `src/server.ts` | Wires real implementations together from `AppConfig`, and starts and stops the site. |
 
 ## Two modes
 
@@ -126,7 +126,9 @@ sits beside the per-project assistant (`/projects/:projectId/assistant`) and doe
   the database closes (`stopAnswering` in `src/compose.ts`, at most 15 seconds). A run is recorded
   in `agent_runs` from before it is started until it is over and its session is deleted. Rows
   found at a start are runs left behind: they are stopped and their sessions deleted before their
-  agent is asked anything else. No question is ever asked again by the site itself.
+  agent is asked anything else. The rows do not say whose run it is, so only the one website that
+  holds the lock next to the database and has its port does this (`src/startup.ts`); the same goes
+  for the interrupted jobs of the in-process lab. No question is ever asked again by the site itself.
 - **No reply.** When the agent cannot be reached or set up, does not pass the checks made
   before a question, or its run fails, times out or ends without an answer, the user gets an
   outage notice followed by an answer from the records.

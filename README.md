@@ -535,6 +535,13 @@ Notes from a first install on a small Linux machine:
   (label `bug-finder-worker`, plus unlabelled ones from versions before it) and its own stale
   scratch directories in `LAB_WORK_DIR`. If Docker does not confirm a cleanup, the worker
   reports itself not ready and retries until it can.
+- Only one website may use a database. The website holds `app.db.lock` (`fixture.db.lock` in
+  fixture mode) next to the database while it runs, and a second one refuses to start, on any
+  port, without touching anything; a lock left by a crashed website is taken over. A version from
+  before this lock does not hold it, so stop the old website before you start a new version. If
+  the old one still has the port, the new one gives up without ending an answer or a review, but
+  by then it has upgraded the database: the old one works on until it is stopped, what it still
+  stores is kept and shown, and it cannot be started on that database again.
 - Live mode needs `ALLOWED_GITHUB_LOGINS`: the invite list, or `*` to let any GitHub account
   sign in. Read [docs/testers.md](docs/testers.md) before inviting people.
 - A live database belongs to one GitHub instance. The first live start records

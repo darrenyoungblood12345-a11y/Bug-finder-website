@@ -528,6 +528,12 @@ export interface AgentDirectory {
   /** As `readiness`, for the user's personal agent. Never creates anything and never throws. */
   personalReadiness?(userId: string): Promise<AgentReadiness>;
   /**
+   * For when the site starts, before the first question: stops and cleans up the runs that an
+   * earlier process of the site left on the agent host. Only for the one site that serves the
+   * database (src/startup.ts): it takes every recorded run for abandoned.
+   */
+  recover?(): void;
+  /**
    * For when the site stops: turns every waiting and later question away, gives up on the one
    * being answered, and resolves when its run is stopped and cleaned up. The caller bounds the wait.
    */

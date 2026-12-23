@@ -1,35 +1,25 @@
-import { composeServices } from './compose.ts';
-import type { Services } from './compose.ts';
 import { ConfigError, loadAppConfig } from './config.ts';
 import type { AppConfig } from './config.ts';
-import { buildApp } from './web/app.ts';
+import { WebsiteStartError, startWebsite } from './startup.ts';
+import type { RunningWebsite } from './startup.ts';
 
 /** Longest a stopping site waits for the requests in progress before it cuts them off. */
 const REQUESTS_LIMIT_MS = 30_000;
 
 async function main(): Promise<void> {
   let config: AppConfig;
-  let services: Services;
+  let site: RunningWebsite;
   try {
     config = loadAppConfig();
-    services = composeServices(config);
+    site = await startWebsite(config);
   } catch (err) {
-    if (err instanceof ConfigError) {
-      console.error(`Configuration error: ${err.message}`);
+    if (err instanceof ConfigError || err instanceof WebsiteStartError) {
+      console.error(err instanceof ConfigError ? `Configuration error: ${err.message}` : err.message);
       process.exit(1);
     }
     throw err;
   }
-
-  const app = buildApp(services);
-  try {
-    await app.listen({ host: config.host, port: config.port });
-  } catch (err) {
-    console.error(`Could not listen on port ${config.port}: ${err instanceof Error ? err.message : 'unknown error'}`);
-    await app.close().catch(() => undefined);
-    await Promise.resolve(services.close()).catch(() => undefined);
-    process.exit(1);
-  }
+  const { app, services } = site;
   services.startPolling();
   services.logger.info(`Bug Finder listening on http://${config.host.includes(':') ? `[${config.host}]` : config.host}:${config.port} (${config.mode} mode)`);
 
@@ -41,7 +31,7 @@ async function main(): Promise<void> {
     // No new requests from here on. Questions are given up on at once and not after the requests
     // in progress: one of those may be waiting for an answer that takes minutes.
     const requestsDone = app.close();
-    services.stopAnswering().catch(() => undefined); // told by services.close() below
+    services.stopAnswering().catch(() => undefined); // told by site.close() below
     // A browser keeps its connection open after the last answer, for longer than a stop may take.
     const hangUp = setInterval(() => app.server.closeIdleConnections(), 200);
     const limit = setTimeout(() => app.server.closeAllConnections(), REQUESTS_LIMIT_MS);
@@ -50,7 +40,7 @@ async function main(): Promise<void> {
         clearInterval(hangUp);
         clearTimeout(limit);
       })
-      .then(() => services.close())
+      .then(() => site.close())
       .then(
         () => process.exit(0),
         (err: unknown) => {
