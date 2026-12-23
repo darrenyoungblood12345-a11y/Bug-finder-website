@@ -229,7 +229,9 @@ function removeStaleTemps(dir: string, lockFile: string, ownToken: string, probe
 /** Creates the lock file complete or not at all. False when one already exists. */
 function tryCreate(lockPath: string, record: LockRecord): boolean {
   const temp = `${lockPath}.${record.token}.tmp`;
-  fs.writeFileSync(temp, `${JSON.stringify(record)}\n`, { mode: 0o600, flag: 'wx' });
+  // On the disk before it gets its name. After a power cut there could otherwise be a lock file
+  // with nothing in it, which no later start takes over.
+  fs.writeFileSync(temp, `${JSON.stringify(record)}\n`, { mode: 0o600, flag: 'wx', flush: true });
   try {
     fs.linkSync(temp, lockPath);
     return true;

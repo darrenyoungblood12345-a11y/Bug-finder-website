@@ -1033,4 +1033,24 @@ describe('container manager: bringing memory along', () => {
     docker.importScript = () => ({ code: 137, stdout: '', stderr: '' });
     expect(await code(bring())).toBe('import_failed');
   });
+
+  it('regression: asks the newer script when the image was built again since the container was started', async () => {
+    const { docker, containers } = setup();
+    await containers.start();
+    await containers.ensure(ALICE, ALICE_SHOP);
+    // What the scripts of the two images say of the same storage.
+    docker.importScript = () => {
+      const newer = docker.containers.get(ALICE)?.imageId === 'sha256:newer';
+      return newer ? { code: 0, stdout: '{"written": ["USER.md"]}\n', stderr: '' } : { code: 3, stdout: '{"error": "has_memory"}\n', stderr: '' };
+    };
+    const bring = () => containers.importMemory(ALICE, ALICE_SHOP, { 'MEMORY.md': 'old', 'USER.md': 'old' });
+
+    // The image is still the one the container runs on: there is nothing better to ask.
+    expect(await code(bring())).toBe('has_memory');
+    expect(docker.commands.filter((command) => command.startsWith('stop'))).toEqual([]);
+
+    docker.imageIds.set('bugfinder-agent:test', 'sha256:newer');
+    expect(await bring()).toEqual({ written: ['USER.md'] });
+    expect(containers.running()).toEqual([ALICE]);
+  });
 });

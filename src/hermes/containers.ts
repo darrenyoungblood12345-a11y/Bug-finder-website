@@ -392,9 +392,9 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     return { running: state === 'true', image: image ?? '', config: labelIn(config), install: labelIn(install) };
   }
 
-  /** What the door image's tag stands for now: building it again under the same tag gives another id. Null when Docker does not say. */
-  async function doorImageBuilt(): Promise<string | null> {
-    const seen = await docker(['image', 'inspect', '--format', '{{.Id}}', settings.doorImage]);
+  /** What an image's tag stands for now: building it again under the same tag gives another id. Null when Docker does not say. */
+  async function imageBuilt(image: string): Promise<string | null> {
+    const seen = await docker(['image', 'inspect', '--format', '{{.Id}}', image]);
     return (seen.code === 0 && seen.stdout.trim()) || null;
   }
 
@@ -482,7 +482,7 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
   async function startDoor(): Promise<void> {
     const { door, agents, networks, volumes } = await claim();
     const wanted = doorConfig();
-    const built = await doorImageBuilt();
+    const built = await imageBuilt(settings.doorImage);
     requireOwned();
     const asSet = door !== null && door.running && door.config === wanted;
     if (asSet && built === null) log?.warn(`the image ${settings.doorImage} could not be looked up: the agent door that runs is kept, whether or not it is made from it`);
@@ -667,6 +667,13 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     statsSeen.delete(container);
     starts += 1;
     log?.info(`container ${container} started (${running.size} of ${settings.maxRunning} running)`);
+  }
+
+  /** Whether a container runs on something else than what the name of the agent image stands for now. False when Docker does not say. */
+  async function onOlderImage(container: string): Promise<boolean> {
+    const built = await imageBuilt(settings.agentImage);
+    const seen = await docker(['container', 'inspect', '--format', '{{.Image}}', container]);
+    return built !== null && seen.code === 0 && seen.stdout.trim() !== built;
   }
 
   /** Waits for a container that was just started to answer, and checks that its storage is within the cap. */
@@ -1033,7 +1040,7 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
       } catch (error) {
         return Promise.reject(error);
       }
-      return withContainer(container, async () => {
+      const bring = () => withContainer(container, async () => {
         await setUp(container, agent);
         const result = await script(container, 'import_memory.py', agent, JSON.stringify(files));
         const answer = scriptAnswer(result.stdout);
@@ -1047,6 +1054,14 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
           throw new ContainerError('import_failed', 'The memory could not be imported.');
         }
         return { written: answer.written.filter((file): file is string => typeof file === 'string') };
+      });
+      return bring().catch(async (error: unknown) => {
+        // Said by an older script. When the image was built again since this container was started, the
+        // newer one can tell. Nobody asks anything during a move, so the container may be stopped for it,
+        // and nothing else would stop it: a container left running would give this answer every time.
+        if (!(error instanceof ContainerError) || error.code !== 'has_memory' || !(await onOlderImage(container))) throw error;
+        await inTurn(() => tearDown(container));
+        return bring();
       });
     },
 

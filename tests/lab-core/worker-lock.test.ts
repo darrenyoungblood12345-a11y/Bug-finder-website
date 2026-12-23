@@ -68,6 +68,23 @@ describe('worker lock', () => {
     expect(acquireWorkerLock(container, probe(1, { 1: '10' }, 'boot-a')).held()).toBe(true);
   });
 
+  it('regression: writes the lock to the disk before it gets its name, so that a power cut leaves no empty one', () => {
+    const dir = tempDir();
+    const steps: string[] = [];
+    const fsync = fs.fsyncSync;
+    const link = fs.linkSync;
+    vi.spyOn(fs, 'fsyncSync').mockImplementation((handle) => {
+      steps.push(`flushed ${fs.fstatSync(handle).size > 0 ? 'with' : 'without'} its content`);
+      fsync(handle);
+    });
+    vi.spyOn(fs, 'linkSync').mockImplementation((from, to) => {
+      steps.push(`named ${path.basename(String(to))}`);
+      link(from, to);
+    });
+    acquireWorkerLock(dir, probe(100, { 100: '5000' }));
+    expect(steps).toEqual(['flushed with its content', 'named worker.lock']);
+  });
+
   it('refuses, rather than guess, when the lock file cannot be read', () => {
     const dir = tempDir();
     writeFileSync(path.join(dir, 'worker.lock'), 'not json');
