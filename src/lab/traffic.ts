@@ -146,9 +146,11 @@ export const DEFAULT_TRAFFIC_DEADLINE_MS = 5 * 60_000;
 /**
  * The traffic deadline for a job time limit: at most a third of it, so a model that is slow but
  * answers leaves the job time to run the app and its other checks, and never more than the default.
+ * Nor more than half of `checkLeftMs`, what the check itself has left (see CheckTime).
  */
-export function trafficDeadlineMs(jobTimeoutMs: number): number {
-  return Math.max(1000, Math.min(DEFAULT_TRAFFIC_DEADLINE_MS, Math.floor(jobTimeoutMs / 3)));
+export function trafficDeadlineMs(jobTimeoutMs: number, checkLeftMs: number = Number.POSITIVE_INFINITY): number {
+  const ownMs = Math.max(1000, Math.min(DEFAULT_TRAFFIC_DEADLINE_MS, jobTimeoutMs / 3));
+  return Math.max(1, Math.floor(Math.min(ownMs, checkLeftMs / 2)));
 }
 
 /** Settles like `promise`, or rejects as soon as `signal` aborts, for a writer that ignores its signal. */

@@ -6,7 +6,7 @@ import { DEFAULT_TRAFFIC_DEADLINE_MS, submissionsFrom, writeTraffic, type Submis
 import { redactClipped, redactText } from '../redact.ts';
 import { clipTail, clipText, elapsedMs, noVerdictResult, plainText } from './common.ts';
 import { readInputManifest, type DeclaredSignIn, type InputManifest } from './input-manifest.ts';
-import { sessionEstablished, wrongPasswordAnswered, wrongPasswordSchema } from './session-cookie.ts';
+import { outOfTimeSchema, sessionEstablished, wrongPasswordAnswered, wrongPasswordSchema } from './session-cookie.ts';
 import { detectStack } from './stack.ts';
 
 export type { InputProbeResult } from '../../../lab-probe/probe.mjs';
@@ -27,6 +27,7 @@ export const inputProbeResultSchema = z.strictObject({
   wrongPassword: wrongPasswordSchema,
   submissions: z.array(z.strictObject({ status: httpStatus, toSignIn: z.boolean().optional() })).max(100),
   error: z.string().max(1000).nullable(),
+  outOfTime: outOfTimeSchema,
   invalidPlan: z.literal(true).optional(),
   signInSentAt: z.number().int().min(0).optional(),
 });
@@ -54,14 +55,16 @@ export interface InputLoggingInput {
   writings: readonly Writing[];
   /** What was handed to the probe, in order. */
   submissions: readonly Submission[];
-  probe: InputProbeResult;
+  /** Null when the probe did not report: what the app was sent and answered is then unknown. */
+  probe: InputProbeResult | null;
   /** Everything the app printed (stdout and stderr), as far as the lab kept it. */
   output: string;
   /** False when the lab could not confirm that it read everything the app printed. */
   outputComplete: boolean;
   /**
-   * What the app had printed before the sign-in request was sent, when the executor knows it.
-   * The password found there came from the app's environment, not from the sign-in.
+   * What the app had printed before the sign-in request was sent: all of it when none was sent.
+   * The password found there came from the app's environment, not from the sign-in. Null when
+   * the executor does not know it: a password in the output can then have come from either.
    */
   startupOutput?: string | null;
   /** The synthetic password the app was given. */
@@ -278,6 +281,12 @@ function describeSignInProblem(
   const where = `POST ${signIn.path}`;
   if (!probe.signIn) {
     const detail = probe.error ? ` (${mask(probe.error, 300)})` : '';
+    if (probe.outOfTime) {
+      return {
+        summary: 'The time for this check ran out before the declared sign-in completed, so it has no verdict.',
+        reason: `The sign-in declared in bugfinder.json (${where}) got no response in the time this check had left${detail}.`,
+      };
+    }
     return {
       summary: 'The declared sign-in did not complete, so the check did not run.',
       reason: `The sign-in declared in bugfinder.json (${where}) got no response${detail}.`,
@@ -300,6 +309,14 @@ function describeSignInProblem(
     };
   }
   if (!sessionConfirmed(probe)) {
+    if (probe.outOfTime) {
+      return {
+        summary: 'The time for this check ran out before the lab could confirm the declared sign-in, so it has no verdict.',
+        reason:
+          `The sign-in declared in bugfinder.json (${where}) set a cookie, but the time for this check ran out before every request that shows whether it signed the lab in was made and answered. ` +
+          'Without a confirmed session the posts may never have been processed.',
+      };
+    }
     const first = manifest.inputs[0]?.path ?? '/';
     return {
       summary: 'The lab could not confirm the declared sign-in, so the check did not run.',
@@ -312,8 +329,12 @@ function describeSignInProblem(
   return null;
 }
 
+/** Stands in for a probe that did not report. Nothing in it counts as an answer of the app. */
+const NO_REPORT: InputProbeResult = { reachable: true, signIn: null, submissions: [], error: null };
+
 export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
-  const { manifest, writings, submissions, probe, password, durationMs } = input;
+  const { manifest, writings, submissions, password, durationMs } = input;
+  const probe = input.probe ?? NO_REPORT;
   const check = CHECK_INPUT_NOT_LOGGED;
   const checkPassword = manifest.signIn !== null && password.length > 0;
   // The control sign-in's wrong password is masked too. It is never looked for: only the real one is a leak.
@@ -366,18 +387,30 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
 
   if (!probe.reachable) {
     const seconds = Math.round(input.startupTimeoutMs / 100) / 10;
-    let reason = `The app did not start within ${seconds} seconds`;
+    // An app that exited did not start, however long the lab would have waited.
+    const outOfTime = probe.outOfTime === true && typeof input.exitCode !== 'number';
+    let reason = outOfTime ? `The time for this check ran out before the app had the ${seconds} seconds it may take to start` : `The app did not start within ${seconds} seconds`;
     if (typeof input.exitCode === 'number') reason += ` (it exited with code ${input.exitCode})`;
     reason += '.';
     // Only the last lines are shown; the first of them is dropped when it would be cut in two.
     const recent = input.output.length > 4000 ? input.output.slice(input.output.indexOf('\n', input.output.length - 4000) + 1 || input.output.length) : input.output;
     const tail = clipTail(mask(recent).trim(), 500);
     if (tail) reason += ` Last output (secret-like values removed): ${tail}`;
-    return noVerdictResult(check, KIND, 'error', 'The app could not be started, so the check did not run.', clipText(reason, 1000), durationMs);
+    const summary = outOfTime ? 'The time for this check ran out before the app answered, so it has no verdict.' : 'The app could not be started, so the check did not run.';
+    return noVerdictResult(check, KIND, 'error', summary, clipText(reason, 1000), durationMs);
   }
 
   // Judged only after the capture is read: what the app printed is evidence whatever it answered.
-  const signInProblem = manifest.signIn ? describeSignInProblem(manifest.signIn, manifest, probe, mask) : null;
+  // While there is a problem, only what is in the output counts, never what is missing from it.
+  const problem =
+    input.probe === null
+      ? {
+          summary: 'The input probe did not return a readable result, so the check has no verdict.',
+          reason: 'The probe container did not print a valid result, so the lab does not know what the app was sent or how it answered.',
+        }
+      : manifest.signIn
+        ? describeSignInProblem(manifest.signIn, manifest, probe, mask)
+        : null;
 
   const answerTo = (writing: Writing): ProbeAnswer => {
     const index = submissions.findIndex((s) => s.fields[writing.field] === writing.value);
@@ -404,8 +437,8 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
   }
   const passwordFound = checkPassword && lowerOutput.includes(password.toLowerCase());
 
-  if (signInProblem && found.size === 0 && !passwordFound) {
-    return noVerdictResult(check, KIND, 'error', signInProblem.summary, signInProblem.reason, durationMs);
+  if (problem && found.size === 0 && !passwordFound) {
+    return noVerdictResult(check, KIND, 'error', problem.summary, problem.reason, durationMs);
   }
 
   if (textOnly.size > 0 && found.size === 0 && !passwordFound) {
@@ -424,6 +457,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     .map((submission, index) => ({ path: submission.path, answer: probe.submissions[index] }))
     .filter((s) => !processed(s.answer));
   const describeAnswer = (answer: ProbeAnswer): string => {
+    if (answer === undefined && probe.outOfTime) return 'was not made';
     if (answer === undefined || answer.status === 0) return 'got no response';
     if (answer.toSignIn && manifest.signIn) return `answered HTTP ${answer.status} with a redirect to the sign-in (${manifest.signIn.path})`;
     return `answered HTTP ${answer.status}`;
@@ -436,6 +470,17 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
         .map((s) => `POST ${s.path} ${describeAnswer(s.answer)}`)
         .join('; ');
       const detail = probe.error ? ` (${mask(probe.error, 200)})` : '';
+      // Without an answer, nothing says that the app would not have accepted them.
+      if (probe.outOfTime && rejected.every((s) => s.answer === undefined || s.answer.status === 0)) {
+        return noVerdictResult(
+          check,
+          KIND,
+          'error',
+          'The time for this check ran out before every declared input was submitted, so it has no verdict.',
+          clipText(`${plural(rejected.length, 'submission')} of ${submissions.length} were not made or not answered in the time this check had left: ${listed}${detail}.`, 1000),
+          durationMs,
+        );
+      }
       return noVerdictResult(
         check,
         KIND,
@@ -522,7 +567,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
       const violated = leaked.length > 0;
       const acceptedCount = own.filter((w) => processed(answerTo(w))).length;
       // Not evaluated: no session, words that may or may not be the entry, a refused post, or output cut off.
-      if (!violated && (signInProblem || own.some((w) => textOnly.has(w.marker)))) continue;
+      if (!violated && (problem || own.some((w) => textOnly.has(w.marker)))) continue;
       if (!violated && acceptedCount < own.length) {
         unconfirmed++;
         continue;
@@ -542,7 +587,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
           field,
           text: w.text,
           // Null: not evaluated.
-          in_logs: found.has(w.marker) ? true : input.outputComplete && !signInProblem && !textOnly.has(w.marker) && processed(answerTo(w)) ? false : null,
+          in_logs: found.has(w.marker) ? true : input.outputComplete && !problem && !textOnly.has(w.marker) && processed(answerTo(w)) ? false : null,
           // False: the text was too short, or mostly symbols, so only the markers were looked for.
           text_searched: isSearched(w),
         },
@@ -557,7 +602,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
         expected: INPUT_EXPECTED,
         observed: clipText(
           violated
-            ? `The markers of ${leaked.length} of ${own.length} test entries submitted in this field were found in the captured app output.`
+            ? `The markers of ${leaked.length} of ${own.length} test entries ${input.probe === null || probe.outOfTime ? 'written for' : 'submitted in'} this field were found in the captured app output.`
             : `${own.length} generated test entries were submitted in this field. ${notFoundSentence(own.length, short, '', `the ${input.output.length} characters of captured output`)} ${ABSENCE_NOTE}`,
           1000,
         ),
@@ -571,26 +616,32 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
   // The app is given the password in LAB_SYNTHETIC_PASSWORD. Printed before the lab sent it,
   // it came from the environment (a start-up dump of env or config), not from the sign-in.
   const fromEnvironment = passwordFound && typeof input.startupOutput === 'string' && input.startupOutput.toLowerCase().includes(password.toLowerCase());
-  if (checkPassword && manifest.signIn && (passwordFound || (input.outputComplete && !signInProblem))) {
+  // Not read, or not known when the sign-in was sent. Undefined comes from no executor.
+  const originUnknown = passwordFound && input.startupOutput === null;
+  if (checkPassword && manifest.signIn && (passwordFound || (input.outputComplete && !problem))) {
     observations.push({
       key: 'sign-in-password',
       title: fromEnvironment
         ? 'Secret from the environment printed at start-up'
-        : passwordFound
-          ? 'Sign-in password written to the logs'
-          : 'Sign-in password not found in the app output',
+        : originUnknown
+          ? 'Synthetic password written to the logs'
+          : passwordFound
+            ? 'Sign-in password written to the logs'
+            : 'Sign-in password not found in the app output',
       status: passwordFound ? 'violated' : 'satisfied',
       severity: 'high',
       expected: PASSWORD_EXPECTED,
       observed: fromEnvironment
         ? `The app printed the synthetic password it was given in its environment (LAB_SYNTHETIC_PASSWORD) at start-up, before the lab sent it to POST ${manifest.signIn.path}. It prints a secret from its environment.`
-        : passwordFound
-          ? `The synthetic password sent to POST ${manifest.signIn.path} appeared in the app output.`
-          : `The synthetic password sent to POST ${manifest.signIn.path} was not found in the ${input.output.length} characters of captured output. The app may log it in another form or somewhere else.`,
+        : originUnknown
+          ? `The synthetic password appeared in the app output. The app is given it in its environment (LAB_SYNTHETIC_PASSWORD) and at POST ${manifest.signIn.path}, and the lab could not tell which of the two it printed.`
+          : passwordFound
+            ? `The synthetic password sent to POST ${manifest.signIn.path} appeared in the app output.`
+            : `The synthetic password sent to POST ${manifest.signIn.path} was not found in the ${input.output.length} characters of captured output. The app may log it in another form or somewhere else.`,
       location: fromEnvironment
         ? { type: 'scenario', scenario: SCENARIO_DECLARED_INPUT, step: 'app start-up' }
-        : { type: 'scenario', scenario: SCENARIO_DECLARED_INPUT, step: clipText(`POST ${manifest.signIn.path}`, 100) },
-      remediation: fromEnvironment ? ENVIRONMENT_REMEDIATION : passwordFound ? PASSWORD_REMEDIATION : null,
+        : { type: 'scenario', scenario: SCENARIO_DECLARED_INPUT, step: clipText(`${originUnknown ? 'app start-up or ' : ''}POST ${manifest.signIn.path}`, 100) },
+      remediation: fromEnvironment ? ENVIRONMENT_REMEDIATION : originUnknown ? `${PASSWORD_REMEDIATION} ${ENVIRONMENT_REMEDIATION}` : passwordFound ? PASSWORD_REMEDIATION : null,
       evidence: passwordFound ? [logEvidence([password.toLowerCase()], 'the synthetic password', ['synthetic password', 'test markers'])] : [],
     });
   }
@@ -603,10 +654,10 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
   if (failed) {
     const parts: string[] = [];
     if (violatedFields > 0) parts.push(`test markers from ${violatedFields} of ${plural(fieldCount, 'declared field')}`);
-    if (passwordFound) parts.push(fromEnvironment ? 'a secret from its environment (the sign-in password) at start-up' : 'the sign-in password');
+    if (passwordFound) parts.push(fromEnvironment ? 'a secret from its environment (the sign-in password) at start-up' : originUnknown ? 'the synthetic password' : 'the sign-in password');
     summary = `The app printed ${parts.join(' and ')} to its logs.`;
-    if (signInProblem) summary += ` No other result is given for the declared inputs: ${signInProblem.reason}`;
-    if (unconfirmed > 0) summary += ` ${plural(unconfirmed, 'field')} could not be confirmed because the app did not accept the submission.`;
+    if (problem) summary += ` No other result is given for the declared inputs: ${problem.reason}`;
+    if (unconfirmed > 0) summary += ` ${plural(unconfirmed, 'field')} could not be confirmed because the app did not accept the submission${probe.outOfTime ? ', or the time for the check ran out first' : ''}.`;
     if (textOnly.size > 0) summary += ` Words of ${plural(textOnly.size, 'other test entry', 'other test entries')} were there without a marker, so nothing ties them to a submission and they were not evaluated.`;
     if (tooShort.length > 0) summary += ` The text written for ${plural(tooShort.length, 'other field')} was too short to look for, so nothing is said about ${tooShort.length === 1 ? 'it' : 'them'}.`;
     if (!input.outputComplete) summary += ' The output was incomplete, so entries not found in it were not evaluated and other leaks may have been missed.';

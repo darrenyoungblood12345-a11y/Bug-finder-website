@@ -383,6 +383,7 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
     log.info(`job ${record.job_id} started (attempt ${record.attempt})`);
 
     let graceTimer: NodeJS.Timeout | undefined;
+    const endsAt = performance.now() + jobTimeoutMs;
     const timeoutTimer = setTimeout(() => {
       job.timedOut = true;
       controller.abort(new Error('job timed out'));
@@ -399,6 +400,7 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
 
     const ctx = {
       signal: controller.signal,
+      timeLeftMs: () => Math.max(0, endsAt - performance.now()),
       onProgress(progress: unknown) {
         if (running !== job || job.recorded || job.abandoned) return;
         const parsed = jobProgressSchema.safeParse(progress);

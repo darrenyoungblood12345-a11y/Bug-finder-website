@@ -7,9 +7,11 @@ import {
   findCatalogEntry,
 } from '../../checks/catalog.ts';
 import { checkRefKey } from '../contract.ts';
-import type { CheckRef, CheckResultV1, JobRequestV1 } from '../contract.ts';
+import type { CheckKind, CheckRef, CheckResultV1, JobRequestV1 } from '../contract.ts';
 import type { ExecutionContext } from '../ports.ts';
-import { noVerdictResult } from '../checks/common.ts';
+import { startCheckTime } from '../check-time.ts';
+import type { CheckTime } from '../check-time.ts';
+import { elapsedMs, noVerdictResult } from '../checks/common.ts';
 
 export const ALL_LAB_CHECKS: readonly CheckRef[] = [
   CHECK_SESSION_COOKIE_HTTPONLY,
@@ -18,7 +20,8 @@ export const ALL_LAB_CHECKS: readonly CheckRef[] = [
   CHECK_MODEL_SOURCE_REVIEW,
 ];
 
-export type CheckHandler = (check: CheckRef) => Promise<CheckResultV1>;
+/** Runs one check within `time`. It may reject when `time` is up; see runChecksInOrder. */
+export type CheckHandler = (check: CheckRef, time: CheckTime) => Promise<CheckResultV1>;
 
 export function abortError(signal: AbortSignal): unknown {
   return signal.reason ?? new DOMException('The job was aborted.', 'AbortError');
@@ -42,9 +45,9 @@ export function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promi
  * scheduled. A Node process ends by itself when nothing is left to run; the preload marks that
  * end with DRAINED_EXIT_CODE, but only when it can account for everything that could still have
  * printed (see DRAIN_PRELOAD). Output read to its end after such an exit is complete. An app
- * that does not get there within DRAIN_WAIT_MS (a repeating timer, a long batch), crashes, ends
- * itself with process.exit(), or leaves anything behind may have had more to print, so its
- * output is not complete.
+ * that does not get there within DRAIN_WAIT_MS, or less when the check has less time left (a
+ * repeating timer, a long batch), crashes, ends itself with process.exit(), or leaves anything
+ * behind may have had more to print, so its output is not complete.
  */
 export const DRAIN_SIGNAL = 'SIGUSR2';
 export const DRAINED_EXIT_CODE = 93;
@@ -216,8 +219,8 @@ export async function readWhenQuiet<T>(
   signal: AbortSignal,
   options: { quietMs?: number; maxMs?: number; stop?: (value: T) => boolean } = {},
 ): Promise<T> {
-  const quietMs = options.quietMs ?? OUTPUT_QUIET_MS;
   const maxMs = options.maxMs ?? OUTPUT_WAIT_MAX_MS;
+  const quietMs = Math.min(options.quietMs ?? OUTPUT_QUIET_MS, maxMs);
   const pause = async (ms: number) => {
     try {
       await sleepFor(ms, undefined, { signal });
@@ -240,7 +243,10 @@ export async function readWhenQuiet<T>(
   return last;
 }
 
-/** Runs the requested checks one after another, in request order, reporting progress. */
+/**
+ * Runs the requested checks one after another, in request order, reporting progress. A check
+ * whose time is up has no verdict; the others still run and keep theirs.
+ */
 export async function runChecksInOrder(
   job: JobRequestV1,
   ctx: ExecutionContext,
@@ -252,7 +258,17 @@ export async function runChecksInOrder(
     if (ctx.signal.aborted) throw abortError(ctx.signal);
     ctx.onProgress({ phase: `running ${check.id}`.slice(0, 100), checks_done: index, checks_total: total });
     const handler = handlers.get(checkRefKey(check));
-    const result = handler ? await handler(check) : notOffered(check);
+    const time = startCheckTime(ctx, total - index - 1);
+    const started = performance.now();
+    let result: CheckResultV1;
+    try {
+      result = handler ? await handler(check, time) : notOffered(check);
+    } catch (err) {
+      if (!time.isUp()) throw err;
+      result = outOfTime(check, elapsedMs(started));
+    } finally {
+      time.end();
+    }
     if (ctx.signal.aborted) throw abortError(ctx.signal);
     results.push(result);
   }
@@ -260,7 +276,23 @@ export async function runChecksInOrder(
   return results;
 }
 
+function kindOf(check: CheckRef): CheckKind {
+  return findCatalogEntry(check)?.kind ?? 'assertion';
+}
+
+function outOfTime(check: CheckRef, durationMs: number): CheckResultV1 {
+  return noVerdictResult(
+    check,
+    kindOf(check),
+    'error',
+    'The time for this check ran out, so it has no verdict.',
+    'The check was stopped before the time limit of the whole job, so that the job keeps the results of its other checks. ' +
+      'The operator of the lab can give jobs more time with LAB_JOB_TIMEOUT_MS.',
+    durationMs,
+  );
+}
+
 function notOffered(check: CheckRef): CheckResultV1 {
-  const kind = findCatalogEntry(check)?.kind ?? 'assertion';
+  const kind = kindOf(check);
   return noVerdictResult(check, kind, 'error', 'This lab does not run this check.', `The check ${checkRefKey(check)} is not offered by this lab, so it did not run.`, 0);
 }

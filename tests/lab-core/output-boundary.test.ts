@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { FIXTURE_REPOS_DIR } from '../../fixtures/manifest.ts';
 import { CHECK_INPUT_NOT_LOGGED } from '../../src/checks/catalog.ts';
+import { startCheckTime } from '../../src/lab/check-time.ts';
 import { DRAIN_NODE_ARGS, DRAIN_SIGNAL, DRAINED_EXIT_CODE } from '../../src/lab/executors/common.ts';
 import { createDockerExecutor } from '../../src/lab/executors/docker.ts';
 import type { DockerExecutor, DockerRunResult } from '../../src/lab/executors/docker.ts';
@@ -29,7 +30,7 @@ async function runApp(onSave: string, setup = '') {
   const source = readFileSync(file, 'utf8');
   expect(source).toContain(SAVED);
   writeFileSync(file, source.replace(SAVED, `${SAVED}${onSave}\n`).replace("'use strict';", `'use strict';\n${setup}`));
-  const result = await runFixtureInputs(dir, fakeWriters().writers, 10_000, new AbortController().signal);
+  const result = await runFixtureInputs(dir, fakeWriters().writers, 10_000, startCheckTime({ signal: new AbortController().signal }, 0));
   expectValidResult(result);
   return result;
 }

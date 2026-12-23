@@ -72,7 +72,7 @@ export const ok = (stdout = ''): DockerRunResult => ({ code: 0, stdout, stderr: 
  * A container CLI that keeps a set of "existing" containers and networks with their labels,
  * so listings and removals behave like Docker's. `answer` can override any command first.
  */
-export function stateDocker(answer?: (args: string[], opts: { signal?: AbortSignal }) => Promise<DockerRunResult | undefined> | DockerRunResult | undefined) {
+export function stateDocker(answer?: (args: string[], opts: { timeoutMs: number; signal?: AbortSignal }) => Promise<DockerRunResult | undefined> | DockerRunResult | undefined) {
   const calls: string[][] = [];
   const containers = new Map<string, Record<string, string>>();
   const networks = new Map<string, Record<string, string>>();
