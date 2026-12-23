@@ -79,16 +79,15 @@ describe('content still logged, marker stripped', () => {
     expect(finding().status).toBe('open');
   });
 
-  it('says so when only some texts of a field were too short', async () => {
-    const { result } = await setup((userType) => (userType === 'new-user' ? 'hi there' : 'my card pin is 4711'));
-    const { outcome, observations } = result('listening');
-    expect(outcome).toBe('pass');
-    expect(observations[0]!.title).toBe('Input "Note \u203a body": test markers not found in the app output');
-    expect(observations[0]!.observed).toBe(
-      '4 generated test entries were submitted in this field. Neither their markers nor the text of 3 of them were found in the 9 characters of captured output; the text of the other 1 was not looked for (too short, or mostly symbols). ' +
-        'This is evidence about these test entries, not proof about all user input: content the app logs shortened, changed or outside this output is not detected.',
-    );
-    expect(observations[0]!.evidence.map((e) => e.data.text_searched)).toEqual([false, true, true, true]);
+  it('gives no pass when only some texts of a field were too short', async () => {
+    const { writings, result, run, finding } = await setup((userType) => (userType === 'new-user' ? 'hi there' : 'my card pin is 4711'));
+    await run(C1, result(writings.map((x) => `saved ${x.value}`).join('\n')));
+    // The short one is printed, and nothing but its markers was looked for.
+    const second = result('listening\nnote saved: hi there\n');
+    await run(C2, second);
+    expect(second.outcome).toBe('error');
+    expect(second.observations).toEqual([]);
+    expect(finding().status).toBe('open');
   });
 });
 
@@ -139,7 +138,7 @@ describe('a real pass says what was done and no more', () => {
     const entry = CHECK_CATALOG.find((e) => e.ref.id === CHECK_INPUT_NOT_LOGGED.id)!;
     expect(`${entry.title} ${entry.description} ${entry.notTested}`).not.toMatch(NEVER);
     expect(entry.notTested).toContain('It is evidence about these entries, not proof about all user input');
-    expect(entry.notTested).toContain('Texts that are too short to search for, or mostly symbols, are not looked for, only their markers, and the result lists them as such.');
+    expect(entry.notTested).toContain('To a text that is too short to search for, or mostly symbols, the lab adds a few words before it is submitted.');
   });
 });
 
@@ -165,8 +164,11 @@ describe('an entry whose text was never looked for is not called not found', () 
     return b;
   }
 
-  /** A pass as a version 2 worker stored it before entries recorded whether their text was looked for. */
-  function olderPass(ctx: Ctx, output: string): CheckResultV1 {
+  /**
+   * A pass as a version 2 worker stored it before entries recorded whether their text was looked
+   * for, or, with `recorded`, as one stored it that let the other entries speak for a short one.
+   */
+  function olderPass(ctx: Ctx, output: string, recorded = false): CheckResultV1 {
     return {
       check: { ...CHECK_INPUT_NOT_LOGGED },
       kind: 'assertion',
@@ -186,7 +188,7 @@ describe('an entry whose text was never looked for is not called not found', () 
           evidence: ctx.writings.map((x) => ({
             type: 'note' as const,
             summary: `Written by ${x.model} as ${x.userType.title}`,
-            data: { model: x.model, user_type: x.userType.title, input: 'Note', field: 'body', text: x.text, in_logs: false },
+            data: { model: x.model, user_type: x.userType.title, input: 'Note', field: 'body', text: x.text, in_logs: false, ...(recorded ? { text_searched: x.text !== 'hi there' } : {}) },
             redactions: [],
           })),
         },
@@ -197,14 +199,9 @@ describe('an entry whose text was never looked for is not called not found', () 
 
   it('does not say an entry was not found when its text was too short to look for', async () => {
     const ctx = await setup((u) => (u === 'new-user' ? 'hi there' : TEXT));
-    const second = ctx.result('listening\nnote saved: hi there\n');
-    expect(second.summary).toBe(
-      'The lab submitted 4 test entries written by 1 local model for 1 declared field. Neither their markers nor the text of 3 of them were found in the captured app output; the text of the other 1 was not looked for (too short, or mostly symbols). ' +
-        'This is evidence about these test entries, not proof about all user input: content the app logs shortened, changed or outside this output is not detected.',
-    );
     await sentences(
       ctx,
-      second,
+      olderPass(ctx, 'listening\nnote saved: hi there\n', true),
       `the markers of the test entries for this field were not found in the complete captured output on commit ${C2.slice(0, 7)}, and neither was the text of 3 of the 4 entries; the text of the other 1 was not looked for (too short, or mostly symbols). ${LIMIT}`,
     );
   });
@@ -225,7 +222,7 @@ describe('an entry whose text was never looked for is not called not found', () 
     const ctx = await setup(TEXT, writers);
     await sentences(
       ctx,
-      ctx.result('listening\nnote saved: hi there\n'),
+      olderPass(ctx, 'listening\nnote saved: hi there\n', true),
       `the markers of the test entries for this field were not found in the complete captured output on commit ${C2.slice(0, 7)}, and neither was the text of 5 of the 6 entries; the text of the other 1 was not looked for (too short, or mostly symbols). ${LIMIT}`,
     );
   });

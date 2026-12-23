@@ -130,6 +130,8 @@ export interface Writing {
   field: string;
   /** The model's text as written, without the markers. */
   text: string;
+  /** The end of `text` when the lab added words to it, so that it could be looked for. */
+  addedText?: string;
   /** The full marker, at the end of the value. */
   marker: string;
   /** A short marker at the start of the value. */

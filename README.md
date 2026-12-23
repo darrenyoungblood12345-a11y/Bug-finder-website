@@ -408,10 +408,13 @@ Entries are dealt to the models field by field, so every configured model writes
 and each field gets text from several models; with fewer entries than models, the kinds of
 users come round again. Each entry is `bfm-<8 hex digits>`, the model's text, then
 `ref bfm-<16 hex digits>`: the short marker at the start survives an app that logs only the
-beginning of a value. Both markers are searched for in any case, as is the password. So are the
-first 24 characters of a text at least that long (as typed, form-encoded, percent-encoded or
-JSON-escaped), but words found without a marker prove nothing by themselves, because the app may
-print the same words on its own: they never count as a leak, and the entry is not evaluated.
+beginning of a value. Both markers are searched for in any case, as is the password. So is
+every run of 24 characters of the text, or all of a shorter text (as typed, form-encoded,
+percent-encoded or JSON-escaped). Runs that are mostly symbols are left out, and the result
+records how much of each text was looked for. To a text that is too short to search for the lab
+adds a few words before it submits it. Words found without a marker prove nothing by themselves,
+because the app may print the same words on its own: they never count as a leak, and the entry is
+not evaluated.
 What the app printed counts even when the sign-in was refused: a password or marker found then
 is still reported, and nothing else is evaluated.
 A password found in what the app printed before the lab sent the sign-in is reported as a
