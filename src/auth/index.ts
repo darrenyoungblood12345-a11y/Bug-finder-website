@@ -5,7 +5,7 @@ import { ConfigError, githubIssuer } from '../config.ts';
 import type { AppConfig } from '../config.ts';
 import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
-import { GitHubAuthRequiredError, NotInvitedError, ValidationError } from '../core/errors.ts';
+import { AccountNotConfirmedError, GitHubAuthRequiredError, NotInvitedError, ValidationError } from '../core/errors.ts';
 import type { AuthService, AuthenticatedRequest, Store } from '../core/ports.ts';
 import type { Session, User } from '../core/types.ts';
 import { API_TIMEOUT_MS, apiHeaders, githubUnavailable, requestUserToken, requireSecureEndpoint } from '../github/client.ts';
@@ -60,10 +60,10 @@ export function createAuthService(deps: { config: AppConfig; store: Store; clock
    * taking the last tester off the list must lock them out, not open the site.
    */
   const invited = (login: string): boolean => anyAccount || inviteList.has(login.toLowerCase());
+  const issuer = githubIssuer(config.github.apiBaseUrl);
   if (live) {
     // Users are matched by GitHub's numeric account id, which is only unique within one GitHub
     // instance. A database that met one instance must never take accounts from another.
-    const issuer = githubIssuer(config.github.apiBaseUrl);
     const bound = store.bindGitHubIssuer(issuer);
     if (bound !== issuer) {
       throw new ConfigError(
@@ -192,6 +192,9 @@ export function createAuthService(deps: { config: AppConfig; store: Store; clock
       const githubUser = await fetchGitHubUser(tokens.accessToken);
       // Checked before anything about the account is stored: no user row, no token.
       if (!invited(githubUser.login)) throw new NotInvitedError();
+      // The operator can correct the instance on record while this process still asks the wrong one,
+      // whose account numbers would then be matched to people of the right one.
+      if (store.bindGitHubIssuer(issuer) !== issuer) throw new AccountNotConfirmedError('This site is being moved to the right GitHub address and has to be restarted first. Please try again later.');
       const displayName = (githubUser.name?.trim() || githubUser.login).slice(0, 100);
       const user = store.upsertGitHubUser({ githubUserId: githubUser.id, login: githubUser.login, displayName });
       vault.save(user.id, tokens);
