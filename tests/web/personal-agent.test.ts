@@ -404,6 +404,7 @@ describe('personal agent: who answers', () => {
     ['no agent host', { ...FIXTURE, mode: 'live' }, 'Personal agents are not set up on this site: answers come straight from the records', 'records'],
     ['ready', READY, 'Your own personal agent is available. It covers all of your projects and keeps its memory for you alone.', 'agent'],
     ['pending', { ...READY, agent: 'pending' }, 'Your own personal agent will be set up when you ask your first question. It covers all of your projects', 'agent'],
+    ['unchecked', { ...READY, agent: 'unchecked' }, 'Your questions go to your own personal agent. Whether it can answer is checked when you ask; if it cannot, the records answer.', 'agent'],
     ['agent unavailable', { ...READY, available: false, agent: 'unavailable' }, `The agent host is reachable, but your personal agent is not ready. ${STILL_TRIED}`, 'doubtful'],
     ['gateway unavailable', { ...READY, available: false, agent: 'unavailable', gateway: false }, `Your personal agent looks unavailable right now. ${STILL_TRIED}`, 'doubtful'],
     ['pending behind an unavailable gateway', { ...READY, available: false, agent: 'pending', gateway: false }, `Your personal agent looks unavailable right now. ${STILL_TRIED}`, 'doubtful'],

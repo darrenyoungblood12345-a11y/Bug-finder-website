@@ -531,8 +531,10 @@ export interface AgentDirectory {
   /**
    * Whether this user's agent for this project can answer, told apart from whether the agent
    * host's gateway is reachable. Never creates anything and never throws. `agent` is "ready"
-   * when the agent is served and can be used now, "pending" when it does not exist yet but
-   * the agent manager is reachable to create it on the first question, else "unavailable".
+   * when it passed every check before its last question and nothing speaks against it now,
+   * "pending" when it does not exist yet but the agent manager is reachable to create it on the
+   * first question, "unchecked" when it exists and only a question will show whether it can
+   * answer, else "unavailable".
    */
   readiness?(userId: string, projectId: string): Promise<AgentReadiness>;
   /**
@@ -559,7 +561,7 @@ export interface AgentDirectory {
 
 export interface AgentReadiness {
   gateway: boolean;
-  agent: 'ready' | 'pending' | 'unavailable';
+  agent: 'ready' | 'pending' | 'unchecked' | 'unavailable';
 }
 
 // =======================================================================================

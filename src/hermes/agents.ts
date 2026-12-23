@@ -65,6 +65,8 @@ const RETRY_FIRST_MS = 1000;
 const RETRY_MAX_MS = 60_000;
 /** No site is still following a run after this long: MODEL_TIMEOUT_MS is an hour at most. */
 const NO_SITE_FOLLOWS_MS = 2 * 3_600_000;
+/** An agent that could not be prepared for its last question counts as not ready for this long, unless a question succeeds. After that nobody knows. */
+const FAILED_LATELY_MS = 5 * 60_000;
 /** Whom the site's own turns with an agent count for. No user has this id. */
 const SITE_ITSELF = '';
 
@@ -114,6 +116,8 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
   /** Agents this process has seen the manager confirm. Not relied on with containers, where one may have stopped since. */
   const ensured = new Set<string>();
   const inFlight = new Map<string, Promise<boolean>>();
+  /** How the last question to each agent fared, up to where the agent had passed every check: whether it did, and when. */
+  const prepared = new Map<string, { ok: boolean; at: number }>();
   const line = createAgentLine({ agent: MAX_IN_LINE_PER_AGENT, user: MAX_IN_LINE_PER_USER, site: MAX_IN_LINE_ON_SITE });
   const waitMs = options.waitMs ?? options.model.timeoutMs;
   /** Aborted once, when the site stops: the run in progress is then given up on and stopped. */
@@ -273,9 +277,21 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
   }
 
   /**
+   * What the page may say of an agent that nothing speaks against. What can be asked without
+   * starting or writing anything does not show whether the agent can be prepared for a question,
+   * which can fail for this one agent alone. So it is called ready when that worked the last time.
+   */
+  function byLastQuestion(where: Address): AgentReadiness['agent'] {
+    const last = prepared.get(recordedAs(where));
+    if (last?.ok) return 'ready';
+    return last && Date.now() - last.at < FAILED_LATELY_MS ? 'unavailable' : 'unchecked';
+  }
+  const failedLately = (where: Address) => byLastQuestion(where) === 'unavailable';
+
+  /**
    * Whether one agent can answer now. A question first asks the manager to confirm the agent
-   * unless this process already has, so an agent the gateway serves is ready only when that
-   * confirmation is done or the manager is reachable. Nothing is created here.
+   * unless this process already has, so for one it has not confirmed the manager must be
+   * reachable. Nothing is created here.
    *
    * This runs on every assistant page load, so it is bounded as a whole: the gateway's
    * separation check, the agent's toolsets and the manager's health are asked at the same
@@ -309,9 +325,9 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
       if ((await apart) !== 'yes') return { gateway: false, agent: 'unavailable' };
       gatewaySeen = true;
       const tools = await toolsets;
-      if (tools === 'missing') return { gateway: true, agent: (await manager) ? 'pending' : 'unavailable' };
+      if (tools === 'missing') return { gateway: true, agent: (await manager) && !failedLately(where) ? 'pending' : 'unavailable' };
       if (tools === 'refused') return { gateway: true, agent: 'unavailable' };
-      return { gateway: true, agent: ensured.has(name) || (await manager) ? 'ready' : 'unavailable' };
+      return { gateway: true, agent: ensured.has(name) || (await manager) ? byLastQuestion(where) : 'unavailable' };
     };
 
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -328,7 +344,8 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
   /**
    * With containers, a page load must not start one. So the manager is asked two things that
    * start nothing: whether it could serve a question now, and whether this agent was set up
-   * before. The checks of the gateway itself are made when a question is asked.
+   * before. The checks of the gateway itself are made when a question is asked, so before the
+   * first one of this process an agent that was set up is unchecked.
    */
   async function containerReadiness(where: Address): Promise<AgentReadiness> {
     const signal = AbortSignal.timeout(checkTimeoutMs);
@@ -356,7 +373,7 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
       managerSeen = true;
       const known = await setUp;
       if (known === null) return { gateway: true, agent: 'unavailable' };
-      return { gateway: true, agent: known ? 'ready' : 'pending' };
+      return { gateway: true, agent: known || failedLately(where) ? byLastQuestion(where) : 'pending' };
     };
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<AgentReadiness>((resolve) => {
@@ -375,7 +392,23 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
     const { name } = where;
     const inner = gatewayClient(where);
 
+    /** Asks, and notes for the readiness of this agent whether it could be prepared. What becomes of the answer says nothing about that. */
     async function ask(request: ModelChatRequest): Promise<ModelChatResponse> {
+      let passed = false;
+      const note = (ok: boolean) => {
+        passed = ok;
+        prepared.set(recordedAs(where), { ok, at: Date.now() });
+      };
+      try {
+        return await prepareAndAsk(request, () => note(true));
+      } catch (error) {
+        const refused = error instanceof AgentHttpError && error.status !== 429;
+        if ((!passed || refused) && !(error instanceof AgentBusyError) && !request.signal?.aborted) note(false);
+        throw error;
+      }
+    }
+
+    async function prepareAndAsk(request: ModelChatRequest, passed: () => void): Promise<ModelChatResponse> {
       let fresh: boolean;
       if (where.container === null) {
         await requireSeparation(null);
@@ -390,6 +423,7 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
       for (let attempt = 1; ; attempt++) {
         try {
           await requireMemoryOnly(where);
+          passed();
           return await inner.chat(request);
         } catch (error) {
           if (!(error instanceof AgentHttpError) || request.signal?.aborted) throw error;

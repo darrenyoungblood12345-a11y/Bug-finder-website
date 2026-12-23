@@ -32,7 +32,7 @@ describe('agent readiness time bound', () => {
     // Each call takes 150 ms; one after another they would need 450 ms, past the 300 ms bound.
     const agents = directory(slow(host, 150), 300);
     const started = Date.now();
-    expect(await agents.readiness!('usr_alice', 'prj_shop')).toEqual({ gateway: true, agent: 'ready' });
+    expect(await agents.readiness!('usr_alice', 'prj_shop')).toEqual({ gateway: true, agent: 'unchecked' });
     expect(Date.now() - started).toBeLessThan(290);
   });
 
