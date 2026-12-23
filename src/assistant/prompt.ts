@@ -1,7 +1,7 @@
 import { catalogTitle } from '../checks/catalog.ts';
 import type { ModelClient, Store } from '../core/ports.ts';
 import type { AssistantMessage, Project, ProjectNote, RunReport } from '../core/types.ts';
-import { UNCONFIRMED_NOTE, shownOutcome, shownStatus, weakResolution } from './shown.ts';
+import { UNCONFIRMED_NOTE, shownOutcome, shownStatus } from './shown.ts';
 import type { SummaryLine } from './summary.ts';
 
 /** The rules for every answer from the records, whether about one project or several. */
@@ -85,7 +85,6 @@ export function findingRecords(store: Store, userId: string, projectId: string) 
     const full = store.getFinding(userId, f.id);
     if (!full || full.finding.projectId !== projectId) return [];
     const { finding, events } = full;
-    const weakResult = weakResolution(store, userId, full);
     return [
       {
         id: finding.id,
@@ -98,7 +97,6 @@ export function findingRecords(store: Store, userId: string, projectId: string) 
         lastSeenRunId: finding.lastSeenRunId,
         lastSeenCommit: finding.lastSeenCommitSha,
         resolvedRunId: finding.resolvedRunId,
-        ...(weakResult ? { weakResult } : {}),
         events: events.map((e) => ({ type: e.type, runId: e.runId, detail: e.detail, at: e.createdAt })),
       },
     ];

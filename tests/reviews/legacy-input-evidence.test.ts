@@ -3,7 +3,7 @@ import { CHECK_INPUT_NOT_LOGGED } from '../../src/checks/catalog.ts';
 import type { CheckResultV1 } from '../../src/lab/contract.ts';
 import { evidenceReader, projectFinding, relationLookup } from '../../src/reviews/ledger.ts';
 import { reconcileCompletedRun } from '../../src/reviews/reconcile.ts';
-import { C1, C2, C3, cookieResult, eventsOf, scriptedLab, service, token, world } from './helpers.ts';
+import { C1, C2, C3, cookieResult, eventsOf, scriptedLab, service, testEntry, token, world } from './helpers.ts';
 
 const BODY = 'input:/notes:body';
 const TITLE = 'input:/notes:title';
@@ -12,6 +12,7 @@ function input(version: string, outcome: 'pass' | 'fail', key: string): CheckRes
   const result = cookieResult(outcome);
   result.check = ref(version);
   result.observations[0]!.key = key;
+  result.observations[0]!.evidence = [testEntry({ in_logs: outcome === 'fail' })];
   return result;
 }
 function mixed(version: string): CheckResultV1 {
@@ -58,14 +59,14 @@ describe('legacy input evidence', () => {
     expect(reviews.compareRuns(base.userId, base.id, head.id)!.checks[0]!.observations.find(o => o.key === BODY)!.change).toBe('not_evaluated');
   });
 
-  it('accepts a v1 satisfied observation in a passing result', () => {
+  it('does not use a v1 pass as a fix either: it could miss output that was cut off', () => {
     const { w, reviews, run } = setup();
     const base = run(C1, input('1', 'fail', BODY));
     const head = run(C2, input('1', 'pass', BODY));
     const finding = w.store.findFinding(w.shop.id, CHECK_INPUT_NOT_LOGGED.id, BODY)!;
-    expect(finding.status).toBe('verified_fixed');
-    expect(finding.resolvedRunId).toBe(head.id);
-    expect(reviews.compareRuns(w.alex.id, base.id, head.id)!.checks[0]!.observations.find(o => o.key === BODY)!.change).toBe('fixed');
+    expect(finding).toMatchObject({ status: 'open', resolvedRunId: null });
+    expect(eventsOf(w.store, w.alex.id, finding.id).at(-1)).toMatchObject({ type: 'not_evaluated', detail: expect.stringContaining('without having read all of the output') });
+    expect(reviews.compareRuns(w.alex.id, base.id, head.id)!.checks[0]!.observations.find(o => o.key === BODY)!.change).toBe('not_evaluated');
   });
 
   it('continues to trust v2 mixed results for the satisfied field and the violated field', () => {

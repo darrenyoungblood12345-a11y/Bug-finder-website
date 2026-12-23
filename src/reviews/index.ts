@@ -18,8 +18,9 @@ import type { AccessRecheck, CatalogEntry, GitHubProvider, LabAdapter, NewRun, R
 import type { CommitRelation, Mode, ModelUsage, Project, Run, User } from '../core/types.ts';
 import { compareReports } from './compare.ts';
 import { LOST_JOB_WAIT_HOURS } from './lab-wait.ts';
+import { FINDING_RULE } from './ledger.ts';
 import { createRelationResolver } from './relations.ts';
-import { observedCommitsSinceResolved, reconcileCompletedRun, reconcileFailedRun } from './reconcile.ts';
+import { observedCommitsSinceResolved, reconcileCompletedRun, reconcileFailedRun, settleProject } from './reconcile.ts';
 
 export interface ReviewLogger {
   info(msg: string): void;
@@ -190,7 +191,12 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
   const clock = deps.clock ?? systemClock;
   const logger = deps.logger ?? silentLogger;
   const now = (): string => clock.now().toISOString();
-  const relations = createRelationResolver({ store, github, logger });
+  const relations = createRelationResolver({ store, github, logger, now: () => clock.now().getTime() });
+  const warn = (message: string): void => logger.warn(`reviews: ${message}`);
+  /** Brings the findings of one project in line with what is stored, all of them or, if that fails, none. */
+  const settle = (project: Pick<Project, 'id' | 'userId'>): void => store.transaction(() => settleProject(store, project, warn), { immediate: true });
+  /** Whether every project was given a turn to ask what its findings wait for, since this process started. */
+  let everyProjectWaits = false;
 
   /*
    * Snapshots go by their digest, and runs of the same commit can share one (those recorded by an
@@ -675,7 +681,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       const current = store.getRunUnscoped(run.id);
       if (!current || current.state === 'complete' || current.state === 'failed' || current.reconciled) return null;
       store.saveRunResults(run.id, status.results ?? []);
-      reconcileCompletedRun(store, current);
+      reconcileCompletedRun(store, current, warn);
       return store.updateRun(run.id, {
         state: 'complete',
         reconciled: true,
@@ -846,6 +852,30 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       const run = store.getRun(userId, runId);
       if (!run || run.mode !== mode) return null;
       return syncSerialized(run);
+    },
+
+    settleFindings(options: { userId?: string; budgetMs?: number } = {}): void {
+      try {
+        const until = performance.now() + (options.budgetMs ?? Infinity);
+        for (const project of store.listProjectsWithFindings({ userId: options.userId, notSettledUnder: FINDING_RULE })) {
+          settle(project);
+          if (performance.now() >= until) break;
+        }
+      } catch (err) {
+        logger.error(`reviews: the stored findings could not be brought in line with their evidence: ${errorLabel(err)}`);
+      }
+    },
+
+    async catchUp(): Promise<void> {
+      try {
+        if (!everyProjectWaits) {
+          for (const project of store.listProjectsWithFindings()) if (project.mode === mode) relations.catchUpLater(project, 0);
+          everyProjectWaits = true;
+        }
+        await relations.catchUp(settle);
+      } catch (err) {
+        logger.error(`reviews: the questions stored findings wait for could not be asked: ${errorLabel(err)}`);
+      }
     },
 
     async syncActiveRuns(): Promise<void> {

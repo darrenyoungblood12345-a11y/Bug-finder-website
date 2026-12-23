@@ -50,14 +50,18 @@ personal agent, answers questions about all of the user's projects together.
    flag. `skipped`, `unsupported`, `error` and a failed job are shown as such and never
    counted as a pass. A missing check is not a fix.
 3. **A finding is `verified_fixed` only** when one run of the same check reported the item
-   satisfied (a pass that did not report it says nothing about it, and neither does a session-cookie
-   pass whose evidence does not show a confirmed sign-in) on a commit that descends, as confirmed by GitHub, from every commit
+   satisfied (a pass that did not report it says nothing about it, and neither does a result whose
+   evidence does not show that the item was looked at, see `whyUnproven`) on a commit that descends, as confirmed by GitHub, from every commit
    where the problem was observed. A run on one of those commits, or on a commit whose
    relation to any of them is unknown, resolves nothing. The status is projected from all
    stored results, so it does not depend on the order runs finish in; when several runs
    qualify, the earliest one is the resolving run. A source suspicion is `no_longer_flagged`
    under the same rule, and only when that review's coverage shows that the flagged file was
    read. A comparison never calls a pair "Verified fixed" while the finding itself is open.
+   This holds for every stored finding: `FINDING_RULE` in `src/reviews/ledger.ts` is the version of
+   the rule, and `settled_findings` in the database says under which one a project's findings were
+   last brought in line. The site does that at its start for every project that is not up to date,
+   and withdraws a resolution that nothing on record supports. Raise the version with the rule.
 4. **Secrets stay on the trusted server.** GitHub tokens are encrypted at rest and never
    reach the browser, the lab, a model prompt or a log line. What the lab itself puts in
    evidence never holds the values of cookies it received or its synthetic password. App output

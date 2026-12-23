@@ -1,9 +1,10 @@
 import { NON_VERDICT_OUTCOMES, checkRefKey } from '../lab/contract.ts';
 import { catalogTitle, CHECK_INPUT_NOT_LOGGED, CHECK_SESSION_COOKIE_HTTPONLY } from '../checks/catalog.ts';
+import { entriesOf, inputEvidence } from '../checks/input-evidence.ts';
 import type { Store } from '../core/ports.ts';
-import type { CheckResultWithObservations, CommitRelation, EvidenceRecord, Finding, FindingEvent, FindingEventType, FindingKind, FindingStatus, Run } from '../core/types.ts';
-import { blockerFor, evidenceReader, isProblemObservation, isUnconfirmedSession, observationPath, problemCommits, project, relationLookup, sessionConfirmed, speaksForItem } from './ledger.ts';
-import type { EvidenceReader, Projection, Sample } from './ledger.ts';
+import type { CheckResultWithObservations, Finding, FindingEvent, FindingEventType, FindingKind, FindingStatus, Project, Run, RunReport } from '../core/types.ts';
+import { FINDING_RULE, blockerFor, evidenceReader, hasVerdict, isProblemObservation, isUnconfirmedSession, observationPath, projectSamples, relationLookup, sessionCheckOf, speaksForItem, whyUnproven } from './ledger.ts';
+import type { EvidenceReader, Projection, Relation, Sample } from './ledger.ts';
 import { clause, outcomeWords, shortSha } from './text.ts';
 
 const OBSERVED_EVENTS: ReadonlySet<FindingEventType> = new Set<FindingEventType>(['opened', 'observed_again', 'reopened']);
@@ -19,8 +20,18 @@ export const RESOLVED_EVENTS: ReadonlySet<FindingEventType> = new Set<FindingEve
 export function observedCommitsSinceResolved(store: Store, userId: string, finding: Finding): string[] {
   const events = store.getFinding(userId, finding.id)?.events ?? [];
   let start = 0;
+  // Where it was before the finding was resolved: a resolution that was withdrawn ended nothing.
+  let before: number | null = null;
   events.forEach((event, index) => {
-    if (RESOLVED_EVENTS.has(event.type)) start = index + 1;
+    if (RESOLVED_EVENTS.has(event.type)) {
+      before ??= start;
+      start = index + 1;
+    } else if (event.type === 'resolution_withdrawn') {
+      start = before ?? start;
+      before = null;
+    } else if (event.type === 'reopened') {
+      before = null;
+    }
   });
   const shas: string[] = [];
   const runShas = new Map<string, string | null>();
@@ -39,24 +50,36 @@ function openFindingsOf(store: Store, projectId: string, checkId: string): Findi
   return store.listFindingsForProject(projectId).filter((f) => f.checkId === checkId && f.status === 'open');
 }
 
-type Relation = (baseSha: string, headSha: string) => CommitRelation;
-
-/** Projections of one reconciliation, computed once per item: the evidence does not change inside it. */
-function projector(reader: EvidenceReader, relation: Relation) {
-  const cache = new Map<string, Projection>();
-  return (checkId: string, key: string): { samples: Sample[]; projection: Projection } => {
-    const samples = reader.samples(checkId, key);
-    const id = `${checkId}\u0000${key}`;
-    let projection = cache.get(id);
-    if (!projection) {
-      projection = project(samples, relation);
-      cache.set(id, projection);
-    }
-    return { samples, projection };
-  };
+/** What the findings of one project are worked out from. Everything is read once: the evidence does not change meanwhile. */
+interface Records {
+  store: Store;
+  project: Pick<Project, 'id' | 'userId'>;
+  reader: EvidenceReader;
+  relation: Relation;
+  report(runId: string): RunReport | null;
+  projectionOf(finding: Finding): { samples: Sample[]; projection: Projection };
 }
 
-type Projector = ReturnType<typeof projector>;
+function recordsOf(store: Store, project: Pick<Project, 'id' | 'userId'>, current: Run | null = null): Records {
+  const reader = evidenceReader(store, project.id, current);
+  const relation = relationLookup(store, project.id);
+  // One report at a time is kept: the findings of a project tend to rest on the same run.
+  let latest: { runId: string; report: RunReport | null } | null = null;
+  return {
+    store,
+    project,
+    reader,
+    relation,
+    report(runId) {
+      if (latest?.runId !== runId) latest = { runId, report: store.getRunReportUnscoped(runId) };
+      return latest.report;
+    },
+    projectionOf(finding) {
+      const samples = reader.samples(finding.checkId, finding.key);
+      return { samples, projection: projectSamples(store, samples, finding, relation) };
+    },
+  };
+}
 
 /**
  * Updates findings from the stored results of a finished run. Must run inside a store
@@ -64,15 +87,12 @@ type Projector = ReturnType<typeof projector>;
  * of its stored evidence (see ledger.ts), so the outcome does not depend on the order results
  * arrive in, and a commit relation learned since an earlier run counts as soon as it is known.
  */
-export function reconcileCompletedRun(store: Store, run: Run): void {
+export function reconcileCompletedRun(store: Store, run: Run, warn: Warn = () => undefined): void {
   const report = store.getRunReportUnscoped(run.id);
   if (!report) return;
   const short = shortSha(run.commitSha);
   const requested = new Set(run.checksRequested.map(checkRefKey));
-  const reader = evidenceReader(store, run.projectId, run);
-  const relation = relationLookup(store, run.projectId);
-  const projectionOf = projector(reader, relation);
-  const settled = new Map<string, string>();
+  const records = recordsOf(store, { id: run.projectId, userId: run.userId }, run);
 
   for (const result of report.checks) {
     // A result for a check this run never asked for is never evidence of anything.
@@ -90,12 +110,11 @@ export function reconcileCompletedRun(store: Store, run: Run): void {
         });
       }
     } else {
-      reconcileVerdict(store, run, result, title, short, projectionOf, relation);
+      reconcileVerdict(records, run, result, title, short);
     }
-    settled.set(result.checkId, title);
   }
   // Only once every result has opened its findings: one of them may already have its fix stored.
-  for (const [checkId, title] of settled) settleProjections(store, run, checkId, title, projectionOf);
+  settleRecords(records, warn);
 }
 
 const RESOLVED_STATUS: Record<FindingKind, Exclude<FindingStatus, 'open'>> = {
@@ -111,55 +130,36 @@ function mixedInput(result: Pick<CheckResultWithObservations, 'checkId' | 'outco
   return result.checkId === CHECK_INPUT_NOT_LOGGED.id && result.outcome === 'fail';
 }
 
-/**
- * What a satisfied item of the input-logging check rests on, for every sentence that calls it a
- * fix: the check looks for what the lab itself submitted, so it never speaks for all user input.
- * `evidence` is what is stored with the item's satisfied observation: one note per test entry,
- * whose `text_searched` says whether its text was looked for besides its markers. Notes from a
- * worker older than that field do not have it, and such a worker did not look for short texts.
- */
-export function inputEvidence(key: string, checkVersion: string, commit: string, evidence: ReadonlyArray<Pick<EvidenceRecord, 'type' | 'data'>>): string {
-  const password = key === 'sign-in-password';
-  const what = password ? 'the synthetic sign-in password' : 'the test entry for this field';
-  const limit = `This is evidence about ${password ? 'the test sign-in' : 'the test entries'}, not proof about all user input.`;
-  // Version 1 did not make sure that it had read all of the output.
-  if (checkVersion === '1') return `version 1 of this check did not find ${what} in the output it read on commit ${commit}, and it could miss output that was cut off. ${limit}`;
-  const output = `in the complete captured output on commit ${commit}`;
-  const caveat = `${limit} Content that the app logs shortened or changed is not detected by this check.`;
-  const entries = evidence.filter((e) => e.type === 'note');
-  const searched = entries.filter((e) => e.data.text_searched === true).length;
-  if (password || (entries.length > 0 && searched === entries.length)) return `${what} was not found ${output}. ${caveat}`;
-  const markers = `the markers of the test entries for this field were not found ${output}`;
-  if (entries.length === 0 || entries.some((e) => typeof e.data.text_searched !== 'boolean')) {
-    return `${markers}; this result comes from a lab version that did not look for short texts and did not record which texts it looked for, so a text printed without its marker may have been missed. ${caveat}`;
-  }
-  return `${markers}, and neither was the text of ${searched} of the ${entries.length} entries; the text of the other ${entries.length - searched} was not looked for (too short, or mostly symbols). ${caveat}`;
-}
-
 /** What an assertion must have done to count for an item. A pass that proves less can be on record, so "passed" alone would say too much. */
 function provenWords(checkId: string): string {
   if (checkId === CHECK_INPUT_NOT_LOGGED.id) return 'reported this item satisfied';
   return checkId === CHECK_SESSION_COOKIE_HTTPONLY.id ? 'passed with a confirmed sign-in' : 'passed';
 }
 
-/** The evidence stored with the observation a sample rests on; the ledger's samples do not carry it. */
-function storedEvidence(store: Store, by: Sample): EvidenceRecord[] {
-  const result = store.getRunReportUnscoped(by.run.id)?.checks.find((c) => c.id === by.result.id);
-  return result?.observations.find((o) => o.id === by.observation?.id)?.evidence ?? [];
+/** The stored observation a sample rests on, with its evidence; the ledger's samples do not carry that. */
+function storedObservation(records: Records, by: Sample) {
+  const result = records.report(by.run.id)?.checks.find((c) => c.id === by.result.id);
+  return result?.observations.find((o) => o.id === by.observation?.id) ?? null;
+}
+
+/** What a satisfied item of the input-logging check rests on, by the evidence stored with it. */
+function inputEvidenceOf(records: Records, by: Sample): string {
+  return inputEvidence(by.observation?.key ?? '', by.result.checkVersion, shortSha(by.run.commitSha), storedObservation(records, by)?.evidence ?? []);
 }
 
 /** The event text for a finding resolved by `by`; true because `by` descends from every problem commit. */
-function resolvedDetail(store: Store, kind: FindingKind, title: string, by: Sample, projection: Projection): string {
+function resolvedDetail(records: Records, kind: FindingKind, title: string, by: Sample, projection: Projection): string {
   const short = shortSha(by.run.commitSha);
-  const seenOn = problemCommits(projection).map(shortSha).join(', ');
+  const seenOn = projection.commits.map(shortSha).join(', ');
   return kind === 'failed_assertion'
     ? by.result.checkId === CHECK_INPUT_NOT_LOGGED.id
-      ? `The check "${title}" reported this item satisfied on commit ${short}, a descendant of every commit where this item failed (${seenOn}), so this is verified fixed. The evidence: ${inputEvidence(by.observation?.key ?? '', by.result.checkVersion, short, storedEvidence(store, by))}`
+      ? `The check "${title}" reported this item satisfied on commit ${short}, a descendant of every commit where this item failed (${seenOn}), so this is verified fixed. The evidence: ${inputEvidenceOf(records, by)}`
       : `The check "${title}" passed on commit ${short}, a descendant of every commit where it failed (${seenOn}), so this is verified fixed.`
     : `The check "${title}" did not flag this on commit ${short}, a descendant of every commit where it was flagged (${seenOn}), and ${by.observation?.status === 'satisfied' ? 'reported it satisfied' : 'its result shows the file was reviewed'}; it is no longer flagged, which does not prove the problem is gone.`;
 }
 
-function reconcileVerdict(store: Store, run: Run, result: CheckResultWithObservations, title: string, short: string, projectionOf: Projector, relation: Relation): void {
+function reconcileVerdict(records: Records, run: Run, result: CheckResultWithObservations, title: string, short: string): void {
+  const { store, relation } = records;
   const kind: FindingKind = result.kind === 'assertion' ? 'failed_assertion' : 'source_suspicion';
   const seenKeys = new Set<string>();
 
@@ -190,7 +190,7 @@ function reconcileVerdict(store: Store, run: Run, result: CheckResultWithObserva
       });
       continue;
     }
-    const { projection } = projectionOf(result.checkId, existing.key);
+    const { projection } = records.projectionOf(existing);
     // The latest created run that observed the problem is the last one that saw it: a run
     // imported late never moves "last seen" (or the title and severity) back to older evidence.
     const isLatest = projection.problems.at(-1)?.run.id === run.id;
@@ -210,7 +210,7 @@ function reconcileVerdict(store: Store, run: Run, result: CheckResultWithObserva
         type: 'observed_again',
         detail: `"${observation.title}" ${word} on commit ${short}, but commit ${shortSha(by.run.commitSha)}, where the check "${title}" ${existing.kind === 'failed_assertion' ? (mixedInput(by.result) ? 'reported this item satisfied' : 'passed') : 'did not flag it'}, descends from it and from every other commit where it ${word}, so the finding stays ${resolvedWords(existing.kind)}.`,
       });
-      recordResolver(store, run.userId, existing, title, by, projection);
+      recordResolver(records, existing, by, projection);
     } else {
       store.updateFinding(existing.id, { ...seen, status: 'open', resolvedRunId: null });
       store.addFindingEvent({
@@ -227,28 +227,30 @@ function reconcileVerdict(store: Store, run: Run, result: CheckResultWithObserva
     const satisfied = own?.status === 'satisfied' ? own : null;
     if (finding.kind === 'failed_assertion' && !speaksForItem(result, own, null)) {
       // A pass can be read as a fix, so the history says why it is not one for this item.
+      const unproven = whyUnproven(result, own);
       if (result.checkId === CHECK_INPUT_NOT_LOGGED.id || result.outcome === 'pass') {
         store.addFindingEvent({
           findingId: finding.id, projectId: run.projectId, runId: run.id, observationId: null,
           type: 'not_evaluated',
           detail: isUnconfirmedSession(result, own)
             ? `The check "${title}" passed on commit ${short}, but its result does not show that the sign-in was confirmed (an older lab worker did not check that), so this finding was not evaluated and stays open.`
-            : `The check "${title}" did not report a satisfied observation for this item on commit ${short}, so this finding was not evaluated and stays open.`,
+            : unproven !== null
+              ? `The check "${title}" reported this item satisfied on commit ${short}, but ${unproven}, so this finding was not evaluated and stays open.`
+              : `The check "${title}" did not report a satisfied observation for this item on commit ${short}, so this finding was not evaluated and stays open.`,
         });
       }
       continue;
     }
     if (finding.kind === 'source_suspicion' && result.outcome !== 'flagged' && result.outcome !== 'nothing_flagged') continue;
 
-    const { samples, projection } = projectionOf(result.checkId, finding.key);
-    if (projection.problems.length === 0) continue;
-    const head = samples.find((s) => s.result.id === result.id) ?? { run, result, observation: own ? { ...own, path: observationPath(own), sessionConfirmed: sessionConfirmed(own) } : null };
+    const { samples, projection } = records.projectionOf(finding);
+    const head = samples.find((s) => s.result.id === result.id) ?? { run, result, observation: own ? { ...own, path: observationPath(own), sessionCheck: sessionCheckOf(own.evidence), testEntries: entriesOf(own.evidence) } : null };
     const base = { findingId: finding.id, projectId: run.projectId, runId: run.id, observationId: satisfied?.id ?? null };
     if (projection.resolver?.run.id === run.id) {
-      recordResolver(store, run.userId, finding, title, projection.resolver, projection);
+      recordResolver(records, finding, projection.resolver, projection);
       continue;
     }
-    if (projection.resolved) continue; // resolved by an earlier run; recorded by settleProjections
+    if (projection.resolved) continue; // resolved by an earlier run; recorded by settleRecords
     const blocker = blockerFor(projection, head, relation);
     if (!blocker) continue;
     const verb = finding.kind === 'failed_assertion' ? (mixedInput(result) ? 'reported this item satisfied' : 'passed') : 'did not flag this';
@@ -256,7 +258,7 @@ function reconcileVerdict(store: Store, run: Run, result: CheckResultWithObserva
       store.addFindingEvent({
         ...base,
         type: 'not_evaluated',
-        detail: `The check "${title}" did not flag this on commit ${short}, but its result does not show that ${blocker.uncoveredPath} was reviewed in full, so this finding was not evaluated and stays open.`,
+        detail: `The check "${title}" did not flag this on commit ${short}, but ${unreadWords(store, head, blocker.uncoveredPath)}, so this finding was not evaluated and stays open.`,
       });
     } else if (blocker.relation === 'identical') {
       store.addFindingEvent({
@@ -279,50 +281,168 @@ function reconcileVerdict(store: Store, run: Run, result: CheckResultWithObserva
   }
 }
 
-/** The run the finding's history says resolves it now; null when it was never resolved, or reopened since. */
+/** Why a source review that did not mention a file is no answer about it. */
+function unreadWords(store: Store, by: Sample, path: string): string {
+  const known = store.listArchiveFiles(by.result.projectId).find((f) => f.commitSha === by.run.commitSha && f.path === path)?.state;
+  if (known === 'left_out') return `the archive it read may have been made without ${path} (export-ignore in .gitattributes, or a submodule)`;
+  if (known === 'unknown') return `GitHub could not say yet whether the archive it read had ${path}`;
+  return `its result does not show that ${path} was reviewed in full`;
+}
+
+/** The event that says what resolves the finding now; null when it was never resolved, or opened again since. */
+function resolutionInHistory(events: FindingEvent[]): FindingEvent | null {
+  const last = events.findLast((e) => RESOLVED_EVENTS.has(e.type) || e.type === 'reopened' || e.type === 'resolution_withdrawn');
+  return last && RESOLVED_EVENTS.has(last.type) ? last : null;
+}
+
+/** The run the finding's history says resolves it now; null when it was never resolved, or opened again since. */
 export function resolverInHistory(events: FindingEvent[]): string | null {
-  const last = events.findLast((e) => RESOLVED_EVENTS.has(e.type) || e.type === 'reopened');
-  return last && last.type !== 'reopened' ? last.runId : null;
+  return resolutionInHistory(events)?.runId ?? null;
 }
 
 /**
  * The only place that sets a finding's resolving run. The status, the run and the event that
  * names it are written together (inside the caller's transaction), so the latest resolving
- * event always names the run the finding points at. Does nothing when both already say so;
- * a finding whose run was once moved without an event gets the missing event.
+ * event always names the run the finding points at. Does nothing when both already say so; when
+ * only one of them does (an earlier version could move the run without an event), the other is
+ * brought in line. An event about the input-logging check that says something else than the
+ * evidence now reads as is followed by one that says what it shows.
  */
-function recordResolver(store: Store, userId: string, finding: Finding, title: string, by: Sample, projection: Projection): void {
-  const recorded = finding.status === 'open' ? null : resolverInHistory(store.getFinding(userId, finding.id)?.events ?? []);
-  if (finding.status !== 'open' && finding.resolvedRunId === by.run.id && recorded === by.run.id) return;
-  const replaced = recorded !== by.run.id ? recorded : null;
-  store.updateFinding(finding.id, { status: RESOLVED_STATUS[finding.kind], resolvedRunId: by.run.id });
+function recordResolver(records: Records, finding: Finding, by: Sample, projection: Projection): void {
+  const { store, project } = records;
+  const type = RESOLVED_STATUS[finding.kind];
+  const last = resolutionInHistory(store.getFinding(project.userId, finding.id)?.events ?? []);
+  const named = last !== null && last.runId === by.run.id && last.type === type;
+  if (finding.status !== type || finding.resolvedRunId !== by.run.id) store.updateFinding(finding.id, { status: type, resolvedRunId: by.run.id });
+  const misworded = named && by.result.checkId === CHECK_INPUT_NOT_LOGGED.id && !last.detail.includes(inputEvidenceOf(records, by));
+  if (named && !misworded) return;
   store.addFindingEvent({
     findingId: finding.id,
     projectId: finding.projectId,
     runId: by.run.id,
     observationId: by.observation?.status === 'satisfied' ? by.observation.id : null,
-    type: RESOLVED_STATUS[finding.kind],
+    type,
     detail:
-      resolvedDetail(store, finding.kind, title, by, projection) +
-      (replaced ? ` This is the earliest created run that qualifies, so it replaces run ${replaced} as the run that resolves this finding.` : ''),
+      resolvedDetail(records, finding.kind, catalogTitle(finding.checkId), by, projection) +
+      (misworded ? ' This says what the evidence shows, in place of what was recorded about the same run before.' : '') +
+      (last && last.runId !== by.run.id ? ` This is the earliest created run that qualifies, so it replaces run ${last.runId} as the run that resolves this finding.` : ''),
   });
 }
 
 /**
- * Brings each finding of the check in line with its projection, for changes this run did
- * not record itself: a pass imported before the failure it settles, or a relation that was
- * unknown when the resolving run was reconciled. The event names the run that resolves it.
- * A resolved finding whose earliest qualifying run changed (an earlier-created run arrived
- * later) gets that run as its resolving run; its status is unchanged.
- * A resolved finding the rule does not resolve (resolved under an older rule) is left alone;
- * only a new observation of the problem reopens a finding.
+ * Opens a finding again that no result on record resolves, though it was recorded as resolved: an
+ * earlier version closed it on less than the rule asks for, or what it was closed on is gone.
+ * This is not a new observation of the problem, and the event says so and why the run that was
+ * named for the fix does not show it.
  */
-function settleProjections(store: Store, run: Run, checkId: string, title: string, projectionOf: Projector): void {
-  for (const finding of store.listFindingsForProject(run.projectId)) {
-    if (finding.checkId !== checkId) continue;
-    const { projection } = projectionOf(checkId, finding.key);
-    if (projection.resolver) recordResolver(store, run.userId, finding, title, projection.resolver, projection);
+function withdrawResolution(records: Records, finding: Finding, samples: Sample[], projection: Projection): void {
+  const { store, project } = records;
+  const last = resolutionInHistory(store.getFinding(project.userId, finding.id)?.events ?? []);
+  if (finding.status === 'open' && last === null) {
+    if (finding.resolvedRunId !== null) store.updateFinding(finding.id, { resolvedRunId: null });
+    return;
   }
+  const named = finding.resolvedRunId ?? last?.runId ?? null;
+  const closedBy = named === null ? null : store.getRunUnscoped(named);
+  store.updateFinding(finding.id, { status: 'open', resolvedRunId: null });
+  // An event belongs to a run. The one that was named for the fix has it in its own report then.
+  const run = closedBy ?? store.getRunUnscoped(finding.lastSeenRunId) ?? store.getRunUnscoped(finding.firstRunId);
+  if (!run) return;
+  const title = catalogTitle(finding.checkId);
+  const why = closedBy ? whyNoFix(records, finding, title, closedBy, samples, projection) : named === null ? 'no run is named for it' : `run ${named}, which was named for it, is not on record any more`;
+  store.addFindingEvent({
+    findingId: finding.id,
+    projectId: finding.projectId,
+    runId: run.id,
+    observationId: null,
+    type: 'resolution_withdrawn',
+    detail: `This was recorded as ${resolvedWords(finding.kind)}${closedBy ? ` by the run on commit ${shortSha(closedBy.commitSha)}` : ''}, but the evidence on record does not show it is: ${why}. So the finding is open again. The problem was not seen again; run the check "${title}" again on the newest commit to find out.`,
+  });
+}
+
+/** Why the results of `run`, which was named for a fix, are none. */
+function whyNoFix({ store, relation }: Records, finding: Finding, title: string, run: Run, samples: Sample[], projection: Projection): string {
+  const own = samples.filter((s) => s.run.id === run.id);
+  const by = own.find((s) => hasVerdict(s.result)) ?? own[0];
+  if (!by) return `no finished result of the check "${title}" is on record for that run`;
+  const reported = by.observation?.status;
+  if (!hasVerdict(by.result)) return `the check "${title}" ${outcomeWords(by.result.outcome)} in that run`;
+  if (isProblemObservation(by.observation)) return 'that run reported the problem itself';
+  if (isUnconfirmedSession(by.result, by.observation)) return 'its result does not show that the sign-in was confirmed, so the cookie it looked at may not have belonged to a session';
+  const unproven = whyUnproven(by.result, by.observation);
+  if (unproven !== null) return `that run reported the item satisfied, but ${unproven}`;
+  if (finding.kind === 'failed_assertion' && reported !== 'satisfied') return 'its result says nothing about this item';
+  const blocker = blockerFor(projection, by, relation);
+  if (blocker === null) return 'its result does not count for this item';
+  if (blocker.uncoveredPath !== null) return `the review did not flag it, but ${unreadWords(store, by, blocker.uncoveredPath)}`;
+  return blocker.relation === 'identical'
+    ? 'the problem was seen on that same commit'
+    : `the problem was seen on commit ${shortSha(blocker.sha)}, and that commit is not a known descendant of it (${blocker.relation})`;
+}
+
+/** Told what could not be brought in line, in one line that is fit for a log. */
+export type Warn = (message: string) => void;
+
+/** The database itself does not work right now (busy, full, unreadable), as opposed to one record in it that cannot be used. */
+function isStorageFailure(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && /^SQLITE_(?!CONSTRAINT|ERROR)/.test(code);
+}
+
+/**
+ * Brings every finding of a project in line with what is stored (see the rule in ledger.ts) and
+ * records that this was done. What the current run changed is recorded with it; this is for all
+ * that no run records: a pass imported before the failure it settles, a relation or a coverage
+ * learned since, and whatever an earlier version of the site recorded under another rule. It
+ *  - resolves an open finding that a stored result resolves, and names the earliest one that does;
+ *  - brings the status, the resolving run and the event that names it in line with each other;
+ *  - opens a finding again that no stored result resolves, and says why;
+ *  - puts back what the latest run that saw the problem said, when an older one was stored over it.
+ * It writes nothing where all that holds already, so it can be repeated at any time. Must run
+ * inside a transaction. A finding whose records cannot be used is left as it is and reported:
+ * it must not keep the site from starting, or a run from being recorded.
+ */
+export function settleProject(store: Store, project: Pick<Project, 'id' | 'userId'>, warn: Warn = () => undefined): void {
+  settleRecords(recordsOf(store, project), warn);
+}
+
+function settleRecords(records: Records, warn: Warn): void {
+  const { store, project } = records;
+  const unreadable = new Set<string>();
+  for (const finding of store.listFindingsForProject(project.id)) {
+    if (unreadable.has(finding.checkId)) continue;
+    try {
+      records.reader.results(finding.checkId);
+      records.reader.observations(finding.checkId);
+    } catch (err) {
+      if (isStorageFailure(err)) throw err;
+      unreadable.add(finding.checkId);
+      warn(`the stored results of the check ${finding.checkId} in project ${project.id} cannot be read, so its findings were left as they are (${errorName(err)})`);
+      continue;
+    }
+    try {
+      store.transaction(() => settleFinding(records, finding));
+    } catch (err) {
+      if (isStorageFailure(err)) throw err;
+      warn(`finding ${finding.id} could not be brought in line with its evidence and was left as it is (${errorName(err)})`);
+    }
+  }
+  store.markFindingsSettled(project.id, FINDING_RULE);
+}
+
+function errorName(err: unknown): string {
+  return err instanceof Error ? err.name : 'unknown error';
+}
+
+function settleFinding(records: Records, finding: Finding): void {
+  const { samples, projection } = records.projectionOf(finding);
+  const latest = projection.problems.at(-1);
+  if (latest && latest.run.id !== finding.lastSeenRunId) {
+    const seen = storedObservation(records, latest);
+    records.store.updateFinding(finding.id, { lastSeenRunId: latest.run.id, lastSeenCommitSha: latest.run.commitSha, ...(seen ? { title: seen.title, severity: seen.severity } : {}) });
+  }
+  if (projection.resolver) recordResolver(records, finding, projection.resolver, projection);
+  else withdrawResolution(records, finding, samples, projection);
 }
 
 /** A run that did not finish: every open finding of each requested check is marked not evaluated. */

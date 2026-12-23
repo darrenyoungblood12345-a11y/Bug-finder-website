@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { CHECK_INPUT_NOT_LOGGED } from '../../src/checks/catalog.ts';
 import type { CheckResultV1 } from '../../src/lab/contract.ts';
 import type { Run } from '../../src/core/types.ts';
-import { C1, C2, C3, cookieResult, eventsOf, scriptedLab, service, token, world } from './helpers.ts';
+import { C1, C2, C3, cookieResult, eventsOf, scriptedLab, service, testEntry, token, world } from './helpers.ts';
 
 const BODY = 'input:/notes:body';
 const TITLE = 'input:/notes:title';
@@ -10,6 +10,7 @@ function input(outcome: 'pass' | 'fail', key: string): CheckResultV1 {
   const result = cookieResult(outcome);
   result.check = CHECK_INPUT_NOT_LOGGED;
   result.observations[0]!.key = key;
+  result.observations[0]!.evidence = [testEntry({ in_logs: outcome === 'fail' })];
   return result;
 }
 function setup() {

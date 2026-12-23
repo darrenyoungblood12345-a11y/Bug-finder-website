@@ -8,8 +8,10 @@ import type { AppConfig } from '../config.ts';
 import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
 import { AppError, GitHubAccessInconclusiveError, GitHubAuthRequiredError, RepoNotApprovedError, ValidationError } from '../core/errors.ts';
-import type { AuthorizedRepos, CommitInfo, GitHubProvider, RepoRef, Store } from '../core/ports.ts';
+import type { ArchiveFileState, AuthorizedRepos, CommitInfo, GitHubProvider, RepoRef, Store } from '../core/ports.ts';
 import type { CommitRelation } from '../core/types.ts';
+import { archiveFileState } from './archive-files.ts';
+import type { CommitFiles } from './archive-files.ts';
 import { API_TIMEOUT_MS, USER_AGENT, apiHeaders, githubUnavailable, requestUserToken } from './client.ts';
 import { createTokenVault } from './token-vault.ts';
 
@@ -45,6 +47,11 @@ const commitSchema = z.object({
   }),
 });
 const compareSchema = z.object({ status: z.string() });
+const treeSchema = z.object({
+  tree: z.array(z.object({ path: z.string(), type: z.enum(['blob', 'tree', 'commit']), sha: z.string().regex(SHA_PATTERN), size: z.number().optional() })),
+  truncated: z.boolean(),
+});
+const blobSchema = z.object({ content: z.string(), encoding: z.literal('base64') });
 
 function validFullName(fullName: string): boolean {
   if (!FULL_NAME_PATTERN.test(fullName)) return false;
@@ -578,6 +585,30 @@ export function createRealGitHubProvider(deps: { config: AppConfig; store: Store
       const base = repoPath(repo);
       const response = await download(userId, new URL(`${apiBase}${base}/tarball/${sha}`));
       return { snapshotId: await writeSnapshot(response) };
+    },
+
+    async filesInArchive(userId, repo, sha, paths) {
+      if (!SHA_PATTERN.test(sha)) throw new ValidationError('Invalid commit id');
+      const base = repoPath(repo);
+      // Files share directories, and those are asked for once.
+      const trees = new Map<string, ReturnType<CommitFiles['tree']>>();
+      const blobs = new Map<string, Promise<string>>();
+      const once = <T>(asked: Map<string, Promise<T>>, id: string, ask: () => Promise<T>): Promise<T> => {
+        let answer = asked.get(id);
+        if (!answer) asked.set(id, (answer = ask()));
+        return answer;
+      };
+      const files: CommitFiles = {
+        tree: (id) =>
+          once(trees, id, async () => {
+            const body = await readJson(await apiGet(userId, `${base}/git/trees/${id}`), treeSchema);
+            if (body.truncated) throw githubUnavailable('GitHub did not list a whole directory.');
+            return body.tree.map(({ path: name, ...entry }) => ({ name, ...entry }));
+          }),
+        blob: (id) => once(blobs, id, async () => Buffer.from((await readJson(await apiGet(userId, `${base}/git/blobs/${id}`), blobSchema)).content, 'base64').toString('utf8')),
+      };
+      const states = await Promise.all(paths.map((file) => archiveFileState(files, sha, file).catch((): ArchiveFileState => 'unknown')));
+      return new Map(paths.map((file, i) => [file, states[i]!]));
     },
 
     async discardSnapshot(snapshotId) {

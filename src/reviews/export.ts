@@ -5,6 +5,7 @@
  * states and events use the site's own words, and what was not checked is part of the report.
  */
 import { CHECK_CATALOG, catalogTitle, findCatalogEntry } from '../checks/catalog.ts';
+import { entryNotFoundWords } from '../checks/input-evidence.ts';
 import type { Store } from '../core/ports.ts';
 import type {
   CheckRef,
@@ -41,10 +42,10 @@ import {
   formatTime,
   shortSha,
 } from '../web/labels.ts';
-import { WEAK_RESULT_NOTE, dispositionOf, resolverOf, restsOnWeakResult } from './disposition.ts';
+import { dispositionOf } from './disposition.ts';
 import type { Disposition } from './disposition.ts';
 import { LOST_JOB_WAIT_HOURS } from './lab-wait.ts';
-import { hasVerdict, isProblemObservation, speaksForItem } from './ledger.ts';
+import { hasVerdict, isProblemObservation, whyUnproven } from './ledger.ts';
 import { code, fenced, inline } from './markdown.ts';
 import { countedCalls, modelTotalsLine, modelUsageNotes, noAnswerLine, noModelUsageLine } from './model-use.ts';
 
@@ -55,13 +56,10 @@ import { countedCalls, modelTotalsLine, modelUsageNotes, noAnswerLine, noModelUs
 /** What an export says about a run it only refers to. */
 export type RunRef = Pick<Run, 'id' | 'commitSha' | 'commitSummary' | 'createdAt'>;
 
-/** `weak`: resolved by a result that is not evidence any more (see restsOnWeakResult). */
-export type ExportedFinding = FindingWithEvents & { weak: boolean };
-
 export interface RunExport {
   report: RunReport;
   /** The findings this run reported a problem for, has an event on, or is named by as the run that settled them. */
-  findings: ExportedFinding[];
+  findings: FindingWithEvents[];
   /** Runs named by those findings, by id. */
   runs: ReadonlyMap<string, RunRef>;
   /** Findings of the project that are open now and that this run says nothing about. */
@@ -77,7 +75,7 @@ export interface ProjectExport {
   /** The newest run whose results are stored, for what the report does not cover. */
   latestFinished: RunReport | null;
   /** Every finding, with the report of the run that saw it last. */
-  findings: Array<ExportedFinding & { lastSeen: RunReport | null }>;
+  findings: Array<FindingWithEvents & { lastSeen: RunReport | null }>;
   runs: ReadonlyMap<string, RunRef>;
   exportedAt: string;
 }
@@ -99,7 +97,7 @@ export function collectRunExport(store: Store, userId: string, runId: string, ex
     const reported = new Set(problemsOf(report).map(({ result, observation }) => itemKey(result.checkId, observation.key)));
     const all = store.listFindings(userId, report.project.id);
     const own = all.filter((f) => touched.has(f.id) || f.resolvedRunId === runId || reported.has(itemKey(f.checkId, f.key)));
-    const findings = exported(store, userId, own, reportReader(store, userId));
+    const findings = withEvents(store, userId, own);
     const runs = new Map<string, RunRef>([[report.run.id, report.run]]);
     addRuns(store, userId, findings, runs);
     return { report, findings, runs, otherOpenFindings: all.filter((f) => f.status === 'open' && !own.includes(f)).length, exportedAt };
@@ -126,7 +124,7 @@ export function collectProjectExport(store: Store, userId: string, projectId: st
     } while (before !== undefined);
 
     const reportOf = reportReader(store, userId);
-    const findings = exported(store, userId, store.listFindings(userId, projectId), reportOf).map((f) => ({ ...f, lastSeen: reportOf(f.finding.lastSeenRunId) }));
+    const findings = withEvents(store, userId, store.listFindings(userId, projectId)).map((f) => ({ ...f, lastSeen: reportOf(f.finding.lastSeenRunId) }));
     return { project, runCount: runs.size, latestRun, latestFinished: finishedId === null ? null : reportOf(finishedId), findings, runs, exportedAt };
   });
 }
@@ -140,13 +138,8 @@ function reportReader(store: Store, userId: string): (runId: string) => RunRepor
   };
 }
 
-function exported(store: Store, userId: string, findings: Finding[], reportOf: (runId: string) => RunReport | null): ExportedFinding[] {
-  return findings.flatMap(({ id }) => {
-    const record = store.getFinding(userId, id);
-    if (!record) return [];
-    const resolver = resolverOf(record);
-    return [{ ...record, weak: resolver !== null && restsOnWeakResult(record, reportOf(resolver)) }];
-  });
+function withEvents(store: Store, userId: string, findings: Finding[]): FindingWithEvents[] {
+  return findings.map(({ id }) => store.getFinding(userId, id)).filter((record) => record !== null);
 }
 
 function addRuns(store: Store, userId: string, findings: FindingWithEvents[], runs: Map<string, RunRef>): void {
@@ -285,7 +278,8 @@ function checkSection({ ref, title, result }: CheckRow, index: number, run: Run)
     const problems = hasVerdict(result) ? result.observations.filter(isProblemObservation).length : 0;
     if (problems > 0) lines.push(fact('Bugs', `${problems}, documented under "Bugs found"`));
     for (const o of result.observations.filter((x) => x.status === 'satisfied')) {
-      const weak = speaksForItem(result, o, null) ? '' : ' This version of the check could report an item satisfied without proving it, so this is not counted as evidence.';
+      const unproven = whyUnproven(result, o);
+      const weak = unproven === null ? '' : ` This version of the check could report an item satisfied without proving it, so this is not counted as evidence: ${unproven}.`;
       lines.push(fact('Satisfied', `${inline(o.title)}, at ${where(o.location)}. Observed: ${sentence(inline(o.observed))}${weak}`));
     }
   }
@@ -305,7 +299,7 @@ interface Bug {
   /** What the run in `observedIn` stored. Null when the records no longer hold it. */
   observation: ObservationWithEvidence | null;
   /** Null when no finding was recorded for the observation. */
-  record: ExportedFinding | null;
+  record: FindingWithEvents | null;
 }
 
 const KIND_MEANING: Record<FindingKind, string> = {
@@ -329,16 +323,10 @@ function sortBugs(bugs: Bug[]): Bug[] {
   );
 }
 
-/** For a count of resolved findings: how many of them say more than is proven. */
-function weakCount(records: ReadonlyArray<ExportedFinding>): string {
-  const weak = records.filter((r) => r.weak).length;
-  return weak > 0 ? ` (${weak} of them on a result that no longer counts as evidence)` : '';
-}
-
-function stateText(record: ExportedFinding | null, runs: ReadonlyMap<string, RunRef>): string {
+function stateText(record: FindingWithEvents | null, runs: ReadonlyMap<string, RunRef>): string {
   if (!record) return 'Not recorded: this observation has no finding in the records';
   const { status, resolvedRunId } = record.finding;
-  return `${FINDING_STATUS_LABELS[status]}${status !== 'open' && resolvedRunId ? `, by ${runText(resolvedRunId, runs)}` : ''}${record.weak ? `. ${WEAK_RESULT_NOTE}` : ''}`;
+  return `${FINDING_STATUS_LABELS[status]}${status !== 'open' && resolvedRunId ? `, by ${runText(resolvedRunId, runs)}` : ''}`;
 }
 
 function scalar(value: JsonValue): value is string | number | boolean | null {
@@ -359,7 +347,7 @@ function otherFields(data: Record<string, JsonValue>): string[] {
 function entryWords(data: Record<string, JsonValue>): string | null {
   if (!('in_logs' in data)) return null;
   if (data.in_logs === true) return 'Found in the captured output.';
-  if (data.in_logs === false) return data.text_searched === true ? 'Marker and text not found in the captured output.' : 'Marker not found in the captured output.';
+  if (data.in_logs === false) return `${entryNotFoundWords(data)}.`;
   return 'Not evaluated.';
 }
 
@@ -515,7 +503,7 @@ function labFacts(run: Run, site: ExportSite): string[] {
 }
 
 /** What this run means for one finding now (see disposition.ts). */
-type Standing = Disposition & { record: ExportedFinding };
+type Standing = Disposition & { record: FindingWithEvents };
 
 /** Every finding of the export with its one disposition for this run, by title. Counts and lists all start here. */
 function standingsOf(data: RunExport): Standing[] {
@@ -538,23 +526,28 @@ function settledLine({ record, event, earlier }: Extract<Standing, { kind: 'sett
     event
       ? `${FINDING_EVENT_LABELS[event.type]}. ${sentence(inline(event.detail))}`
       : `${FINDING_STATUS_LABELS[finding.status]}. The records name this review as the one that settled it, but not when.`,
-    ...(record.weak ? [WEAK_RESULT_NOTE] : []),
     ...(earlier.length ? [`Recorded for this review before that: ${earlier.map((e) => `${formatTime(e.createdAt)}, ${FINDING_EVENT_LABELS[e.type]}`).join('; ')}.`] : []),
     findingRef(record, site),
   ];
   return `- **${inline(finding.title)}** (${finding.severity}): ${parts.join(' ')}`;
 }
 
-/** A finding this run settled once: a later run opened it again, or an earlier created one took over as the run that settled it. */
-function settledBeforeLine({ record, event }: Extract<Standing, { kind: 'settled_before' }>, runs: ReadonlyMap<string, RunRef>, site: ExportSite): string {
+/**
+ * A finding this run settled once: a later run opened it again, an earlier created one took over as
+ * the run that settled it, or its evidence turned out not to show a fix, which `event` then says.
+ */
+function settledBeforeLine({ record, event, earlier }: Extract<Standing, { kind: 'settled_before' }>, runs: ReadonlyMap<string, RunRef>, site: ExportSite): string {
   const { finding } = record;
   const since =
     finding.status === 'open'
-      ? 'Since then the finding was opened again, and it is open now.'
+      ? event.type === 'resolution_withdrawn'
+        ? 'It is open now.'
+        : 'Since then the finding was opened again, and it is open now.'
       : finding.resolvedRunId
         ? `The records now name ${runText(finding.resolvedRunId, runs)} as the run that settled it.`
         : `State now: ${FINDING_STATUS_LABELS[finding.status]}.`;
-  return `- **${inline(finding.title)}** (${finding.severity}), recorded ${formatTime(event.createdAt)}: ${FINDING_EVENT_LABELS[event.type]}. ${sentence(inline(event.detail))} ${since} ${findingRef(record, site)}`;
+  const replaced = event.type === 'resolution_withdrawn' && earlier.length ? `Recorded for this review before that: ${earlier.map((e) => `${formatTime(e.createdAt)}, ${FINDING_EVENT_LABELS[e.type]}`).join('; ')}. ` : '';
+  return `- **${inline(finding.title)}** (${finding.severity}), recorded ${formatTime(event.createdAt)}: ${FINDING_EVENT_LABELS[event.type]}. ${sentence(inline(event.detail))} ${since} ${replaced}${findingRef(record, site)}`;
 }
 
 /** The event says that the finding stays open. That was so when it was recorded, so a finding settled since then gets its date and state now. */
@@ -628,7 +621,7 @@ export function runExportMarkdown(data: RunExport, site: ExportSite): string {
   const summary = [
     fact('Bugs found by this review', `${bugs.length}${isActive(run) ? ' so far' : ''}${bySeverity(bugs.map((b) => b.severity))}${bugs.length > 0 ? `, ${openNow} of them open now` : ''}`),
     ...countLines(bugs),
-    fact('Earlier findings settled by this review', `${settledAs('verified_fixed')} verified fixed, ${settledAs('no_longer_flagged')} no longer flagged${weakCount(settled.map((s) => s.record))}${notCounted}`),
+    fact('Earlier findings settled by this review', `${settledAs('verified_fixed')} verified fixed, ${settledAs('no_longer_flagged')} no longer flagged${notCounted}`),
     fact(isActive(run) ? 'Checks without a verdict so far' : 'Checks that gave no verdict', `${rows.length - verdicts} of ${rows.length}`),
   ];
 
@@ -699,7 +692,7 @@ export function projectExportMarkdown(data: ProjectExport, site: ExportSite): st
     fact('Exported', `${formatTime(data.exportedAt)}. "State now" below means at this time.`),
   ];
   const summary = [
-    fact('Findings', `${bugs.length}: ${open.length} open${bySeverity(open.map((b) => b.severity))}, ${count('verified_fixed')} verified fixed, ${count('no_longer_flagged')} no longer flagged${weakCount(data.findings)}`),
+    fact('Findings', `${bugs.length}: ${open.length} open${bySeverity(open.map((b) => b.severity))}, ${count('verified_fixed')} verified fixed, ${count('no_longer_flagged')} no longer flagged`),
     ...countLines(bugs),
   ];
   const limits = latestFinished

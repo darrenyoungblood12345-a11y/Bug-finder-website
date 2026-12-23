@@ -1,13 +1,13 @@
-import type { CheckOutcome, CheckResultWithObservations, Finding, FindingWithEvents, ObservationStatus } from '../core/types.ts';
-import type { Store } from '../core/ports.ts';
-import { WEAK_RESULT_NOTE, resolverOf, restsOnWeakResult } from '../reviews/disposition.ts';
+import type { CheckOutcome, CheckResultWithObservations, ObservationStatus } from '../core/types.ts';
 import { speaksForItem } from '../reviews/ledger.ts';
 
 /**
  * What a stored result shows, for everything the assistant says or lets through: its own
  * sentences, the records it sends to a model, and the check of what the model replied. Which
  * results are evidence is the ledger's to say (src/reviews/ledger.ts), and a pass that is not
- * evidence is not told as a pass by any of the three.
+ * evidence is not told as a pass by any of the three. Findings need no such care: one that was
+ * closed on such a result is opened again before anybody reads it (settleProject in
+ * src/reviews/reconcile.ts).
  */
 
 /** "unconfirmed": stored as a pass, or as satisfied, by a version of the check that could report it without proving it. */
@@ -22,20 +22,6 @@ export function shownStatus(check: CheckResultWithObservations, o: Observed): Ob
 
 export function shownOutcome(check: CheckResultWithObservations): CheckOutcome | Unconfirmed {
   return check.outcome === 'pass' && check.observations.some((o) => shownStatus(check, o) === 'unconfirmed') ? 'unconfirmed' : check.outcome;
-}
-
-/** The note that goes with a finding that is resolved by such a result, or null. */
-export function weakResolution(store: Store, userId: string, record: FindingWithEvents): string | null {
-  const resolver = resolverOf(record);
-  return resolver !== null && restsOnWeakResult(record, store.getRunReport(userId, resolver)) ? WEAK_RESULT_NOTE : null;
-}
-
-/** How many of these findings are resolved by such a result. */
-export function countWeaklyResolved(store: Store, userId: string, findings: Finding[]): number {
-  return findings.filter((f) => {
-    const record = f.status === 'open' ? null : store.getFinding(userId, f.id);
-    return record !== null && weakResolution(store, userId, record) !== null;
-  }).length;
 }
 
 /**

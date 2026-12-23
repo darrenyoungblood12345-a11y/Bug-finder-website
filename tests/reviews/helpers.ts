@@ -220,6 +220,16 @@ export function cookieResult(outcome: 'pass' | 'fail' | 'skipped' | 'unsupported
   };
 }
 
+/** The note the input-logging check stores for each test entry of a field. By default its text was looked for whole. */
+export function testEntry(data: CheckResultV1['observations'][number]['evidence'][number]['data'] = {}): CheckResultV1['observations'][number]['evidence'][number] {
+  return {
+    type: 'note',
+    summary: 'Written by m as New user',
+    data: { model: 'm', user_type: 'New user', input: 'Note', field: 'body', text: 'my card pin is 4711', in_logs: false, text_searched: true, ...data },
+    redactions: [],
+  };
+}
+
 export function sourceResult(outcome: 'flagged' | 'nothing_flagged' | 'skipped'): CheckResultV1 {
   if (outcome === 'skipped') {
     return { check: SOURCE, kind: 'source_review', outcome, summary: 'Skipped.', reason: 'Scripted skip.', observations: [], duration_ms: 1 };

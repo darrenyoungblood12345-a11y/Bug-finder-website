@@ -1,7 +1,9 @@
 import { CHECK_INPUT_NOT_LOGGED, catalogTitle, findCatalogEntry } from '../../checks/catalog.ts';
+import { entryNotFoundWords } from '../../checks/input-evidence.ts';
 import type { CheckResultWithObservations, EvidenceRecord, FindingWithEvents, ModelUsage, ObservationWithEvidence, Run, RunReport } from '../../core/types.ts';
-import { WEAK_RESULT_NOTE, dispositionOf, restsOnWeakResult } from '../../reviews/disposition.ts';
+import { dispositionOf } from '../../reviews/disposition.ts';
 import { labWaitNotes } from '../../reviews/lab-wait.ts';
+import { whyUnproven } from '../../reviews/ledger.ts';
 import { countedCalls, modelTotalsLine, modelUsageNotes, noAnswerLine, noModelUsageLine } from '../../reviews/model-use.ts';
 import { html, jsonBlock } from '../html.ts';
 import type { SafeHtml } from '../html.ts';
@@ -51,7 +53,7 @@ function writingBlock(e: EvidenceRecord): SafeHtml | null {
       ${inLogs === true
         ? html`<span class="badge badge--fail">Found in the captured output</span>`
         : inLogs === false
-          ? html`<span class="badge badge--neutral">${e.data.text_searched === true ? 'Marker and text not found in the captured output' : 'Marker not found in the captured output'}</span>`
+          ? html`<span class="badge badge--neutral">${entryNotFoundWords(e.data)}</span>`
           : html`<span class="badge badge--noverdict">Not evaluated</span>`}
     </p>
     <blockquote class="writing" dir="auto">${text}</blockquote>
@@ -81,11 +83,12 @@ export function evidenceBlock(e: EvidenceRecord): SafeHtml {
   </div>`;
 }
 
-export function observationBlock(o: ObservationWithEvidence): SafeHtml {
+/** `unproven`: why a satisfied item is not counted as evidence (see whyUnproven); null when it is. */
+function observationBlock(o: ObservationWithEvidence, unproven: string | null): SafeHtml {
   return html`<div class="observation observation--${o.status}">
     <h4>${o.title}</h4>
     <dl class="facts">
-      <dt>Status</dt><dd>${o.status}</dd>
+      <dt>Status</dt><dd>${o.status}${unproven === null ? '' : ` (not counted as evidence: ${unproven})`}</dd>
       <dt>Severity</dt><dd>${o.severity}</dd>
       <dt>Expected</dt><dd>${o.expected}</dd>
       <dt>Observed</dt><dd>${o.observed}</dd>
@@ -115,7 +118,7 @@ function checkBlock(title: string, kindLabel: string, result: CheckResultWithObs
     <p>${result.summary}</p>
     ${result.checkId === CHECK_INPUT_NOT_LOGGED.id ? html`<p class="muted">${INPUT_MARKER_NOTE}</p>` : ''}
     ${result.reason ? html`<p><strong>Reason:</strong> ${result.reason}</p>` : ''}
-    ${result.observations.map(observationBlock)}
+    ${result.observations.map((o) => observationBlock(o, whyUnproven(result, o)))}
   </article>`;
 }
 
@@ -176,8 +179,7 @@ function modelSection(run: Run, stale: boolean): SafeHtml {
  * replaced the earlier: only the one that counts is told in full, and what was so when it was
  * recorded stands next to what is so now.
  */
-function changeItem(record: FindingWithEvents, report: RunReport): SafeHtml {
-  const runId = report.run.id;
+function changeItem(record: FindingWithEvents, runId: string): SafeHtml {
   const { finding } = record;
   const disposition = dispositionOf(record, runId);
   if (!disposition) return html``;
@@ -185,7 +187,7 @@ function changeItem(record: FindingWithEvents, report: RunReport): SafeHtml {
   const by = finding.resolvedRunId !== null && finding.resolvedRunId !== runId ? html`, by <a href="/runs/${finding.resolvedRunId}">another run</a>` : '';
   return html`<li><a href="/findings/${finding.id}">${finding.title}</a>: ${
     event ? `${FINDING_EVENT_LABELS[event.type]}. ${event.detail}` : `${FINDING_STATUS_LABELS[finding.status]}. The records name this run as the one that settled it, but not when.`
-  } ${restsOnWeakResult(record, report) ? `${WEAK_RESULT_NOTE} ` : ''}<span class="muted">${event ? `Recorded ${formatTime(event.createdAt)}. ` : ''}State now: ${FINDING_STATUS_LABELS[finding.status]}${by}.</span>${
+  } <span class="muted">${event ? `Recorded ${formatTime(event.createdAt)}. ` : ''}State now: ${FINDING_STATUS_LABELS[finding.status]}${by}.</span>${
     earlier.length ? html` <span class="muted">Recorded before that: ${earlier.map((e) => `${formatTime(e.createdAt)}, ${FINDING_EVENT_LABELS[e.type]}`).join('; ')}.</span>` : ''
   }</li>`;
 }
@@ -225,7 +227,7 @@ export function renderRun(ctx: PageContext, view: RunView): string {
   });
 
   const events = view.events.length
-    ? html`<ul class="events">${view.events.map((record) => changeItem(record, view.report))}</ul>`
+    ? html`<ul class="events">${view.events.map((record) => changeItem(record, run.id))}</ul>`
     : html`<p class="muted">${finished ? 'This run did not change any findings.' : 'Findings are updated when the run finishes.'}</p>`;
 
   return layout(ctx, {

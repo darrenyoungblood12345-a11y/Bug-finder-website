@@ -28,8 +28,6 @@ export interface VerifiableFinding {
   lastSeenRunId?: string;
   /** Its whole history, oldest first. Without it nothing is known of what the finding was before. */
   events?: ReadonlyArray<{ type: string; runId: string }>;
-  /** Set when the result that resolved it is no evidence of a fix any more (see shown.ts). */
-  weakResult?: string;
 }
 
 /**
@@ -42,7 +40,7 @@ export function everResolved(f: VerifiableFinding, inRuns: readonly string[] = [
   const resolved = f.events.filter((e) => (RESOLVED_EVENTS as ReadonlySet<string>).has(e.type));
   if (resolved.length > 0) return inRuns.length === 0 || resolved.some((e) => inRuns.includes(e.runId));
   // Resolved or opened again without an event that says by which run.
-  return f.status !== 'open' || f.events.some((e) => e.type === 'reopened') ? (inRuns.length === 0 ? true : null) : false;
+  return f.status !== 'open' || f.events.some((e) => e.type === 'reopened' || e.type === 'resolution_withdrawn') ? (inRuns.length === 0 ? true : null) : false;
 }
 
 /** What a verified clause claims, and the ids of every record it was held against. */
@@ -288,10 +286,6 @@ export function createVerifier(reports: readonly RunReport[], findingList: reado
 
   /** Whether the finding's record shows this. Null when it settles neither yes nor no. */
   const ofFinding = (f: VerifiableFinding, p: Parsed, inRuns: readonly string[]): boolean | null => {
-    if (f.weakResult) {
-      const { weakResult: _, ...asRecorded } = f;
-      return eitherWay(ofFinding(asRecorded, p, inRuns), ofFinding({ ...asRecorded, status: 'open', resolvedRunId: null }, p, inRuns), null);
-    }
     /** Not so now. That it never was is another matter, which the past tense and a named run ask about. */
     const notNow = () => ((inRuns.length === 0 && /^(?:is|are) /.test(p.said)) || everResolved(f, inRuns) === false ? false : null);
     const everyRunIs = (...ids: Array<string | null | undefined>) => inRuns.every((id) => ids.includes(id));

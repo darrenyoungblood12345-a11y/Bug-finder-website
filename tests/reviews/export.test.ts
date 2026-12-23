@@ -6,7 +6,7 @@ import { code, fenced, inline } from '../../src/reviews/markdown.ts';
 import { noModelUsageLine } from '../../src/reviews/model-use.ts';
 import { collectProjectExport, collectRunExport, exportFileName, modelUsageLines, projectExportMarkdown, runExportMarkdown } from '../../src/reviews/export.ts';
 import type { RunExport } from '../../src/reviews/export.ts';
-import { ALL_CHECKS, C1, C2, C3, COOKIE, MODEL, SOURCE, cookieResult, scriptedLab, service, sourceResult, token, world } from './helpers.ts';
+import { ALL_CHECKS, C1, C2, C3, COOKIE, MODEL, SOURCE, cookieResult, scriptedLab, service, sourceResult, testEntry, token, world } from './helpers.ts';
 import type { Script } from './helpers.ts';
 
 const NOW = '2026-12-20T09:00:00.000Z';
@@ -404,6 +404,17 @@ describe('evidence', () => {
     expect(text).toContain('"status": 500');
     expect(text).toContain('"details": {');
   });
+
+  it('says how much of the text of an entry was looked for when it was not found', async () => {
+    const ctx = setup();
+    const result = cookieResult('fail');
+    const long = 'my card pin is 4711, please do not tell anybody about it';
+    result.observations[0]!.evidence = [testEntry(), testEntry({ text: long }), testEntry({ text: 'hi there', text_searched: false })];
+    const text = textOf(ctx, await review(ctx, C1, [result]));
+    expect(text).toContain('Written by m as New user. Marker and text not found in the captured output.\n');
+    expect(text).toContain('Written by m as New user. Marker and the first 24 characters of the text not found in the captured output (the rest was not looked for).\n');
+    expect(text).toContain('Written by m as New user. Marker not found in the captured output (the text was not looked for).\n');
+  });
 });
 
 describe('hostile text', () => {
@@ -591,7 +602,7 @@ describe('one statement per finding, by what the records say now', () => {
     expect(section(text, NOT_SETTLED)).toMatch(new RegExp(`Recorded 2026-12-19 12:01:00 UTC\\. State now: Verified fixed, by run \`${fixed.id}\``));
   });
 
-  it('says of a fix that rests on a result which is not evidence any more that it does, everywhere it is counted or shown', async () => {
+  it('does not count or show a fix that the evidence on record does not show, and says why', async () => {
     const ctx = setup();
     await review(ctx, C1, [cookieResult('fail')]);
     // As the first releases of the check stored a pass, and as the site of that time closed the finding with it.
@@ -603,18 +614,20 @@ describe('one statement per finding, by what the records say now', () => {
     ctx.w.store.addFindingEvent({ findingId: finding!.id, projectId: ctx.w.shop.id, runId: run.id, observationId: null, type: 'verified_fixed', detail: 'The check passed, so this is verified fixed.' });
     const skipped = await review(ctx, C2, [cookieResult('skipped')]);
 
-    const note = 'It no longer counts as evidence of a fix: run the check again on the newest commit to be sure.';
+    const why = 'its result does not show that the sign-in was confirmed';
     const text = textOf(ctx, run);
-    expect(settledCount(text)).toBe('1 verified fixed, 0 no longer flagged (1 of them on a result that no longer counts as evidence)');
-    expect(section(text, FIXES)).toContain(note);
-    expect(textOf(ctx, skipped)).not.toContain(note); // it has nothing to do with this finding
+    expect(settledCount(text)).toBe('0 verified fixed, 0 no longer flagged. Not counted: 1 finding it settled at first, which is open again or settled by another review now');
+    expect(section(text, FIXES)).toContain('None now.');
+    expect(text).toMatch(new RegExp(`Open again: the evidence on record does not show a fix\\. .*${why}.* It is open now\\. Recorded for this review before that: .*Verified fixed\\.`));
+    expect(textOf(ctx, skipped)).not.toContain(why); // it has nothing to do with this finding
     const project = projectText(ctx);
-    expect(project).toContain('1 verified fixed, 0 no longer flagged (1 of them on a result that no longer counts as evidence)');
-    expect(project).toMatch(/\*\*State now:\*\* Verified fixed, by run .*It no longer counts as evidence of a fix/);
+    expect(project).toContain('1 open (1 high), 0 verified fixed, 0 no longer flagged');
+    expect(project).toMatch(/\*\*State now:\*\* Open$/m);
+    expect(project).toContain(why);
 
     const confirmed = await review(ctx, C3, [cookieResult('pass')]);
     expect(settledCount(textOf(ctx, confirmed))).toBe('1 verified fixed, 0 no longer flagged');
-    expect(projectText(ctx)).not.toContain(note);
+    expect(projectText(ctx)).toMatch(/\*\*State now:\*\* Verified fixed, by run /);
   });
 
   it('follows the finding where older records moved it to this review without an event', async () => {

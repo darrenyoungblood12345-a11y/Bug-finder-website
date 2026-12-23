@@ -8,7 +8,7 @@
  */
 import type { ChatPage } from '../chats/exchanges.ts';
 import type { ChatChoice } from '../chats/index.ts';
-import type { CheckRef, CheckResultV1, JobAcceptedV1, JobRequestV1, JobStatusV1, LabHealthV1 } from '../lab/contract.ts';
+import type { CheckRef, CheckResultV1, JobAcceptedV1, JobRequestV1, JobStatusV1, JsonValue, LabHealthV1 } from '../lab/contract.ts';
 import type {
   AccessState,
   AssistantMessage,
@@ -96,11 +96,26 @@ export interface StoredCheckResult {
 
 /**
  * The fields of a stored observation the finding ledger needs (see listItemObservations).
- * `path`: the file of a source location (without a leading "./"), null for other locations.
- * `sessionConfirmed`: whether its evidence shows that the session-cookie check confirmed the
- * sign-in (see sessionConfirmed in src/reviews/ledger.ts); false for every other check.
+ * `path`: the file of a source location, as stored; null for other locations.
+ * `sessionCheck`: what its evidence says about how the sign-in was confirmed (see sessionConfirmed
+ * in src/reviews/ledger.ts); null when it says nothing, and for every check but the session-cookie one.
+ * `testEntries`: what its evidence says about each test entry of a satisfied item of the
+ * input-logging check (see src/checks/input-evidence.ts), with only the start of its text; empty for
+ * every other observation.
  */
-export type ItemObservation = Pick<import('./types.ts').ObservationRecord, 'id' | 'checkResultId' | 'key' | 'status'> & { path: string | null; sessionConfirmed: boolean };
+export type ItemObservation = Pick<import('./types.ts').ObservationRecord, 'id' | 'checkResultId' | 'key' | 'status'> & { path: string | null; sessionCheck: JsonValue; testEntries: Array<Record<string, JsonValue>> };
+
+/**
+ * Whether the archive a review reads held a file of its commit: the commit does not have the file
+ * any more (`deleted`), the archive has it, the archive leaves it out or may do so, or GitHub
+ * could not say.
+ */
+export type ArchiveFileState = 'deleted' | 'in_archive' | 'left_out' | 'unknown';
+export interface ArchiveFileRecord {
+  commitSha: string;
+  path: string;
+  state: ArchiveFileState;
+}
 
 /** A stored commit relation: `head` is `relation` of `base` (never unknown or identical). */
 export type StoredCommitRelation = [baseSha: string, headSha: string, relation: 'ahead' | 'behind' | 'diverged'];
@@ -115,8 +130,11 @@ export interface NewFindingEvent {
 }
 
 export interface Store {
-  /** Runs `fn` in one SQLite transaction. Nested calls join the outer transaction. */
-  transaction<T>(fn: () => T): T;
+  /**
+   * Runs `fn` in one SQLite transaction. Nested calls join the outer transaction. `immediate` takes
+   * the write lock before `fn` reads anything, so that nothing it decides on can change under it.
+   */
+  transaction<T>(fn: () => T, options?: { immediate: boolean }): T;
   close(): void;
 
   // ---- users --------------------------------------------------------------------------
@@ -286,6 +304,22 @@ export interface Store {
   listCheckResultsForProject(projectId: string, checkId: string): StoredCheckResult[];
   /** Every stored observation in a result of `checkId` in the project, with only the fields the ledger needs. */
   listItemObservations(projectId: string, checkId: string): ItemObservation[];
+  /**
+   * The projects that have findings, oldest first: every one, or one user's. With
+   * `notSettledUnder`, those whose findings were not settled under that rule since the last
+   * evidence was stored.
+   */
+  listProjectsWithFindings(options?: { userId?: string; notSettledUnder?: number }): Array<Pick<Project, 'id' | 'userId' | 'mode'>>;
+  /** Records that every finding of the project was settled under `rule`. Evidence stored later takes that back. */
+  markFindingsSettled(projectId: string, rule: number): void;
+  /** What is known of files that source reviews of a commit did not mention (see GitHubProvider.filesInArchive). */
+  listArchiveFiles(projectId: string): ArchiveFileRecord[];
+  /**
+   * Records what GitHub said about a file of a commit. From then on every reader is given a file
+   * that was left out of the archive, or about which GitHub could not say, as one that the source
+   * reviews of the commit did not read. `unknown` never replaces an answer.
+   */
+  putArchiveFile(projectId: string, file: ArchiveFileRecord): void;
 
   // ---- assistant ----------------------------------------------------------------------
   addAssistantMessage(input: {
@@ -497,6 +531,12 @@ export interface GitHubProvider {
    * group. Does nothing without the setting, or when the snapshot is shared already or gone.
    */
   shareSnapshot?(snapshotId: string): Promise<void>;
+  /**
+   * For files that a source review of this commit did not mention: whether the commit still has
+   * them, and whether the archive the review read held them. Asked only when a finding would be
+   * closed on that silence. Left out where there is nobody to ask (fixture mode).
+   */
+  filesInArchive?(userId: string, repo: RepoRef, sha: string, paths: string[]): Promise<Map<string, ArchiveFileState>>;
 }
 
 // =======================================================================================
@@ -752,6 +792,15 @@ export interface ReviewService {
   syncRun(userId: string, runId: string): Promise<Run | null>;
   /** One poller tick: syncs every active run. Never throws. */
   syncActiveRuns(): Promise<void>;
+  /**
+   * Brings the stored findings in line with the evidence on record (every project's, or one
+   * user's), where that was not done yet: after an upgrade that changed the rule, or after another
+   * process stored evidence. Reads and writes the database only. Stops after `budgetMs`, between
+   * two projects; what is left is done by a later call. Never throws.
+   */
+  settleFindings?(options?: { userId?: string; budgetMs?: number }): void;
+  /** One poller tick: asks GitHub, for one project, what its findings still wait for. Never throws. */
+  catchUp?(): Promise<void>;
   /** Both runs must belong to the same project and to this user, otherwise null. */
   compareRuns(userId: string, baseRunId: string, headRunId: string): RunComparison | null;
 }

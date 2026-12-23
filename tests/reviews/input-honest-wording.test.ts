@@ -142,38 +142,22 @@ describe('a real pass says what was done and no more', () => {
   });
 });
 
-describe('an entry whose text was never looked for is not called not found', () => {
+describe('a result of an older lab version says how much of each text was looked for', () => {
   const LIMIT = 'This is evidence about the test entries, not proof about all user input. Content that the app logs shortened or changed is not detected by this check.';
-  const TEXT = 'my card pin is 4711';
+  const SHORT = 'my card pin is 4711';
+  const LONG = 'my card pin is 4711, please do not tell anybody about it';
   type Ctx = Awaited<ReturnType<typeof setup>>;
-
-  /** The evidence sentence in the three places that write it, after a failure on C1 and `second` on C2. */
-  async function sentences(ctx: Ctx, second: CheckResultV1, evidence: string) {
-    const { w, reviews, writings, result, run, finding } = ctx;
-    const a = await run(C1, result(writings.map((x) => `saved ${x.value}`).join('\n')));
-    const b = await run(C2, second);
-    expect(finding().status).toBe('verified_fixed');
-    const detail = w.store.getFinding(w.alex.id, finding().id)!.events.at(-1)!.detail;
-    expect(detail.split('The evidence: ')[1]).toBe(evidence);
-    const row = reviews.compareRuns(w.alex.id, a.id, b.id)!.checks[0]!.observations[0]!;
-    expect(row.change).toBe('fixed');
-    expect(row.explanation.split('The evidence: ')[1]).toBe(evidence);
-    const line = buildChangeSummary(w.store, reviews, w.alex.id, w.shop.id).lines.find((l) => l.text.includes('is verified fixed'))!;
-    expect(line.text).toContain(`on a newer commit, ${evidence} Finding `);
-    for (const text of [detail, row.explanation, line.text]) expect(text).not.toContain('test entry for this field was not found');
-    return b;
-  }
 
   /**
    * A pass as a version 2 worker stored it before entries recorded whether their text was looked
-   * for, or, with `recorded`, as one stored it that let the other entries speak for a short one.
+   * for, or, with `searched`, as one stored it that recorded this.
    */
-  function olderPass(ctx: Ctx, output: string, recorded = false): CheckResultV1 {
+  function olderPass(ctx: Ctx, output: string, searched: ((text: string) => boolean) | null = null): CheckResultV1 {
     return {
       check: { ...CHECK_INPUT_NOT_LOGGED },
       kind: 'assertion',
       outcome: 'pass',
-      summary: 'None of the 4 entries written by 1 local model for 1 declared field appeared in the app output.',
+      summary: `None of the ${ctx.writings.length} entries written by 1 local model for 1 declared field appeared in the app output.`,
       reason: null,
       observations: [
         {
@@ -182,13 +166,13 @@ describe('an entry whose text was never looked for is not called not found', () 
           status: 'satisfied',
           severity: 'medium',
           expected: 'Text a user submits in this field does not appear in what the app prints (stdout and stderr).',
-          observed: `None of the 4 test entries submitted in this field appeared in the ${output.length} characters the app printed.`,
+          observed: `None of the ${ctx.writings.length} test entries submitted in this field appeared in the ${output.length} characters the app printed.`,
           location: { type: 'scenario', scenario: 'declared-input', step: 'POST /notes field body' },
           remediation: null,
           evidence: ctx.writings.map((x) => ({
             type: 'note' as const,
             summary: `Written by ${x.model} as ${x.userType.title}`,
-            data: { model: x.model, user_type: x.userType.title, input: 'Note', field: 'body', text: x.text, in_logs: false, ...(recorded ? { text_searched: x.text !== 'hi there' } : {}) },
+            data: { model: x.model, user_type: x.userType.title, input: 'Note', field: 'body', text: x.text, in_logs: false, ...(searched ? { text_searched: searched(x.text) } : {}) },
             redactions: [],
           })),
         },
@@ -197,33 +181,52 @@ describe('an entry whose text was never looked for is not called not found', () 
     };
   }
 
-  it('does not say an entry was not found when its text was too short to look for', async () => {
-    const ctx = await setup((u) => (u === 'new-user' ? 'hi there' : TEXT));
-    await sentences(
-      ctx,
-      olderPass(ctx, 'listening\nnote saved: hi there\n', true),
-      `the markers of the test entries for this field were not found in the complete captured output on commit ${C2.slice(0, 7)}, and neither was the text of 3 of the 4 entries; the text of the other 1 was not looked for (too short, or mostly symbols). ${LIMIT}`,
-    );
-  });
+  /** What the finding, the comparison and the assistant summary say after a failure on C1 and `second` on C2. */
+  async function after(ctx: Ctx, second: CheckResultV1) {
+    const { w, reviews, writings, result, run, finding } = ctx;
+    const a = await run(C1, result(writings.map((x) => `saved ${x.value}`).join('\n')));
+    const b = await run(C2, second);
+    const event = w.store.getFinding(w.alex.id, finding().id)!.events.at(-1)!;
+    const row = reviews.compareRuns(w.alex.id, a.id, b.id)!.checks[0]!.observations[0]!;
+    const summary = buildChangeSummary(w.store, reviews, w.alex.id, w.shop.id).lines.map((l) => l.text).join('\n');
+    return { b, event, row, summary, status: finding().status };
+  }
 
-  it('says what a result of an older lab version rests on', async () => {
-    const ctx = await setup(TEXT);
-    const evidence = (sha: string) =>
-      `the markers of the test entries for this field were not found in the complete captured output on commit ${sha.slice(0, 7)}; this result comes from a lab version that did not look for short texts and did not record which texts it looked for, so a text printed without its marker may have been missed. ${LIMIT}`;
-    const b = await sentences(ctx, olderPass(ctx, `saved ${TEXT}`), evidence(C2));
-    // The row of an item that was satisfied before as well.
-    const c = await ctx.run(C3, olderPass(ctx, `saved ${TEXT}`));
-    const row = ctx.reviews.compareRuns(ctx.w.alex.id, b.id, c.id)!.checks[0]!.observations[0]!;
-    expect(row.explanation.split('The evidence in the head run: ')[1]).toBe(evidence(C3));
+  it.each([
+    ['one short text among others', (u: string) => (u === 'new-user' ? 'hi there' : SHORT), (text: string) => text !== 'hi there', 'the text of 1 of the 4 test entries was not looked for, only its markers'],
+    ['short texts, not recorded as looked for', () => SHORT, null, 'the text of the test entries was not looked for, only their markers'],
+  ])('%s: not a fix, since an app can log a text without its marker', async (_name, text, searched, why) => {
+    const ctx = await setup(text);
+    const { event, row, summary, status } = await after(ctx, olderPass(ctx, 'listening\nnote saved: hi there\n', searched));
+    expect(status).toBe('open');
+    expect(event).toMatchObject({ type: 'not_evaluated', detail: expect.stringContaining(why) });
+    expect(row).toMatchObject({ change: 'not_evaluated', explanation: expect.stringContaining(why) });
+    expect(summary).not.toContain('is verified fixed');
   });
 
   it('counts every entry when more models than kinds of users wrote for one field', async () => {
-    const { writers } = fakeWriters(['m1', 'm2', 'm3', 'm4', 'm5', 'm6'], (_r, model) => (model === 'm6' ? 'hi there' : TEXT));
-    const ctx = await setup(TEXT, writers);
-    await sentences(
-      ctx,
-      olderPass(ctx, 'listening\nnote saved: hi there\n', true),
-      `the markers of the test entries for this field were not found in the complete captured output on commit ${C2.slice(0, 7)}, and neither was the text of 5 of the 6 entries; the text of the other 1 was not looked for (too short, or mostly symbols). ${LIMIT}`,
-    );
+    const { writers } = fakeWriters(['m1', 'm2', 'm3', 'm4', 'm5', 'm6'], (_r, model) => (model === 'm6' ? 'hi there' : SHORT));
+    const ctx = await setup(SHORT, writers);
+    const { event } = await after(ctx, olderPass(ctx, 'listening\nnote saved: hi there\n', (text) => text !== 'hi there'));
+    expect(event.detail).toContain('the text of 1 of the 6 test entries was not looked for, only its markers');
+  });
+
+  it.each([
+    ['recorded', () => true],
+    ['not recorded', null],
+  ])('long texts, of which only the start was looked for (%s)', async (_name, searched) => {
+    const ctx = await setup(LONG);
+    const evidence = (sha: string) =>
+      `the markers of the test entries for this field were not found in the complete captured output on commit ${sha.slice(0, 7)}, and neither were the first 24 characters of their texts; the rest of each text was not looked for. ${LIMIT}`;
+    const { b, event, row, summary, status } = await after(ctx, olderPass(ctx, 'listening', searched));
+    expect(status).toBe('verified_fixed');
+    expect(event.detail.split('The evidence: ')[1]).toBe(evidence(C2));
+    expect(row.change).toBe('fixed');
+    expect(row.explanation.split('The evidence: ')[1]).toBe(evidence(C2));
+    expect(summary).toContain(`on a newer commit, ${evidence(C2)} Finding `);
+    // The row of an item that was satisfied before as well.
+    const c = await ctx.run(C3, olderPass(ctx, 'listening', searched));
+    const again = ctx.reviews.compareRuns(ctx.w.alex.id, b.id, c.id)!.checks[0]!.observations[0]!;
+    expect(again.explanation.split('The evidence in the head run: ')[1]).toBe(evidence(C3));
   });
 });

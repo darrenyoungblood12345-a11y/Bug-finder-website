@@ -569,12 +569,6 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
     return c.every ? 'contradicts' : 'unknown';
   };
 
-  /** A finding whose resolution rests on no evidence settles only what holds of it as resolved and as open alike. */
-  const heldAgainst = (f: SuppliedFinding, decide: (f: SuppliedFinding) => Verdict): Verdict => {
-    if (!f.weakResult) return decide(f);
-    return eitherWay<Verdict>(decide(f), decide({ ...f, status: 'open', resolvedRunId: null }), 'unknown');
-  };
-
   /** What a finding's status says of "fine", "safe" or "still a problem". */
   const findingState = (f: SuppliedFinding, c: ClaimAt, inRuns: string[]): Verdict => {
     const well: Verdict = f.status === 'open' ? 'contradicts' : f.status === 'verified_fixed' ? 'supports' : 'unknown';
@@ -614,16 +608,9 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
   const ofNamedCheck = (f: SuppliedFinding, subject: Set<string> | null, said: Set<string>): boolean =>
     !subject || subject.size === 0 || !f.check || subject.has(f.check) || [...problemWords.get(f.id)!].some((w) => said.has(w));
 
-  const runResolution = (report: RunReport, c: ClaimAt, said: Set<string>, before: SuppliedFinding[], findingsNow = supplied.findings): Verdict => {
-    if (findingsNow.some((f) => f.weakResult)) {
-      const as = (change: Partial<SuppliedFinding>) => {
-        const changed = new Map(findingsNow.map((f) => [f, f.weakResult ? { ...f, weakResult: undefined, ...change } : f] as const));
-        return runResolution(report, c, said, before.map((f) => changed.get(f) ?? f), [...changed.values()]);
-      };
-      return eitherWay<Verdict>(as({}), as({ status: 'open', resolvedRunId: null }), 'unknown');
-    }
+  const runResolution = (report: RunReport, c: ClaimAt, said: Set<string>, before: SuppliedFinding[]): Verdict => {
     // Findings of another project say nothing about what this run resolved.
-    const ofProject = findingsNow.filter((f) => f.projectId === undefined || f.projectId === report.run.projectId);
+    const ofProject = supplied.findings.filter((f) => f.projectId === undefined || f.projectId === report.run.projectId);
     const here = ofProject.filter((f) => f.resolvedRunId === report.run.id && STATUS_SUPPORTS[f.status]?.includes(c.claim));
     if (here.length === 0) return ofProject.some((f) => everResolved(f, [report.run.id])) ? 'unknown' : 'contradicts';
     const named = ofProject.filter((f) => [...problemWords.get(f.id)!].some((w) => said.has(w)));
@@ -797,7 +784,7 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
     let restsOn: string[] = [];
     const byFindings = (verdict: (f: SuppliedFinding) => Verdict) => {
       verdicts = aboutFindings.map((f) => {
-        const v = heldAgainst(f, verdict);
+        const v = verdict(f);
         return !ofNamedCheck(f, subject, said) ? 'unknown' : v;
       });
       if (unsentFinding) verdicts.push('unknown');

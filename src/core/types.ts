@@ -269,6 +269,7 @@ export type FindingEventType =
   | 'verified_fixed' // same check passed on a newer commit
   | 'no_longer_flagged' // same source check completed on a newer commit without flagging it
   | 'reopened' // seen again after being resolved
+  | 'resolution_withdrawn' // open again without being seen again: the evidence on record does not show the recorded fix
   | 'not_evaluated' // the check was requested but skipped/unsupported/error, or the run failed: status unchanged
   | 'passed_same_commit' // the check passed on the very commit it failed on: status unchanged
   | 'passed_unrelated_commit'; // the check passed on a commit that is not a descendant: status unchanged

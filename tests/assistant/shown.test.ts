@@ -5,14 +5,12 @@ import { createAssistantService } from '../../src/assistant/index.ts';
 import { findingRecords, runRecord } from '../../src/assistant/prompt.ts';
 import { UNCONFIRMED_NOTE } from '../../src/assistant/shown.ts';
 import type { FindingEventType, Run } from '../../src/core/types.ts';
-import { WEAK_RESULT_NOTE } from '../../src/reviews/disposition.ts';
-import { createReviewService } from '../../src/reviews/index.ts';
 import { ASSERTION, SHA_1, SHA_2, SHA_3, addRun, failResult, fakeModel, fakeReviews, openFinding, passResult, promptText, unconfirmedPassResult, world } from './helpers.ts';
 
 /**
  * Runs A (failed), B (a real pass), C (failed again) and U (a pass of the first releases of the
  * check, which did not confirm the sign-in). Findings: R was fixed in B and came back in C; O was
- * open all the time; F was fixed in B; W is resolved by nothing but U.
+ * open all the time; F was fixed in B; W was resolved by nothing but U, which was withdrawn.
  */
 function project() {
   const w = world();
@@ -44,7 +42,7 @@ function project() {
   });
   event(W, A, 'opened');
   event(W, U, 'verified_fixed');
-  store.updateFinding(W.id, { status: 'verified_fixed', resolvedRunId: U.id });
+  event(W, U, 'resolution_withdrawn');
   const ids: Record<string, string> = { A: A.id, B: B.id, C: C.id, U: U.id, R: R.id, O: O.id, F: F.id, W: W.id };
   const supplied: SuppliedRecords = { reports: [U, C, B, A].map((r) => store.getRunReport(alice.id, r.id)!), findings: findingRecords(store, alice.id, w.project.id) };
   const fill = (text: string) => text.replace(/\[([ABCUROFW])\]/g, (_, id: string) => `[${ids[id]}]`);
@@ -70,12 +68,12 @@ describe('a pass that is no evidence of one', () => {
     ['There were no failures in [U].', 'noted'],
     ['[U]: Every cookie carries HttpOnly.', 'noted'],
     ['[B]: Every cookie carries HttpOnly.', 'checked'],
-    // The finding it once resolved: neither "fixed" nor "not fixed" is shown by a record.
+    // The finding it once resolved is open again, and its history says that it was resolved.
     ['[W] was fixed in [U].', 'noted'],
-    ['[W] is fixed.', 'noted'],
-    ['[W] is not fixed.', 'noted'],
-    ['[W] is open.', 'noted'],
-    ['[F] and [W] are resolved.', 'noted'],
+    ['[W] is fixed.', 'refused'],
+    ['[W] is not fixed.', 'checked'],
+    ['[W] is open.', 'checked'],
+    ['[F] and [W] are resolved.', 'refused'],
     ['[W] was fixed in [B].', 'refused'],
     ['The cookie problem was fixed in [U].', 'noted'],
     ['[W] was first seen in [A].', 'checked'],
@@ -111,16 +109,6 @@ describe('a pass that is no evidence of one', () => {
     const runs = [failResult(), passResult()].map((r, i) => addRun(w.store, w.project, { sha: [SHA_1, SHA_2][i]!, results: [r] }));
     const told = runs.map((r) => runRecord(w.store.getRunReport(w.alice.id, r.id)!).checks.map((c) => [c.outcome, c.observations.map((o) => o.status), 'note' in c]));
     expect(told).toEqual([[['fail', ['violated'], false]], [['pass', ['satisfied'], false]]]);
-  });
-
-  it('is said of the findings it resolved, to the model and in the count of the records answer', async () => {
-    const { w, ids } = project();
-    const told = Object.fromEntries(findingRecords(w.store, w.alice.id, w.project.id).map((f) => [f.id, f.weakResult]));
-    expect(told).toEqual({ [ids['R']!]: undefined, [ids['O']!]: undefined, [ids['F']!]: undefined, [ids['W']!]: WEAK_RESULT_NOTE });
-    const reviews = createReviewService({ store: w.store, github: {} as never, lab: {} as never, mode: 'fixture' });
-    const fallback = createAssistantService({ store: w.store, model: fakeModel(), reviews, mode: 'fixture' });
-    const [records] = await fallback.ask(w.alice, w.project.id, 'How are things?');
-    expect(records!.content).toContain('Findings: 2 open, 2 resolved. 1 of the resolved rests on a result from an earlier version of a check that no longer counts as evidence of a fix.');
   });
 });
 
@@ -169,8 +157,8 @@ describe('a bare answer to a question about a record', () => {
     ['Is [U] clean?', 'Yes.', 'noted'],
     ['Did the cookie check pass in [U]?', 'Yes.', 'noted'],
     ['Did the cookie check pass in [B]?', 'Yes.', 'checked'],
-    ['Is [W] fixed?', 'Yes.', 'noted'],
-    ['Is [W] fixed?', 'No.', 'noted'],
+    ['Is [W] fixed?', 'Yes.', 'refused'],
+    ['Is [W] fixed?', 'No.', 'checked'],
   ])('%s %s is %s', (question, text, expected) => {
     expect(project().kept(text, question)).toBe(expected);
   });
