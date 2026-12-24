@@ -15,7 +15,7 @@ async function planFor(manifest: InputManifest = MANIFEST) {
   const { writers } = fakeWriters(['example-model-a', 'example-model-b'], (r, model) => `${r.userType.title} <b>${r.field}</b> by ${model}`);
   const outcome = await writeTraffic(writers, manifest.inputs, new AbortController().signal);
   if (!outcome.ok) throw new Error(outcome.reason);
-  return { manifest, writings: outcome.writings, submissions: submissionsFrom(outcome.writings) };
+  return { manifest, writings: outcome.writings, submissions: submissionsFrom(outcome.writings, manifest.inputs) };
 }
 
 function allAccepted(count: number, signIn: InputProbeResult['signIn'] = { status: 302, cookieCount: 1 }): InputProbeResult {

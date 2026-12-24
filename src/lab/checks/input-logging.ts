@@ -28,7 +28,16 @@ export const inputProbeResultSchema = z.strictObject({
   controlSignedIn: z.strictObject({ status: httpStatus, toSignIn: z.boolean() }).optional(),
   wrongPassword: wrongPasswordSchema,
   signedInAgain: signedInAgainSchema,
-  submissions: z.array(z.strictObject({ status: httpStatus, toSignIn: z.boolean().optional() })).max(100),
+  submissions: z
+    .array(
+      z.strictObject({
+        status: httpStatus,
+        toSignIn: z.boolean().optional(),
+        accepted: z.boolean().optional(),
+        location: z.string().max(200).regex(/^\/[A-Za-z0-9/?&=._~%+:,@-]*$/).optional(),
+      }),
+    )
+    .max(100),
   error: z.string().max(1000).nullable(),
   outOfTime: outOfTimeSchema,
   invalidPlan: z.literal(true).optional(),
@@ -301,7 +310,7 @@ export async function planInputLogging(
       : 'A local model did not write its input, so the check did not run.';
     return { result: noVerdictResult(check, KIND, 'error', summary, clipText(written.reason, 1000), elapsedMs(startedAt)) };
   }
-  return { plan: { manifest: reading.manifest, writings: written.writings, submissions: submissionsFrom(written.writings) } };
+  return { plan: { manifest: reading.manifest, writings: written.writings, submissions: submissionsFrom(written.writings, reading.manifest.inputs) } };
 }
 
 function describeAnswer(answer: ProbeAnswer, probe: InputProbeResult, manifest: InputManifest): string {

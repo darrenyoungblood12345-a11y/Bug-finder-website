@@ -11,8 +11,8 @@ const text = 'The same generated text appears in both fields and every round.';
 async function setup(reply: (field: string, userType: string) => string = () => text, inputManifest = manifest) {
   const written = await writeTraffic(fakeWriters(['fake'], (r) => reply(r.field, r.userType.id)).writers, inputManifest.inputs, new AbortController().signal);
   if (!written.ok) throw new Error(written.reason);
-  const submissions = submissionsFrom(written.writings);
-  const probe = { reachable: true, signIn: null, submissions: submissions.map(() => ({ status: 200 })), error: null };
+  const submissions = submissionsFrom(written.writings, inputManifest.inputs);
+  const probe = { reachable: true, signIn: null, submissions: submissions.map(() => ({ status: 200, accepted: true })), error: null };
   const run = (output: string, outputComplete = true) => {
     const result = inputLoggingResult({ manifest: inputManifest, writings: written.writings, submissions, probe, output, outputComplete, password: 'synthetic-secret', startupTimeoutMs: 1000, durationMs: 1 });
     expectValidResult(result);

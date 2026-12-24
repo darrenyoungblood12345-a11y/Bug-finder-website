@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import type { ModelConfig } from '../config.ts';
 import type { ModelClient } from '../core/ports.ts';
 import { createModelClient } from '../model/client.ts';
+import type { InputSubmission } from '../../lab-probe/probe.mjs';
 import { clipText, plainText } from './checks/common.ts';
 import type { DeclaredInput } from './checks/input-manifest.ts';
 import type { ModelMeter } from './model-meter.ts';
@@ -232,13 +233,13 @@ export async function writeTraffic(
   return { ok: true, writings };
 }
 
-export interface Submission {
-  path: string;
-  fields: Record<string, string>;
-}
+export type Submission = InputSubmission;
 
-/** One form post per round (user type) and declared input, in the order the writings were made. */
-export function submissionsFrom(writings: readonly Writing[]): Submission[] {
+/**
+ * One form post per round (user type) and declared input, in the order the writings were made. Each
+ * takes the fixed fields and the accepted answer that its input in `inputs` declares.
+ */
+export function submissionsFrom(writings: readonly Writing[], inputs: readonly DeclaredInput[]): Submission[] {
   const submissions: Submission[] = [];
   const byKey = new Map<string, Submission>();
   for (const writing of writings) {
@@ -247,6 +248,9 @@ export function submissionsFrom(writings: readonly Writing[]): Submission[] {
     if (!submission) {
       // No prototype: a field name is only ever a key of this map.
       submission = { path: writing.path, fields: Object.create(null) as Record<string, string> };
+      const { fixed, accepted } = inputs[writing.inputIndex] ?? {};
+      if (fixed) submission.fixed = fixed;
+      if (accepted) submission.accepted = accepted;
       byKey.set(key, submission);
       submissions.push(submission);
     }

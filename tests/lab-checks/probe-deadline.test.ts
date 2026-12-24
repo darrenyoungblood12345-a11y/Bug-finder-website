@@ -150,13 +150,13 @@ describe('what the lab makes of a probe that did not get to everything', () => {
     const written = await writeTraffic(fakeWriters().writers, manifest.inputs, new AbortController().signal);
     if (!written.ok) throw new Error(written.reason);
     const result = inputLoggingResult({
-      manifest, writings: written.writings, submissions: submissionsFrom(written.writings), probe, output: output(written.writings), outputComplete: true,
+      manifest, writings: written.writings, submissions: submissionsFrom(written.writings, manifest.inputs), probe, output: output(written.writings), outputComplete: true,
       password: PASSWORD, startupTimeoutMs: 2000, durationMs: 1, ...over,
     });
     expectValidResult(result);
     return result;
   }
-  const posts = (count: number) => Array.from({ length: count }, () => ({ status: 303, toSignIn: false }));
+  const posts = (count: number) => Array.from({ length: count }, () => ({ status: 303, toSignIn: false, accepted: true }));
 
   it('never passes without the control, and still fails on a marker in the output', async () => {
     const probe: InputProbeResult = { reachable: true, ...CONFIRMED, wrongPassword: { status: 0 }, submissions: posts(4), error: null, outOfTime: true };

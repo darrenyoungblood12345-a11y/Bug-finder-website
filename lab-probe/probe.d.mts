@@ -101,9 +101,35 @@ export interface InputSignIn {
   passwordField: string;
 }
 
+/**
+ * What the app answers when it took an entry, as the repository declares it. A redirect (300 to 399)
+ * is told by `location`, the path and query it leads to, in which "*" stands for one or more
+ * characters other than "/", "?" and "&". A page is told by `text`, which 200 always needs.
+ */
+export interface InputAccepted {
+  status: number;
+  location?: string;
+  text?: string;
+}
+
 export interface InputSubmission {
   path: string;
   fields: Record<string, string>;
+  /** Sent along as they are, also with the control posts. */
+  fixed?: Record<string, string>;
+  /** Absent when the repository declares none: then no answer shows that an entry was taken. */
+  accepted?: InputAccepted;
+}
+
+/** What the app answered to one submission. Status 0 means no response. */
+export interface InputAnswer {
+  status: number;
+  /** Answered with a redirect to the declared sign-in path. */
+  toSignIn?: boolean;
+  /** Whether it is the declared answer; absent when none is declared. */
+  accepted?: boolean;
+  /** Path and query of a redirect within the app, when it is short and of plain characters. */
+  location?: string;
 }
 
 export interface InputProbeResult {
@@ -130,11 +156,8 @@ export interface InputProbeResult {
   /** After that: the controls for the sign-in itself. */
   wrongPassword?: ProbeWrongPassword;
   signedInAgain?: ProbeSignedInAgain;
-  /**
-   * One entry per submission made, in order. Status 0 means no response. `toSignIn`: answered
-   * with a redirect to the declared sign-in path. Empty when the sign-in failed or set no cookie.
-   */
-  submissions: Array<{ status: number; toSignIn?: boolean }>;
+  /** One entry per submission made, in order. Empty when the sign-in failed or set no cookie. */
+  submissions: InputAnswer[];
   error: string | null;
   outOfTime?: OutOfTime;
   /** Set when the plan itself was refused (see inputPlanProblem): nothing was sent to the app. */
@@ -172,6 +195,9 @@ export function probeTimeMs(options: { startupTimeoutMs: number; requestTimeoutM
 export function stepTimeMs(ownMs: number, leftMs: number, laterMs: number): number;
 
 export function inputPlanProblem(plan: unknown): string | null;
+
+/** Whether the path and query `target` is `pattern`, with "*" as in InputAccepted. */
+export function matchesLocation(pattern: string, target: string): boolean;
 
 export function runInputProbe(options: InputProbeOptions): Promise<InputProbeResult>;
 
