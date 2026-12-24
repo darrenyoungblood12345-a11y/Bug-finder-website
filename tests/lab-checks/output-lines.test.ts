@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { hideOutputValues, startupDiagnostics } from '../../src/lab/checks/output-lines.ts';
 import { sessionCookieResult } from '../../src/lab/checks/session-cookie.ts';
 import { expectValidResult } from './helpers.ts';
+import { withinMs } from './time-limit.ts';
 
 // Regression: the last output of an app that did not start was stored with only the values removed
 // that a pattern knows, so an app that printed its settings before it failed had them copied.
@@ -85,7 +86,7 @@ describe('a stored line of output', () => {
     const started = performance.now();
     hideOutputValues(piece.repeat(50_000));
     startupDiagnostics(`error ${piece.repeat(50_000)}\n`.repeat(3));
-    expect(performance.now() - started).toBeLessThan(1500);
+    expect(performance.now() - started).toBeLessThan(withinMs(1500));
   });
 
   // Regression: a file with such a line in a template kept the worker from doing anything else for minutes.
@@ -97,7 +98,7 @@ describe('a stored line of output', () => {
   ])('takes time in proportion to its length: %s', (_, line) => {
     const started = performance.now();
     hideOutputValues(line);
-    expect(performance.now() - started).toBeLessThan(1500);
+    expect(performance.now() - started).toBeLessThan(withinMs(1500));
   });
 
   it('hides a quoted text that ends in a backslash', () => {

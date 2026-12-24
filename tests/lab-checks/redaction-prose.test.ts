@@ -3,6 +3,7 @@ import { CHECK_MODEL_SOURCE_REVIEW } from '../../src/checks/catalog.ts';
 import { createModelSourceReviewer } from '../../src/lab/checks/model-source-review.ts';
 import { redactText, scrubValues } from '../../src/lab/redact.ts';
 import { fakeModel } from '../assistant/helpers.ts';
+import { withinMs } from './time-limit.ts';
 
 // Regression: in the model's prose the whole rest of a line after `secret:` was removed, so its
 // explanations (`secret: The session secret is hard-coded ...`) were lost. Prose now removes only
@@ -86,7 +87,7 @@ describe('scrubValues', () => {
     const text = 'The value v01234 and v49999 are both here. '.repeat(40);
     const started = performance.now();
     const out = scrubValues(text, values);
-    expect(performance.now() - started).toBeLessThan(500);
+    expect(performance.now() - started).toBeLessThan(withinMs(500));
     expect(out.text).not.toMatch(/v\d{5}/);
     expect(out.count).toBe(80);
   });

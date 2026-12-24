@@ -4,6 +4,7 @@ import { checkResultSchema } from '../../src/lab/contract.ts';
 import type { CheckResultV1 } from '../../src/lab/contract.ts';
 import { createModelSourceReviewer } from '../../src/lab/checks/model-source-review.ts';
 import { fakeModel } from '../assistant/helpers.ts';
+import { withinMs } from './time-limit.ts';
 
 // Regression: every claim in the model's reply was verified and given scrubbed prose before the
 // duplicate check and the report cap, and each scrub re-sorted the file's whole list of removed
@@ -54,7 +55,7 @@ describe('model source review: cost of claims', () => {
     const { content, lines } = manyValues(256 * 1024);
     expect(lines.length).toBeGreaterThan(20_000);
     const { result, ms } = await review(content, Array.from({ length: 1000 }, () => claim(lines[7]!, 8)));
-    expect(ms).toBeLessThan(1500);
+    expect(ms).toBeLessThan(withinMs(1500));
     expect(result.outcome).toBe('flagged');
     expect(result.observations).toHaveLength(1);
     const text = JSON.stringify(result.observations);
@@ -67,7 +68,7 @@ describe('model source review: cost of claims', () => {
     // Claims for the last lines of the file, each claimed on line 1: every lookup searches the whole file.
     const findings = Array.from({ length: 2000 }, (_, i) => claim(lines[lines.length - 1 - i]!, 1));
     const { result, ms } = await review(content, findings);
-    expect(ms).toBeLessThan(1500);
+    expect(ms).toBeLessThan(withinMs(1500));
     expect(result.observations).toHaveLength(25);
     expect(result.observations[0]!.location).toMatchObject({ line_start: lines.length });
     expect(result.summary).toContain('1975 further verified suspicions were left out');
@@ -78,7 +79,7 @@ describe('model source review: cost of claims', () => {
     const { content, lines } = manyValues(256 * 1024);
     const findings = Array.from({ length: 20_000 }, (_, i) => claim(lines[i]!, i + 1));
     const { result, ms } = await review(content, findings);
-    expect(ms).toBeLessThan(1500);
+    expect(ms).toBeLessThan(withinMs(1500));
     expect(result.observations).toHaveLength(25);
     // At most 2,000 distinct claims are looked up: 25 kept, 1,975 over the cap, the rest not checked.
     expect(result.summary).toContain('1975 further verified suspicions were left out');
@@ -91,7 +92,7 @@ describe('model source review: cost of claims', () => {
     const line = `f('ab1cd2', "x9y8");`.repeat(12_000);
     const findings = Array.from({ length: 25 }, (_, i) => claim(line.slice(0, 200), 1, `concern-${i}`));
     const { result, ms } = await review(line, findings);
-    expect(ms).toBeLessThan(1500);
+    expect(ms).toBeLessThan(withinMs(1500));
     expect(result.observations).toHaveLength(25);
     expect(JSON.stringify(result.observations)).not.toMatch(/ab1cd2|x9y8/);
   });

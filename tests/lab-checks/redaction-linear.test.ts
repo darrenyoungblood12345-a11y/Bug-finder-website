@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { hideLiterals, redactClipped, redactText, type RedactionMode } from '../../src/lab/redact.ts';
+import { withinMs } from './time-limit.ts';
 
 // Regression: several redactor patterns ran in quadratic time or worse on hostile input. An app
 // under review controls its own output, and checks redact lines and whole files of up to 256 KB,
@@ -117,7 +118,7 @@ const HOSTILE: Record<string, string> = {
   'env then spaces': rep(' ', 'ENV'),
 };
 
-const BOUND_MS = 2000;
+const BOUND_MS = withinMs(2000);
 
 function time(text: string, mode: RedactionMode): number {
   const started = performance.now();
