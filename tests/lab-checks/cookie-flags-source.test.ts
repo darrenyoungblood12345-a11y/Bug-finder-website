@@ -6,6 +6,7 @@ import { CHECK_COOKIE_FLAGS_SOURCE } from '../../src/checks/catalog.ts';
 import { cookieFlagsSourceResult, findCookieRuleHits, observationKey } from '../../src/lab/checks/cookie-flags-source.ts';
 import type { CookieFlagsSourceOptions } from '../../src/lab/checks/cookie-flags-source.ts';
 import { expectValidResult } from './helpers.ts';
+import { withinMs } from './time-limit.ts';
 
 async function check(files: Array<{ path: string; content: string }>, options: CookieFlagsSourceOptions = {}) {
   const result = await cookieFlagsSourceResult(files, options);
@@ -111,7 +112,7 @@ describe('cookie-flags-source cost and limits (regression: quadratic scan)', () 
 
   it("a 250 KB line of 'x.cookie(' finishes fast and the summary says the line was skipped", async () => {
     const { result, ms } = await timed([{ path: 'big.js', content: 'x.cookie('.repeat(28444) }]);
-    expect(ms).toBeLessThan(500);
+    expect(ms).toBeLessThan(withinMs(500));
     expect(result.outcome).toBe('nothing_flagged');
     expect(result.summary).toContain('longer than 2000 characters');
     expect(result.summary).toContain('1 line(s)');
@@ -119,7 +120,7 @@ describe('cookie-flags-source cost and limits (regression: quadratic scan)', () 
 
   it("a 300 KB line of 'a=', literals finishes fast", async () => {
     const { result, ms } = await timed([{ path: 'big.js', content: "'a=',".repeat(51200) }]);
-    expect(ms).toBeLessThan(500);
+    expect(ms).toBeLessThan(withinMs(500));
     expect(result.summary).toContain('skipped');
   });
 
@@ -130,7 +131,7 @@ describe('cookie-flags-source cost and limits (regression: quadratic scan)', () 
       { path: 'literals.js', content: `${literals}\nres.cookie('sid', id);` },
       { path: 'escapes.js', content: escapes },
     ]);
-    expect(ms).toBeLessThan(1500);
+    expect(ms).toBeLessThan(withinMs(1500));
     // Nothing is capped per line or per file any more: the real call after 30,000 busy lines is found.
     expect(result.outcome).toBe('flagged');
     expect(result.observations.map((o) => o.location)).toEqual([{ type: 'source', path: 'literals.js', line_start: 30_001, line_end: 30_001 }]);
@@ -147,7 +148,7 @@ describe('cookie-flags-source cost and limits (regression: quadratic scan)', () 
   for (const opener of ["'.cookie({'", 'x.cookie((', '.cookie(', "x.cookie('a',"]) {
     it(`5,000 files of ${JSON.stringify(opener)} stop at the work budget and say so, not "nothing flagged"`, async () => {
       const { result, ms } = await timed(hostile(opener));
-      expect(ms).toBeLessThan(2500);
+      expect(ms).toBeLessThan(withinMs(2500));
       expect(result.outcome).toBe('error');
       expect(result.reason).toContain('not fully read');
       expect(result.reason).toMatch(/of 5000 JavaScript\/TypeScript file\(s\)/);
@@ -168,7 +169,7 @@ describe('cookie-flags-source cost and limits (regression: quadratic scan)', () 
     const file = Array.from({ length: 60 }, (_, i) => `app.post('/r${i}', (req, res) => {\n  res.cookie('sid', id, { httpOnly: true, secure: true });\n  res.setHeader('Set-Cookie', \`a=\${v}; Path=/; HttpOnly\`);\n  res.json({ ok: true });\n});`).join('\n');
     const files = Array.from({ length: 2_000 }, (_, i) => ({ path: `routes/r${i}.js`, content: file }));
     const { result, ms } = await timed(files);
-    expect(ms).toBeLessThan(2500);
+    expect(ms).toBeLessThan(withinMs(2500));
     expect(result.outcome).toBe('nothing_flagged');
     expect(result.summary).toContain('Read 2000');
   });

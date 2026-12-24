@@ -8,12 +8,13 @@ import { submissionsFrom, writeTraffic } from '../../src/lab/traffic.ts';
 import { fakeModel } from '../assistant/helpers.ts';
 import { expectValidResult } from './helpers.ts';
 import { fakeWriters } from './traffic-helpers.ts';
+import { withinMs } from './time-limit.ts';
 
 // Regression: checks redacted a whole line (up to 256 KB of app output or source) and only then
 // clipped it to a few hundred characters, so a hostile line stalled the lab worker for minutes.
 // Lines are now clipped first, and a value cut off at the clip still follows its name.
 
-const BOUND_MS = 2000;
+const BOUND_MS = withinMs(2000);
 const LONG = 256 * 1024;
 
 const manifest: InputManifest = {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { redactClipped, redactText, type RedactionMode } from '../../src/lab/redact.ts';
+import { withinMs } from './time-limit.ts';
 
 // Regression: the text was cut before it was redacted, so a cut that fell just before the `@` of
 // a URL's credentials or an email address left the part before it unrecognized and kept it:
@@ -78,7 +79,7 @@ describe('redactClipped at every cut position', () => {
     const line = `password=hunter2xyz ${'a@b '.repeat(250_000)}`;
     const started = performance.now();
     const out = redactClipped(line, 300);
-    expect(performance.now() - started).toBeLessThan(200);
+    expect(performance.now() - started).toBeLessThan(withinMs(200));
     expect(out.text.length).toBeLessThanOrEqual(300);
     expect(out.text).not.toContain('hunter2');
   });
