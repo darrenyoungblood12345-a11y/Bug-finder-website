@@ -142,7 +142,8 @@ export interface Store {
    * Creates the user on first sign-in, otherwise updates login and display name. The user of a
    * GitHub id is that of the instance on record (see `bindGitHubIssuer`). One from before an
    * instance was recorded is taken to be the same account when its login is the same as well, and
-   * its open sessions end; otherwise throws AccountNotConfirmedError and changes nothing.
+   * its open sessions end; otherwise throws AccountNotConfirmedError and changes nothing. So it does,
+   * like `putGitHubToken`, when the instance on record is not the one this process works with.
    */
   upsertGitHubUser(input: { githubUserId: number; login: string; displayName: string }): User;
   /** Creates the fixture user if missing. Keyed by login among fixture users. */
@@ -150,7 +151,9 @@ export interface Store {
   getUser(userId: string): User | null;
   /**
    * Ties the database to one GitHub instance: records `issuer` if none is recorded yet, and
-   * returns the recorded one (equal to `issuer` the first time).
+   * returns the recorded one (equal to `issuer` the first time). When that is `issuer`, this store
+   * works for it from then on: should the record be corrected to another instance later, it gives
+   * out no session and no token any more, and stores no account, until the process is started again.
    */
   bindGitHubIssuer(issuer: string): string;
   /**

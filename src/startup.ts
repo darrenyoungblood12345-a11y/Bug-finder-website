@@ -11,13 +11,12 @@
  * Kept apart from server.ts so the order can be tested.
  */
 import fs from 'node:fs';
-import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { composeServices, consoleLogger } from './compose.ts';
 import type { ServiceOverrides, Services } from './compose.ts';
-import { realTarget } from './config.ts';
 import type { AppConfig } from './config.ts';
-import { ProcessLockError, acquireProcessLock } from './core/process-lock.ts';
+import { lockDatabase } from './core/database-lock.ts';
+import { ProcessLockError } from './core/process-lock.ts';
 import type { LockProbe, ProcessLock } from './core/process-lock.ts';
 import { buildApp } from './web/app.ts';
 
@@ -36,14 +35,9 @@ export interface RunningWebsite {
   close(): Promise<void>;
 }
 
-/**
- * The lock is next to the database file and has its name, so that a demo site and a live one can
- * go on sharing a DATA_DIR: each has a database of its own there.
- */
-function lockDatabase(databasePath: string, probe: LockProbe | undefined): ProcessLock {
-  const database = realTarget(databasePath);
+function lockForWebsite(databasePath: string, probe: LockProbe | undefined): ProcessLock {
   try {
-    return acquireProcessLock(path.dirname(database), { file: `${path.basename(database)}.lock`, holder: 'website', guards: 'database' }, probe);
+    return lockDatabase(databasePath, probe);
   } catch (err) {
     if (!(err instanceof ProcessLockError)) throw err;
     throw new WebsiteStartError(`${err.message} If one is running, stop it first, or give this one a DATA_DIR of its own.`);
@@ -52,7 +46,7 @@ function lockDatabase(databasePath: string, probe: LockProbe | undefined): Proce
 
 export async function startWebsite(config: AppConfig, options: { overrides?: ServiceOverrides; lockProbe?: LockProbe } = {}): Promise<RunningWebsite> {
   fs.mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
-  const lock = lockDatabase(config.databasePath, options.lockProbe);
+  const lock = lockForWebsite(config.databasePath, options.lockProbe);
   if (lock.warning) (options.overrides?.logger ?? consoleLogger).warn(lock.warning);
   // A crash leaves the file behind; the next start sees that its process is gone.
   const releaseOnExit = () => lock.release();

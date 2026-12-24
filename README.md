@@ -651,7 +651,9 @@ Notes from a first install on a small Linux machine:
   an account is only given to someone with the same id and the same login. Whoever has changed
   their login since is refused until the operator, who knows that the site never used another
   instance, confirms all accounts with `node --env-file=.env src/github/confirm-instance.ts`. The
-  same command corrects a wrong address on record while nobody has signed in with it.
+  same command corrects a wrong address on record while nobody has signed in with it. Stop the
+  website first and start it again afterwards: the command does nothing while one is running, and
+  a website that finds the record corrected under it uses no session and no token any more.
 
 ### Environment variables
 

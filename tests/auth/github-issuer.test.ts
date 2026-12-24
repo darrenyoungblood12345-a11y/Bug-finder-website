@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
@@ -7,6 +8,7 @@ import { createAuthService, githubIssuer } from '../../src/auth/index.ts';
 import { composeServices, silentLogger } from '../../src/compose.ts';
 import { ConfigError } from '../../src/config.ts';
 import { fixedClock } from '../../src/core/clock.ts';
+import { lockDatabase } from '../../src/core/database-lock.ts';
 import { AccountNotConfirmedError } from '../../src/core/errors.ts';
 import { openStore } from '../../src/db/index.ts';
 import { MIGRATIONS } from '../../src/db/schema.ts';
@@ -183,6 +185,17 @@ describe('accounts from before the instance was recorded', () => {
     await expect(wrong.signIn(4242, 'somebody-else')).rejects.toThrow(AccountNotConfirmedError);
     await expect(wrong.signIn(7, 'somebody-else')).rejects.toThrow(AccountNotConfirmedError);
     expect(wrong.store.getUser(USER)).toMatchObject({ login: 'example-dev' });
+    // Regression: it opened the sessions of the right instance's people, and sent their tokens to the wrong one.
+    const right = started(file, ENTERPRISE);
+    expect((await right.signIn(4242, 'example-dev')).id).toBe(USER);
+    const cookie = right.auth.createSession(USER).cookieValue;
+    expect(right.auth.authenticate(cookie)?.user.id).toBe(USER);
+    expect(right.store.getGitHubToken(USER)).not.toBeNull();
+    const token = right.store.getGitHubToken(USER)!;
+    right.store.close();
+    expect(wrong.auth.authenticate(cookie)).toBeNull();
+    expect(wrong.store.getGitHubToken(USER)).toBeNull();
+    expect(() => wrong.store.putGitHubToken(token)).toThrow(AccountNotConfirmedError);
     wrong.store.close();
     // Nobody of the wrong instance was stored as one of the right one.
     const { store, signIn } = started(file, ENTERPRISE);
@@ -212,15 +225,30 @@ describe('accounts from before the instance was recorded', () => {
     };
     const script = path.resolve(import.meta.dirname, '../../src/github/confirm-instance.ts');
     const confirm = (apiBaseUrl: string) => spawnSync(process.execPath, [script], { env: { ...env, GITHUB_API_BASE_URL: apiBaseUrl }, encoding: 'utf8' });
+    // Regression: the correction was made under a running website, which went on with the wrong address.
+    const website = lockDatabase(file);
+    const beside = confirm(ENTERPRISE);
+    expect(beside.status).toBe(1);
+    expect(beside.stderr).toContain('Nothing was changed: the website has to be stopped first');
+    expect(beside.stderr).toContain(`process ${process.pid}`);
+    website.release();
+    expect(() => started(file, ENTERPRISE)).toThrow(/confirm-instance/);
+
     const done = confirm(ENTERPRISE);
     expect(done.stderr).not.toMatch(/error/i);
     expect(done.stdout).toContain(`The accounts stored here are of ${ENTERPRISE} (1 confirmed now).`);
     expect(done.status).toBe(0);
+    // It leaves no lock behind for the website that starts next.
+    lockDatabase(file).release();
     const { store, signIn } = started(file, ENTERPRISE);
     expect((await signIn(4242, 'renamed-long-ago')).id).toBe(USER);
     store.close();
 
     // Once accounts are known to be of one instance, the command does not move them to another.
+    fs.renameSync(file, `${file}.aside`);
+    expect(confirm(ENTERPRISE).stderr).toContain('There is no database at');
+    expect(fs.existsSync(file)).toBe(false);
+    fs.renameSync(`${file}.aside`, file);
     const refused = confirm(PUBLIC);
     expect(refused.status).toBe(1);
     expect(refused.stderr).toContain(`have signed in with ${ENTERPRISE}`);

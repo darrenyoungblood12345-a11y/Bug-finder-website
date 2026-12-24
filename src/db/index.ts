@@ -7,7 +7,7 @@ import { ENTRY_START, wordedByEvidence } from '../checks/input-evidence.ts';
 import { githubIssuer } from '../config.ts';
 import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
-import { AccountNotConfirmedError, NotFoundError, ValidationError } from '../core/errors.ts';
+import { AccountNotConfirmedError, INSTANCE_CORRECTED_MESSAGE, NotFoundError, ValidationError } from '../core/errors.ts';
 import { newId } from '../core/ids.ts';
 import type { AgentRun, ArchiveFileRecord, ArchiveFileState, FindingPatch, ItemObservation, NewFinding, NewFindingEvent, NewProject, NewRun, ReviewModelUse, RunPatch, Store, StoredCommitRelation } from '../core/ports.ts';
 import type {
@@ -71,8 +71,15 @@ const DEFAULT_RUN_LIMIT = 50;
 const INVERSE_RELATION: Record<CommitRelation, CommitRelation> = { ahead: 'behind', behind: 'ahead', identical: 'identical', diverged: 'diverged', unknown: 'unknown' };
 const MAX_RUN_LIMIT = 200;
 
-/** Of the user `u`: a demo user, or signed in with the GitHub instance on record (both NULL while there is none). */
-const OF_THIS_INSTANCE = `(u.is_fixture = 1 OR u.github_issuer IS (SELECT value FROM instance_settings WHERE key = 'github_issuer'))`;
+/**
+ * Of the user `u`: a demo user, or signed in with the GitHub instance on record (both NULL while there
+ * is none), which must be the one this process works with as well: the operator can correct the
+ * record while an old process still talks to the wrong address (see `bindGitHubIssuer`).
+ */
+const OF_THIS_INSTANCE = `(u.is_fixture = 1 OR (
+  u.github_issuer IS (SELECT value FROM instance_settings WHERE key = 'github_issuer')
+  AND ifnull(served_github_issuer(), u.github_issuer) IS u.github_issuer
+))`;
 
 const RUN_PATCH_KEYS = [
   'labJobId',
@@ -129,6 +136,10 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
     db.close();
     throw err;
   }
+
+  /** The GitHub instance this process works with; null as long as it did not say (see `bindGitHubIssuer`). */
+  let servedIssuer: string | null = null;
+  db.function('served_github_issuer', () => servedIssuer);
 
   const now = (): string => clock.now().toISOString();
   const tx = <T>(fn: () => T, options?: { immediate: boolean }): T => (options?.immediate ? db.transaction(fn).immediate() : db.transaction(fn)());
@@ -511,6 +522,11 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
 
   const recordedGitHubIssuer = (): string | null => (q.settingByKey.get('github_issuer') as { value: string } | undefined)?.value ?? null;
 
+  /** Before anything of a GitHub account is stored: refuses when the record names another instance than the one this process works with. */
+  function requireServedIssuer(): void {
+    if (servedIssuer !== null && recordedGitHubIssuer() !== servedIssuer) throw new AccountNotConfirmedError(INSTANCE_CORRECTED_MESSAGE);
+  }
+
   /** The chat a message is stored in: this user's, and of this project (null: a personal agent chat). */
   function requireChat(userId: string, chatId: string, projectId: string | null): void {
     const row = q.chatOwned.get(chatId, userId) as ChatRow | undefined;
@@ -627,6 +643,7 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
     // ---- users ------------------------------------------------------------------------
     upsertGitHubUser(input) {
       return tx(() => {
+        requireServedIssuer();
         const existing = q.userByGitHubId.get(input.githubUserId) as UserRow | undefined;
         const issuer = recordedGitHubIssuer();
         if (existing) {
@@ -654,7 +671,9 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
     bindGitHubIssuer(issuer) {
       return tx(() => {
         q.insertSettingIfMissing.run('github_issuer', issuer);
-        return recordedGitHubIssuer() as string;
+        const recorded = recordedGitHubIssuer() as string;
+        if (recorded === issuer) servedIssuer = issuer;
+        return recorded;
       });
     },
 
@@ -715,13 +734,16 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
 
     // ---- GitHub tokens ----------------------------------------------------------------
     putGitHubToken(token) {
-      q.putToken.run({
-        userId: token.userId,
-        accessTokenEnc: token.accessTokenEnc,
-        refreshTokenEnc: token.refreshTokenEnc,
-        accessExpiresAt: token.accessExpiresAt,
-        refreshExpiresAt: token.refreshExpiresAt,
-        updatedAt: token.updatedAt,
+      tx(() => {
+        requireServedIssuer();
+        q.putToken.run({
+          userId: token.userId,
+          accessTokenEnc: token.accessTokenEnc,
+          refreshTokenEnc: token.refreshTokenEnc,
+          accessExpiresAt: token.accessExpiresAt,
+          refreshExpiresAt: token.refreshExpiresAt,
+          updatedAt: token.updatedAt,
+        });
       });
     },
 
