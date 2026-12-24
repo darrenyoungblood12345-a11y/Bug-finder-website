@@ -249,7 +249,9 @@ function safeLine(text: string, file: ReviewedFile, line: number): { text: strin
     scrubbed = clean.count;
     // The line was cited as a problem: a literal still in it may be a secret in a shape the redactor does not know.
     const rest = hideInLine(clean.text, file, line);
-    hidden = rest.hidden.length;
+    // Counted in the text itself, so that nothing is taken out of it without a word.
+    const marks = (of: string): number => of.split('[redacted]').length;
+    hidden = rest.text === clean.text ? 0 : Math.max(1, marks(rest.text) - marks(clean.text));
     return { ...redacted, text: rest.text };
   });
   return {
@@ -257,7 +259,7 @@ function safeLine(text: string, file: ReviewedFile, line: number): { text: strin
     redactions: [
       ...result.redactions,
       ...(scrubbed > 0 ? ['a value found to be secret-like elsewhere in the file'] : []),
-      ...(hidden > 0 ? [`${hidden} other quoted value${hidden === 1 ? '' : 's'} in the line`] : []),
+      ...(hidden > 0 ? [`${hidden} other value${hidden === 1 ? '' : 's'} in the line that may be private`] : []),
     ],
   };
 }

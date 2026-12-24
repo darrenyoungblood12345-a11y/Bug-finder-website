@@ -137,6 +137,25 @@ const HOSTILE: Record<string, string> = {
   'netrc entries': rep('machine a login b '),
 };
 
+/** Shaped against the rules for words without quotes, which only hideLiterals has. */
+const HOSTILE_WORDS: Record<string, string> = {
+  'words that may be a value': rep('a1b2c3d4 '),
+  'one long word that may be a value': rep('a1'),
+  'pieces that may be a value': rep('a1b2c3d4='),
+  'capitals before a number': rep(`${'A'.repeat(190)}a1b `),
+  'capitals and numbers in turn': rep(`${'AV2'.repeat(60)}a_ `),
+  'marks at the end of a word': rep(`${'!'.repeat(198)}a `),
+  'marks of a list': rep('*', 'a1'),
+  'words after a kind': rep('version a1b2c3d4 '),
+  'parts of an address': rep(`${'a.'.repeat(90)}c1 `),
+  'fields of a row': rep('a,', '', ' '),
+  'hidden addresses in a row': rep('[redacted email],', '', ' '),
+  'texts between tags': rep('>a1b2c3d4'),
+  'fixed patterns': rep('/^abc1def'),
+  'comments': rep('# '),
+  'dates': rep('2024-01-01T'),
+};
+
 const BOUND_MS = withinMs(2000);
 
 function time(text: string, mode: RedactionMode): number {
@@ -191,4 +210,14 @@ describe('hideLiterals', () => {
     hideLiterals(HOSTILE[name] as string, 'source');
     expect(performance.now() - started).toBeLessThan(BOUND_MS);
   });
+
+  for (const mode of ['output', 'source'] as const) {
+    it.each([...Object.keys(HOSTILE_WORDS), 'letters', 'spaces', 'double quotes'])(`words without quotes, ${mode}: %s`, (name) => {
+      const text = (HOSTILE_WORDS[name] ?? HOSTILE[name]) as string;
+      expect(text.length).toBeGreaterThanOrEqual(N - 200);
+      const started = performance.now();
+      hideLiterals(text, mode);
+      expect(performance.now() - started).toBeLessThan(BOUND_MS);
+    });
+  }
 });

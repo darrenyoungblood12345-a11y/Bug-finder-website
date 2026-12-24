@@ -870,6 +870,96 @@ function isCookieAttribute(part: string): boolean {
   return part.trim() === '' || (COOKIE_ATTRIBUTES.has(name.trim().toLowerCase()) && /^[\w./:, +-]{0,60}$/.test(value.join('=')) && !value.some(isTokenLike));
 }
 
+/** A word outside quotes, and the pieces of one: `admin:abc`, `--code=abc`, the parts of an address. */
+const UNQUOTED_WORD = /[^\s,;()[\]{}<>|"'`]+/g;
+const WORD_PIECE = /[^=:/?&]+/g;
+/** What every word that is hidden has. Most words do not, and are passed over by this alone. */
+const HAS_MIXTURE = /[0-9!$]|[a-z][A-Z]/;
+const TIMESTAMP = /^\d{4}-\d\d-\d\dT[\d:.]{4,18}(?:Z|[+-]\d\d:?\d\d)?$/i;
+/** A date, a variable, or an escaped character inside a word. */
+const NO_PART_OF_VALUE = /\d{4}-\d\d-\d\d|\$\{[^{}]{0,60}\}|\$[A-Z_][A-Z0-9_]*(?![a-z])|%[0-9A-F]{2}/g;
+/** Names that have a number of any length after them: `python311`, `RFC7231`, `AES256`. */
+const NUMBERED_NAME = /(?<![A-Za-z0-9])([A-Za-z]{1,8})-?\d{1,5}(?![a-z0-9])/g;
+const NUMBERED_NAMES = new Set(
+  ('sha md hs rs es aes rsa des utf iso rfc cve cwe pkcs ed curve x secp nistp blake http h ipv int uint float base oauth python py php jdk java ruby node ubuntu debian win windows amd arm port').split(' '),
+);
+/** Names with a number in the middle. */
+const FIXED_NUMBERED = /(?<![A-Za-z0-9])(?:utf8mb[34]|(?:sha\d{1,3}|md5)(?:sum|with[a-z]{2,8})|base64url|arm64v8|secp256[kr]1|log4j2?|neo4j|k8s|i18n|l10n|a11y)(?![A-Za-z0-9])/gi;
+/**
+ * How names have numbers: a few digits in one place after a word (`web2`, `page2Html`), a unit or a
+ * short word after digits (`512Mi`, `2xlarge`), and the id of a commit. A password mixes them in
+ * other ways. Capitals in a row are always one piece: with several ways to cut them, a word of
+ * fifty capitals took a minute.
+ */
+const NAME_SHAPED = /^(?:(?!\D+\d+\D+\d)[A-Za-z]?[a-z]*\d{0,2}(?:(?:[A-Z][a-z]+|[A-Z]{2,5}(?![A-Z])|V(?=\d))\d{0,2})*|[A-Z]+\d{0,2}|\d+[A-Za-z]{0,3}|\d{1,2}[a-z]+|\d+x\d+|0x[0-9a-f]+|[0-9a-f]{40})$/;
+/**
+ * A line that speaks of signing in, one that gives a setting its value, or a row of a CSV file.
+ * There `hunter2`, a word with a number after it, is not taken for a name.
+ */
+const ABOUT_SIGN_IN =
+  /\b(?:log(?:ged)?[ -]?in|logon|sign(?:ed)?[ -]?in|passw(?:or)?ds?|credentials?)\b|(?<![\w./-])(?:admin|root)(?![\w./@-])|^\s*(?:ENV|ARG|setenv)\s|^(?:\[redacted email\]|[^\s,=])+(?:,(?:\[redacted email\]|[^\s,=])*){2,}$/i;
+const WORD_THEN_NUMBER = /^[A-Za-z]{4,}\d{1,2}$/;
+
+/** Whether small and capital letters change places too often for a name: `kJhGfDs`, but not `makeIdFor` or `iPhone`. */
+function isScrambled(part: string): boolean {
+  if (part.length < 8 || !/[a-z]/.test(part) || !/[A-Z]/.test(part)) return false;
+  return (part.match(/[A-Z][a-z]+|[a-z]+|[A-Z]+(?![a-z])/g) ?? []).filter((run) => run.length <= 2).length >= 3;
+}
+
+/** Whether symbols of different kinds stand in one word, as in `p@ss#word`. One kind can also be `user@host`, `page#part` or `%Y%m%d`. */
+function hasSymbolsOfPasswords(text: string): boolean {
+  return text.length >= 8 && new Set(text.match(/[!@#$%^*]/g) ?? []).size >= 2;
+}
+
+/** Whether a piece of a word without quotes may be a value: its letters and digits are mixed as in no name. */
+function isUnquotedValue(piece: string, aboutSignIn: boolean): boolean {
+  // Too long for a name, and for the patterns below.
+  if (piece.length > 200) return /[0-9]/.test(piece) && /[A-Za-z]/.test(piece);
+  const text = piece.replace(NO_PART_OF_VALUE, ' ');
+  if (/[A-Za-z]/.test(text) && (hasSymbolsOfPasswords(text) || text.split(/[^A-Za-z0-9]+/).some(isScrambled))) return true;
+  if (!isSpokenValue(piece)) return false;
+  const parts = text
+    .replace(FIXED_NUMBERED, ' ')
+    .replace(NUMBERED_NAME, (whole, name: string) => (NUMBERED_NAMES.has(name.toLowerCase()) ? ' ' : whole))
+    .split(/[^A-Za-z0-9!$]+/);
+  const mixed = parts.filter((part) => /[A-Za-z0-9][!$]{1,3}[A-Za-z0-9]/.test(part) || (/[0-9]/.test(part) && !NAME_SHAPED.test(part.replace(/[!$]+/g, ''))));
+  return mixed.join('').length >= 6 || (aboutSignIn && parts.some((part) => WORD_THEN_NUMBER.test(part)));
+}
+
+/**
+ * Hides the words of a text outside code that may be a value, but not one that names an image, an
+ * action or another of the kinds above. `before` is what stands before the text. The marks of a
+ * list or of bold text around a value stay, and are no part of what `hide` gets.
+ */
+function hideWords(text: string, before: string, aboutSignIn: boolean, hide: (value: string) => string): string {
+  return text.replace(UNQUOTED_WORD, (word, at: number) => {
+    if (!HAS_MIXTURE.test(word) || TIMESTAMP.test(word)) return word;
+    if (word.length <= 200 && isHarmlessLiteral(word.replace(/[.:!?]+$/, ''))) return word;
+    // In a path a word with a number after it is a name wherever it stands.
+    const numberMayBePartOfValue = aboutSignIn && !/(?:^|[=:])[.~]{0,2}\//.test(word);
+    return word.replace(WORD_PIECE, (piece) => {
+      if (piece.length < 6 || !HAS_MIXTURE.test(piece)) return piece;
+      // An option may have its value right after it: `-pabc`.
+      const [start = ''] = /^(?:-[A-Za-z](?=.{6})|[-*_~+>]{0,4})/.exec(piece) ?? [];
+      const end = /(?:[*_~.!]{1,6})?$/.exec(piece.slice(-6))?.[0] ?? '';
+      const value = piece.slice(start.length, piece.length - end.length);
+      if (!isUnquotedValue(value, numberMayBePartOfValue)) return piece;
+      const context = `${before.slice(-60)}${text.slice(Math.max(0, at - 60), at)}`;
+      // The first test is only for speed: a kind is named before one of these.
+      if (/[:=[(]\s{0,20}$/.test(context.slice(-21)) && NAMES_A_KIND.test(context)) return piece;
+      // A `!` at the end may belong to the value.
+      return `${start}${hide(value)}${end.replaceAll('!', '')}`;
+    });
+  });
+}
+
+/** Where a comment starts in a line of code whose quoted texts are blanked out. */
+const COMMENT = /(?<!:)\/\/|\/\*|<!--|(?:^|\s)(?:#|--)\s|^\s*\*\s/;
+/** Text between the tags of a page, and a pattern that matches one fixed word: `/^abc$/`. */
+const WORDS_IN_CODE = /(?<=>)[^<>{}]{1,1000}(?=<\/)|(?<=\/\^)[\w-]{6,200}(?=\$\/)/g;
+/** A line of three words or more without anything code is made of: a comment or a text over several lines, or a row of a database dump. */
+const NO_CODE = /^(?=\s*\S+\s+\S+\s+\S)[^(){}[\];=<>]*$/;
+
 /** Whether a quoted text in code can be shown: it is a route, a fact or a name, or made of words that hold no value. */
 export function isHarmlessLiteral(inner: string): boolean {
   // A placeholder names a value. One with a literal in it is left in, and so is not harmless.
@@ -894,7 +984,9 @@ export function isHarmlessLiteral(inner: string): boolean {
  * problem can hold a secret under a name, or in a place, that no pattern knows
  * (`createPool('db', 'root', 'abc')`). What a reader needs to follow the line stays: names,
  * routes, plain addresses, versions and amounts, SQL without its values, placeholders, fixed words
- * and very short text. `hidden` holds
+ * and very short text. Outside code (a README, a shell script, YAML, CSV, a comment) a value needs
+ * no quotes, so there the words that may be one are hidden as well. A value that is an ordinary
+ * word or only a number cannot be told from other words and numbers, and stays. `hidden` holds
  * the hidden texts, to scrub other text about the line; it is never stored.
  */
 export function hideLiterals(line: string, mode: RedactionMode): { text: string; hidden: string[] } {
@@ -904,6 +996,8 @@ export function hideLiterals(line: string, mode: RedactionMode): { text: string;
   const hide = (inner: string): string => {
     if (isHarmlessLiteral(inner)) return inner;
     hidden.push(restore(inner));
+    // `'-pabc'` in a list of arguments: text about it names the value without the option.
+    if (/^-[A-Za-z]\S{4,}$/.test(inner)) hidden.push(restore(inner.slice(2)));
     return MARK;
   };
   const hideNested = (text: string): string => mapLiterals(text, true, (q, inner, closed) => `${q}${hide(inner)}${closed ? q : ''}`);
@@ -933,7 +1027,30 @@ export function hideLiterals(line: string, mode: RedactionMode): { text: string;
   const rest = text.replace(/(?<=(["'`]))(?![.+=:?&|<>!*$])[^\s"'`(),;[\]{}]+(?=\1)/g, (inner) => (kept.has(inner) ? inner : hide(inner)));
   // `SIGNER=abc123` in a settings file has no quotes.
   const settled = mode === 'output' ? rest.replace(UNQUOTED_SETTING, (whole, head: string, value: string) => (isSpokenValue(value) && !NAMES_A_KIND.test(head) ? `${head}${hide(value)}` : whole)) : rest;
-  return { text: restore(settled), hidden };
+  const aboutSignIn = ABOUT_SIGN_IN.test(settled);
+  const words = (part: string, before = ''): string =>
+    hideWords(part, before, aboutSignIn, (value) => {
+      hidden.push(restore(value));
+      return MARK;
+    });
+  if (mode !== 'output' && !NO_CODE.test(settled)) {
+    // In code few places have words that are no code, and a comment is one of them.
+    const blanked = mapLiterals(settled, false, (q, inner) => `${q}${'_'.repeat(inner.length)}${q}`);
+    const comment = COMMENT.exec(blanked)?.index ?? settled.length;
+    const code = settled.slice(0, comment).replace(WORDS_IN_CODE, (part) => words(part));
+    return { text: restore(code + words(settled.slice(comment))), hidden };
+  }
+  // The quoted texts were looked at above, and stay as they are now.
+  let shownText = '';
+  let from = 0;
+  mapLiterals(settled, true, (_q, inner, closed, start) => {
+    shownText += words(settled.slice(from, start), settled.slice(Math.max(0, from - 60), from));
+    from = start + inner.length + (closed ? 2 : 1);
+    shownText += settled.slice(start, from);
+    return null;
+  });
+  shownText += words(settled.slice(from), settled.slice(Math.max(0, from - 60), from));
+  return { text: restore(shownText), hidden };
 }
 
 /** Files whose lines are code, where an unquoted value after a name is an expression. */
