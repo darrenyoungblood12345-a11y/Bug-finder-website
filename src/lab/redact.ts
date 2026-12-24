@@ -895,22 +895,29 @@ const WORD_PIECE = /[^=:/?&]+/g;
 /** What every word that is hidden has. Most words do not, and are passed over by this alone. */
 const HAS_MIXTURE = /[0-9!$]|[a-z][A-Z]/;
 const TIMESTAMP = /^\d{4}-\d\d-\d\dT[\d:.]{4,18}(?:Z|[+-]\d\d:?\d\d)?$/i;
-/** A date, a variable, or an escaped character inside a word. */
-const NO_PART_OF_VALUE = /\d{4}-\d\d-\d\d|\$\{[^{}]{0,60}\}|\$[A-Z_][A-Z0-9_]*(?![a-z])|%[0-9A-F]{2}/g;
+/**
+ * A date, a variable, an escaped character or the marks of a pattern (`^release-.*$`) inside a word, and
+ * the time and commit Go puts in a version. A variable in small letters is told by what is around it
+ * (`$user@$host`): `Pa$sword` has none.
+ */
+const NO_PART_OF_VALUE =
+  /\d{4}-\d\d-\d\d|\$\{[^{}]{0,60}\}|\$[A-Z_][A-Z0-9_]*(?![a-z])|(?<![^@:/=.,-])\$[a-z_][A-Za-z_]{0,60}\d{0,2}(?![^@:/=.,-])|%[0-9A-F]{2}|^\^|\.[*+]|(?<=^\^.*|[*+])\$$|(?<![A-Za-z0-9])\d{14}-[0-9a-f]{12}(?![A-Za-z0-9])/g;
 /** Names that have a number of any length after them: `python311`, `RFC7231`, `AES256`. */
-const NUMBERED_NAME = /(?<![A-Za-z0-9])([A-Za-z]{1,8})-?\d{1,5}(?![a-z0-9])/g;
+const NUMBERED_NAME = /(?<![A-Za-z0-9])([A-Za-z]{1,9})-?\d{1,5}(?![a-z0-9])/g;
 const NUMBERED_NAMES = new Set(
-  ('sha md hs rs es aes rsa des utf iso rfc cve cwe pkcs ed curve x secp nistp blake http h ipv int uint float base oauth python py php jdk java ruby node ubuntu debian win windows amd arm port').split(' '),
+  ('sha md hs rs es aes rsa des utf iso rfc cve cwe pkcs ed curve x secp nistp blake http h ipv int uint float base oauth python py php jdk java ruby node ubuntu debian win windows amd arm port ' +
+    'chacha xchacha salsa poly camellia keccak hmacsha hmacmd postgres manylinux server worker').split(' '),
 );
 /** Names with a number in the middle. */
-const FIXED_NUMBERED = /(?<![A-Za-z0-9])(?:utf8mb[34]|(?:sha\d{1,3}|md5)(?:sum|with[a-z]{2,8})|base64url|arm64v8|secp256[kr]1|log4j2?|neo4j|k8s|i18n|l10n|a11y)(?![A-Za-z0-9])/gi;
+const FIXED_NUMBERED =
+  /(?<![A-Za-z0-9])(?:utf8mb[34]|(?:sha\d{1,3}|md5)(?:sum|crypt|with[a-z]{2,8})|blake2[bs]p?|pbewith[a-z]{2,8}\d{1,3}and[a-z]{2,9}\d{0,3}|ghsa(?:-[a-z0-9]{4}){3}|base64url|x86_64|arm64v8|secp256[kr]1|log4j2?|neo4j|k8s|i18n|l10n|a11y)(?![A-Za-z0-9])/gi;
 /**
  * How names have numbers: a few digits in one place after a word (`web2`, `page2Html`), a unit or a
  * short word after digits (`512Mi`, `2xlarge`), and the id of a commit. A password mixes them in
  * other ways. Capitals in a row are always one piece: with several ways to cut them, a word of
  * fifty capitals took a minute.
  */
-const NAME_SHAPED = /^(?:(?!\D+\d+\D+\d)[A-Za-z]?[a-z]*\d{0,2}(?:(?:[A-Z][a-z]+|[A-Z]{2,5}(?![A-Z])|V(?=\d))\d{0,2})*|[A-Z]+\d{0,2}|\d+[A-Za-z]{0,3}|\d{1,2}[a-z]+|\d+x\d+|0x[0-9a-f]+|[0-9a-f]{40})$/;
+const NAME_SHAPED = /^(?:(?!\D+\d+\D+\d)[A-Za-z]?[a-z]*\d{0,2}(?:(?:[A-Z][a-z]+|[A-Z]{2,5}(?![A-Z])|V(?=\d))\d{0,2})*|[A-Z]+\d{0,2}|\d+[A-Za-z]{0,3}|\d{1,2}[a-z]+|\d+x\d+|0x[0-9A-Fa-f]+|[0-9a-f]{40})$/;
 /**
  * A line that speaks of signing in, one that gives a setting its value, or a row of a CSV file.
  * There `hunter2`, a word with a number after it, is not taken for a name.
@@ -956,14 +963,16 @@ function hideWords(text: string, before: string, aboutSignIn: boolean, hide: (va
     if (word.length <= 200 && isHarmlessLiteral(word.replace(/[.:!?]+$/, ''))) return word;
     // In a path a word with a number after it is a name wherever it stands.
     const numberMayBePartOfValue = aboutSignIn && !/(?:^|[=:])[.~]{0,2}\//.test(word);
-    return word.replace(WORD_PIECE, (piece) => {
+    // The name of a function that is called: `Base.encode16(`.
+    if (text[at + word.length] === '(' && /^\.?[A-Za-z_][\w.:]{0,100}$/.test(word)) return word;
+    return word.replace(WORD_PIECE, (piece, pieceAt: number) => {
       if (piece.length < 6 || !HAS_MIXTURE.test(piece)) return piece;
       // An option may have its value right after it: `-pabc`.
-      const [start = ''] = /^(?:-[A-Za-z](?=.{6})|[-*_~+>]{0,4})/.exec(piece) ?? [];
+      const [start = ''] = /^(?:-[A-Za-z](?=\$|.{6})|[-*_~+>]{0,4})/.exec(piece) ?? [];
       const end = /(?:[*_~.!]{1,6})?$/.exec(piece.slice(-6))?.[0] ?? '';
       const value = piece.slice(start.length, piece.length - end.length);
       if (!isUnquotedValue(value, numberMayBePartOfValue)) return piece;
-      const context = `${before.slice(-60)}${text.slice(Math.max(0, at - 60), at)}`;
+      const context = `${before.slice(-60)}${text.slice(Math.max(0, at + pieceAt - 60), at + pieceAt)}`;
       // The first test is only for speed: a kind is named before one of these.
       if (/[:=[(]\s{0,20}$/.test(context.slice(-21)) && NAMES_A_KIND.test(context)) return piece;
       // A `!` at the end may belong to the value.
@@ -972,12 +981,75 @@ function hideWords(text: string, before: string, aboutSignIn: boolean, hide: (va
   });
 }
 
-/** Where a comment starts in a line of code whose quoted texts are blanked out. */
-const COMMENT = /(?<!:)\/\/|\/\*|<!--|(?:^|\s)(?:#|--)\s|^\s*\*\s/;
-/** Text between the tags of a page, and a pattern that matches one fixed word: `/^abc$/`. */
-const WORDS_IN_CODE = /(?<=>)[^<>{}]{1,1000}(?=<\/)|(?<=\/\^)[\w-]{6,200}(?=\$\/)/g;
-/** A line of three words or more without anything code is made of: a comment or a text over several lines, or a row of a database dump. */
-const NO_CODE = /^(?=\s*\S+\s+\S+\s+\S)[^(){}[\];=<>]*$/;
+/** What stands after the `#` of a line of C that is no comment. */
+const DIRECTIVE = '(?:define|undef|include|import|if|ifdef|ifndef|elif|else|endif|pragma|error|warning|region|endregion)\\b';
+/** Where a comment starts in a line of code whose quoted texts are blanked out. A `#` may have its first word right after it. */
+const COMMENT = new RegExp(`(?<!:)\\/\\/|\\/\\*|<!--|(?:^|\\s)(?:#|--)\\s|^\\s*\\*\\s|^\\s*#(?=[A-Za-z])(?!${DIRECTIVE})`);
+/**
+ * The text of a page: before the first tag of a line, after a tag, and between a placeholder and a tag. And
+ * a pattern that matches one fixed word: `/^abc$/`.
+ */
+const WORDS_IN_CODE =
+  /^[^<>{}=;]{1,1000}(?=<(?:\/|(?:br|a|b|i|em|strong|code|span|small)\b))|(?<=<\/?[a-z][a-z0-9-]{0,20}(?:\s[^<>]{0,200})?>)[^<>{}]{1,1000}|(?<=[>}])[^<>{}]{1,1000}(?=<\/)|(?<=\/\^)[\w-]{6,200}(?=\$\/)/g;
+/** A line of three words or more without anything code is made of: a comment or a text over several lines. */
+const NO_CODE = new RegExp(`^(?=\\s*\\S+\\s+\\S+\\s+\\S)(?!\\s*(?:#${DIRECTIVE}|import\\s|from\\s+\\S+\\s+import\\s))[^(){}[\\];=<>]*$`);
+/** A row of a database dump: three fields or more with tabs between them. */
+const DUMP_ROW = /^[^\s][^\t]*\t[^\t]*\t/;
+/** Words that languages put before or after another word. */
+const CODE_WORDS =
+  'abstract|and|any|as|assert|async|await|begin|bool|boolean|break|by|case|catch|char|class|const|constructor|continue|declare|def|default|defer|delete|do|double|elif|else|end|enum|except|export|extends|extern|false|final|finally|float|fn|for|from|func|function|get|global|go|if|impl|implements|import|in|infer|inline|instanceof|int|interface|internal|into|is|keyof|lambda|let|local|long|match|module|mut|namespace|new|none|not|null|number|object|of|or|override|package|pass|private|protected|protocol|pub|public|raise|readonly|register|require|return|returns|satisfies|self|set|short|signed|static|string|struct|super|switch|then|this|throw|throws|trait|true|try|type|typedef|typeof|union|unknown|unless|unsafe|unsigned|until|use|using|val|var|virtual|void|when|where|while|with|yield';
+const TAG = /<\/?[A-Za-z]/;
+/** Two ordinary words one after the other, as in the text of a page (`Demo login: demo / abc (read only)`). */
+const SENTENCE = new RegExp(`(?<![^\\s(])(?!(?:${CODE_WORDS})\\b)[A-Za-z][a-z']+ (?!(?:${CODE_WORDS})\\b)[a-z]{2,}(?![\\w$(./-]|\\s{0,3}=)`);
+
+/** The line with its marks and the inside of its quoted texts blanked out, each character where it was. */
+function blankLiterals(line: string): string {
+  const unmarked = line.replace(/\[redacted[a-z ]{0,20}\]/g, (mark) => '_'.repeat(mark.length));
+  return mapLiterals(unmarked, false, (q, inner) => `${q}${'_'.repeat(inner.length)}${q}`);
+}
+
+/** What a comment over several lines begins and ends with. Python describes its code in a text between `"""`. */
+const COMMENT_ENDS: Record<string, string> = { '/*': '*/', '<!--': '-->', '"""': '"""' };
+const COMMENT_STARTS = /(?<!:)\/\/|\/\*|<!--|"""|["'`]/g;
+const linesInComments = new WeakMap<readonly string[], ReadonlySet<number>>();
+
+/**
+ * The lines (1-based) of a file of code that begin inside a comment. One that never ends is none,
+ * since `/*` can also be part of a pattern. Found once for a file, however many of its lines are cited.
+ */
+export function linesInsideComments(lines: readonly string[]): ReadonlySet<number> {
+  const known = linesInComments.get(lines);
+  if (known) return known;
+  const inside = new Set<number>();
+  let end = '';
+  let sinceStart: number[] = [];
+  for (const [i, line] of lines.entries()) {
+    if (end !== '') sinceStart.push(i + 1);
+    const dead = new Set<string>();
+    for (let at = 0; at < line.length; ) {
+      if (end !== '') {
+        const close = line.indexOf(end, at);
+        if (close === -1) break;
+        for (const n of sinceStart) inside.add(n);
+        sinceStart = [];
+        at = close + end.length;
+        end = '';
+        continue;
+      }
+      COMMENT_STARTS.lastIndex = at;
+      const start = COMMENT_STARTS.exec(line);
+      if (!start || start[0] === '//') break;
+      at = start.index + start[0].length;
+      end = COMMENT_ENDS[start[0]] ?? '';
+      if (end !== '' || dead.has(start[0])) continue;
+      const close = literalEnd(line, start.index);
+      if (close === -1) dead.add(start[0]);
+      else at = close + 1;
+    }
+  }
+  linesInComments.set(lines, inside);
+  return inside;
+}
 
 /** Whether a quoted text in code can be shown: it is a route, a fact or a name, or made of words that hold no value. */
 export function isHarmlessLiteral(inner: string): boolean {
@@ -1005,10 +1077,11 @@ export function isHarmlessLiteral(inner: string): boolean {
  * routes, plain addresses, versions and amounts, SQL without its values, placeholders, fixed words
  * and very short text. Outside code (a README, a shell script, YAML, CSV, a comment) a value needs
  * no quotes, so there the words that may be one are hidden as well. A value that is an ordinary
- * word or only a number cannot be told from other words and numbers, and stays. `hidden` holds
- * the hidden texts, to scrub other text about the line; it is never stored.
+ * word or only a number cannot be told from other words and numbers, and stays. `insideComment`: the
+ * line of code begins inside a comment (see linesInsideComments). `hidden` holds the hidden texts,
+ * to scrub other text about the line; it is never stored.
  */
-export function hideLiterals(line: string, mode: RedactionMode): { text: string; hidden: string[] } {
+export function hideLiterals(line: string, mode: RedactionMode, insideComment = false): { text: string; hidden: string[] } {
   const hidden: string[] = [];
   const kept = new Set<string>();
   const restore = (text: string) => text.replaceAll(APOSTROPHE_STAND_IN, "'");
@@ -1052,10 +1125,12 @@ export function hideLiterals(line: string, mode: RedactionMode): { text: string;
       hidden.push(restore(value));
       return MARK;
     });
-  if (mode !== 'output' && !NO_CODE.test(settled)) {
-    // In code few places have words that are no code, and a comment is one of them.
-    const blanked = mapLiterals(settled, false, (q, inner) => `${q}${'_'.repeat(inner.length)}${q}`);
-    const comment = COMMENT.exec(blanked)?.index ?? settled.length;
+  // In code few places have words that are no code, and a comment is one of them.
+  const blanked = blankLiterals(settled);
+  const comment = COMMENT.exec(blanked)?.index ?? settled.length;
+  const beforeComment = blanked.slice(0, comment);
+  const isText = mode === 'output' || insideComment || NO_CODE.test(blanked) || DUMP_ROW.test(blanked) || (!TAG.test(beforeComment) && SENTENCE.test(beforeComment));
+  if (!isText) {
     const code = settled.slice(0, comment).replace(WORDS_IN_CODE, (part) => words(part));
     return { text: restore(code + words(settled.slice(comment))), hidden };
   }
@@ -1074,6 +1149,8 @@ export function hideLiterals(line: string, mode: RedactionMode): { text: string;
 
 /** Files whose lines are code, where an unquoted value after a name is an expression. */
 const CODE_FILE = /\.(?:[cm]?[jt]sx?|vue|svelte|html?|s?css|py|rb|go|rs|java|kt|scala|swift|php|cs|c|h|cc|cpp|hpp|sql)$/i;
+/** Other code. Its named values are redacted as in output, to be safe, but its words are those of code. */
+const OTHER_CODE_FILE = /\.(?:sol|lua|exs?|erl|dart|groovy|gradle|clj|hs|zig|pl|pm)$/i;
 
 /**
  * How to redact text from a repository file. Anything not known to be code (`.env`, YAML, shell,
@@ -1081,6 +1158,11 @@ const CODE_FILE = /\.(?:[cm]?[jt]sx?|vue|svelte|html?|s?css|py|rb|go|rs|java|kt|
  */
 export function modeForFile(filePath: string): RedactionMode {
   return CODE_FILE.test(filePath) ? 'source' : 'output';
+}
+
+/** How `hideLiterals` reads the lines of a file. */
+export function literalsModeForFile(filePath: string): RedactionMode {
+  return OTHER_CODE_FILE.test(filePath) ? 'source' : modeForFile(filePath);
 }
 
 /** Merges two redaction lists into at most `max` entries for an evidence record. */

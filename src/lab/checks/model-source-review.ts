@@ -5,7 +5,7 @@ import type { ModelClient } from '../../core/ports.ts';
 import { checkResultSchema, SEVERITIES } from '../contract.ts';
 import type { CheckRef, CheckResultV1, ObservationV1, Severity } from '../contract.ts';
 import type { SourceFile, SourceReviewer, SourceReviewInput } from '../ports.ts';
-import { hideLiterals, isHarmlessLiteral, modeForFile, redactText, redactWindow, valueScrubber } from '../redact.ts';
+import { hideLiterals, isHarmlessLiteral, linesInsideComments, literalsModeForFile, modeForFile, redactText, redactWindow, valueScrubber } from '../redact.ts';
 import type { Scrubber } from '../redact.ts';
 import { clipText, elapsedMs, EXPORT_IGNORE_NOTE, isExportIgnore, noVerdictResult, omittedCoverage, sourceCoverage } from './common.ts';
 import { isSourceCodePath } from './cookie-flags-source.ts';
@@ -231,15 +231,15 @@ function prepareScrubbers(file: ReviewedFile): { prose: Scrubber; line: Scrubber
  */
 function hideInLine(text: string, file: ReviewedFile, line: number): { text: string; hidden: string[] } {
   file.insideText ??= isSourceCodePath(file.path) ? linesInsideText(file.lines) : new Set();
-  if (!file.insideText.has(line)) return hideLiterals(text, modeForFile(file.path));
+  if (!file.insideText.has(line)) {
+    const mode = literalsModeForFile(file.path);
+    return hideLiterals(text, mode, mode === 'source' && linesInsideComments(file.lines).has(line));
+  }
   const shown = hideOutputValues(text);
   const kept = new Set(shown.split(VALUE_ENDS));
   return { text: shown, hidden: text.split(VALUE_ENDS).filter((word) => word !== '' && !kept.has(word)) };
 }
 
-/** One line (1-based) of the file as kept in a result. */
-function safeLine(text: string, file: ReviewedFile, line: number): { text: string; redactions: string[] } {
-  const scrub = prepareScrubbers(file).line;
 /** A longer line above another is taken for no part of its command. */
 const LINE_BEFORE_MAX = 1000;
 
@@ -250,6 +250,9 @@ function commandBefore(lines: readonly string[], line: number): string {
   return lines.slice(first, line - 1).map((text) => `${text}\n`).join('');
 }
 
+/** One line (1-based) of the file as kept in a result. */
+function safeLine(text: string, file: ReviewedFile, line: number): { text: string; redactions: string[] } {
+  const scrub = prepareScrubbers(file).line;
   const mode = modeForFile(file.path);
   let scrubbed = 0;
   let hidden = 0;

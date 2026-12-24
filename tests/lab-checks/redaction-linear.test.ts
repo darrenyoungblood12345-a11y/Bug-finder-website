@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { hideLiterals, redactClipped, redactText, type RedactionMode } from '../../src/lab/redact.ts';
+import { hideLiterals, linesInsideComments, redactClipped, redactText, type RedactionMode } from '../../src/lab/redact.ts';
 import { withinMs } from './time-limit.ts';
 
 // Regression: several redactor patterns ran in quadratic time or worse on hostile input. An app
@@ -135,6 +135,10 @@ const HOSTILE: Record<string, string> = {
   'piped words': rep('echo a|'),
   'piped word then spaces': rep(' ', 'echo a'),
   'netrc entries': rep('machine a login b '),
+  'settings of redis': rep('requirepass '),
+  'setting of redis then spaces': rep(' ', 'requirepass'),
+  'indented lines': rep(`${' '.repeat(20)}\n`),
+  'commands in sentences': rep('sshpass -p puts the '),
 };
 
 /** Shaped against the rules for words without quotes, which only hideLiterals has. */
@@ -154,6 +158,20 @@ const HOSTILE_WORDS: Record<string, string> = {
   'fixed patterns': rep('/^abc1def'),
   'comments': rep('# '),
   'dates': rep('2024-01-01T'),
+  'variables': rep('$a@'),
+  'one long variable': rep('a', '$'),
+  'marks of a pattern': rep('.*'),
+  'numbers of a version': rep('20190308221718-'),
+  'called names': rep('a1b2c3('),
+  'line breaks of a page': rep('a<br'),
+  'one long tag': rep('a', '<p '),
+  'long tags': rep(`<p ${'a'.repeat(190)}>`),
+  'texts after a brace': rep(`}${'a '.repeat(500)}`),
+  'fields with tabs': rep('a\t'),
+  'plain words': rep('ab '),
+  'words of code': rep('return ab '),
+  'imports': rep('from a import '),
+  'marks put in': rep('[redacted '),
 };
 
 const BOUND_MS = withinMs(2000);
@@ -220,4 +238,21 @@ describe('hideLiterals', () => {
       expect(performance.now() - started).toBeLessThan(BOUND_MS);
     });
   }
+});
+
+describe('linesInsideComments', () => {
+  it.each([
+    ['comments', rep('/* a */')],
+    ['starts of comments', rep('/*')],
+    ['starts of comments on lines of their own', rep('/*\n')],
+    ['lines of one comment', rep('a\n', '/*', '*/')],
+    ['quotes', rep('"')],
+    ['open quotes', rep('\\"', '"')],
+    ['slashes', rep('/')],
+  ])('%s', (_name, text) => {
+    const lines = text.split('\n');
+    const started = performance.now();
+    linesInsideComments(lines);
+    expect(performance.now() - started).toBeLessThan(BOUND_MS);
+  });
 });

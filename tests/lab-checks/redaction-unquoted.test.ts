@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { CHECK_MODEL_SOURCE_REVIEW } from '../../src/checks/catalog.ts';
 import { createModelSourceReviewer } from '../../src/lab/checks/model-source-review.ts';
-import { hideLiterals } from '../../src/lab/redact.ts';
+import { hideLiterals, linesInsideComments } from '../../src/lab/redact.ts';
 import { evidenceBlock } from '../../src/web/views/run.ts';
 import { fakeModel } from '../assistant/helpers.ts';
 import { expectValidResult } from './helpers.ts';
@@ -74,6 +74,43 @@ describe('model source review hides a password that has no quotes', () => {
   });
 });
 
+describe('model source review reads comments and the text of a page in code as text', () => {
+  it.each([
+    // A line in a comment, with the marks code is made of.
+    ['src/a.js', '/*\n', `   Default login: admin / ${SECRET} (change before release)`, '\n*/\nstart();', '   Default login: admin / [redacted] (change before release)'],
+    ['src/a.c', '/*\n * x\n', `   user=admin; pass=${SECRET};`, '\n */', '   user=admin; pass=[redacted];'],
+    ['src/a.py', '"""\n', `    admin / ${SECRET} (old)`, '\n"""\n', '    admin / [redacted] (old)'],
+    ['public/index.html', '<!--\n', `  pw = ${SECRET};`, '\n-->', '  pw = [redacted];'],
+    ['src/settings.py', 'import os\n', `#DB_PASSWORD=${SECRET}`, '\n', '#DB_PASSWORD=[redacted]'],
+    ['src/settings.py', 'import os\n', `#admin ${SECRET}`, '\n', '#admin [redacted]'],
+    ['contract.sol', 'contract A {\n', `  // deployer code ${SECRET}`, '\n}', '  // deployer code [redacted]'],
+    // The text of a page.
+    ['public/index.html', '<div>\n', `  Demo login: demo / ${SECRET}<br>`, '\n</div>', '  Demo login: demo / [redacted]<br>'],
+    ['public/index.html', '<div>\n', `  Demo login: demo / ${SECRET} (read only)`, '\n</div>', '  Demo login: demo / [redacted] (read only)'],
+    ['public/index.html', '<div>\n', `  Login: demo@example.com / ${SECRET}`, '\n</div>', '  Login: [redacted email] / [redacted]'],
+    ['public/index.html', '<div>\n', `<p>Demo login: demo / ${SECRET}<br/>`, '\n</div>', '<p>Demo login: demo / [redacted]<br/>'],
+    ['public/index.html', '<ul>\n', `<li>Demo login: demo / ${SECRET}`, '\n</ul>', '<li>Demo login: demo / [redacted]'],
+    ['src/a.jsx', 'return (\n', `<p>Log in as {name} with ${SECRET}</p>`, '\n)', '<p>Log in as {name} with [redacted]</p>'],
+    // A row of a database dump, whose other fields can hold anything.
+    ['dump.sql', 'COPY users FROM stdin;\n', `7\tadmin\t${SECRET}\t{"theme":"dark"}`, '\n', '7\tadmin\t[redacted]\t{"[redacted]":"[redacted]"}'],
+    ['dump.sql', 'COPY users FROM stdin;\n', `7\tadmin\t${SECRET}\tBob (old)`, '\n', '7\tadmin\t[redacted]\tBob (old)'],
+  ])('%s: %s%s', async (path, before, line, after, shown) => {
+    const { result, evidence } = await review(path, line, SECRET, `${before}${line}${after}`);
+    expect(evidence.data.text).toBe(shown);
+    expect(JSON.stringify(result)).not.toContain(SECRET);
+    expect(evidence.redactions).toContain(`${shown.split('[redacted]').length - 1} other value${shown.split('[redacted]').length > 2 ? 's' : ''} in the line that may be private`);
+  });
+
+  it('finds the lines that begin inside a comment, but not after a mark in a quoted text or one that never ends', () => {
+    const inside = (text: string) => [...linesInsideComments(text.split('\n'))];
+    expect(inside('a();\n/* one\ntwo\nthree */ b();\nc();')).toEqual([3, 4]);
+    expect(inside('/* a */ b(); /* c\nd */\ne();')).toEqual([2]);
+    expect(inside("glob('src/**/*.ts');\na();\n/* b */")).toEqual([]);
+    expect(inside('// see http://localhost/*\na();\n/* b */')).toEqual([]);
+    expect(inside('const marks = /[/*]/;\na();')).toEqual([]);
+  });
+});
+
 describe('model source review hides a password on a later line of a command', () => {
   it.each([
     ['docker login \\\n  -u bob \\\n', '  -p hunter2 \\', '\n  registry.example.com', 'hunter2', '  -p [redacted] \\'],
@@ -110,6 +147,28 @@ describe('model source review says what it took out of the text of the model alo
 
 describe('model source review keeps what a finding is about', () => {
   it.each([
+    // Variables of a shell, and patterns.
+    ['deploy.sh', 'rsync -avz --delete ./dist/ $user@$host:/var/www/app'],
+    ['deploy.sh', 'ssh -o StrictHostKeyChecking=no $deploy_user@$server1 uptime'],
+    ['deploy.sh', 'scp build.tar.gz deploy@$server:/srv/app'],
+    ['deploy.sh', 'mysql -h$host -u$user -p$pass shop'],
+    ['.gitlab-ci.yml', '    - /^release-.*$/'],
+    ['nginx.conf', '    location ~ ^/v2/users/.*$ { deny all; }'],
+    // Versions, ciphers and hash functions.
+    ['go.mod', '\tgolang.org/x/crypto v0.0.0-20190308221718-c2843e01d9a2'],
+    ['nginx.conf', 'ssl_ciphers ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:DHE-RSA-CAMELLIA256-SHA;'],
+    ['config.properties', 'jasypt.encryptor.algorithm=PBEWithMD5AndDES'],
+    ['contract.sol', '    bytes32 hash = keccak256(abi.encodePacked(msg.sender, amount));'],
+    ['a.lua', 'local sig = ngx.md5(ngx.var.arg_user1id)'],
+    ['a.ex', '  :crypto.hash(:md5, password) |> Base.encode16()'],
+    ['src/a.py', 'from hashlib import blake2b, md5'],
+    ['src/a.py', 'from Crypto.Cipher import ChaCha20_Poly1305, DES3'],
+    ['src/a.js', 'const h = md5(pw); // weaker than HMACSHA256, keccak256 or sha512crypt'],
+    ['README.md', 'Upgrade to v14.2.0-canary.12 to fix GHSA-p6mc-m468-83gw'],
+    // Code that only looks a little like a text.
+    ['src/a.ts', 'export function parseRFC9457Error<C extends string>(value: C): void {'],
+    ['src/a.py', 'if line0withend != line0withoutend: # We really have a line end'],
+    ['src/a.c', '#define HTTP2_MAX_FRAME4K 4096'],
     // Settings and options that a sentence is about.
     ['redis.conf', '# requirepass is not set, so any client can connect'],
     ['redis.conf', '# The requirepass directive is not compatible with the aclfile option'],
