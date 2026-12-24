@@ -57,7 +57,9 @@ personal agent, answers questions about all of the user's projects together.
    stored results, so it does not depend on the order runs finish in; when several runs
    qualify, the earliest one is the resolving run. A source suspicion is `no_longer_flagged`
    under the same rule, and only when that review's coverage shows that the flagged file was
-   read. A comparison never calls a pair "Verified fixed" while the finding itself is open.
+   read. A review that does not mention the file closes nothing before GitHub has said that the
+   archive it read held the file: opening a page never asks GitHub, so it never closes such a
+   finding either. A comparison never calls a pair "Verified fixed" while the finding itself is open.
    This holds for every stored finding: `FINDING_RULE` in `src/reviews/ledger.ts` is the version of
    the rule, and `settled_findings` in the database says under which one a project's findings were
    last brought in line. The site does that at its start for every project that is not up to date,
