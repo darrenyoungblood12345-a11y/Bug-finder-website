@@ -771,19 +771,23 @@ Every value in `.env.example` is a placeholder.
 - Evidence is redacted before it is stored, and each record says what was removed. App output
   (a startup log tail, logged lines) and source lines kept by a check go through one shared
   redactor (`src/lab/redact.ts`) that removes values after secret-like names, credentials in
-  URLs, authorization values, cookie values, tokens in known formats, long token-like strings
+  URLs, passwords given to well-known commands (`mysql -p...`, `curl -u user:...`, `docker login`),
+  authorization values, cookie values, tokens in known formats, long token-like strings
   and email addresses. A line cited by the cookie rules keeps only the shape of the call: names in
   the code, the cookie's name, its options and attributes. A line cited by the model review loses
-  every quoted text that is not a name, a route, a plain address, a version or a fixed word, and
-  the model's text about it loses the same values. Of an app that did not start, only the lines
+  every quoted text that is not a name, a route, a plain address, a version or a fixed word. In
+  files that are not code (a README, settings, shell scripts, CSV files), in comments and in the
+  text of a page it also loses words without quotes that mix letters with digits or symbols as a
+  password does; now and then that is a harmless word, such as a short commit id. The model's text
+  about the line loses the same values. Of an app that did not start, only the lines
   that read as an error are kept. A kept line of output is not searched for what looks private:
   it holds only what is on a list of what may stay, which is a fixed set of ordinary words, error
   codes, places in the app's own files and in Node, names of settings, loopback addresses, times,
   versions, the names JavaScript itself reports, and the words the lab submitted. A private value
   that is itself one of those words still stays, and results stored by an earlier version keep the
   lines they have. For lines of source this is pattern based, except for the cookie rules: a
-  secret in an unusual shape (an ordinary word after "password", an unquoted value in a comment)
-  can still get through, so checks prefer a file and line or a count to raw text.
+  secret in an unusual shape can still get through (without quotes, an ordinary word, only digits,
+  or a phrase of plain words), so checks prefer a file and line or a count to raw text.
 - A project agent or personal agent is named by the website from ids it has already
   authorized, never from anything a user sent. The agent manager can only create a home with such a name from the
   operator's template; neither the browser nor an agent can choose a path, a command, a

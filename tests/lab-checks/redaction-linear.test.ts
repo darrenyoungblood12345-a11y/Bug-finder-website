@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { hideLiterals, redactClipped, redactText, type RedactionMode } from '../../src/lab/redact.ts';
+import { hideLiterals, linesInsideComments, redactClipped, redactText, type RedactionMode } from '../../src/lab/redact.ts';
 import { withinMs } from './time-limit.ts';
 
 // Regression: several redactor patterns ran in quadratic time or worse on hostile input. An app
@@ -62,6 +62,9 @@ const HOSTILE: Record<string, string> = {
   'escapes in a key line': rep('\\n', 'a', '!\n-----END PRIVATE KEY-----'),
   'url, long userinfo': rep('x', 'a://'),
   'url schemes': rep('a://'),
+  'url, many at signs': rep('a@', 'a://'),
+  'url, slashes in the password': rep('a://b:c/'),
+  'url, one long password with slashes': rep('a/', 'a://b:c'),
   'bearer then spaces': rep(' ', 'Bearer'),
   'bearer repeated': rep('Bearer '),
   // Known tokens.
@@ -116,6 +119,59 @@ const HOSTILE: Record<string, string> = {
   'env lines': rep('ENV token a\n'),
   'env lines without a value': rep('ENV token \n'),
   'env then spaces': rep(' ', 'ENV'),
+  // Commands that are given a password.
+  'commands': rep('curl '),
+  'commands, many words': rep('a ', 'mysql '),
+  'command, one long word': rep('a', 'curl '),
+  'command then spaces': rep(' ', 'mysql'),
+  'commands, options without a value': rep('mysql -p '),
+  'commands, users without a password': rep('curl -u a '),
+  'command, one long user': rep('a', 'curl -u '),
+  'commands, open quotes': rep('curl "\''),
+  'commands, quoted words': rep('mysql "a" \'b\' '),
+  'commands over several lines': rep('mysql \\\n'),
+  'command, joined addresses': rep('mysql a&'),
+  'docker login': rep('docker login '),
+  'piped words': rep('echo a|'),
+  'piped word then spaces': rep(' ', 'echo a'),
+  'netrc entries': rep('machine a login b '),
+  'settings of redis': rep('requirepass '),
+  'setting of redis then spaces': rep(' ', 'requirepass'),
+  'indented lines': rep(`${' '.repeat(20)}\n`),
+  'commands in sentences': rep('sshpass -p puts the '),
+};
+
+/** Shaped against the rules for words without quotes, which only hideLiterals has. */
+const HOSTILE_WORDS: Record<string, string> = {
+  'words that may be a value': rep('a1b2c3d4 '),
+  'one long word that may be a value': rep('a1'),
+  'pieces that may be a value': rep('a1b2c3d4='),
+  'capitals before a number': rep(`${'A'.repeat(190)}a1b `),
+  'capitals and numbers in turn': rep(`${'AV2'.repeat(60)}a_ `),
+  'marks at the end of a word': rep(`${'!'.repeat(198)}a `),
+  'marks of a list': rep('*', 'a1'),
+  'words after a kind': rep('version a1b2c3d4 '),
+  'parts of an address': rep(`${'a.'.repeat(90)}c1 `),
+  'fields of a row': rep('a,', '', ' '),
+  'hidden addresses in a row': rep('[redacted email],', '', ' '),
+  'texts between tags': rep('>a1b2c3d4'),
+  'fixed patterns': rep('/^abc1def'),
+  'comments': rep('# '),
+  'dates': rep('2024-01-01T'),
+  'variables': rep('$a@'),
+  'one long variable': rep('a', '$'),
+  'marks of a pattern': rep('.*'),
+  'numbers of a version': rep('20190308221718-'),
+  'called names': rep('a1b2c3('),
+  'line breaks of a page': rep('a<br'),
+  'one long tag': rep('a', '<p '),
+  'long tags': rep(`<p ${'a'.repeat(190)}>`),
+  'texts after a brace': rep(`}${'a '.repeat(500)}`),
+  'fields with tabs': rep('a\t'),
+  'plain words': rep('ab '),
+  'words of code': rep('return ab '),
+  'imports': rep('from a import '),
+  'marks put in': rep('[redacted '),
 };
 
 const BOUND_MS = withinMs(2000);
@@ -170,6 +226,33 @@ describe('hideLiterals', () => {
   it.each(['double quotes', 'escaped quotes', 'template placeholders', 'joined values', 'letters', 'elements', 'assignment of quotes'])('%s', (name) => {
     const started = performance.now();
     hideLiterals(HOSTILE[name] as string, 'source');
+    expect(performance.now() - started).toBeLessThan(BOUND_MS);
+  });
+
+  for (const mode of ['output', 'source'] as const) {
+    it.each([...Object.keys(HOSTILE_WORDS), 'letters', 'spaces', 'double quotes'])(`words without quotes, ${mode}: %s`, (name) => {
+      const text = (HOSTILE_WORDS[name] ?? HOSTILE[name]) as string;
+      expect(text.length).toBeGreaterThanOrEqual(N - 200);
+      const started = performance.now();
+      hideLiterals(text, mode);
+      expect(performance.now() - started).toBeLessThan(BOUND_MS);
+    });
+  }
+});
+
+describe('linesInsideComments', () => {
+  it.each([
+    ['comments', rep('/* a */')],
+    ['starts of comments', rep('/*')],
+    ['starts of comments on lines of their own', rep('/*\n')],
+    ['lines of one comment', rep('a\n', '/*', '*/')],
+    ['quotes', rep('"')],
+    ['open quotes', rep('\\"', '"')],
+    ['slashes', rep('/')],
+  ])('%s', (_name, text) => {
+    const lines = text.split('\n');
+    const started = performance.now();
+    linesInsideComments(lines);
     expect(performance.now() - started).toBeLessThan(BOUND_MS);
   });
 });

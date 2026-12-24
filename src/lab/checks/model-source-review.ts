@@ -5,7 +5,7 @@ import type { ModelClient } from '../../core/ports.ts';
 import { checkResultSchema, SEVERITIES } from '../contract.ts';
 import type { CheckRef, CheckResultV1, EarlierAnswerV1, EarlierFindingV1, ObservationV1, Severity } from '../contract.ts';
 import type { SourceFile, SourceReviewer, SourceReviewInput } from '../ports.ts';
-import { hideLiterals, isHarmlessLiteral, modeForFile, redactText, redactWindow, valueScrubber } from '../redact.ts';
+import { hideLiterals, isHarmlessLiteral, linesInsideComments, literalsModeForFile, modeForFile, redactText, redactWindow, valueScrubber } from '../redact.ts';
 import type { Scrubber } from '../redact.ts';
 import { clipText, elapsedMs, EXPORT_IGNORE_NOTE, isExportIgnore, noVerdictResult, omittedCoverage, sourceCoverage } from './common.ts';
 import { copiesElsewhere, fingerprintWith, locateEarlier, normalizeSpace } from './earlier-lines.ts';
@@ -279,10 +279,23 @@ function prepareScrubbers(file: ReviewedFile): { prose: Scrubber; line: Scrubber
  */
 function hideInLine(text: string, file: ReviewedFile, line: number): { text: string; hidden: string[] } {
   file.insideText ??= isSourceCodePath(file.path) ? linesInsideText(file.lines) : new Set();
-  if (!file.insideText.has(line)) return hideLiterals(text, modeForFile(file.path));
+  if (!file.insideText.has(line)) {
+    const mode = literalsModeForFile(file.path);
+    return hideLiterals(text, mode, mode === 'source' && linesInsideComments(file.lines).has(line));
+  }
   const shown = hideOutputValues(text);
   const kept = new Set(shown.split(VALUE_ENDS));
   return { text: shown, hidden: text.split(VALUE_ENDS).filter((word) => word !== '' && !kept.has(word)) };
+}
+
+/** A longer line above another is taken for no part of its command. */
+const LINE_BEFORE_MAX = 1000;
+
+/** The lines above a line (1-based) that end in a backslash: the start of a command that goes on in it. */
+function commandBefore(lines: readonly string[], line: number): string {
+  let first = line - 1;
+  while (first > 0 && line - first <= NEARBY_LINES && lines[first - 1]!.length <= LINE_BEFORE_MAX && lines[first - 1]!.endsWith('\\')) first--;
+  return lines.slice(first, line - 1).map((text) => `${text}\n`).join('');
 }
 
 /** One line (1-based) of the file as kept in a result. */
@@ -292,12 +305,14 @@ function safeLine(text: string, file: ReviewedFile, line: number): { text: strin
   let scrubbed = 0;
   let hidden = 0;
   const result = redactWindow(text, EXCERPT_MAX, (window) => {
-    const redacted = redactText(window, mode);
+    const redacted = redactText(window, mode, commandBefore(file.lines, line));
     const clean = scrub(redacted.text);
     scrubbed = clean.count;
     // The line was cited as a problem: a literal still in it may be a secret in a shape the redactor does not know.
     const rest = hideInLine(clean.text, file, line);
-    hidden = rest.hidden.length;
+    // Counted in the text itself, so that nothing is taken out of it without a word.
+    const marks = (of: string): number => of.split('[redacted]').length;
+    hidden = rest.text === clean.text ? 0 : Math.max(1, marks(rest.text) - marks(clean.text));
     return { ...redacted, text: rest.text };
   });
   return {
@@ -307,7 +322,7 @@ function safeLine(text: string, file: ReviewedFile, line: number): { text: strin
     redactions: [
       ...result.redactions,
       ...(scrubbed > 0 ? ['a value found to be secret-like elsewhere in the file'] : []),
-      ...(hidden > 0 ? [`${hidden} other quoted value${hidden === 1 ? '' : 's'} in the line`] : []),
+      ...(hidden > 0 ? [`${hidden} other value${hidden === 1 ? '' : 's'} in the line that may be private`] : []),
     ],
   };
 }
@@ -349,7 +364,7 @@ function safeProse(text: string, file: ReviewedFile, cited: Scrubber, max: numbe
     scrubbed = known.count + clean.count;
     return redactText(clean.text, 'prose');
   });
-  return { text: result.text, changed: scrubbed > 0 || result.removed.length > 0 };
+  return { text: result.text, changed: scrubbed > 0 || result.redactions.length > 0 };
 }
 
 function normalizedFile(file: ReviewedFile): { text: string; starts: number[] } {

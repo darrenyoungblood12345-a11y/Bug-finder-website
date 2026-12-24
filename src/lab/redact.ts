@@ -18,6 +18,8 @@
  *  - `source` (a line of code): only literal values (strings, numbers) after a secret-like name
  *    are removed, because an unquoted value there is an expression such as
  *    `process.env.SECRET` or `req.body.password`, not the secret itself.
+ * In each of them the password of an address (`postgres://user:abc@db`) and one given to a command
+ * (`mysql -pabc`) are removed. In prose a plain word after an option (`docker login -p exposes`) stays.
  */
 
 export type RedactionMode = 'output' | 'source' | 'prose';
@@ -32,11 +34,12 @@ export interface Redacted {
 
 const MARK = '[redacted]';
 
-type Kind = 'private_key' | 'url_credentials' | 'auth_scheme' | 'known_token' | 'named_value' | 'cookie_value' | 'token_like' | 'email';
+type Kind = 'private_key' | 'url_credentials' | 'command_password' | 'auth_scheme' | 'known_token' | 'named_value' | 'cookie_value' | 'token_like' | 'email';
 
 const KIND_TEXT: Record<Kind, [string, string]> = {
   private_key: ['private key block', 'private key blocks'],
   url_credentials: ['credential in a URL', 'credentials in URLs'],
+  command_password: ['password in a command or a setting', 'passwords in commands or settings'],
   auth_scheme: ['authorization value', 'authorization values'],
   known_token: ['token in a known format', 'tokens in a known format'],
   named_value: ['value of a secret-like name', 'values of secret-like names'],
@@ -59,8 +62,14 @@ const PRIVATE_KEY = /-----BEGIN [A-Z0-9 ]{0,64}PRIVATE KEY-----[\s\S]*?(?:-----E
 const PRIVATE_KEY_END = /-----END [A-Z0-9 ]{0,64}PRIVATE KEY-----/g;
 /** One line (trimmed) of the inside of a key block, perhaps quoted or joined to the next in code. */
 const KEY_BODY_LINE = /^["'`]?[A-Za-z0-9+/=]+(?:\\[nr]|["'`,\\ ])*\+?$/;
-/** `scheme://userinfo@`: whatever is before the `@` is a user name, a password or a token. */
-const URL_CREDENTIALS = /\b([a-z][a-z0-9+.-]{0,20}:\/\/)([^\s/@'"`]+)@/gi;
+/**
+ * `scheme://userinfo@`: whatever is before the `@` is a user name, a password or a token. A password
+ * may hold an `@` itself (`admin:P@ss@db`), so the last one before the next slash ends it.
+ */
+const URL_CREDENTIALS = /\b([a-z][a-z0-9+.-]{0,20}:\/\/)([^\s/'"`]+)@/gi;
+/** `scheme://user:pass/word@host`: a slash in the password. What follows the colon of a host is a port, or stands for one. */
+const URL_SLASH_CREDENTIALS =
+  /\b([a-z][a-z0-9+.-]{0,20}:\/\/)([^\s/:@'"`]{0,100}:(?!(?:\d{0,5}|port|[$<{%[][^\s/]{0,60})\/)[^\s/'"`]{0,100}(?:\/[^\s/@'"`]{0,100}){0,3}\/[^\s/'"`]{1,100})@/gi;
 const AUTH_SCHEME = /\b(Bearer|Basic|Digest|Token)(\s{1,20})([A-Za-z0-9._~+/-]{6,}=*)/g;
 const KNOWN_TOKENS: RegExp[] = [
   /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
@@ -130,6 +139,42 @@ const COMPARED_AFTER = new RegExp(`\\s{0,20}(?:[=!]==?\\s{0,20}|\\.${EQUALS_METH
 const ELEMENT_VALUE = new RegExp(`(<${SECRET_NAME}(?:\\s[^<>]{0,200})?>)([^<>]{1,1000})(?=</)`, 'gi');
 /** `ENV DB_PASSWORD abc` in a Dockerfile, `setenv NAME abc` in a shell or server configuration: a value after a space. */
 const ENV_LINE = new RegExp(`^([ \\t]{0,20}(?:ENV|setenv)[ \\t]{1,20}${SECRET_NAME}[ \\t]{1,20})(?![= \\t])([^\\r\\n]+)`, 'gim');
+/** What stands between two words of a command. The command may go on on the next line. */
+const GAP = '(?:[ \\t]|\\\\\\r?\\n)+';
+/** One word of a command. A `;`, a `|` or an `&` outside quotes ends the command, but not the `&` inside an address. */
+const COMMAND_WORD = '(?:"[^"\\n]{0,300}"|\'[^\'\\n]{0,300}\'|[^\\s;|&"\']|&(?![&\\s]))+';
+const wordsBetween = (max: number): string => `(?:${GAP}${COMMAND_WORD}){0,${max}}?${GAP}`;
+/** A quoted value, perhaps with its quotes escaped inside a literal of code, or a bare word that is no option. */
+const COMMAND_VALUE = '\\\\?"[^"\\n]{1,200}"|\\\\?\'[^\'\\n]{1,200}\'|(?![-"\'\\\\])[^\\s;|&"\'`()]+';
+/**
+ * Passwords given to a command by an option that says nothing by itself: `-p` is a password for
+ * `sshpass`, a port for `ssh` and a folder option for `mkdir`. So each option counts only after
+ * the command it belongs to, and not where that is the name of a container (`--name mongo -p 80:80`).
+ * Each pattern has what stays, then the password.
+ */
+const COMMAND_PASSWORDS: RegExp[] = [
+  // `curl -u user:password`, `http -a user:password`. The name of the user stays.
+  `(?:curl|https?)${wordsBetween(30)}(?:-[A-Za-z]{0,8}[uU]${GAP}|-[uU]|-a${GAP}|--(?:proxy-user|user|auth)(?:${GAP}|=))\\\\?["']?[^\\s"':]{1,100}:)((?<=["'][^\\s"':]{1,100}:)[^"'\\n]{1,200}|(?!//)[^\\s;|&"'\`()]+)`,
+  // Attached only: `mysql -p shop` asks for the password and opens the database `shop`.
+  `(?:mysql(?:dump|admin|import|check|sh)?|mariadb(?:-dump|-admin)?|7za?)${wordsBetween(30)}-p)(${COMMAND_VALUE})`,
+  // First only: what follows is another command, as in `sshpass -p abc ssh -p 22 host`.
+  `sshpass${GAP}(?:-v${GAP})?-p(?:${GAP})?)(${COMMAND_VALUE})`,
+  `(?:docker|podman|nerdctl|buildah|skopeo|helm|oras|az|oc|cf)${wordsBetween(4)}login${wordsBetween(20)}-p(?:${GAP}|=)?)(${COMMAND_VALUE})`,
+  `mongo(?:sh|dump|restore|export|import)?${wordsBetween(30)}-p(?:${GAP})?)(${COMMAND_VALUE})`,
+  `redis-cli${wordsBetween(30)}-a${GAP})(${COMMAND_VALUE})`,
+  `ldap(?:search|modify|add|delete|whoami|passwd)${wordsBetween(30)}-w${GAP})(${COMMAND_VALUE})`,
+  `(?:sqlcmd|bcp|zip|unzip)${wordsBetween(30)}-P(?:${GAP})?)(${COMMAND_VALUE})`,
+  // Options and settings that say it themselves, in a way SECRET_WORD does not know.
+  `(?:-(?:src|dest)?(?:store|key)pass|--(?:requirepass|masterauth)|insecure-password)${GAP})(${COMMAND_VALUE})`,
+  `machine${GAP}\\S{1,200}${GAP}login${GAP}\\S{1,100}${GAP}password${GAP})(${COMMAND_VALUE})`,
+].map((pattern) => new RegExp(`((?<![\\w.-])(?<!--(?:name|hostname|net|network|network-alias|link)[ =])${pattern}`, 'g'));
+/** A line of redis.conf, perhaps commented out or written by `echo`: nothing but the setting and its value. In a sentence other words stand around them. */
+const REDIS_SETTING = new RegExp(`((?:^[ \\t]{0,20}(?:#{1,3}[ \\t]{0,4})?|["'] {0,4}|\\b(?:echo|set)[ \\t]{1,4})(?:requirepass|masterauth)[ \\t]{1,20})(${COMMAND_VALUE})(?=[ \\t]{0,20}(?:$|["'#>|;&\\\\]))`, 'gim');
+/** `echo abc | docker login --password-stdin`, `echo user:abc | chpasswd`: a password handed on to the next command. */
+const PIPED_PASSWORD = new RegExp(
+  `((?<![\\w.-])(?:echo|printf)${GAP}(?:-[neE]{1,3}${GAP})?)(${COMMAND_VALUE})(?=[ \\t]{0,20}\\|[^\\n;&]{0,200}?(?:--password-stdin|\\bchpasswd\\b|\\bpasswd${GAP}--stdin|\\bsudo${GAP}(?:-[A-Za-z]{1,5}${GAP})?-S\\b))`,
+  'g',
+);
 /** `Cookie:` and `Set-Cookie:` headers, in logs or as an object key in code. */
 const COOKIE_HEADER = /\b((?:set-)?cookie)(['"]?\s{0,20}:\s{0,20})([^\r\n]*)/gi;
 const COOKIE_NAME_CH = 'A-Za-z0-9_.!#$%&*+^|~-';
@@ -275,6 +320,25 @@ function isSpokenValue(word: string): boolean {
   return !TECHNICAL_COMPOUND.test(bare) && !FILE_LINE_NAME.test(bare.replace(/(?::\d+){1,2}$/, ''));
 }
 
+/** Whether what a command is given is no password: a sign for one (`$DB_PASS`, `%PASS%`, `<password>`, `{{ pass }}`, `***`), or ports (`8080:80`, `7000-7005:7000-7005`). */
+function isNoPassword(inner: string): boolean {
+  return isMarker(inner) || KEPT_WORDS.has(inner.toLowerCase()) || /^(?:\$(?!\$)|\{|\[|<|%\w+%$|(?:\*+|x{3,}|\.{3})$|[\d.:-]{0,30}\d:\d{1,5}(?:-\d{1,5})?(?:\/\w{3})?$)/i.test(inner);
+}
+
+/** Words that follow the name of an option in a sentence about it: `-p is`, `-p with`, `the -p option`. */
+const WORDS_ABOUT_OPTIONS = new Set(
+  ('is are was were and or so with without to in on for as at by not if when which that then but because instead only can will may must should has does uses asks prompts ' +
+    'option options flag flags argument arguments parameter switch directive setting').split(' '),
+);
+/** `-p puts the password`: before `the` stands what the option does, and no value. */
+const BEFORE_OBJECT = /^[ \t]{1,4}(?:the|a|an|its|your|their|every|any|all)[ \t]/i;
+
+/** Whether the plain word after an option is one of the sentence that names the command, as in `sshpass -p puts the password in the process list`. */
+function isWordOfSentence(word: string, after: string, mode: RedactionMode): boolean {
+  if (!/^[A-Za-z]+[.,:]?$/.test(word)) return false;
+  return mode === 'prose' ? !looksLikeValue(word) : WORDS_ABOUT_OPTIONS.has(word.replace(/[.,:]$/, '').toLowerCase()) || BEFORE_OBJECT.test(after);
+}
+
 /** A value that is a marker put there by the redactor or by a check (`[redacted]`, `[password]`): nothing left to remove. */
 function isMarker(value: string): boolean {
   return /^\[(?:redacted|marker|password)\b/.test(value);
@@ -308,7 +372,8 @@ function removeKeyEnds(text: string, found: (value: string) => void): string {
   return out + text.slice(from);
 }
 
-export function redactText(input: string, mode: RedactionMode = 'output'): Redacted {
+/** `before`: what stands before the text in its file when a command goes on in it (`docker login \\`). It is only read. */
+export function redactText(input: string, mode: RedactionMode = 'output', before = ''): Redacted {
   const counts = new Map<Kind, number>();
   const removed: string[] = [];
   /** `alone`: the part of the value that text about it may repeat without the rest. */
@@ -324,13 +389,32 @@ export function redactText(input: string, mode: RedactionMode = 'output'): Redac
     return '[redacted private key]';
   });
   text = removeKeyEnds(text, (value) => note('private_key', value));
-  text = text.replace(URL_CREDENTIALS, (_whole, scheme: string, userinfo: string) => {
-    const [user = '', ...password] = userinfo.split(':');
-    const secret = password.join(':');
-    // In `postgres://postgres:postgres@db` it is only the word that names the server and the user.
-    note('url_credentials', userinfo, secret === user || onlyPlaceholders(secret) ? '' : secret);
-    return `${scheme}${MARK}@`;
-  });
+  for (const pattern of [URL_CREDENTIALS, URL_SLASH_CREDENTIALS]) {
+    text = text.replace(pattern, (_whole, scheme: string, userinfo: string) => {
+      const [user = '', ...password] = userinfo.split(':');
+      const secret = password.join(':');
+      // In `postgres://postgres:postgres@db` it is only the word that names the server and the user.
+      note('url_credentials', userinfo, secret === user || onlyPlaceholders(secret) ? '' : secret);
+      // Text about a password with an `@` or a slash in it may take a part of it for the host.
+      if (/[@/]/.test(secret)) removed.push(...secret.split(/[@/]/).filter(isSpokenValue));
+      return `${scheme}${MARK}@`;
+    });
+  }
+  const commandPassword = (whole: string, head: string, value: string, at: number, all: string): string => {
+    const [open = ''] = /^\\?["']/.exec(value) ?? [];
+    const close = open === '' ? '' : (/\\?["']$/.exec(value)?.[0] ?? '');
+    const inner = value.slice(open.length, value.length - close.length);
+    const end = at + whole.length;
+    if (end <= before.length || isNoPassword(inner)) return whole;
+    if (open === '' && /\s$/.test(head) && isWordOfSentence(inner, all.slice(end, end + 20), mode)) return whole;
+    // In `mysql -uroot -proot` it is the name of the user too, which other text may repeat.
+    // `echo root:abc | chpasswd` has the name in one piece with the password.
+    const [, user = '', rest = ''] = /^([^\s:]{1,100}):(.+)$/.exec(inner) ?? [];
+    const isUser = head.split(/[\s"'=:\\]+/).some((word) => word === inner || word.replace(/^-[A-Za-z]/, '') === inner);
+    note('command_password', isUser ? '' : inner, rest === user ? '' : rest);
+    return `${head}${open}${MARK}${close}`;
+  };
+  for (const pattern of [...COMMAND_PASSWORDS, REDIS_SETTING, PIPED_PASSWORD]) text = `${before}${text}`.replace(pattern, commandPassword).slice(before.length);
   text = text.replace(COOKIE_HEADER, (whole, name: string, sep: string, rest: string) => {
     let changed = false;
     const list = redactCookieList(rest, (value) => {
@@ -805,6 +889,168 @@ function isCookieAttribute(part: string): boolean {
   return part.trim() === '' || (COOKIE_ATTRIBUTES.has(name.trim().toLowerCase()) && /^[\w./:, +-]{0,60}$/.test(value.join('=')) && !value.some(isTokenLike));
 }
 
+/** A word outside quotes, and the pieces of one: `admin:abc`, `--code=abc`, the parts of an address. */
+const UNQUOTED_WORD = /[^\s,;()[\]{}<>|"'`]+/g;
+const WORD_PIECE = /[^=:/?&]+/g;
+/** What every word that is hidden has. Most words do not, and are passed over by this alone. */
+const HAS_MIXTURE = /[0-9!$]|[a-z][A-Z]/;
+const TIMESTAMP = /^\d{4}-\d\d-\d\dT[\d:.]{4,18}(?:Z|[+-]\d\d:?\d\d)?$/i;
+/**
+ * A date, a variable, an escaped character or the marks of a pattern (`^release-.*$`) inside a word, and
+ * the time and commit Go puts in a version. A variable in small letters is told by what is around it
+ * (`$user@$host`): `Pa$sword` has none.
+ */
+const NO_PART_OF_VALUE =
+  /\d{4}-\d\d-\d\d|\$\{[^{}]{0,60}\}|\$[A-Z_][A-Z0-9_]*(?![a-z])|(?<![^@:/=.,-])\$[a-z_][A-Za-z_]{0,60}\d{0,2}(?![^@:/=.,-])|%[0-9A-F]{2}|^\^|\.[*+]|(?<=^\^.*|[*+])\$$|(?<![A-Za-z0-9])\d{14}-[0-9a-f]{12}(?![A-Za-z0-9])/g;
+/** Names that have a number of any length after them: `python311`, `RFC7231`, `AES256`. */
+const NUMBERED_NAME = /(?<![A-Za-z0-9])([A-Za-z]{1,9})-?\d{1,5}(?![a-z0-9])/g;
+const NUMBERED_NAMES = new Set(
+  ('sha md hs rs es aes rsa des utf iso rfc cve cwe pkcs ed curve x secp nistp blake http h ipv int uint float base oauth python py php jdk java ruby node ubuntu debian win windows amd arm port ' +
+    'chacha xchacha salsa poly camellia keccak hmacsha hmacmd postgres manylinux server worker').split(' '),
+);
+/** Names with a number in the middle. */
+const FIXED_NUMBERED =
+  /(?<![A-Za-z0-9])(?:utf8mb[34]|(?:sha\d{1,3}|md5)(?:sum|crypt|with[a-z]{2,8})|blake2[bs]p?|pbewith[a-z]{2,8}\d{1,3}and[a-z]{2,9}\d{0,3}|ghsa(?:-[a-z0-9]{4}){3}|base64url|x86_64|arm64v8|secp256[kr]1|log4j2?|neo4j|k8s|i18n|l10n|a11y)(?![A-Za-z0-9])/gi;
+/**
+ * How names have numbers: a few digits in one place after a word (`web2`, `page2Html`), a unit or a
+ * short word after digits (`512Mi`, `2xlarge`), and the id of a commit. A password mixes them in
+ * other ways. Capitals in a row are always one piece: with several ways to cut them, a word of
+ * fifty capitals took a minute.
+ */
+const NAME_SHAPED = /^(?:(?!\D+\d+\D+\d)[A-Za-z]?[a-z]*\d{0,2}(?:(?:[A-Z][a-z]+|[A-Z]{2,5}(?![A-Z])|V(?=\d))\d{0,2})*|[A-Z]+\d{0,2}|\d+[A-Za-z]{0,3}|\d{1,2}[a-z]+|\d+x\d+|0x[0-9A-Fa-f]+|[0-9a-f]{40})$/;
+/**
+ * A line that speaks of signing in, one that gives a setting its value, or a row of a CSV file.
+ * There `hunter2`, a word with a number after it, is not taken for a name.
+ */
+const ABOUT_SIGN_IN =
+  /\b(?:log(?:ged)?[ -]?in|logon|sign(?:ed)?[ -]?in|passw(?:or)?ds?|credentials?)\b|(?<![\w./-])(?:admin|root)(?![\w./@-])|^\s*(?:ENV|ARG|setenv)\s|^(?:\[redacted email\]|[^\s,=])+(?:,(?:\[redacted email\]|[^\s,=])*){2,}$/i;
+const WORD_THEN_NUMBER = /^[A-Za-z]{4,}\d{1,2}$/;
+
+/** Whether small and capital letters change places too often for a name: `kJhGfDs`, but not `makeIdFor` or `iPhone`. */
+function isScrambled(part: string): boolean {
+  if (part.length < 8 || !/[a-z]/.test(part) || !/[A-Z]/.test(part)) return false;
+  return (part.match(/[A-Z][a-z]+|[a-z]+|[A-Z]+(?![a-z])/g) ?? []).filter((run) => run.length <= 2).length >= 3;
+}
+
+/** Whether symbols of different kinds stand in one word, as in `p@ss#word`. One kind can also be `user@host`, `page#part` or `%Y%m%d`. */
+function hasSymbolsOfPasswords(text: string): boolean {
+  return text.length >= 8 && new Set(text.match(/[!@#$%^*]/g) ?? []).size >= 2;
+}
+
+/** Whether a piece of a word without quotes may be a value: its letters and digits are mixed as in no name. */
+function isUnquotedValue(piece: string, aboutSignIn: boolean): boolean {
+  // Too long for a name, and for the patterns below.
+  if (piece.length > 200) return /[0-9]/.test(piece) && /[A-Za-z]/.test(piece);
+  const text = piece.replace(NO_PART_OF_VALUE, ' ');
+  if (/[A-Za-z]/.test(text) && (hasSymbolsOfPasswords(text) || text.split(/[^A-Za-z0-9]+/).some(isScrambled))) return true;
+  if (!isSpokenValue(piece)) return false;
+  const parts = text
+    .replace(FIXED_NUMBERED, ' ')
+    .replace(NUMBERED_NAME, (whole, name: string) => (NUMBERED_NAMES.has(name.toLowerCase()) ? ' ' : whole))
+    .split(/[^A-Za-z0-9!$]+/);
+  const mixed = parts.filter((part) => /[A-Za-z0-9][!$]{1,3}[A-Za-z0-9]/.test(part) || (/[0-9]/.test(part) && !NAME_SHAPED.test(part.replace(/[!$]+/g, ''))));
+  return mixed.join('').length >= 6 || (aboutSignIn && parts.some((part) => WORD_THEN_NUMBER.test(part)));
+}
+
+/**
+ * Hides the words of a text outside code that may be a value, but not one that names an image, an
+ * action or another of the kinds above. `before` is what stands before the text. The marks of a
+ * list or of bold text around a value stay, and are no part of what `hide` gets.
+ */
+function hideWords(text: string, before: string, aboutSignIn: boolean, hide: (value: string) => string): string {
+  return text.replace(UNQUOTED_WORD, (word, at: number) => {
+    if (!HAS_MIXTURE.test(word) || TIMESTAMP.test(word)) return word;
+    if (word.length <= 200 && isHarmlessLiteral(word.replace(/[.:!?]+$/, ''))) return word;
+    // In a path a word with a number after it is a name wherever it stands.
+    const numberMayBePartOfValue = aboutSignIn && !/(?:^|[=:])[.~]{0,2}\//.test(word);
+    // The name of a function that is called: `Base.encode16(`.
+    if (text[at + word.length] === '(' && /^\.?[A-Za-z_][\w.:]{0,100}$/.test(word)) return word;
+    return word.replace(WORD_PIECE, (piece, pieceAt: number) => {
+      if (piece.length < 6 || !HAS_MIXTURE.test(piece)) return piece;
+      // An option may have its value right after it: `-pabc`.
+      const [start = ''] = /^(?:-[A-Za-z](?=\$|.{6})|[-*_~+>]{0,4})/.exec(piece) ?? [];
+      const end = /(?:[*_~.!]{1,6})?$/.exec(piece.slice(-6))?.[0] ?? '';
+      const value = piece.slice(start.length, piece.length - end.length);
+      if (!isUnquotedValue(value, numberMayBePartOfValue)) return piece;
+      const context = `${before.slice(-60)}${text.slice(Math.max(0, at + pieceAt - 60), at + pieceAt)}`;
+      // The first test is only for speed: a kind is named before one of these.
+      if (/[:=[(]\s{0,20}$/.test(context.slice(-21)) && NAMES_A_KIND.test(context)) return piece;
+      // A `!` at the end may belong to the value.
+      return `${start}${hide(value)}${end.replaceAll('!', '')}`;
+    });
+  });
+}
+
+/** What stands after the `#` of a line of C that is no comment. */
+const DIRECTIVE = '(?:define|undef|include|import|if|ifdef|ifndef|elif|else|endif|pragma|error|warning|region|endregion)\\b';
+/** Where a comment starts in a line of code whose quoted texts are blanked out. A `#` may have its first word right after it. */
+const COMMENT = new RegExp(`(?<!:)\\/\\/|\\/\\*|<!--|(?:^|\\s)(?:#|--)\\s|^\\s*\\*\\s|^\\s*#(?=[A-Za-z])(?!${DIRECTIVE})`);
+/**
+ * The text of a page: before the first tag of a line, after a tag, and between a placeholder and a tag. And
+ * a pattern that matches one fixed word: `/^abc$/`.
+ */
+const WORDS_IN_CODE =
+  /^[^<>{}=;]{1,1000}(?=<(?:\/|(?:br|a|b|i|em|strong|code|span|small)\b))|(?<=<\/?[a-z][a-z0-9-]{0,20}(?:\s[^<>]{0,200})?>)[^<>{}]{1,1000}|(?<=[>}])[^<>{}]{1,1000}(?=<\/)|(?<=\/\^)[\w-]{6,200}(?=\$\/)/g;
+/** A line of three words or more without anything code is made of: a comment or a text over several lines. */
+const NO_CODE = new RegExp(`^(?=\\s*\\S+\\s+\\S+\\s+\\S)(?!\\s*(?:#${DIRECTIVE}|import\\s|from\\s+\\S+\\s+import\\s))[^(){}[\\];=<>]*$`);
+/** A row of a database dump: three fields or more with tabs between them. */
+const DUMP_ROW = /^[^\s][^\t]*\t[^\t]*\t/;
+/** Words that languages put before or after another word. */
+const CODE_WORDS =
+  'abstract|and|any|as|assert|async|await|begin|bool|boolean|break|by|case|catch|char|class|const|constructor|continue|declare|def|default|defer|delete|do|double|elif|else|end|enum|except|export|extends|extern|false|final|finally|float|fn|for|from|func|function|get|global|go|if|impl|implements|import|in|infer|inline|instanceof|int|interface|internal|into|is|keyof|lambda|let|local|long|match|module|mut|namespace|new|none|not|null|number|object|of|or|override|package|pass|private|protected|protocol|pub|public|raise|readonly|register|require|return|returns|satisfies|self|set|short|signed|static|string|struct|super|switch|then|this|throw|throws|trait|true|try|type|typedef|typeof|union|unknown|unless|unsafe|unsigned|until|use|using|val|var|virtual|void|when|where|while|with|yield';
+const TAG = /<\/?[A-Za-z]/;
+/** Two ordinary words one after the other, as in the text of a page (`Demo login: demo / abc (read only)`). */
+const SENTENCE = new RegExp(`(?<![^\\s(])(?!(?:${CODE_WORDS})\\b)[A-Za-z][a-z']+ (?!(?:${CODE_WORDS})\\b)[a-z]{2,}(?![\\w$(./-]|\\s{0,3}=)`);
+
+/** The line with its marks and the inside of its quoted texts blanked out, each character where it was. */
+function blankLiterals(line: string): string {
+  const unmarked = line.replace(/\[redacted[a-z ]{0,20}\]/g, (mark) => '_'.repeat(mark.length));
+  return mapLiterals(unmarked, false, (q, inner) => `${q}${'_'.repeat(inner.length)}${q}`);
+}
+
+/** What a comment over several lines begins and ends with. Python describes its code in a text between `"""`. */
+const COMMENT_ENDS: Record<string, string> = { '/*': '*/', '<!--': '-->', '"""': '"""' };
+const COMMENT_STARTS = /(?<!:)\/\/|\/\*|<!--|"""|["'`]/g;
+const linesInComments = new WeakMap<readonly string[], ReadonlySet<number>>();
+
+/**
+ * The lines (1-based) of a file of code that begin inside a comment. One that never ends is none,
+ * since `/*` can also be part of a pattern. Found once for a file, however many of its lines are cited.
+ */
+export function linesInsideComments(lines: readonly string[]): ReadonlySet<number> {
+  const known = linesInComments.get(lines);
+  if (known) return known;
+  const inside = new Set<number>();
+  let end = '';
+  let sinceStart: number[] = [];
+  for (const [i, line] of lines.entries()) {
+    if (end !== '') sinceStart.push(i + 1);
+    const dead = new Set<string>();
+    for (let at = 0; at < line.length; ) {
+      if (end !== '') {
+        const close = line.indexOf(end, at);
+        if (close === -1) break;
+        for (const n of sinceStart) inside.add(n);
+        sinceStart = [];
+        at = close + end.length;
+        end = '';
+        continue;
+      }
+      COMMENT_STARTS.lastIndex = at;
+      const start = COMMENT_STARTS.exec(line);
+      if (!start || start[0] === '//') break;
+      at = start.index + start[0].length;
+      end = COMMENT_ENDS[start[0]] ?? '';
+      if (end !== '' || dead.has(start[0])) continue;
+      const close = literalEnd(line, start.index);
+      if (close === -1) dead.add(start[0]);
+      else at = close + 1;
+    }
+  }
+  linesInComments.set(lines, inside);
+  return inside;
+}
+
 /** Whether a quoted text in code can be shown: it is a route, a fact or a name, or made of words that hold no value. */
 export function isHarmlessLiteral(inner: string): boolean {
   // A placeholder names a value. One with a literal in it is left in, and so is not harmless.
@@ -829,16 +1075,21 @@ export function isHarmlessLiteral(inner: string): boolean {
  * problem can hold a secret under a name, or in a place, that no pattern knows
  * (`createPool('db', 'root', 'abc')`). What a reader needs to follow the line stays: names,
  * routes, plain addresses, versions and amounts, SQL without its values, placeholders, fixed words
- * and very short text. `hidden` holds
- * the hidden texts, to scrub other text about the line; it is never stored.
+ * and very short text. Outside code (a README, a shell script, YAML, CSV, a comment) a value needs
+ * no quotes, so there the words that may be one are hidden as well. A value that is an ordinary
+ * word or only a number cannot be told from other words and numbers, and stays. `insideComment`: the
+ * line of code begins inside a comment (see linesInsideComments). `hidden` holds the hidden texts,
+ * to scrub other text about the line; it is never stored.
  */
-export function hideLiterals(line: string, mode: RedactionMode): { text: string; hidden: string[] } {
+export function hideLiterals(line: string, mode: RedactionMode, insideComment = false): { text: string; hidden: string[] } {
   const hidden: string[] = [];
   const kept = new Set<string>();
   const restore = (text: string) => text.replaceAll(APOSTROPHE_STAND_IN, "'");
   const hide = (inner: string): string => {
     if (isHarmlessLiteral(inner)) return inner;
     hidden.push(restore(inner));
+    // `'-pabc'` in a list of arguments: text about it names the value without the option.
+    if (/^-[A-Za-z]\S{4,}$/.test(inner)) hidden.push(restore(inner.slice(2)));
     return MARK;
   };
   const hideNested = (text: string): string => mapLiterals(text, true, (q, inner, closed) => `${q}${hide(inner)}${closed ? q : ''}`);
@@ -868,11 +1119,38 @@ export function hideLiterals(line: string, mode: RedactionMode): { text: string;
   const rest = text.replace(/(?<=(["'`]))(?![.+=:?&|<>!*$])[^\s"'`(),;[\]{}]+(?=\1)/g, (inner) => (kept.has(inner) ? inner : hide(inner)));
   // `SIGNER=abc123` in a settings file has no quotes.
   const settled = mode === 'output' ? rest.replace(UNQUOTED_SETTING, (whole, head: string, value: string) => (isSpokenValue(value) && !NAMES_A_KIND.test(head) ? `${head}${hide(value)}` : whole)) : rest;
-  return { text: restore(settled), hidden };
+  const aboutSignIn = ABOUT_SIGN_IN.test(settled);
+  const words = (part: string, before = ''): string =>
+    hideWords(part, before, aboutSignIn, (value) => {
+      hidden.push(restore(value));
+      return MARK;
+    });
+  // In code few places have words that are no code, and a comment is one of them.
+  const blanked = blankLiterals(settled);
+  const comment = COMMENT.exec(blanked)?.index ?? settled.length;
+  const beforeComment = blanked.slice(0, comment);
+  const isText = mode === 'output' || insideComment || NO_CODE.test(blanked) || DUMP_ROW.test(blanked) || (!TAG.test(beforeComment) && SENTENCE.test(beforeComment));
+  if (!isText) {
+    const code = settled.slice(0, comment).replace(WORDS_IN_CODE, (part) => words(part));
+    return { text: restore(code + words(settled.slice(comment))), hidden };
+  }
+  // The quoted texts were looked at above, and stay as they are now.
+  let shownText = '';
+  let from = 0;
+  mapLiterals(settled, true, (_q, inner, closed, start) => {
+    shownText += words(settled.slice(from, start), settled.slice(Math.max(0, from - 60), from));
+    from = start + inner.length + (closed ? 2 : 1);
+    shownText += settled.slice(start, from);
+    return null;
+  });
+  shownText += words(settled.slice(from), settled.slice(Math.max(0, from - 60), from));
+  return { text: restore(shownText), hidden };
 }
 
 /** Files whose lines are code, where an unquoted value after a name is an expression. */
 const CODE_FILE = /\.(?:[cm]?[jt]sx?|vue|svelte|html?|s?css|py|rb|go|rs|java|kt|scala|swift|php|cs|c|h|cc|cpp|hpp|sql)$/i;
+/** Other code. Its named values are redacted as in output, to be safe, but its words are those of code. */
+const OTHER_CODE_FILE = /\.(?:sol|lua|exs?|erl|dart|groovy|gradle|clj|hs|zig|pl|pm)$/i;
 
 /**
  * How to redact text from a repository file. Anything not known to be code (`.env`, YAML, shell,
@@ -880,6 +1158,11 @@ const CODE_FILE = /\.(?:[cm]?[jt]sx?|vue|svelte|html?|s?css|py|rb|go|rs|java|kt|
  */
 export function modeForFile(filePath: string): RedactionMode {
   return CODE_FILE.test(filePath) ? 'source' : 'output';
+}
+
+/** How `hideLiterals` reads the lines of a file. */
+export function literalsModeForFile(filePath: string): RedactionMode {
+  return OTHER_CODE_FILE.test(filePath) ? 'source' : modeForFile(filePath);
 }
 
 /** Merges two redaction lists into at most `max` entries for an evidence record. */

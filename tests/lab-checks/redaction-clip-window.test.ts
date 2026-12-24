@@ -9,6 +9,9 @@ import { withinMs } from './time-limit.ts';
 
 const SAMPLES: Array<[string, string]> = [
   ['url credentials', 'url postgres://bob:hunter2xyz@host/db and more text after it'],
+  ['url password with an at sign', 'url postgres://bob:hunt@er2xyz@host/db and more text after it'],
+  ['command password', 'run mysql -uroot -phunter2xyz shop and more text after it'],
+  ['piped password', `run echo hunter2xyz | docker login ${'--debug '.repeat(12)}--password-stdin and more`],
   ['bearer header', 'GET /api Authorization: Bearer abcDEF123456ghiJKL789mno trailing'],
   ['cookie header', 'Cookie: sid=s3cr3tSidValue; theme=darkModeValue7'],
   ['password', 'login failed password=hunter2xyz for user'],
