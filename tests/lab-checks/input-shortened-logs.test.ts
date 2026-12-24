@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { runInputProbe } from '../../lab-probe/probe.mjs';
-import { inputLoggingResult, MIN_TEXT_PIECE, planInputLogging, searchableWritings, textPieces } from '../../src/lab/checks/input-logging.ts';
+import { inputLoggingResult, MIN_TEXT_PIECE, planInputLogging, textPieces } from '../../src/lab/checks/input-logging.ts';
 import type { InputManifest } from '../../src/lab/checks/input-manifest.ts';
 import { submissionsFrom, writeTraffic } from '../../src/lab/traffic.ts';
 import { expectValidResult } from './helpers.ts';
@@ -96,9 +96,11 @@ describe('input-logging: an app that shortens or changes what it logs', () => {
     expect(result.outcome).toBe('pass');
   });
 
-  it('looks for every part of a long text, all of a short one, and nothing of a word or two', () => {
+  it('looks for every part of a long text and all of a short one', () => {
     expect(textPieces('My "PIN" is 4711')).toEqual({ pieces: ['my "pin" is 4711'], chars: 16, of: 16 });
-    for (const text of ['ok'.padEnd(MIN_TEXT_PIECE - 1, '!'), 'New note', 'listening', '-'.repeat(40)]) expect(textPieces(text)).toEqual({ pieces: [], chars: 0, of: text.length });
+    for (const text of ['ok'.padEnd(MIN_TEXT_PIECE - 1, '!'), 'New note', 'listening', '4']) expect(textPieces(text)).toEqual({ pieces: [text.toLowerCase()], chars: text.length, of: text.length });
+    // A text of symbols alone has nothing better to look for.
+    expect(textPieces('-'.repeat(40))).toEqual({ pieces: ['-'.repeat(MIN_TEXT_PIECE)], chars: 40, of: 40 });
     // A few Korean characters say as much as several words.
     expect(textPieces('\ud68c\uc758 \uba54\ubaa8').pieces).toEqual(['\ud68c\uc758 \uba54\ubaa8']);
     const long = textPieces('Café "Ñandú" at 12, bring the €5 coins');
@@ -140,7 +142,9 @@ describe('input-logging: an app that shortens or changes what it logs', () => {
   });
 });
 
-describe('regression: an entry of which only the markers can be looked for', () => {
+// Regression: such a text was given words of the lab before it was submitted, and only the two
+// together were looked for. An app that logged the model's words alone passed.
+describe('regression: a text of a word or two', () => {
   const writings = async (reply: (userType: string) => string) => {
     const written = await writeTraffic(fakeWriters(['m'], (r) => reply(r.userType.id)).writers, MANIFEST.inputs, new AbortController().signal);
     if (!written.ok) throw new Error(written.reason);
@@ -153,35 +157,46 @@ describe('regression: an entry of which only the markers can be looked for', () 
     expectValidResult(result);
     return result;
   };
-  const oneShort = (userType: string) => (userType === 'new-user' ? 'hi there' : 'my card pin is 4711');
+  const oneShort = (word: string) => (userType: string) => (userType === 'new-user' ? word : 'my card pin is 4711');
 
-  it('is not cleared by the other entries of its field', async () => {
-    const result = judge(await writings(oneShort), 'listening\nnote saved: hi there\n');
-    expect(result).toMatchObject({ outcome: 'error', observations: [], summary: 'The text written for a field was too short to look for, so the check has no verdict.' });
-    expect(result.reason).toContain('At least one test entry for 2 fields (New note \u203a title, New note \u203a body) was a word or two');
+  it.each([
+    ['two words', 'hi there', 'note saved: hi there'],
+    ['one word', 'swordfish', 'saved SWORDFISH'],
+    ['a number', '4711', '{"title":"4711"}'],
+    ['symbols', '*** ~~~ ***', 'title=%2A%2A%2A+~~~+%2A%2A%2A'],
+    ['many symbols', '=-'.repeat(20), `saved ${'=-'.repeat(15)}`],
+  ])('has no verdict when the app logs it without the marker: %s', async (_name, text, line) => {
+    const result = judge(await writings(oneShort(text)), `listening\n${line}\n`);
+    expect(result).toMatchObject({ outcome: 'error', observations: [], summary: 'The captured output contained words of a test entry but no test marker, so the check has no verdict.' });
+    expect(result.reason).toContain('Another run writes new text.');
   });
 
-  it('gets words from the lab before it is submitted, so it can be looked for', async () => {
-    const entries = searchableWritings(await writings(oneShort));
-    expect(entries[0]).toMatchObject({ text: 'hi there test entry written as a new user', addedText: 'test entry written as a new user' });
-    expect(entries[0]!.value).toBe(`${entries[0]!.headMarker} ${entries[0]!.text} ref ${entries[0]!.marker}`);
-    expect(entries.slice(2).every((w) => w.addedText === undefined && w.text === 'my card pin is 4711')).toBe(true);
-    expect(judge(entries, `saved ${entries[0]!.text}`).outcome).toBe('error');
-    const clean = judge(entries, 'saved');
+  it('is looked for as the model wrote it, and says so', async () => {
+    const clean = judge(await writings(oneShort('hi there')), 'listening\n');
     expect(clean.outcome).toBe('pass');
     const data = clean.observations[0]!.evidence.map((e) => e.data);
-    expect(data.map((d) => d.text_searched)).toEqual([true, true, true, true]);
-    expect(data.map((d) => d.text_added_by_lab)).toEqual(['test entry written as a new user', undefined, undefined, undefined]);
+    expect(data[0]).toMatchObject({ text: 'hi there', in_logs: false, text_searched: true, text_searched_chars: 8, text_chars: 8 });
+    expect(data.some((d) => 'text_added_by_lab' in d)).toBe(false);
   });
 
-  it('is what the check plans to submit', async () => {
+  it('that the app printed says nothing of a longer text that has the same letters in it', async () => {
+    const entries = await writings((userType) => (userType === 'new-user' ? 'ok' : 'please book the room with the long table for us'));
+    const body = entries.filter((w) => w.field === 'body');
+    const title = entries.filter((w) => w.field === 'title');
+    // The title leaked, the body of one user is a word the app prints, and those of the others are not in the output.
+    const result = judge([...title, ...body.slice(1)], `sign-in ok\nsaved ${title[1]!.value}\n`);
+    expect(result.observations.map((o) => [o.key, o.status])).toEqual([['input:/notes:title', 'violated'], ['input:/notes:body', 'satisfied']]);
+    expect(judge([...title, ...body], `sign-in ok\nsaved ${title[1]!.value}\n`).observations.map((o) => o.key)).toEqual(['input:/notes:title']);
+  });
+
+  it('is submitted as it is', async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), 'bf-short-'));
     try {
       writeFileSync(path.join(dir, 'server.js'), '');
       writeFileSync(path.join(dir, 'bugfinder.json'), JSON.stringify({ version: 1, ...MANIFEST }));
       const planned = await planInputLogging(dir, fakeWriters(['m'], () => 'ok').writers, new AbortController().signal, 0);
       if (!('plan' in planned)) throw new Error(planned.result.reason ?? '');
-      expect(planned.plan.submissions[0]!.fields.title).toMatch(/^bfm-[0-9a-f]{8} ok test entry written as a new user ref bfm-[0-9a-f]{16}$/);
+      expect(planned.plan.submissions[0]!.fields.title).toMatch(/^bfm-[0-9a-f]{8} ok ref bfm-[0-9a-f]{16}$/);
     } finally {
       rmSync(dir, { recursive: true });
     }

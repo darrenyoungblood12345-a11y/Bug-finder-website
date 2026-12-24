@@ -322,7 +322,8 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
               CASE WHEN c.check_id = '${CHECK_INPUT_NOT_LOGGED.id}' AND o.status = 'satisfied' THEN (
                 SELECT json_group_array(json_object(
                   'text', substr(e.data ->> '$.text', 1, ${ENTRY_START}), 'text_searched', e.data -> '$.text_searched',
-                  'text_searched_chars', e.data -> '$.text_searched_chars', 'text_chars', e.data -> '$.text_chars'
+                  'text_searched_chars', e.data -> '$.text_searched_chars', 'text_chars', e.data -> '$.text_chars',
+                  'text_added_by_lab', e.data -> '$.text_added_by_lab'
                 )) FROM evidence e
                 WHERE e.observation_id = o.id AND e.type = 'note'
               ) END AS test_entries
