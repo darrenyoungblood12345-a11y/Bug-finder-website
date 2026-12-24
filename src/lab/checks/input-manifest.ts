@@ -65,11 +65,23 @@ const fieldName = z
   .regex(/^[A-Za-z_][A-Za-z0-9_.-]{0,39}$/, 'must be a form field name such as "body" (letters, digits, "_", "." or "-")')
   .refine((name) => !RESERVED_FIELD_NAMES.has(name), 'is a reserved name ("__proto__", "constructor" and "prototype" cannot be used); rename the field');
 
-/** Read as a list: a reserved name such as "__proto__" would be dropped from a record instead of refused. */
+const fixedValue = z.string('must be a text in quotes').max(MAX_FIXED_VALUE, `must not be longer than ${MAX_FIXED_VALUE} characters`);
+
+/**
+ * Read as a list: a reserved name such as "__proto__" would be dropped from a record instead of refused.
+ * A problem is reported under the name of its field, as it is in the file.
+ */
 const fixedFields = z
   .custom<object>((value) => typeof value === 'object' && value !== null && !Array.isArray(value), 'must be an object such as {"email":"lab@example.com"}')
-  .transform((fixed) => Object.entries(fixed).map(([name, value]) => ({ name, value: value as unknown })))
-  .pipe(z.array(z.strictObject({ name: fieldName, value: z.string('must be a text in quotes').max(MAX_FIXED_VALUE) })).max(MAX_FIXED_FIELDS));
+  .transform((fixed, context) => {
+    const entries = Object.entries(fixed) as Array<[string, unknown]>;
+    if (entries.length > MAX_FIXED_FIELDS) context.addIssue({ code: 'custom', message: `must not have more than ${MAX_FIXED_FIELDS} fields` });
+    return entries.map(([name, value]) => {
+      const problem = fieldName.safeParse(name).error ?? fixedValue.safeParse(value).error;
+      if (problem) context.addIssue({ code: 'custom', path: [clipText(name, 60)], message: problem.issues[0]!.message });
+      return { name, value: typeof value === 'string' ? value : '' };
+    });
+  });
 
 /** Whether it is written the way the probe reads a redirect target; anything else would never match. */
 function isRedirectTarget(value: string): boolean {
@@ -87,7 +99,12 @@ const acceptedAnswer = z
       .max(MAX_ACCEPTED_LOCATION)
       .refine(isRedirectTarget, 'must be a path with its query, such as "/notes?saved=1", percent-encoded and without a host, "#", "." or ".." segments; "*" stands for an id')
       .optional(),
-    text: z.string().max(MAX_ACCEPTED_TEXT).refine((text) => text.trim() !== '', 'must not be empty').optional(),
+    // Every page has spaces and dots, and "..." is what the lab writes where the text belongs.
+    text: z
+      .string()
+      .max(MAX_ACCEPTED_TEXT)
+      .refine((text) => /[\p{L}\p{N}]/u.test(text), 'must be a text that only the page after a taken entry shows, with a letter or a digit in it')
+      .optional(),
   })
   .refine((a) => a.status < 300 || a.location !== undefined, { path: ['location'], message: 'is missing: a redirect needs the path it leads to when an entry was taken, such as "/notes"' })
   .refine((a) => a.status >= 300 || a.location === undefined, { path: ['location'], message: 'is only for a redirect (status 300 to 399)' })

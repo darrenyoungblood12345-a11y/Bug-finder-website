@@ -107,7 +107,9 @@ describe('"fixed" and "accepted" in bugfinder.json', () => {
     ['a location with a page', { status: 200, text: 'Thank you', location: '/a' }, 'inputs.0.accepted.location: is only for a redirect'],
     ['a text with a redirect', { status: 303, text: 'Thank you', location: '/a' }, 'inputs.0.accepted.text: is not for a redirect'],
     ['an error status', { status: 422, text: 'x' }, 'must be from 200 to 399'],
-    ['a text of spaces, which every page has', { status: 200, text: '  ' }, 'inputs.0.accepted.text: must not be empty'],
+    ['a text of spaces, which every page has', { status: 200, text: '  ' }, 'inputs.0.accepted.text: must be a text that only the page after a taken entry shows, with a letter or a digit in it'],
+    ['the dots of the line the lab suggests, not filled in', { status: 200, text: '...' }, 'inputs.0.accepted.text: must be a text that only the page after a taken entry shows, with a letter or a digit in it'],
+    ['the dots of the line the lab suggests as a location', { status: 303, location: '...' }, 'must be a path with its query'],
     ['a text that is too long', { status: 200, text: 'x'.repeat(201) }, 'inputs.0.accepted.text'],
     ['another host', { status: 303, location: 'https://example.org/notes' }, 'must be a path with its query, such as "/notes?saved=1"'],
     ['another host without a scheme', { status: 303, location: '//example.org/notes' }, 'must be a path with its query'],
@@ -124,12 +126,13 @@ describe('"fixed" and "accepted" in bugfinder.json', () => {
 
   it.each([
     ['a field that is tested too', { message: 'hello' }, 'has a field that "fields" lists too: a field is either tested or sent with a fixed value'],
-    ['the reserved name __proto__', JSON.parse('{"__proto__":"x"}'), 'is a reserved name'],
+    ['the reserved name __proto__', JSON.parse('{"__proto__":"x"}'), 'inputs.0.fixed.__proto__: is a reserved name'],
     ['the reserved name constructor', JSON.parse('{"constructor":"x"}'), 'is a reserved name'],
     ['a name no form field has', { 'a b': 'x' }, 'must be a form field name'],
-    ['a number', { age: 42 }, 'must be a text in quotes'],
-    ['a value that is too long', { a: 'x'.repeat(201) }, 'inputs.0.fixed'],
-    ['more than ten', Object.fromEntries(Array.from({ length: 11 }, (_, i) => [`f${i}`, 'x'])), 'inputs.0.fixed'],
+    ['a number, by the name of its field', { email: 'lab@example.com', age: 42 }, 'inputs.0.fixed.age: must be a text in quotes'],
+    ['an object with odd keys', { a: { toString: 1, valueOf: 1 } }, 'inputs.0.fixed.a: must be a text in quotes'],
+    ['a value that is too long', { a: 'x'.repeat(201) }, 'inputs.0.fixed.a: must not be longer than 200 characters'],
+    ['more than ten', Object.fromEntries(Array.from({ length: 11 }, (_, i) => [`f${i}`, 'x'])), 'inputs.0.fixed: must not have more than 10 fields'],
     ['a list', ['email'], 'must be an object such as {"email":"lab@example.com"}'],
   ])('refuses fixed fields with %s and says why', async (_name, fixed, why) => {
     expect(await reasonOf({ fixed })).toContain(why);
