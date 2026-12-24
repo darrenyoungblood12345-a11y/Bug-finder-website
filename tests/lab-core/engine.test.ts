@@ -281,6 +281,60 @@ describe('lab engine: executor outcomes', () => {
     expect(engine.status(second.job_id)?.state).toBe('complete');
   });
 
+  describe('a job that runs out of time after some of its checks were done', () => {
+    const THREE = { checks: [CHECK_A, CHECK_B, CHECK_C] };
+    const done = (status: JobStatusV1) => status.results?.map((r) => [r.check.id, r.outcome]);
+
+    it('regression: keeps the results it was handed, and gives the other checks no verdict', async () => {
+      const executor = fakeExecutor((job, ctx) => {
+        ctx.onResult?.(0, passResult(job.checks[0]!));
+        return untilAborted(job, ctx);
+      });
+      const engine = engineWith(executor, { jobTimeoutMs: 50 });
+      engine.start();
+      const { job_id } = engine.submit(makeRequest(THREE));
+      await engine.idle();
+      const status = validStatus(engine, job_id);
+      expect(status).toMatchObject({ state: 'complete', failure: null, progress: { checks_done: 3, checks_total: 3 } });
+      expect(done(status)).toEqual([['alpha-check', 'pass'], ['beta-check', 'error'], ['gamma-check', 'error']]);
+      expect(status.results![1]).toMatchObject({ summary: 'The time for this check ran out, so it has no verdict.', observations: [] });
+      expect(status.results![1]!.reason).toContain('time limit of 50 ms');
+    });
+
+    it('regression: keeps them also when the executor never settles', async () => {
+      const release = deferred<CheckResultV1[]>();
+      const executor = fakeExecutor((job, ctx) => {
+        // The last one is ready only after the time was up, while the job is still being stopped.
+        ctx.signal.addEventListener('abort', () => ctx.onResult?.(2, passResult(job.checks[2]!)));
+        ctx.onResult?.(0, passResult(job.checks[0]!));
+        return release.promise;
+      });
+      const engine = engineWith(executor, { jobTimeoutMs: 30 });
+      engine.start();
+      const { job_id } = engine.submit(makeRequest(THREE));
+      await waitFor(() => engine.status(job_id)?.state === 'complete');
+      expect(done(validStatus(engine, job_id))).toEqual([['alpha-check', 'pass'], ['beta-check', 'error'], ['gamma-check', 'pass']]);
+      expect(engine.health().ok).toBe(false);
+      release.resolve([]);
+      await engine.idle();
+      expect(done(validStatus(engine, job_id))).toEqual([['alpha-check', 'pass'], ['beta-check', 'error'], ['gamma-check', 'pass']]);
+    });
+
+    it('takes nothing that is not a valid result of the requested check', async () => {
+      const executor = fakeExecutor((job, ctx) => {
+        ctx.onResult?.(0, passResult(CHECK_B));
+        ctx.onResult?.(1, { outcome: 'pass' } as unknown as CheckResultV1);
+        ctx.onResult?.(7, passResult(CHECK_A));
+        return untilAborted(job, ctx);
+      });
+      const engine = engineWith(executor, { jobTimeoutMs: 50 });
+      engine.start();
+      const { job_id } = engine.submit(makeRequest(THREE));
+      await engine.idle();
+      expect(validStatus(engine, job_id)).toMatchObject({ state: 'failed', failure: { code: 'timeout' }, results: null });
+    });
+  });
+
   it('runs one job at a time in acceptance order', async () => {
     const order: string[] = [];
     let active = 0;

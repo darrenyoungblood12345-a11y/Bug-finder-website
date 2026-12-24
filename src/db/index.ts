@@ -2,14 +2,16 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import Database from 'better-sqlite3';
-import { CHECK_SESSION_COOKIE_HTTPONLY } from '../checks/catalog.ts';
+import { CHECK_INPUT_NOT_LOGGED, CHECK_SESSION_COOKIE_HTTPONLY } from '../checks/catalog.ts';
+import { ENTRY_START, wordedByEvidence } from '../checks/input-evidence.ts';
 import { githubIssuer } from '../config.ts';
 import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
-import { NotFoundError, ValidationError } from '../core/errors.ts';
+import { AccountNotConfirmedError, NotFoundError, ValidationError } from '../core/errors.ts';
 import { newId } from '../core/ids.ts';
-import type { AgentRun, FindingPatch, ItemObservation, NewFinding, NewFindingEvent, NewProject, NewRun, ReviewModelUse, RunPatch, Store, StoredCommitRelation } from '../core/ports.ts';
+import type { AgentRun, ArchiveFileRecord, ArchiveFileState, FindingPatch, ItemObservation, NewFinding, NewFindingEvent, NewProject, NewRun, ReviewModelUse, RunPatch, Store, StoredCommitRelation } from '../core/ports.ts';
 import type {
+  CheckResultRecord,
   CheckResultWithObservations,
   CommitRelation,
   EvidenceRecord,
@@ -23,7 +25,7 @@ import type {
   TokenSum,
   User,
 } from '../core/types.ts';
-import type { CheckRef, CheckResultV1, JobRequestV1 } from '../lab/contract.ts';
+import type { CheckRef, CheckResultV1, JobRequestV1, JsonValue } from '../lab/contract.ts';
 import {
   parseModelUsage,
   toAssistantMessage,
@@ -69,6 +71,9 @@ const DEFAULT_RUN_LIMIT = 50;
 const INVERSE_RELATION: Record<CommitRelation, CommitRelation> = { ahead: 'behind', behind: 'ahead', identical: 'identical', diverged: 'diverged', unknown: 'unknown' };
 const MAX_RUN_LIMIT = 200;
 
+/** Of the user `u`: a demo user, or signed in with the GitHub instance on record (both NULL while there is none). */
+const OF_THIS_INSTANCE = `(u.is_fixture = 1 OR u.github_issuer IS (SELECT value FROM instance_settings WHERE key = 'github_issuer'))`;
+
 const RUN_PATCH_KEYS = [
   'labJobId',
   'state',
@@ -78,6 +83,7 @@ const RUN_PATCH_KEYS = [
   'labRunner',
   'labWorkerId',
   'labUnreachableSince',
+  'labJobMissingSince',
   'reconciled',
   'startedAt',
   'finishedAt',
@@ -104,7 +110,11 @@ function isDuplicateIdempotencyKey(err: unknown): boolean {
   );
 }
 
-export function openStore(options: { path: string; clock?: Clock }): Store {
+/** How long apart the database is tried to be put back into WAL mode, when it was in use. */
+const WAL_AGAIN_MS = 1000;
+
+/** `owner` names this process in the runs it records (see AgentRun). */
+export function openStore(options: { path: string; clock?: Clock; owner?: string }): Store {
   const clock = options.clock ?? systemClock;
   const inMemory = options.path === ':memory:';
   if (!inMemory) mkdirSync(dirname(options.path), { recursive: true });
@@ -121,17 +131,39 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
   }
 
   const now = (): string => clock.now().toISOString();
-  const tx = <T>(fn: () => T): T => db.transaction(fn)();
+  const tx = <T>(fn: () => T, options?: { immediate: boolean }): T => (options?.immediate ? db.transaction(fn).immediate() : db.transaction(fn)());
+
+  let walAgain: NodeJS.Timeout | undefined;
+  /**
+   * Goes back to WAL mode after `soleUser` has left it. Somebody may have begun to read in that
+   * moment. They are not waited for, that would hold up the whole site: it is tried again until they
+   * are done. The database works meanwhile, only that a writer has to wait for its readers.
+   */
+  function takeUpWal(): void {
+    clearTimeout(walAgain);
+    let back = false;
+    db.pragma('busy_timeout = 0');
+    try {
+      back = db.pragma('journal_mode = WAL', { simple: true }) === 'wal';
+    } catch {
+      // In use.
+    }
+    db.pragma('busy_timeout = 5000');
+    if (!back) walAgain = setTimeout(takeUpWal, WAL_AGAIN_MS).unref();
+  }
 
   const q = {
     userById: db.prepare('SELECT * FROM users WHERE id = ?'),
     userByGitHubId: db.prepare('SELECT * FROM users WHERE github_user_id = ?'),
     fixtureUserByLogin: db.prepare('SELECT * FROM users WHERE is_fixture = 1 AND login = ?'),
     insertUser: db.prepare(
-      `INSERT INTO users (id, github_user_id, login, display_name, is_fixture, created_at)
-       VALUES (@id, @githubUserId, @login, @displayName, @isFixture, @createdAt)`,
+      `INSERT INTO users (id, github_user_id, login, display_name, is_fixture, created_at, github_issuer)
+       VALUES (@id, @githubUserId, @login, @displayName, @isFixture, @createdAt, @githubIssuer)`,
     ),
-    updateGitHubUser: db.prepare('UPDATE users SET login = @login, display_name = @displayName WHERE github_user_id = @githubUserId'),
+    updateGitHubUser: db.prepare('UPDATE users SET login = @login, display_name = @displayName, github_issuer = @githubIssuer WHERE github_user_id = @githubUserId'),
+    githubIssuerInUse: db.prepare('SELECT 1 FROM users WHERE github_issuer = ? LIMIT 1'),
+    confirmGitHubUsers: db.prepare('UPDATE users SET github_issuer = ? WHERE is_fixture = 0 AND github_issuer IS NULL'),
+    putSetting: db.prepare('INSERT INTO instance_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value'),
     insertSettingIfMissing: db.prepare('INSERT INTO instance_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING'),
     settingByKey: db.prepare('SELECT value FROM instance_settings WHERE key = ?'),
 
@@ -139,7 +171,8 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       `INSERT INTO sessions (token_hash, user_id, csrf_token, created_at, expires_at)
        VALUES (@tokenHash, @userId, @csrfToken, @createdAt, @expiresAt)`,
     ),
-    getSession: db.prepare('SELECT * FROM sessions WHERE token_hash = ? AND expires_at > ?'),
+    getSession: db.prepare(`SELECT s.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ? AND ${OF_THIS_INSTANCE}`),
+    deleteSessionsOfUser: db.prepare('DELETE FROM sessions WHERE user_id = ?'),
     deleteSession: db.prepare('DELETE FROM sessions WHERE token_hash = ?'),
     deleteExpiredSessions: db.prepare('DELETE FROM sessions WHERE expires_at <= ?'),
 
@@ -153,7 +186,7 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
          refresh_expires_at = excluded.refresh_expires_at,
          updated_at = excluded.updated_at`,
     ),
-    getToken: db.prepare('SELECT * FROM github_tokens WHERE user_id = ?'),
+    getToken: db.prepare(`SELECT t.* FROM github_tokens t JOIN users u ON u.id = t.user_id WHERE t.user_id = ? AND ${OF_THIS_INSTANCE}`),
     deleteToken: db.prepare('DELETE FROM github_tokens WHERE user_id = ?'),
     replaceTokenIf: db.prepare(
       `UPDATE github_tokens SET access_token_enc = @accessTokenEnc, refresh_token_enc = @refreshTokenEnc,
@@ -199,11 +232,30 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
          NULL, NULL, 0, @createdAt, NULL, NULL, @labRequest)`,
     ),
     runLabRequest: db.prepare('SELECT lab_request FROM runs WHERE id = ?'),
-    deleteUnsubmittedRun: db.prepare(
-      `DELETE FROM runs WHERE id = ? AND lab_job_id IS NULL AND lab_unreachable_since IS NULL AND state = 'queued' AND reconciled = 0
-         AND NOT EXISTS (SELECT 1 FROM check_results c WHERE c.run_id = runs.id)
-         AND NOT EXISTS (SELECT 1 FROM finding_events e WHERE e.run_id = runs.id)`,
-    ),
+    insertSubmission: db.prepare('INSERT INTO run_submissions (id, run_id, sent_at) VALUES (?, ?, ?)'),
+    submissionsForRun: db.prepare('SELECT id, sent_at, inconclusive FROM run_submissions WHERE run_id = ? ORDER BY sent_at, rowid'),
+    setInconclusive: db.prepare('UPDATE run_submissions SET inconclusive = 1 WHERE run_id = (SELECT run_id FROM run_submissions WHERE id = ?)'),
+    deleteSubmission: db.prepare('DELETE FROM run_submissions WHERE id = ?'),
+    deleteSubmissionsForRun: db.prepare('DELETE FROM run_submissions WHERE run_id = ?'),
+    insertSnapshotArchive: db.prepare('INSERT INTO snapshot_archives (snapshot_id) VALUES (?) ON CONFLICT DO NOTHING'),
+    deleteSnapshotArchive: db.prepare('DELETE FROM snapshot_archives WHERE snapshot_id = ?'),
+    snapshotArchives: db.prepare('SELECT snapshot_id FROM snapshot_archives ORDER BY rowid').pluck(),
+    runsWithSubmissions: db.prepare('SELECT * FROM runs WHERE id IN (SELECT run_id FROM run_submissions) ORDER BY created_at, rowid'),
+    // Everywhere a name of the project's repository can be on record: renames, the projects of other
+    // users, the requests of other runs, and the operator's approvals (which are in lower case).
+    repoNames: db
+      .prepare(
+        `WITH same AS (SELECT o.id, o.repo_id, o.repo_full_name FROM projects p JOIN projects o ON o.mode = p.mode AND o.repo_id = p.repo_id WHERE p.id = ?)
+         SELECT name FROM (
+           SELECT 1 AS place, f.rowid AS at, f.full_name AS name FROM project_former_names f WHERE f.project_id IN (SELECT id FROM same)
+           UNION ALL SELECT 2, 0, repo_full_name FROM same
+           UNION ALL SELECT 3, r.rowid, CASE WHEN json_valid(r.lab_request) THEN json_extract(r.lab_request, '$.source.repository') END
+             FROM runs r WHERE r.project_id IN (SELECT id FROM same) AND r.lab_request IS NOT NULL
+           UNION ALL SELECT 4, b.rowid, b.full_name FROM approved_repo_bindings b WHERE b.repo_id IN (SELECT repo_id FROM same)
+         ) WHERE name IS NOT NULL
+         GROUP BY name ORDER BY MIN(place), MAX(at) DESC LIMIT 20`,
+      )
+      .pluck(),
     runById: db.prepare('SELECT * FROM runs WHERE id = ?'),
     runByIdempotencyKey: db.prepare('SELECT * FROM runs WHERE idempotency_key = ?'),
     runOwned: db.prepare(
@@ -233,7 +285,7 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     updateRun: db.prepare(
       `UPDATE runs SET lab_job_id = @labJobId, state = @state, attempt = @attempt, progress = @progress, failure = @failure,
          lab_runner = @labRunner, lab_worker_id = @labWorkerId, lab_unreachable_since = @labUnreachableSince,
-         reconciled = @reconciled, started_at = @startedAt, finished_at = @finishedAt, model_usage = @modelUsage
+         lab_job_missing_since = @labJobMissingSince, reconciled = @reconciled, started_at = @startedAt, finished_at = @finishedAt, model_usage = @modelUsage
        WHERE id = @id`,
     ),
 
@@ -262,9 +314,18 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     itemObservationsForCheck: db.prepare(
       `SELECT o.id, o.check_result_id, o.key, o.status,
               CASE WHEN json_extract(o.location, '$.type') = 'source' THEN json_extract(o.location, '$.path') END AS path,
-              c.check_id = '${CHECK_SESSION_COOKIE_HTTPONLY.id}' AND EXISTS (
-                SELECT 1 FROM evidence e WHERE e.observation_id = o.id AND json_extract(e.data, '$.session_check.after_wrong_password') IS NOT NULL
-              ) AS session_confirmed
+              CASE WHEN c.check_id = '${CHECK_SESSION_COOKIE_HTTPONLY.id}' THEN (
+                SELECT json_extract(e.data, '$.session_check') FROM evidence e
+                WHERE e.observation_id = o.id AND json_type(e.data, '$.session_check') = 'object'
+                ORDER BY e.position, e.rowid LIMIT 1
+              ) END AS session_check,
+              CASE WHEN c.check_id = '${CHECK_INPUT_NOT_LOGGED.id}' AND o.status = 'satisfied' THEN (
+                SELECT json_group_array(json_object(
+                  'text', substr(e.data ->> '$.text', 1, ${ENTRY_START}), 'text_searched', e.data -> '$.text_searched',
+                  'text_searched_chars', e.data -> '$.text_searched_chars', 'text_chars', e.data -> '$.text_chars'
+                )) FROM evidence e
+                WHERE e.observation_id = o.id AND e.type = 'note'
+              ) END AS test_entries
        FROM check_results c
        JOIN observations o ON o.check_result_id = c.id
        WHERE c.project_id = ? AND c.check_id = ?
@@ -310,6 +371,19 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     putCommitRelation: db.prepare(
       `INSERT INTO commit_relations (project_id, base_sha, head_sha, relation, checked_at) VALUES (?, ?, ?, ?, ?)
        ON CONFLICT (project_id, base_sha, head_sha) DO UPDATE SET relation = excluded.relation, checked_at = excluded.checked_at`,
+    ),
+    projectsWithFindings: db.prepare(
+      `SELECT p.id, p.user_id, p.mode FROM projects p
+       WHERE (@userId IS NULL OR p.user_id = @userId)
+         AND EXISTS (SELECT 1 FROM findings f WHERE f.project_id = p.id)
+         AND (@rule IS NULL OR NOT EXISTS (SELECT 1 FROM settled_findings s WHERE s.project_id = p.id AND s.rule = @rule))
+       ORDER BY p.created_at, p.rowid`,
+    ),
+    markFindingsSettled: db.prepare('INSERT INTO settled_findings (project_id, rule) VALUES (?, ?) ON CONFLICT (project_id) DO UPDATE SET rule = excluded.rule'),
+    archiveFilesForProject: db.prepare('SELECT commit_sha, path, state FROM archive_files WHERE project_id = ?'),
+    putArchiveFile: db.prepare(
+      `INSERT INTO archive_files (project_id, commit_sha, path, state, checked_at) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (project_id, commit_sha, path) DO UPDATE SET state = excluded.state, checked_at = excluded.checked_at WHERE excluded.state <> 'unknown'`,
     ),
     eventsForRunOwned: db.prepare(
       `SELECT e.* FROM finding_events e
@@ -364,14 +438,19 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     chatOwned: db.prepare('SELECT * FROM chats WHERE id = ? AND user_id = ?'),
     earlierPersonalChat: db.prepare('SELECT chat_id AS chatId FROM earlier_chats WHERE user_id = ? AND project_id IS NULL'),
     earlierProjectChat: db.prepare('SELECT chat_id AS chatId FROM earlier_chats WHERE user_id = ? AND project_id = ?'),
+    keepsLateMessages: db.prepare('SELECT 1 FROM earlier_chats WHERE user_id = ? AND late_chat_id = ?'),
     touchChat: db.prepare('UPDATE chats SET last_message_at = ? WHERE id = ?'),
     renameChat: db.prepare('UPDATE chats SET title = ? WHERE id = ? AND user_id = ?'),
     deleteChat: db.prepare('DELETE FROM chats WHERE id = ? AND user_id = ?'),
     // @search is the text in lower case, or NULL for every chat. Matching is by plain text, so
-    // nothing in it is a pattern. At equal timestamps, message insertion order (within each
-    // message table) breaks ties; chat creation order breaks remaining ties, including empty chats.
+    // nothing in it is a pattern. Without a search no message is read: every page lists the chats.
+    // At equal timestamps, message insertion order (within each message table) breaks ties; chat
+    // creation order breaks remaining ties, including empty chats.
     listPersonalChats: db.prepare(
-      `SELECT c.*, (SELECT COUNT(*) FROM personal_agent_messages m WHERE m.chat_id = c.id) AS message_count
+      `SELECT c.*, (SELECT COUNT(*) FROM personal_agent_messages m WHERE m.chat_id = c.id) AS message_count,
+              CASE WHEN @search IS NOT NULL THEN
+                (SELECT m.id FROM personal_agent_messages m WHERE m.chat_id = c.id AND instr(lower(m.content), @search) > 0 ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1)
+              END AS match_id
        FROM chats c
        WHERE c.user_id = @userId AND c.project_id IS NULL
          AND (@search IS NULL OR instr(lower(c.title), @search) > 0
@@ -381,7 +460,10 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
          c.rowid DESC LIMIT @limit`,
     ),
     listProjectChats: db.prepare(
-      `SELECT c.*, (SELECT COUNT(*) FROM assistant_messages m WHERE m.chat_id = c.id) AS message_count
+      `SELECT c.*, (SELECT COUNT(*) FROM assistant_messages m WHERE m.chat_id = c.id) AS message_count,
+              CASE WHEN @search IS NOT NULL THEN
+                (SELECT m.id FROM assistant_messages m WHERE m.chat_id = c.id AND instr(lower(m.content), @search) > 0 ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1)
+              END AS match_id
        FROM chats c
        WHERE c.user_id = @userId AND c.project_id = @projectId
          AND (@search IS NULL OR instr(lower(c.title), @search) > 0
@@ -394,10 +476,10 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       `INSERT INTO project_notes (id, user_id, project_id, body, author, created_at)
        VALUES (@id, @userId, @projectId, @body, @author, @createdAt)`,
     ),
-    insertAgentRun: db.prepare('INSERT INTO agent_runs (id, agent_name, run_id, started_at) VALUES (?, ?, NULL, ?)'),
+    insertAgentRun: db.prepare('INSERT INTO agent_runs (id, agent_name, run_id, started_at, owner) VALUES (?, ?, NULL, ?, ?)'),
     setAgentRunId: db.prepare('UPDATE agent_runs SET run_id = ? WHERE id = ?'),
     deleteAgentRun: db.prepare('DELETE FROM agent_runs WHERE id = ?'),
-    listAgentRuns: db.prepare('SELECT id, agent_name AS agentName, run_id AS runId, started_at AS startedAt FROM agent_runs ORDER BY started_at, rowid'),
+    listAgentRuns: db.prepare('SELECT id, agent_name AS agentName, run_id AS runId, started_at AS startedAt, owner FROM agent_runs ORDER BY started_at, rowid'),
     insertTokenUse: db.prepare(
       `INSERT INTO token_use (id, user_id, mode, source, project_id, model, input_tokens, output_tokens, total_tokens, created_at)
        VALUES (@id, @userId, @mode, @source, @projectId, @model, @inputTokens, @outputTokens, @totalTokens, @createdAt)`,
@@ -425,6 +507,8 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     ),
     deleteNote: db.prepare('DELETE FROM project_notes WHERE id = ? AND user_id = ?'),
   };
+
+  const recordedGitHubIssuer = (): string | null => (q.settingByKey.get('github_issuer') as { value: string } | undefined)?.value ?? null;
 
   /** The chat a message is stored in: this user's, and of this project (null: a personal agent chat). */
   function requireChat(userId: string, chatId: string, projectId: string | null): void {
@@ -455,6 +539,27 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     return row ? toRun(row) : null;
   }
 
+  /**
+   * Adds what GitHub said about files a source review did not mention (see putArchiveFile) to the
+   * coverage the lab reported, so that whoever reads the result is told the same.
+   */
+  function coverageReader(projectId: string): (result: CheckResultRecord, commitSha: string) => CheckResultRecord {
+    const notRead = new Map<string, string[]>();
+    for (const file of archiveFiles(projectId)) {
+      if (file.state === 'left_out' || file.state === 'unknown') notRead.set(file.commitSha, [...(notRead.get(file.commitSha) ?? []), file.path]);
+    }
+    return (result, commitSha) => {
+      const paths = notRead.get(commitSha);
+      if (!paths || !result.coverage) return result;
+      return { ...result, coverage: { ...result.coverage, complete: false, unreviewed_paths: [...new Set([...result.coverage.unreviewed_paths, ...paths])].sort() } };
+    };
+  }
+
+  function archiveFiles(projectId: string): ArchiveFileRecord[] {
+    const rows = q.archiveFilesForProject.all(projectId) as Array<{ commit_sha: string; path: string; state: ArchiveFileState }>;
+    return rows.map((row) => ({ commitSha: row.commit_sha, path: row.path, state: row.state }));
+  }
+
   function buildReport(run: Run): RunReport | null {
     const projectRow = q.projectById.get(run.projectId) as ProjectRow | undefined;
     if (!projectRow) return null;
@@ -472,9 +577,10 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       list.push({ ...record, evidence: evidenceByObservation.get(record.id) ?? [] });
       observationsByCheck.set(record.checkResultId, list);
     }
+    const withCoverage = coverageReader(run.projectId);
     const checks: CheckResultWithObservations[] = (q.checkResultsForRun.all(run.id) as CheckResultRow[]).map((row) => {
-      const record = toCheckResult(row);
-      return { ...record, observations: observationsByCheck.get(record.id) ?? [] };
+      const record = withCoverage(toCheckResult(row), run.commitSha);
+      return wordedByEvidence({ ...record, observations: observationsByCheck.get(record.id) ?? [] });
     });
     return { run, project: toProject(projectRow), checks };
   }
@@ -490,6 +596,7 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       labRunner: run.labRunner,
       labWorkerId: run.labWorkerId,
       labUnreachableSince: run.labUnreachableSince,
+      labJobMissingSince: run.labJobMissingSince ?? null,
       reconciled: run.reconciled ? 1 : 0,
       startedAt: run.startedAt,
       finishedAt: run.finishedAt,
@@ -512,6 +619,7 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     transaction: tx,
 
     close() {
+      clearTimeout(walAgain);
       if (db.open) db.close();
     },
 
@@ -519,8 +627,14 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     upsertGitHubUser(input) {
       return tx(() => {
         const existing = q.userByGitHubId.get(input.githubUserId) as UserRow | undefined;
+        const issuer = recordedGitHubIssuer();
         if (existing) {
-          q.updateGitHubUser.run({ githubUserId: input.githubUserId, login: input.login, displayName: input.displayName });
+          if (existing.github_issuer !== issuer) {
+            // The number alone does not tell: every instance counts its accounts from one.
+            if (existing.github_issuer !== null || existing.login.toLowerCase() !== input.login.toLowerCase()) throw new AccountNotConfirmedError();
+            q.deleteSessionsOfUser.run(existing.id);
+          }
+          q.updateGitHubUser.run({ githubUserId: input.githubUserId, login: input.login, displayName: input.displayName, githubIssuer: issuer });
         } else {
           q.insertUser.run({
             id: newId('usr'),
@@ -529,6 +643,7 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
             displayName: input.displayName,
             isFixture: 0,
             createdAt: now(),
+            githubIssuer: issuer,
           });
         }
         return toUser(q.userByGitHubId.get(input.githubUserId) as UserRow);
@@ -538,7 +653,16 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     bindGitHubIssuer(issuer) {
       return tx(() => {
         q.insertSettingIfMissing.run('github_issuer', issuer);
-        return (q.settingByKey.get('github_issuer') as { value: string }).value;
+        return recordedGitHubIssuer() as string;
+      });
+    },
+
+    confirmGitHubIssuer(issuer) {
+      return tx(() => {
+        const recorded = recordedGitHubIssuer();
+        if (recorded !== null && recorded !== issuer && q.githubIssuerInUse.get(recorded)) return null;
+        q.putSetting.run('github_issuer', issuer);
+        return q.confirmGitHubUsers.run(issuer).changes;
       });
     },
 
@@ -554,7 +678,7 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
           isFixture: true,
           createdAt: now(),
         };
-        q.insertUser.run({ ...user, isFixture: 1 });
+        q.insertUser.run({ ...user, isFixture: 1, githubIssuer: null });
         return user;
       });
     },
@@ -676,6 +800,16 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       });
     },
 
+    bindApprovedProjects(instance, fullNames) {
+      tx(() => {
+        for (const name of fullNames) {
+          const existing = q.oldestLiveProjectRepoId.get(name) as { repo_id: number } | undefined;
+          // A name that the operator forgot on purpose has a row, and waits for the next repository seen.
+          if (existing && approvedRepoBindings(instance, name).length === 0) q.bindApprovedRepo.run(instance, name, existing.repo_id, now());
+        }
+      });
+    },
+
     forgetApprovedRepo(instance, fullName) {
       return tx(() => {
         const bound = approvedRepoBindings(instance, fullName);
@@ -766,8 +900,46 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       return row?.lab_request ? (JSON.parse(row.lab_request) as JobRequestV1) : null;
     },
 
-    deleteUnsubmittedRun(runId) {
-      return q.deleteUnsubmittedRun.run(runId).changes > 0;
+    listRepoNames(projectId) {
+      return q.repoNames.all(projectId) as string[];
+    },
+
+    beginSubmission(runId, sentAt) {
+      const id = randomUUID();
+      q.insertSubmission.run(id, runId, sentAt ?? now());
+      return id;
+    },
+
+    listSubmissions(runId) {
+      const rows = q.submissionsForRun.all(runId) as Array<{ id: string; sent_at: string; inconclusive: number }>;
+      return rows.map((row) => ({ id: row.id, sentAt: row.sent_at, inconclusive: row.inconclusive === 1 }));
+    },
+
+    endSubmission(submissionId, options) {
+      tx(() => {
+        if (options?.answerLost) q.setInconclusive.run(submissionId);
+        q.deleteSubmission.run(submissionId);
+      });
+    },
+
+    endSubmissions(runId) {
+      q.deleteSubmissionsForRun.run(runId);
+    },
+
+    listRunsBeingSubmitted() {
+      return (q.runsWithSubmissions.all() as RunRow[]).map(toRun);
+    },
+
+    addSnapshotArchive(snapshotId) {
+      q.insertSnapshotArchive.run(snapshotId);
+    },
+
+    removeSnapshotArchive(snapshotId) {
+      q.deleteSnapshotArchive.run(snapshotId);
+    },
+
+    listSnapshotArchives() {
+      return q.snapshotArchives.all() as string[];
     },
 
     updateRun(runId, patch: RunPatch) {
@@ -959,6 +1131,7 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       const rows = q.checkResultsForProjectCheck.all(projectId, checkId) as Array<
         CheckResultRow & { run_commit_sha: string; run_state: string; run_created_at: string; run_checks_requested: string }
       >;
+      const withCoverage = coverageReader(projectId);
       return rows.map((row) => ({
         run: {
           id: row.run_id,
@@ -967,20 +1140,36 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
           createdAt: row.run_created_at,
           checksRequested: JSON.parse(row.run_checks_requested) as Run['checksRequested'],
         },
-        result: toCheckResult(row),
+        result: withCoverage(toCheckResult(row), row.run_commit_sha),
       }));
     },
 
     listItemObservations(projectId, checkId) {
-      const rows = q.itemObservationsForCheck.all(projectId, checkId) as Array<Pick<ObservationRow, 'id' | 'check_result_id' | 'key' | 'status'> & { path: string | null; session_confirmed: number }>;
+      const rows = q.itemObservationsForCheck.all(projectId, checkId) as Array<Pick<ObservationRow, 'id' | 'check_result_id' | 'key' | 'status'> & { path: string | null; session_check: string | null; test_entries: string | null }>;
       return rows.map((row) => ({
         id: row.id,
         checkResultId: row.check_result_id,
         key: row.key,
         status: row.status as ItemObservation['status'],
-        path: typeof row.path === 'string' ? row.path.replace(/^\.\//, '') : null,
-        sessionConfirmed: row.session_confirmed === 1,
+        path: typeof row.path === 'string' ? row.path : null,
+        sessionCheck: row.session_check === null ? null : (JSON.parse(row.session_check) as JsonValue),
+        testEntries: row.test_entries === null ? [] : (JSON.parse(row.test_entries) as ItemObservation['testEntries']),
       }));
+    },
+
+    listProjectsWithFindings(options) {
+      const rows = q.projectsWithFindings.all({ userId: options?.userId ?? null, rule: options?.notSettledUnder ?? null }) as Array<Pick<ProjectRow, 'id' | 'user_id' | 'mode'>>;
+      return rows.map((row) => ({ id: row.id, userId: row.user_id, mode: row.mode as Project['mode'] }));
+    },
+
+    markFindingsSettled(projectId, rule) {
+      q.markFindingsSettled.run(projectId, rule);
+    },
+
+    listArchiveFiles: archiveFiles,
+
+    putArchiveFile(projectId, file) {
+      q.putArchiveFile.run(projectId, file.commitSha, file.path, file.state, now());
     },
 
     // ---- assistant --------------------------------------------------------------------
@@ -1092,6 +1281,8 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
       return (row as { chatId: string | null } | undefined) ?? null;
     },
 
+    keepsLateMessages: (userId, chatId) => q.keepsLateMessages.get(userId, chatId) !== undefined,
+
     listChats(userId, projectId, options) {
       const text = options?.search?.trim().toLowerCase();
       const params = { userId, search: text ? text : null, limit: listLimit(options?.limit) };
@@ -1110,7 +1301,7 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     // ---- runs on the agent host ---------------------------------------------------------
     beginAgentRun(agentName) {
       const id = randomUUID();
-      q.insertAgentRun.run(id, agentName, now());
+      q.insertAgentRun.run(id, agentName, now(), options.owner ?? null);
       return id;
     },
     setAgentRunId(id, runId) {
@@ -1121,6 +1312,22 @@ export function openStore(options: { path: string; clock?: Clock }): Store {
     },
     listAgentRuns() {
       return q.listAgentRuns.all() as AgentRun[];
+    },
+    soleUser() {
+      if (inMemory) return true;
+      // Every connection to a database in WAL mode keeps a shared lock on the file for as long as
+      // it is open, and leaving that mode takes the whole file. So it works only when no other
+      // process has it open. It is tried without waiting, and WAL mode is taken up again at once.
+      db.pragma('busy_timeout = 0');
+      try {
+        // Only leaving it is a proof, so this starts in it, also when it could not be taken up again the last time.
+        if (db.pragma('journal_mode = WAL', { simple: true }) !== 'wal') return false;
+        return db.pragma('journal_mode = DELETE', { simple: true }) === 'delete';
+      } catch {
+        return false;
+      } finally {
+        takeUpWal();
+      }
     },
 
     // ---- token use ------------------------------------------------------------------------

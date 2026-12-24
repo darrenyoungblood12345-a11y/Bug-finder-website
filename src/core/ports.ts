@@ -6,8 +6,9 @@
  * when the record does not exist OR belongs to someone else. Callers cannot tell the
  * two apart, and neither can the person at the browser.
  */
+import type { ChatPage } from '../chats/exchanges.ts';
 import type { ChatChoice } from '../chats/index.ts';
-import type { CheckRef, CheckResultV1, JobAcceptedV1, JobRequestV1, JobStatusV1, LabHealthV1 } from '../lab/contract.ts';
+import type { CheckRef, CheckResultV1, JobAcceptedV1, JobRequestV1, JobStatusV1, JsonValue, LabHealthV1 } from '../lab/contract.ts';
 import type {
   AccessState,
   AssistantMessage,
@@ -70,7 +71,7 @@ export interface NewRun {
 
 /** Fields the review service may change on a run after it is created. */
 export type RunPatch = Partial<
-  Pick<Run, 'labJobId' | 'state' | 'attempt' | 'progress' | 'failure' | 'labRunner' | 'labWorkerId' | 'labUnreachableSince' | 'reconciled' | 'startedAt' | 'finishedAt' | 'modelUsage'>
+  Pick<Run, 'labJobId' | 'state' | 'attempt' | 'progress' | 'failure' | 'labRunner' | 'labWorkerId' | 'labUnreachableSince' | 'labJobMissingSince' | 'reconciled' | 'startedAt' | 'finishedAt' | 'modelUsage'>
 >;
 
 export interface NewFinding {
@@ -95,11 +96,26 @@ export interface StoredCheckResult {
 
 /**
  * The fields of a stored observation the finding ledger needs (see listItemObservations).
- * `path`: the file of a source location (without a leading "./"), null for other locations.
- * `sessionConfirmed`: whether its evidence shows that the session-cookie check confirmed the
- * sign-in (see sessionConfirmed in src/reviews/ledger.ts); false for every other check.
+ * `path`: the file of a source location, as stored; null for other locations.
+ * `sessionCheck`: what its evidence says about how the sign-in was confirmed (see sessionConfirmed
+ * in src/reviews/ledger.ts); null when it says nothing, and for every check but the session-cookie one.
+ * `testEntries`: what its evidence says about each test entry of a satisfied item of the
+ * input-logging check (see src/checks/input-evidence.ts), with only the start of its text; empty for
+ * every other observation.
  */
-export type ItemObservation = Pick<import('./types.ts').ObservationRecord, 'id' | 'checkResultId' | 'key' | 'status'> & { path: string | null; sessionConfirmed: boolean };
+export type ItemObservation = Pick<import('./types.ts').ObservationRecord, 'id' | 'checkResultId' | 'key' | 'status'> & { path: string | null; sessionCheck: JsonValue; testEntries: Array<Record<string, JsonValue>> };
+
+/**
+ * Whether the archive a review reads held a file of its commit: the commit does not have the file
+ * any more (`deleted`), the archive has it, the archive leaves it out or may do so, or GitHub
+ * could not say.
+ */
+export type ArchiveFileState = 'deleted' | 'in_archive' | 'left_out' | 'unknown';
+export interface ArchiveFileRecord {
+  commitSha: string;
+  path: string;
+  state: ArchiveFileState;
+}
 
 /** A stored commit relation: `head` is `relation` of `base` (never unknown or identical). */
 export type StoredCommitRelation = [baseSha: string, headSha: string, relation: 'ahead' | 'behind' | 'diverged'];
@@ -114,12 +130,20 @@ export interface NewFindingEvent {
 }
 
 export interface Store {
-  /** Runs `fn` in one SQLite transaction. Nested calls join the outer transaction. */
-  transaction<T>(fn: () => T): T;
+  /**
+   * Runs `fn` in one SQLite transaction. Nested calls join the outer transaction. `immediate` takes
+   * the write lock before `fn` reads anything, so that nothing it decides on can change under it.
+   */
+  transaction<T>(fn: () => T, options?: { immediate: boolean }): T;
   close(): void;
 
   // ---- users --------------------------------------------------------------------------
-  /** Creates the user on first sign-in, otherwise updates login and display name. */
+  /**
+   * Creates the user on first sign-in, otherwise updates login and display name. The user of a
+   * GitHub id is that of the instance on record (see `bindGitHubIssuer`). One from before an
+   * instance was recorded is taken to be the same account when its login is the same as well, and
+   * its open sessions end; otherwise throws AccountNotConfirmedError and changes nothing.
+   */
   upsertGitHubUser(input: { githubUserId: number; login: string; displayName: string }): User;
   /** Creates the fixture user if missing. Keyed by login among fixture users. */
   ensureFixtureUser(input: { login: string; displayName: string }): User;
@@ -129,10 +153,19 @@ export interface Store {
    * returns the recorded one (equal to `issuer` the first time).
    */
   bindGitHubIssuer(issuer: string): string;
+  /**
+   * The operator's word that the accounts from before an instance was recorded are of `issuer`:
+   * returns how many there were. Records `issuer` in place of another instance only while no
+   * account has been signed in with that one; otherwise changes nothing and returns null.
+   */
+  confirmGitHubIssuer(issuer: string): number | null;
 
   // ---- sessions -----------------------------------------------------------------------
   insertSession(session: Session): void;
-  /** Returns null for unknown or expired sessions (`now` is an ISO timestamp). */
+  /**
+   * Returns null for unknown or expired sessions (`now` is an ISO timestamp), and, like
+   * `getGitHubToken`, for those of an account that is not known to be of the instance on record.
+   */
   getSession(tokenHash: string, now: string): Session | null;
   deleteSession(tokenHash: string): void;
   deleteExpiredSessions(now: string): number;
@@ -167,6 +200,13 @@ export interface Store {
    */
   bindApprovedRepo(instance: string, fullName: string, repoId: number): number;
   /**
+   * Binds each approved name (lower case) that has no binding yet, and that a live project is stored
+   * under, to that project's repository. To be called before any project's name is refreshed: a
+   * refresh writes a renamed repository's new name over the approved one, and with it goes the only
+   * record of which repository was meant.
+   */
+  bindApprovedProjects(instance: string, fullNames: string[]): void;
+  /**
    * Forgets the binding, so the next repository seen under that name is approved (existing projects
    * are not consulted again). True if a repository was bound.
    */
@@ -193,11 +233,36 @@ export interface Store {
   /** System use: the job request recorded with the run, or null for runs recorded before requests were kept. */
   getRunLabRequest(runId: string): JobRequestV1 | null;
   /**
-   * System use: removes a run that the lab never accepted (no job id, no attempt whose outcome
-   * is unknown, nothing stored for it). Returns false, and keeps the row, when anything else
-   * already happened to it.
+   * System use: the names this project's repository is known to have or to have had, the present
+   * one included, the most likely ones for an old request first.
    */
-  deleteUnsubmittedRun(runId: string): boolean;
+  listRepoNames(projectId: string): string[];
+  /**
+   * System use: records that the run's request is about to be sent to the lab, and returns the id
+   * of this attempt. It stays on record until it is ended, also across a crash.
+   * `sentAt` (default: now) is for an attempt that was made without being recorded.
+   */
+  beginSubmission(runId: string, sentAt?: string): string;
+  /**
+   * System use: the attempts of a run that have no answer yet, oldest first. `inconclusive`: the
+   * answer to another attempt was lost while this one was under way.
+   */
+  listSubmissions(runId: string): Array<{ id: string; sentAt: string; inconclusive: boolean }>;
+  /**
+   * System use: the attempt has its answer, or with `answerLost`, will not get one any more, which
+   * makes the run's other attempts inconclusive. Safe to call twice.
+   */
+  endSubmission(submissionId: string, options?: { answerLost: boolean }): void;
+  /** System use: it no longer matters how the attempts of this run end. */
+  endSubmissions(runId: string): void;
+  /** System use: every run with an attempt on record. */
+  listRunsBeingSubmitted(): Run[];
+  /** System use: this website is about to put a snapshot archive with this id into the snapshot directory. */
+  addSnapshotArchive(snapshotId: string): void;
+  /** System use: that archive is gone. Safe to call twice. */
+  removeSnapshotArchive(snapshotId: string): void;
+  /** System use: the ids of the archives this website wrote and has not removed. */
+  listSnapshotArchives(): string[];
   updateRun(runId: string, patch: RunPatch): Run;
   /** Stores the lab's results for a run (check results, observations, evidence). Replaces any earlier results for the run. */
   saveRunResults(runId: string, results: CheckResultV1[]): void;
@@ -239,6 +304,22 @@ export interface Store {
   listCheckResultsForProject(projectId: string, checkId: string): StoredCheckResult[];
   /** Every stored observation in a result of `checkId` in the project, with only the fields the ledger needs. */
   listItemObservations(projectId: string, checkId: string): ItemObservation[];
+  /**
+   * The projects that have findings, oldest first: every one, or one user's. With
+   * `notSettledUnder`, those whose findings were not settled under that rule since the last
+   * evidence was stored.
+   */
+  listProjectsWithFindings(options?: { userId?: string; notSettledUnder?: number }): Array<Pick<Project, 'id' | 'userId' | 'mode'>>;
+  /** Records that every finding of the project was settled under `rule`. Evidence stored later takes that back. */
+  markFindingsSettled(projectId: string, rule: number): void;
+  /** What is known of files that source reviews of a commit did not mention (see GitHubProvider.filesInArchive). */
+  listArchiveFiles(projectId: string): ArchiveFileRecord[];
+  /**
+   * Records what GitHub said about a file of a commit. From then on every reader is given a file
+   * that was left out of the archive, or about which GitHub could not say, as one that the source
+   * reviews of the commit did not read. `unknown` never replaces an answer.
+   */
+  putArchiveFile(projectId: string, file: ArchiveFileRecord): void;
 
   // ---- assistant ----------------------------------------------------------------------
   addAssistantMessage(input: {
@@ -287,9 +368,14 @@ export interface Store {
    */
   getEarlierChat(userId: string, projectId: string | null): { chatId: string | null } | null;
   /**
+   * Whether this chat holds messages that came without a chat when the earlier conversation was
+   * gone. Those can be parts of exchanges whose other parts were deleted with it.
+   */
+  keepsLateMessages(userId: string, chatId: string): boolean;
+  /**
    * The user's chats with the personal agent (`projectId` null) or with one project's assistant,
    * the one with the newest message first. `search` keeps the chats whose title or whose
-   * messages contain the text, whatever its case.
+   * messages contain the text, whatever its case; `match` then names the newest such message.
    */
   listChats(userId: string, projectId: string | null, options?: { limit?: number; search?: string }): ChatSummary[];
   /** False when there is no such chat of this user. */
@@ -305,6 +391,12 @@ export interface Store {
   endAgentRun(id: string): void;
   /** Oldest first. */
   listAgentRuns(): AgentRun[];
+  /**
+   * Whether no other process has the database open at this moment. A site has it open for as long
+   * as it runs, so what others have recorded in it is then nobody's any more. False when that
+   * cannot be told, for example while a backup reads. Never waits.
+   */
+  soleUser(): boolean;
 
   // ---- token use (src/stats) -----------------------------------------------------------
   /**
@@ -427,8 +519,24 @@ export interface GitHubProvider {
    * and returns its snapshot id (sha256). The token never leaves this module.
    */
   prepareSnapshot(userId: string, repo: RepoRef, sha: string): Promise<{ snapshotId: string }>;
-  /** Removes a prepared snapshot. Safe to call twice. */
+  /**
+   * Removes a snapshot that this website prepared. Any other one stays: another website may use the
+   * same directory. Safe to call twice.
+   */
   discardSnapshot(snapshotId: string): Promise<void>;
+  /** The snapshots this website prepared and has not removed. Absent when none are written. */
+  listSnapshots?(): string[];
+  /**
+   * Opens a snapshot that was written before SNAPSHOT_SHARED_GROUP was turned on to the worker's
+   * group. Does nothing without the setting, or when the snapshot is shared already or gone.
+   */
+  shareSnapshot?(snapshotId: string): Promise<void>;
+  /**
+   * For files that a source review of this commit did not mention: whether the commit still has
+   * them, and whether the archive the review read held them. Asked only when a finding would be
+   * closed on that silence. Left out where there is nobody to ask (fixture mode).
+   */
+  filesInArchive?(userId: string, repo: RepoRef, sha: string, paths: string[]): Promise<Map<string, ArchiveFileState>>;
 }
 
 // =======================================================================================
@@ -503,6 +611,8 @@ export interface AgentRun {
   /** Hermes's name for the run and its session. Null until Hermes has said it. */
   runId: string | null;
   startedAt: string;
+  /** The process that recorded it (ProcessLock.identity). Null when that was a version that did not say, or one without a lock. */
+  owner: string | null;
 }
 
 /**
@@ -523,8 +633,10 @@ export interface AgentDirectory {
   /**
    * Whether this user's agent for this project can answer, told apart from whether the agent
    * host's gateway is reachable. Never creates anything and never throws. `agent` is "ready"
-   * when the agent is served and can be used now, "pending" when it does not exist yet but
-   * the agent manager is reachable to create it on the first question, else "unavailable".
+   * when it passed every check before its last question and nothing speaks against it now,
+   * "pending" when it does not exist yet but the agent manager is reachable to create it on the
+   * first question, "unchecked" when it exists and only a question will show whether it can
+   * answer, else "unavailable".
    */
   readiness?(userId: string, projectId: string): Promise<AgentReadiness>;
   /**
@@ -538,8 +650,8 @@ export interface AgentDirectory {
   personalReadiness?(userId: string): Promise<AgentReadiness>;
   /**
    * For when the site starts, before the first question: stops and cleans up the runs that an
-   * earlier process of the site left on the agent host. Only for the one site that serves the
-   * database (src/startup.ts): it takes every recorded run for abandoned.
+   * earlier process of the site left on the agent host. A run of a process that may still be
+   * working on it is left alone.
    */
   recover?(): void;
   /**
@@ -551,7 +663,7 @@ export interface AgentDirectory {
 
 export interface AgentReadiness {
   gateway: boolean;
-  agent: 'ready' | 'pending' | 'unavailable';
+  agent: 'ready' | 'pending' | 'unchecked' | 'unavailable';
 }
 
 // =======================================================================================
@@ -671,17 +783,32 @@ export interface ReviewService {
    * (ValidationError if unknown), check the lab is online (LabUnavailableError, nothing
    * recorded) and offers every chosen check (ValidationError, nothing recorded), prepare the
    * snapshot, record the run with its exact job request, submit the
-   * job and attach its id. A refusal by the lab removes the run (or fails it, when somebody
-   * already opened it) and rethrows; an answer
-   * that was lost keeps the run, and syncing submits the same request again.
+   * job and attach its id. A recorded run is never removed: a refusal by the lab is recorded as
+   * how it ended and rethrown; an answer
+   * that was lost keeps the run waiting, and syncing submits the same request again.
    * `created` is false when an earlier or concurrent request with the token made the run.
    * Throws NotFoundError when the project is not the user's.
    */
   startReview(user: User, projectId: string, input: StartReviewInput): Promise<StartedReview>;
+  /**
+   * Takes up what an earlier process of the site left behind when it stopped: nobody hears any more
+   * how the submissions it was waiting for ended, so those runs wait for the next sync. Called once,
+   * when no other site can be running on the database.
+   */
+  recover?(): void;
   /** Polls the lab once for this run and updates records and findings. Owner-scoped: null if not theirs. */
   syncRun(userId: string, runId: string): Promise<Run | null>;
   /** One poller tick: syncs every active run. Never throws. */
   syncActiveRuns(): Promise<void>;
+  /**
+   * Brings the stored findings in line with the evidence on record (every project's, or one
+   * user's), where that was not done yet: after an upgrade that changed the rule, or after another
+   * process stored evidence. Reads and writes the database only. Stops after `budgetMs`, between
+   * two projects; what is left is done by a later call. Never throws.
+   */
+  settleFindings?(options?: { userId?: string; budgetMs?: number }): void;
+  /** One poller tick: asks GitHub, for one project, what its findings still wait for. Never throws. */
+  catchUp?(): Promise<void>;
   /** Both runs must belong to the same project and to this user, otherwise null. */
   compareRuns(userId: string, baseRunId: string, headRunId: string): RunComparison | null;
 }
@@ -711,8 +838,10 @@ export interface AssistantService {
    * Throws NotFoundError when the project is not the user's.
    */
   ask(user: User, projectId: string, question: string, chat?: ChatChoice): Promise<AssistantMessage[]>;
-  /** The messages of one chat, oldest first; without `chatId`, of the chat with the newest message. Empty for a chat that is not this user's chat of this project. */
+  /** The newest messages of one chat (see `page`), oldest first; without `chatId`, of the chat with the newest message. Empty for a chat that is not this user's chat of this project. */
   history(userId: string, projectId: string, chatId?: string): AssistantMessage[];
+  /** The part of one chat that is shown at a time: the newest, or the one with the message `at`. Empty for a chat that is not this user's chat of this project. */
+  page(userId: string, projectId: string, chatId: string, at?: string): ChatPage<AssistantMessage>;
   /** The user's chats with this project's assistant, the one with the newest message first. Throws NotFoundError when not the user's project. */
   chats(userId: string, projectId: string, options?: { search?: string; limit?: number }): ChatSummary[];
   /** Null when it is not one of this user's chats of this project. */
@@ -801,10 +930,13 @@ export interface PersonalAgentService {
    */
   stop(): Promise<void>;
   /**
-   * One chat as it is shown: oldest first, each question followed by its own answers. Without
-   * `chatId`, the chat with the newest message. Empty for a chat that is not this user's.
+   * The newest messages of one chat as it is shown (see `page`): oldest first, each question
+   * followed by its own answers. Without `chatId`, the chat with the newest message. Empty for a
+   * chat that is not this user's.
    */
   history(userId: string, chatId?: string): PersonalAgentMessage[];
+  /** The part of one chat that is shown at a time: the newest, or the one with the message `at`. */
+  page(userId: string, chatId: string, at?: string): ChatPage<PersonalAgentMessage>;
   /** The user's chats with their personal agent, the one with the newest message first. */
   chats(userId: string, options?: { search?: string; limit?: number }): ChatSummary[];
   /** Null when it is not one of this user's chats with the personal agent. */

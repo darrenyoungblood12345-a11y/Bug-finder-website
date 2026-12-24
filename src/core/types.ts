@@ -109,6 +109,12 @@ export interface Run {
   labWorkerId: string | null;
   /** Set while the lab cannot be reached for this run. Cleared on the next successful poll. */
   labUnreachableSince: string | null;
+  /**
+   * Set while the lab answers, but says that it does not know the job it took (an older version of
+   * it runs, or its job records are not in place). The run waits for a limited time: see
+   * src/reviews/lab-wait.ts. Null or absent while the lab knows the job.
+   */
+  labJobMissingSince?: string | null;
   /** True once findings have been updated from this run's results (exactly once per run). */
   reconciled: boolean;
   createdAt: string;
@@ -233,7 +239,7 @@ export type FindingKind = 'failed_assertion' | 'source_suspicion';
 
 /**
  * open              - seen and not resolved
- * verification_required - a prior verification was withdrawn; no new failure is implied
+ * verification_required - what resolved it was withdrawn, and it was not seen again since
  * verified_fixed    - failed_assertion only: the same check passed on a newer commit
  * no_longer_flagged - source_suspicion only: the same check completed on a newer commit and did not flag it
  */
@@ -264,7 +270,7 @@ export type FindingEventType =
   | 'verified_fixed' // same check passed on a newer commit
   | 'no_longer_flagged' // same source check completed on a newer commit without flagging it
   | 'reopened' // seen again after being resolved
-  | 'verification_withdrawn' // earlier resolution was invalidated; not a new observation
+  | 'verification_withdrawn' // what resolved it was taken back, because the evidence on record does not show it; not a new observation
   | 'not_evaluated' // the check was requested but skipped/unsupported/error, or the run failed: status unchanged
   | 'passed_same_commit' // the check passed on the very commit it failed on: status unchanged
   | 'passed_unrelated_commit'; // the check passed on a commit that is not a descendant: status unchanged
@@ -338,6 +344,8 @@ export interface Chat {
 /** A chat as a list shows it. */
 export interface ChatSummary extends Chat {
   messageCount: number;
+  /** For a search: the newest message that contains the text. Missing when only the title does. */
+  match?: string;
 }
 
 /**

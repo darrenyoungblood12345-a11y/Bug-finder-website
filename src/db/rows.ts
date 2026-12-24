@@ -44,6 +44,7 @@ export interface UserRow {
   display_name: string;
   is_fixture: number;
   created_at: string;
+  github_issuer: string | null;
 }
 
 export interface SessionRow {
@@ -96,6 +97,7 @@ export interface RunRow {
   lab_runner: string | null;
   lab_worker_id: string | null;
   lab_unreachable_since: string | null;
+  lab_job_missing_since: string | null;
   reconciled: number;
   created_at: string;
   started_at: string | null;
@@ -198,6 +200,7 @@ export interface ChatRow {
   created_at: string;
   last_message_at: string;
   message_count?: number;
+  match_id?: string | null;
 }
 
 export interface PersonalAgentMessageRow {
@@ -332,6 +335,7 @@ export function toRun(row: RunRow): Run {
     labRunner: row.lab_runner as RunnerKind | null,
     labWorkerId: row.lab_worker_id,
     labUnreachableSince: row.lab_unreachable_since,
+    labJobMissingSince: row.lab_job_missing_since,
     reconciled: row.reconciled === 1,
     createdAt: row.created_at,
     startedAt: row.started_at,
@@ -474,5 +478,5 @@ export function toChat(row: ChatRow): Chat {
 }
 
 export function toChatSummary(row: ChatRow): ChatSummary {
-  return { ...toChat(row), messageCount: row.message_count ?? 0 };
+  return { ...toChat(row), messageCount: row.message_count ?? 0, ...(row.match_id ? { match: row.match_id } : {}) };
 }

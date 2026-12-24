@@ -14,11 +14,13 @@ import {
   RepoNotApprovedError,
   ValidationError,
 } from '../core/errors.ts';
-import type { AccessRecheck, CatalogEntry, GitHubProvider, LabAdapter, ReviewService, RunPatch, StartedReview, StartReviewInput, Store } from '../core/ports.ts';
+import type { AccessRecheck, CatalogEntry, GitHubProvider, LabAdapter, NewRun, ReviewService, RunPatch, StartedReview, StartReviewInput, Store } from '../core/ports.ts';
 import type { CommitRelation, Mode, ModelUsage, Project, Run, User } from '../core/types.ts';
 import { compareReports } from './compare.ts';
+import { LOST_JOB_WAIT_HOURS } from './lab-wait.ts';
+import { FINDING_RULE } from './ledger.ts';
 import { createRelationResolver } from './relations.ts';
-import { observedCommitsSinceResolved, reconcileCompletedRun, reconcileFailedRun } from './reconcile.ts';
+import { observedCommitsSinceResolved, reconcileCompletedRun, reconcileFailedRun, settleProject } from './reconcile.ts';
 
 export interface ReviewLogger {
   info(msg: string): void;
@@ -41,6 +43,14 @@ const MAX_RELATED_COMMITS = 20;
 /** Recent run commits plus every commit an open finding was seen on, at most this many. */
 const MAX_RELATION_COMMITS = 60;
 const RUNS_SCANNED_FOR_RELATIONS = 200;
+/**
+ * How long an attempt to submit a job can still get its answer: longer than the longest request
+ * time limit the configuration allows. One that is older says nothing any more.
+ */
+const SUBMISSION_OPEN_MS = 3 * 60_000;
+const LOST_JOB_WAIT_MS = LOST_JOB_WAIT_HOURS * 3_600_000;
+/** After the wait, how long the lab must have kept saying so without a break before the run ends. */
+const LOST_JOB_CONFIRM_MS = 10 * 60_000;
 
 const silentLogger: ReviewLogger = { info() {}, warn() {}, error() {} };
 
@@ -125,14 +135,20 @@ function isTerminal(run: Run): boolean {
 }
 
 /**
- * True when an active status is older than what the run already shows: a lower attempt, or
- * the same attempt moving from running back to queued or losing progress. A requeue after
- * a worker restart comes with a higher attempt and is accepted.
+ * Whether an active status is newer than what the run shows now. `asked` is the run as it was
+ * when the lab was asked. A higher attempt, running after queued, and more checks done are ahead
+ * by themselves (a requeue after a worker restart comes with a higher attempt). Within the same
+ * count only the phase differs, and a phase does not say which one it follows. Then the status
+ * is newer if the run still shows what it did when the lab was asked. If it does not, another
+ * website process has applied an answer meanwhile, which may be the later one: this one is
+ * dropped, and the next sync brings the present phase.
  */
-function goesBackwards(current: Run, status: JobStatusV1): boolean {
-  if (status.attempt !== current.attempt) return status.attempt < current.attempt;
-  if (current.state === 'running' && status.state === 'queued') return true;
-  return current.progress !== null && status.progress.checks_done < current.progress.checks_done;
+function isAhead(status: JobStatusV1, current: Run, asked: Run): boolean {
+  if (status.attempt !== current.attempt) return status.attempt > current.attempt;
+  if (status.state !== current.state) return status.state === 'running';
+  if (current.progress === null) return true;
+  if (status.progress.checks_done !== current.progress.checks_done) return status.progress.checks_done > current.progress.checks_done;
+  return asked.attempt === current.attempt && asked.state === current.state && JSON.stringify(asked.progress) === JSON.stringify(current.progress);
 }
 
 /**
@@ -161,6 +177,10 @@ function withoutOpenCalls(run: Run): ModelUsage[] | null {
   return run.modelUsage?.map((usage) => ({ ...usage, inFlight: null })) ?? null;
 }
 
+function refusedMessage(code: string): string {
+  return `The lab refused this review (${code}), so it did not run.`;
+}
+
 export function idempotencyKeyFor(userId: string, projectId: string, requestToken: string): string {
   const digest = createHash('sha256').update(`${userId}\n${projectId}\n${requestToken}`).digest('hex');
   return `rv_${digest}`.slice(0, 60);
@@ -171,10 +191,16 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
   const clock = deps.clock ?? systemClock;
   const logger = deps.logger ?? silentLogger;
   const now = (): string => clock.now().toISOString();
-  const relations = createRelationResolver({ store, github, logger });
+  const relations = createRelationResolver({ store, github, logger, now: () => clock.now().getTime() });
+  const warn = (message: string): void => logger.warn(`reviews: ${message}`);
+  /** Brings the findings of one project in line with what is stored, all of them or, if that fails, none. */
+  const settle = (project: Pick<Project, 'id' | 'userId'>): void => store.transaction(() => settleProject(store, project, warn), { immediate: true });
+  /** Whether every project was given a turn to ask what its findings wait for, since this process started. */
+  let everyProjectWaits = false;
 
   /*
-   * Snapshots are stored by digest, so runs of the same commit share one file. A snapshot is
+   * Snapshots go by their digest, and runs of the same commit can share one (those recorded by an
+   * earlier version of the website do, and demo snapshots are always shared). A snapshot is
    * protected by every active run row that names it, and from the start of a preparation
    * until its run row exists (the digest is unknown until the archive is written). While a
    * preparation is in progress discards wait; a preparation waits for discards already
@@ -222,6 +248,15 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     return task;
   }
 
+  /** The worker may have been given an account of its own after the snapshot was written. */
+  async function shareSnapshot(snapshotId: string): Promise<void> {
+    try {
+      await github.shareSnapshot?.(snapshotId);
+    } catch (err) {
+      logger.warn(`reviews: a snapshot could not be opened to the lab worker's group, so a worker under another account cannot read it: ${errorLabel(err)}`);
+    }
+  }
+
   /**
    * The commits a new run needs relations for: the most recent distinct run commits, plus
    * the commits on which a currently open finding was observed since it was last resolved,
@@ -249,12 +284,8 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     return relations.relationsFor(user.id, project.id, repo, sha, relationCommits(user, project));
   }
 
-  /**
-   * Concurrent requests with the same key in this process share one submission, if they ask
-   * for the same thing. `shown` is set once somebody opened the run while the lab had not
-   * answered yet: the run is then never removed (see endTurnedAway).
-   */
-  const inFlight = new Map<string, { commitSha: string; checks: string; started: Promise<StartedReview>; shown: boolean }>();
+  /** Concurrent requests with the same key in this process share one submission, if they ask for the same thing. */
+  const inFlight = new Map<string, { commitSha: string; checks: string; started: Promise<StartedReview> }>();
 
   /** Replays a stored run for a repeated token, or refuses when the token was used for another selection. */
   function replay(run: Run, commitSha: string, checks: CheckRef[]): StartedReview {
@@ -273,22 +304,21 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
 
     const idempotencyKey = idempotencyKeyFor(user.id, project.id, requestToken);
     // The key is derived from the user and project, so a pending request with it is theirs.
-    // This comes before the stored run: until the lab answers, that row is only an intent, which
-    // a refusal removes, so a repeated request waits for the outcome and gets the same one.
+    // This comes before the stored run, so that a repeated request gets the outcome of the first.
     const pending = inFlight.get(idempotencyKey);
     if (pending) {
       if (pending.commitSha !== commitSha || pending.checks !== checksKey(checks)) throw new RequestTokenConflictError();
       return { run: (await pending.started).run, created: false };
     }
-    // Nothing here is submitting a stored run any more (for example after a restart), so it is
-    // never removed: syncing submits it again, and a refusal then is recorded on it.
+    // A recorded run is never removed, so it can be named whatever becomes of it. If the lab has
+    // not confirmed it (for example after a restart), syncing submits it again.
     const existing = store.getRunByIdempotencyKey(idempotencyKey);
     if (existing) {
       if (existing.userId === user.id && existing.projectId === project.id) return replay(existing, commitSha, checks);
       throw new ValidationError('The request token was already used');
     }
     const started = submitReview(user, project, commitSha, checks, idempotencyKey);
-    inFlight.set(idempotencyKey, { commitSha, checks: checksKey(checks), started, shown: false });
+    inFlight.set(idempotencyKey, { commitSha, checks: checksKey(checks), started });
     try {
       return await started;
     } finally {
@@ -331,6 +361,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     let snapshotId: string | null = null;
     let request: JobRequestV1 | null = null;
     let run: Run | null = null;
+    let submission = '';
     let recordError: unknown = null;
     try {
       ({ snapshotId } = await github.prepareSnapshot(user.id, repo, commitSha));
@@ -343,7 +374,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
         checks,
         submitted_at: now(),
       };
-      run = store.createRun({
+      const newRun: NewRun = {
         projectId: project.id,
         userId: user.id,
         mode,
@@ -355,7 +386,11 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
         snapshotId,
         commitRelations: relations,
         labRequest: request,
-      });
+      };
+      ({ run, submission } = store.transaction(() => {
+        const created = store.createRun(newRun);
+        return { run: created, submission: store.beginSubmission(created.id) };
+      }));
     } catch (err) {
       recordError = err;
     } finally {
@@ -385,32 +420,67 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       accepted = await lab.submit(request);
     } catch (err) {
       const kind = submitErrorKind(err);
-      if ((kind === 'refused' || kind === 'lab_unusable') && (await endTurnedAway(run, kind, (err as LabRejectedError).labCode))) throw err;
-      // The job may have been accepted, by this attempt or by another process's. Keep the run;
-      // unless it is linked already, syncing submits the same request again with the same key
-      // and attaches the job the lab names.
+      if (kind === 'refused' || kind === 'lab_unusable') {
+        // The key is new, so when the lab turned this attempt away no job runs under it: the review
+        // is over, and the user is told at once. Unless another website process has submitted the
+        // run too (syncing does that): what it linked, or is waiting to hear about, is left alone.
+        const ended = endRefused(run, submission, { code: 'lab_refused', message: refusedMessage((err as LabRejectedError).labCode) });
+        if (ended) await discardSnapshot(ended.snapshotId);
+        // It is over as well when the other process was refused last, and recorded that.
+        const kept = store.getRunUnscoped(run.id);
+        if (kept === null || (kept.state === 'failed' && kept.labJobId === null)) throw err;
+      }
+      // The job may have been accepted, by this attempt or by another process's. Unless the run is
+      // linked already, syncing submits the same request again with the same key and attaches the
+      // job the lab names.
       logger.warn(`reviews: the lab did not take run ${run.id} on this call, or its answer was lost; the run is kept: ${errorLabel(err)}`);
-      return { run: markUnreachable(run) ?? store.getRunUnscoped(run.id) ?? run, created: true };
+      return { run: endUnanswered(run, submission), created: true };
     }
     return { run: attachJob(run.id, accepted) ?? store.getRunUnscoped(run.id) ?? run, created: true };
   }
 
   /**
-   * The lab turned the first submission of a run away. The key is new, so this attempt did not
-   * leave a job behind. When nobody else knows of the run it is removed, and the user is told at
-   * once that nothing was recorded. A run somebody already opened stays: failed, with the reason,
-   * when the request itself was refused; waiting for the next sync when the lab could not be used.
-   * Another website process may have submitted the same run meanwhile (syncing does that): what it
-   * linked, or is still waiting to hear about, is left alone. Returns whether the review is over.
+   * Records that a run which is not known to be submitted is about to be sent again. Returns the
+   * row as it is then, for endRefused.
    */
-  async function endTurnedAway(run: Run, kind: 'refused' | 'lab_unusable', code: string): Promise<boolean> {
-    let ended = false;
-    if (!inFlight.get(run.idempotencyKey)?.shown) ended = store.deleteUnsubmittedRun(run.id);
-    else if (kind === 'refused') ended = failRefused(run, { code: 'lab_refused', message: `The lab turned this review away (${code}), so it did not run.` }) !== null;
-    if (ended) await discardSnapshot(run.snapshotId);
-    // It is over as well when the other process was refused too, and recorded that.
-    const kept = store.getRunUnscoped(run.id);
-    return kept === null || (kept.state === 'failed' && kept.labJobId === null);
+  function beginResubmission(run: Run): { run: Run; submission: string } {
+    return store.transaction(() => {
+      // Nothing is on record of the first attempt: a website of an earlier version made the run,
+      // may be waiting for the answer right now, and only looks at the run's own row. So the
+      // attempt is recorded for it, and the row says that somebody else is asking the lab too.
+      if (run.labUnreachableSince === null && canBeAnswered(run.createdAt) && store.listSubmissions(run.id).length === 0) {
+        store.beginSubmission(run.id, run.createdAt);
+        run = markUnreachable(run) ?? run;
+      }
+      return { run, submission: store.beginSubmission(run.id) };
+    });
+  }
+
+  const canBeAnswered = (sentAt: string): boolean => clock.now().getTime() - Date.parse(sentAt) < SUBMISSION_OPEN_MS;
+
+  /**
+   * The lab refused one attempt to submit a run. `run` is the row as it was when that attempt was
+   * sent. The refusal ends the run only if it speaks for every attempt: not while another one can
+   * still be answered, not when the answer to another one was lost meanwhile (the lab may have
+   * taken the job with it), and not when another process has linked the job or marked the run as
+   * waiting for the lab. The next sync asks again and settles it.
+   */
+  function endRefused(run: Run, submission: string, failure: { code: string; message: string }): Run | null {
+    return store.transaction(() => {
+      const attempts = store.listSubmissions(run.id);
+      store.endSubmission(submission);
+      if (attempts.some((a) => (a.id === submission ? a.inconclusive : canBeAnswered(a.sentAt)))) return null;
+      if (store.getRunUnscoped(run.id)?.labUnreachableSince !== run.labUnreachableSince) return null;
+      return failRun(run, failure, now());
+    });
+  }
+
+  /** The answer to an attempt was lost, or a lab that cannot be used turned it away: the run goes on waiting. Returns the row. */
+  function endUnanswered(run: Run, submission: string): Run {
+    return store.transaction(() => {
+      store.endSubmission(submission, { answerLost: true });
+      return markUnreachable(run) ?? store.getRunUnscoped(run.id) ?? run;
+    });
   }
 
   /** Links an accepted job to its run. A terminal state is left for syncRun, which stores results and reconciles findings. */
@@ -419,6 +489,8 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       const current = store.getRunUnscoped(runId);
       if (!current || isTerminal(current)) return null;
       if (current.labJobId !== null) return current;
+      // The lab has the job, so however the other attempts end, they decide nothing.
+      store.endSubmissions(runId);
       const state = accepted.state === 'running' ? 'running' : current.state;
       return store.updateRun(runId, { labJobId: accepted.job_id, state, labUnreachableSince: null });
     });
@@ -426,12 +498,12 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
 
   /**
    * The request recorded with the run; runs recorded before requests were kept get theirs
-   * rebuilt from the row (`rebuilt`), which only matches the original while the project's
-   * repository name is unchanged.
+   * rebuilt from the row (`rebuilt`). That matches the original only with the name the repository
+   * had then: `otherNames` are the ones it may have had instead of its present one.
    */
-  function labRequestFor(run: Run): { request: JobRequestV1; rebuilt: boolean } | null {
+  function labRequestFor(run: Run): { request: JobRequestV1; rebuilt: boolean; otherNames: string[] } | null {
     const stored = store.getRunLabRequest(run.id);
-    if (stored) return { request: stored, rebuilt: false };
+    if (stored) return { request: stored, rebuilt: false, otherNames: [] };
     const project = store.getProject(run.userId, run.projectId);
     if (!project) return null;
     const request: JobRequestV1 = {
@@ -443,7 +515,26 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       checks: run.checksRequested,
       submitted_at: run.createdAt,
     };
-    return { request, rebuilt: true };
+    return { request, rebuilt: true, otherNames: store.listRepoNames(project.id).filter((name) => name !== project.repoFullName) };
+  }
+
+  /**
+   * Submits a request that may have been submitted before. A conflict means that the lab has a job
+   * under the key, for a request that differs. For a rebuilt one that is the repository's name, so
+   * the other names are tried until the lab recognises its job. That cannot start a second one:
+   * under this key the lab takes nothing else.
+   */
+  async function submitAgain(request: JobRequestV1, otherNames: string[]): Promise<JobAcceptedV1> {
+    const names = [...otherNames];
+    for (;;) {
+      try {
+        return await lab.submit(request);
+      } catch (err) {
+        const name = err instanceof LabRejectedError && err.labCode === 'idempotency_conflict' ? names.shift() : undefined;
+        if (name === undefined) throw err;
+        request = { ...request, source: { ...request.source, repository: name } };
+      }
+    }
   }
 
   /**
@@ -453,35 +544,39 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
    * lab that cannot be used right now (it may still hold and finish the job), leaves it waiting
    * for the next sync.
    */
-  async function resubmit(run: Run): Promise<Run> {
-    const found = labRequestFor(run);
+  async function resubmit(stored: Run): Promise<Run> {
+    const found = labRequestFor(stored);
     if (!found) {
-      const failed = failRun(run, { code: 'lab_not_submitted', message: 'The review could not be sent to the lab again, so it did not run.' }, now());
+      const failed = failRun(stored, { code: 'lab_not_submitted', message: 'The review could not be sent to the lab again, so it did not run.' }, now());
       if (failed) await discardSnapshot(failed.snapshotId);
-      return failed ?? store.getRunUnscoped(run.id) ?? run;
+      return failed ?? store.getRunUnscoped(stored.id) ?? stored;
     }
-    const { request, rebuilt } = found;
+    const { request, rebuilt, otherNames } = found;
+    await shareSnapshot(stored.snapshotId);
+    const { run, submission } = beginResubmission(stored);
     let accepted: JobAcceptedV1;
     try {
-      accepted = await lab.submit(request);
+      accepted = await submitAgain(request, otherNames);
     } catch (err) {
       if (err instanceof LabRejectedError && submitErrorKind(err) === 'refused') {
-        // The lab compares everything but the submission time for a repeated key: a rebuilt
-        // request that conflicts is one that can no longer be rebuilt as it was first sent.
+        // The lab has the job, and names it only to the request it was first sent with: nothing on
+        // record says what that was, and nothing later will.
         const failure =
           rebuilt && err.labCode === 'idempotency_conflict'
             ? {
                 code: 'lab_request_not_kept',
-                message: 'This review was recorded before its request was kept, and the request could not be rebuilt as it was first sent (the repository may have been renamed), so the lab could not be asked about it again.',
+                message:
+                  'The lab has a job for this review, but its result cannot be fetched: the review was recorded before its request was kept, and the request could not be rebuilt as it was first sent (the repository may have been renamed). What the job found is not known here. Start a new review of this commit.',
               }
-            : { code: 'lab_refused', message: `The lab refused this review (${err.labCode}), so it did not run.` };
-        const failed = failRefused(run, failure);
+            : { code: 'lab_refused', message: refusedMessage(err.labCode) };
+        const failed = endRefused(run, submission, failure);
         if (failed) await discardSnapshot(failed.snapshotId);
         return failed ?? store.getRunUnscoped(run.id) ?? run;
       }
+      const waiting = endUnanswered(run, submission);
       if (!(err instanceof LabUnavailableError) && !(err instanceof LabRejectedError)) throw err;
       logger.warn(`reviews: run ${run.id} could not be submitted again yet: ${errorLabel(err)}`);
-      return markUnreachable(run) ?? store.getRunUnscoped(run.id) ?? run;
+      return waiting;
     }
     return attachJob(run.id, accepted) ?? store.getRunUnscoped(run.id) ?? run;
   }
@@ -539,6 +634,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       const current = store.getRunUnscoped(run.id);
       if (!current || current.state === 'complete' || current.state === 'failed' || current.reconciled) return null;
       if (current.labJobId !== run.labJobId) return null;
+      store.endSubmissions(run.id);
       reconcileFailedRun(store, current, failure);
       const final: RunPatch = status
         ? {
@@ -550,19 +646,33 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
             modelUsage: modelUsageFrom(current, status),
           }
         : { modelUsage: withoutOpenCalls(current) };
-      return store.updateRun(run.id, { ...final, state: 'failed', failure, finishedAt, labUnreachableSince: null, reconciled: true });
+      return store.updateRun(run.id, { ...final, state: 'failed', failure, finishedAt, labUnreachableSince: null, labJobMissingSince: null, reconciled: true });
     });
   }
 
+  /** Per run: from when on every answer about its job that this process got was that the lab does not know it. */
+  const unknownToLab = new Map<string, number>();
+
   /**
-   * Fails a run because the lab refused one attempt to submit it. `run` is the row as it was when
-   * that attempt was sent. If another process has marked it as waiting for the lab since then, the
-   * lab may have taken that process's attempt: the next sync asks again and settles it.
+   * The lab answers, but does not know the job it took. That can pass: an older worker skips job
+   * files it cannot read until it is updated again, and a jobs directory can be mounted late. So
+   * the run keeps waiting, with its snapshot, and ends only when the time is up. The lab must
+   * have said so for a while just before, too: after a long stop of the website or the lab, the
+   * first answer does not count for the time in between. Returns the run if it is over.
    */
-  function failRefused(run: Run, failure: { code: string; message: string }): Run | null {
+  function jobUnknown(run: Run): Run | null {
+    const at = clock.now().getTime();
+    const from = unknownToLab.get(run.id) ?? at;
+    unknownToLab.set(run.id, from);
     return store.transaction(() => {
-      if (store.getRunUnscoped(run.id)?.labUnreachableSince !== run.labUnreachableSince) return null;
-      return failRun(run, failure, now());
+      const current = store.getRunUnscoped(run.id);
+      if (!current || isTerminal(current)) return null;
+      const since = current.labJobMissingSince ?? null;
+      if (since !== null && at - Date.parse(since) >= LOST_JOB_WAIT_MS && at - from >= LOST_JOB_CONFIRM_MS) {
+        return failRun(run, { code: 'lab_lost_job', message: `The lab has not known this job for ${LOST_JOB_WAIT_HOURS} hours, so the run ended without a result.` }, now());
+      }
+      store.updateRun(run.id, { labJobMissingSince: since ?? now(), labUnreachableSince: null });
+      return null;
     });
   }
 
@@ -571,7 +681,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       const current = store.getRunUnscoped(run.id);
       if (!current || current.state === 'complete' || current.state === 'failed' || current.reconciled) return null;
       store.saveRunResults(run.id, status.results ?? []);
-      reconcileCompletedRun(store, current);
+      reconcileCompletedRun(store, current, warn);
       return store.updateRun(run.id, {
         state: 'complete',
         reconciled: true,
@@ -582,6 +692,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
         labRunner: status.lab.runner,
         labWorkerId: status.lab.worker_id,
         labUnreachableSince: null,
+        labJobMissingSince: null,
         modelUsage: modelUsageFrom(current, status),
       });
     });
@@ -600,8 +711,8 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     if (current) return current;
     const started = Promise.resolve()
       .then(() => {
-        // A caller may hold a run from an older list. If its row was removed since (the lab
-        // refused the submission), there is nothing to sync, and it must not be submitted again.
+        // A caller may hold a run from an older list. The stored row says whether there is still
+        // something to sync: a run the lab refused since then must not be submitted again.
         const stored = store.getRunUnscoped(run.id);
         return stored ? syncLoaded(stored) : run;
       })
@@ -622,11 +733,13 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       if (run.labJobId === null || isTerminal(run)) return run;
     }
 
-    // From here on the lab confirmed the job: a null status means it no longer knows it.
+    // From here on the lab confirmed the job: a null status means that it does not know it now.
     let status: JobStatusV1 | null;
     try {
       status = await lab.status(run.labJobId);
+      if (status !== null) unknownToLab.delete(run.id);
     } catch (err) {
+      unknownToLab.delete(run.id);
       if (err instanceof LabRejectedError) {
         logger.warn(`reviews: the lab gave an unusable answer for run ${run.id}: ${errorLabel(err)} (${err.labCode})`);
       } else if (!(err instanceof LabUnavailableError)) {
@@ -638,7 +751,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     let finished: Run | null;
     const mismatch = status === null ? null : statusMismatch(run, status);
     if (status === null) {
-      finished = failRun(run, { code: 'lab_lost_job', message: 'The lab no longer knows this job, so the run did not finish.' }, now());
+      finished = jobUnknown(run);
     } else if (mismatch !== null) {
       finished = failRun(run, { code: 'lab_mismatch', message: `The lab's answer does not match this run (${mismatch}), so its results were not used.` }, now());
     } else if (status.state === 'queued' || status.state === 'running') {
@@ -653,11 +766,13 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
           labRunner: active.lab.runner,
           labWorkerId: active.lab.worker_id,
           labUnreachableSince: null,
+          labJobMissingSince: null,
           modelUsage: modelUsageFrom(run, active),
         },
-        (current) => !goesBackwards(current, active),
+        (current) => isAhead(active, current, run),
       );
-      return updated ?? store.getRunUnscoped(run.id) ?? run;
+      // Not newer than what is shown, but the lab does know the job.
+      return updated ?? patchActive(run.id, { labUnreachableSince: null, labJobMissingSince: null }) ?? store.getRunUnscoped(run.id) ?? run;
     } else if (status.state === 'failed') {
       const failure = status.failure ?? { code: 'internal', message: 'The lab reported a failure without details.' };
       finished = failRun(run, { code: failure.code, message: failure.message }, status.finished_at ?? now(), status);
@@ -668,6 +783,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     }
 
     if (!finished) return store.getRunUnscoped(run.id) ?? run;
+    unknownToLab.delete(run.id);
     await discardSnapshot(finished.snapshotId);
     return finished;
   }
@@ -718,12 +834,48 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
 
     startReview,
 
+    recover(): void {
+      for (const run of store.listRunsBeingSubmitted()) {
+        store.transaction(() => {
+          store.endSubmissions(run.id);
+          markUnreachable(run);
+        });
+      }
+      // What a crash left behind: the snapshot of a review that ended, or that was never recorded.
+      // Those that active runs still need are kept.
+      for (const snapshotId of github.listSnapshots?.() ?? []) void discardSnapshot(snapshotId);
+      // The lab may start a job it has queued at any moment, and then reads the snapshot.
+      for (const snapshotId of new Set(store.listActiveRuns().map((run) => run.snapshotId))) void shareSnapshot(snapshotId);
+    },
+
     async syncRun(userId: string, runId: string): Promise<Run | null> {
       const run = store.getRun(userId, runId);
       if (!run || run.mode !== mode) return null;
-      const pending = run.labJobId === null ? inFlight.get(run.idempotencyKey) : undefined;
-      if (pending) pending.shown = true;
       return syncSerialized(run);
+    },
+
+    settleFindings(options: { userId?: string; budgetMs?: number } = {}): void {
+      try {
+        const until = performance.now() + (options.budgetMs ?? Infinity);
+        for (const project of store.listProjectsWithFindings({ userId: options.userId, notSettledUnder: FINDING_RULE })) {
+          settle(project);
+          if (performance.now() >= until) break;
+        }
+      } catch (err) {
+        logger.error(`reviews: the stored findings could not be brought in line with their evidence: ${errorLabel(err)}`);
+      }
+    },
+
+    async catchUp(): Promise<void> {
+      try {
+        if (!everyProjectWaits) {
+          for (const project of store.listProjectsWithFindings()) if (project.mode === mode) relations.catchUpLater(project, 0);
+          everyProjectWaits = true;
+        }
+        await relations.catchUp(settle);
+      } catch (err) {
+        logger.error(`reviews: the questions stored findings wait for could not be asked: ${errorLabel(err)}`);
+      }
     },
 
     async syncActiveRuns(): Promise<void> {

@@ -89,8 +89,10 @@ describe('runInputProbe', () => {
       signInSentAt: expect.any(Number),
       session: { target: 'root', withCookies: 200, withoutCookies: 200 },
       control: { status: 401, toSignIn: false },
+      controlSignedIn: { status: 303, toSignIn: false },
       // Refused without a cookie: what a request without one got is what this attempt gets.
       wrongPassword: { status: 401, sameCookies: false, page: 200, post: { status: 401, toSignIn: false } },
+      signedInAgain: { status: 302, page: 200, post: { status: 303, toSignIn: false } },
       submissions: [
         { status: 303, toSignIn: false },
         { status: 404, toSignIn: false },
@@ -99,12 +101,16 @@ describe('runInputProbe', () => {
     });
     expect(seen[0]).toMatchObject({ url: '/login', body: 'user=synthetic-user&pass=synthetic-pass', contentType: 'application/x-www-form-urlencoded' });
     // The control post: the first route, without the cookies, with a fixed value and no marker.
-    expect(seen[1]).toMatchObject({ url: '/notes', cookie: null, body: 'title=lab+control+request&body=lab+control+request' });
+    expect(seen[1]).toMatchObject({ url: '/notes', cookie: null, body: 'title=lab+control+request+1&body=lab+control+request+1' });
     expect(seen[2]?.cookie).toBe(`sid=${SESSION}; theme=dark`);
     expect(new URLSearchParams(seen[2]!.body).get('body')).toBe('Café at 12 ref bfm-0123456789abcdef');
-    // Last of all, the sign-in once more with another password and no cookie.
-    expect(seen).toHaveLength(5);
-    expect(seen[4]).toMatchObject({ url: '/login', cookie: null, body: `user=synthetic-user&pass=${wrongPasswordFor('synthetic-pass')}` });
+    // After the submissions the same post with the cookies, then the sign-in once more with another
+    // password and no cookie, and with the right one again.
+    expect(seen).toHaveLength(8);
+    expect(seen[4]).toMatchObject({ url: '/notes', cookie: `sid=${SESSION}; theme=dark`, body: 'title=lab+control+request+2&body=lab+control+request+2' });
+    expect(seen[5]).toMatchObject({ url: '/login', cookie: null, body: `user=synthetic-user&pass=${wrongPasswordFor('synthetic-pass')}` });
+    expect(seen[6]).toMatchObject({ url: '/login', cookie: null, body: 'user=synthetic-user&pass=synthetic-pass' });
+    expect(seen[7]).toMatchObject({ url: '/notes', cookie: `sid=${SESSION}; theme=dark`, body: 'title=lab+control+request+4&body=lab+control+request+4' });
     expect(JSON.stringify(result)).not.toContain(SESSION);
     expect(JSON.stringify(result)).not.toContain(wrongPasswordFor('synthetic-pass'));
   });
@@ -172,8 +178,10 @@ describe('runInputProbe', () => {
       signInSentAt: expect.any(Number),
       session: { target: 'root', withCookies: 200, withoutCookies: 200 },
       control: { status: 401, toSignIn: false },
+      controlSignedIn: { status: 303, toSignIn: false },
       // Refused without a cookie: what a request without one got is what this attempt gets.
       wrongPassword: { status: 401, sameCookies: false, page: 200, post: { status: 401, toSignIn: false } },
+      signedInAgain: { status: 302, page: 200, post: { status: 303, toSignIn: false } },
       submissions: [{ status: 303, toSignIn: false }],
       error: null,
     });

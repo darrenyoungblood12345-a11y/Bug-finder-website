@@ -267,6 +267,7 @@ describe('what a run changed in findings', () => {
     return {
       changes,
       store: world.services.store,
+      get: async (url: string) => (await alex.get(url)).body,
       findingPage: async () => (await alex.get(`/findings/${world.services.store.listFindings(userIdOf(world, alex), projectId)[0]!.id}`)).body,
       finding: () => world.services.store.listFindings(userIdOf(world, alex), projectId)[0]!,
       relationsKnown(known: boolean) {
@@ -322,19 +323,33 @@ describe('what a run changed in findings', () => {
     expect(item).toContain('</a>: Verified fixed. The records name this run as the one that settled it, but not when.');
   });
 
-  it('says, as the page of the finding does, when a fix rests on a result that is not evidence any more', async () => {
-    const { review, changes, store, finding, findingPage } = await shop();
+  it('shows on every page that a finding requires verification once the evidence on record turns out not to show the fix', async () => {
+    const { review, changes, store, finding, findingPage, get } = await shop();
     await review(C1, 'fail');
     const unconfirmed = cookieResult('pass');
     unconfirmed.observations[0]!.evidence[0]!.data = { attributes: ['Path=/'] };
     const old = await review(C2, 'pass', unconfirmed);
-    expect(finding().status).toBe('open');
-    store.updateFinding(finding().id, { status: 'verified_fixed', resolvedRunId: old }); // as the site of that time did
-    expect((await changes(old))[0]).toContain('It no longer counts as evidence of a fix');
-    expect(await findingPage()).toContain('It no longer counts as evidence of a fix');
+    const { id, projectId } = finding();
+    // As the site of that time closed it. A new relation is one of the things that have it looked at again.
+    store.updateFinding(id, { status: 'verified_fixed', resolvedRunId: old });
+    store.addFindingEvent({ findingId: id, projectId, runId: old, observationId: null, type: 'verified_fixed', detail: 'The check passed, so this is verified fixed.' });
+    store.putCommitRelation(projectId, C1, 'd'.repeat(40), 'ahead');
+
+    const label = 'Verification withdrawn (not a new failure)';
+    const page = await findingPage(); // the first page anybody opens is right already
+    expect(page).toContain('<dt>Status</dt><dd><span class="badge badge--noverdict">Verification required</span></dd>');
+    expect(page).not.toContain('<dt>Resolved by</dt>');
+    expect(page).toContain(`<strong>${label}</strong>`);
+    expect(page).toContain('does not show that the sign-in was confirmed');
+    const [item] = await changes(old);
+    expect(item).toContain(`</a>: ${label}. `);
+    expect(item).toMatch(/State now: Verification required\.<\/span> <span class="muted">Recorded before that: .*Verified fixed \(invalidated\)/);
+    expect(await get(`/projects/${projectId}`)).not.toContain('Verified fixed');
+    expect(JSON.parse(await get(`/api/v1/findings/${id}`))).toMatchObject({ finding: { status: 'verification_required', resolvedRunId: null } });
+    expect(await get(`/projects/${projectId}/export.md`)).toMatch(/\*\*State now:\*\* Verification required$/m);
 
     const confirmed = await review(C3, 'pass');
-    expect((await changes(confirmed))[0]).not.toContain('no longer counts');
-    expect(await findingPage()).not.toContain('no longer counts');
+    expect((await changes(confirmed))[0]).toContain('</a>: Verified fixed. ');
+    expect(await findingPage()).toContain(`<dt>Resolved by</dt><dd><a href="/runs/${confirmed}">`);
   });
 });

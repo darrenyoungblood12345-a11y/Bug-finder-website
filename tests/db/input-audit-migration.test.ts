@@ -50,6 +50,9 @@ function sample(db: Database.Database, runId: string, id: string, version: strin
     VALUES (?, ?, 'p', 'input-not-logged', ?, 'assertion', ?, 'x', 1, 0)`).run(id, runId, version, status === 'violated' ? 'fail' : 'pass');
   db.prepare(`INSERT INTO observations VALUES (?, ?, ?, 'p', 'field', 'Field', ?, 'high', 'x', 'x', ?, NULL, 0)`)
     .run('o' + id, id, runId, status, JSON.stringify({ type: 'scenario', step: 'x' }));
+  // What the lab stores with an item: what it looked for, one note for each test entry.
+  db.prepare(`INSERT INTO evidence (id, observation_id, check_result_id, run_id, project_id, type, summary, data, redactions, position)
+    VALUES (?, ?, ?, ?, 'p', 'note', 'x', ?, '[]', 0)`).run('e' + id, 'o' + id, id, runId, JSON.stringify({ text: 'a test entry', text_searched: true, in_logs: status === 'violated' }));
 }
 function finding(db: Database.Database, status = 'verified_fixed', resolved: string | null = 'fix') {
   db.prepare(`INSERT INTO findings VALUES ('f', 'p', 'input-not-logged', 'field', 'failed_assertion', 'Field', 'high', ?, 'base', 'base', ?, ?, '2026', '2026')`)

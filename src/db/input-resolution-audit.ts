@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
 import type { Store } from '../core/ports.ts';
 import { CHECK_INPUT_NOT_LOGGED } from '../checks/catalog.ts';
-import { evidenceReader, projectAnchored, projectFinding, relationLookup } from '../reviews/ledger.ts';
+import { evidenceReader, project, projectFinding, relationLookup } from '../reviews/ledger.ts';
 
 /** The detail identifies the exact historical event, not just its run (runs may contain mixed results). */
 export const INPUT_AUDIT_NAME = 'input-resolution';
@@ -28,8 +28,7 @@ export function auditInputResolutions(db: Database.Database, store: Store): void
       const isProblemEvent = (e: typeof events[number]) => e.type === 'opened' || e.type === 'observed_again' || e.type === 'reopened';
       const problemRunIds = new Set([finding.firstRunId, finding.lastSeenRunId, ...events.filter(isProblemEvent).map(e => e.runId)]);
       const validResolver = projection.candidates.find(s => s.result.checkVersion === '3' &&
-        projection.anchorsKnown && [...(projection.anchorShas ?? []), ...projection.problems.map(p => p.run.commitSha)]
-          .every(sha => relation(sha, s.run.commitSha) === 'ahead'));
+        projection.commitsKnown && projection.commits.every(sha => relation(sha, s.run.commitSha) === 'ahead'));
       const corrected = new Set<string>();
       for (const event of events.filter(e => e.type === 'verified_fixed')) {
         if (events.some(e => e.type === 'verification_withdrawn' && e.detail.startsWith(`Audit withdrawal of verification event ${event.id}:`))) {
@@ -65,8 +64,8 @@ export function auditInputResolutions(db: Database.Database, store: Store): void
         const historicAnchorsKnown = historicRuns.every(run => run && run.projectId === row.projectId);
         const historicShas = new Set(historicRuns.flatMap(run => run ? [run.commitSha] : []));
         if (!laterOnly.has(finding.lastSeenRunId)) historicShas.add(finding.lastSeenCommitSha);
-        const eventProjection = projectAnchored([...historicProblems, ...candidates], relation,
-          historicRunIds, [...historicShas], historicAnchorsKnown);
+        const eventProjection = project([...historicProblems, ...candidates], relation,
+          { runIds: historicRunIds, commits: [...historicShas], known: historicAnchorsKnown });
         const supported = eventProjection.resolver?.result.checkVersion === '3';
         if (!legacyOrMissing && supported) continue;
         corrected.add(event.id);

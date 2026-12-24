@@ -5,6 +5,7 @@
  * states and events use the site's own words, and what was not checked is part of the report.
  */
 import { CHECK_CATALOG, LEGACY_INPUT_PASS_WARNING, catalogTitle, findCatalogEntry, isUnreliableLegacyInputPass } from '../checks/catalog.ts';
+import { entryNotFoundWords } from '../checks/input-evidence.ts';
 import type { Store } from '../core/ports.ts';
 import type {
   CheckRef,
@@ -46,7 +47,8 @@ import { AMBIGUOUS_RESULT_NOTE, WEAK_RESULT_NOTE, dispositionOf, resolverOf, res
 import { RESOLVED_EVENTS } from './reconcile.ts';
 import { resultReliability } from './reliability.ts';
 import type { Disposition } from './disposition.ts';
-import { hasVerdict, isProblemObservation, speaksForItem } from './ledger.ts';
+import { LOST_JOB_WAIT_HOURS } from './lab-wait.ts';
+import { hasVerdict, isProblemObservation, whyUnproven } from './ledger.ts';
 import { code, fenced, inline } from './markdown.ts';
 import { countedCalls, modelTotalsLine, modelUsageNotes, noAnswerLine, noModelUsageLine } from './model-use.ts';
 
@@ -294,7 +296,8 @@ function checkSection({ ref, title, result }: CheckRow, index: number, run: Run)
     const problems = hasVerdict(result) ? result.observations.filter(isProblemObservation).length : 0;
     if (problems > 0) lines.push(fact('Bugs', `${problems}, documented under "Bugs found"`));
     for (const o of result.observations.filter((x) => x.status === 'satisfied')) {
-      const weak = speaksForItem(result, o, null) ? '' : ' This version of the check could report an item satisfied without proving it, so this is not counted as evidence.';
+      const unproven = whyUnproven(result, o);
+      const weak = unproven === null ? '' : ` This version of the check could report an item satisfied without proving it, so this is not counted as evidence: ${unproven}.`;
       lines.push(fact('Satisfied', `${inline(o.title)}, at ${where(o.location)}. Observed: ${sentence(inline(o.observed))}${weak}`));
     }
   }
@@ -368,7 +371,7 @@ function otherFields(data: Record<string, JsonValue>): string[] {
 function entryWords(data: Record<string, JsonValue>): string | null {
   if (!('in_logs' in data)) return null;
   if (data.in_logs === true) return 'Found in the captured output.';
-  if (data.in_logs === false) return data.text_searched === true ? 'Marker and text not found in the captured output.' : 'Marker not found in the captured output.';
+  if (data.in_logs === false) return `${entryNotFoundWords(data)}.`;
   return 'Not evaluated.';
 }
 
@@ -477,6 +480,7 @@ function limitLines(report: RunReport): string[] {
   if (isActive(run)) lines.push('- This review is not finished. No result is stored yet, so nothing here is a pass, a bug or a fix.');
   if (run.state === 'failed') lines.push('- Nothing in this run counts as a pass, and nothing here is evidence of a fix.');
   if (run.labUnreachableSince) lines.push(`- The lab has been unreachable since ${formatTime(run.labUnreachableSince)}, so newer results may exist there.`);
+  if (isActive(run) && run.labJobMissingSince) lines.push(`- The lab has not known the job of this review since ${formatTime(run.labJobMissingSince)}, so whether results exist is not known.`);
   for (const row of rows) {
     const { ref, title, result } = row;
     const parts: string[] = [];
@@ -517,6 +521,9 @@ function runState(run: Run): string {
 function labFacts(run: Run, site: ExportSite): string[] {
   if (run.labUnreachableSince) {
     return [fact('Lab', `could not be reached since ${formatTime(run.labUnreachableSince)}. This report shows the stored state as of that time, and the lab may have newer results`)];
+  }
+  if (isActive(run) && run.labJobMissingSince) {
+    return [fact('Lab', `has not known the job of this review since ${formatTime(run.labJobMissingSince)}. The website keeps asking for ${LOST_JOB_WAIT_HOURS} hours, and then ends the review as incomplete`)];
   }
   return site.syncFailed ? [fact('Lab', 'could not be asked for the latest status when this was exported. This report shows the stored state, and the lab may have newer results')] : [];
 }
@@ -572,6 +579,13 @@ function notSettledLine({ record, event }: Extract<Standing, { kind: 'not_settle
   return `- **${inline(finding.title)}** (${code(finding.id)}): ${findingEventLabel(event, record.events)}. ${inline(event.detail)}${since}`;
 }
 
+/** A withdrawal says that the finding is not settled. That was so when it was recorded, so its date and the state now go with it. */
+function withdrawnLine({ record, event }: { record: ExportedFinding; event: FindingEvent }, runs: ReadonlyMap<string, RunRef>): string {
+  const { finding } = record;
+  const weak = RESOLVED_EVENTS.has(event.type) && record.weakEventIds?.includes(event.id) ? ` ${WEAK_RESULT_NOTE}` : '';
+  return `- **${inline(finding.title)}** (${code(finding.id)}): ${findingEventLabel(event, record.events)}. ${sentence(inline(event.detail))}${weak} Recorded ${formatTime(event.createdAt)}. State now: ${sentence(stateText(record, runs))}`;
+}
+
 function bugsOf(data: RunExport): Bug[] {
   const byItem = new Map(data.findings.map((f) => [itemKey(f.finding.checkId, f.finding.key), f]));
   return sortBugs(
@@ -613,7 +627,8 @@ export function runExportMarkdown(data: RunExport, site: ExportSite): string {
   const standings = standingsOf(data);
   const settled = standings.filter((s) => s.kind === 'settled');
   const settledBefore = standings.filter((s) => s.kind === 'settled_before');
-  const unsettled = standings.filter((s) => s.kind === 'not_settled');
+  // What was withdrawn has a section of its own.
+  const unsettled = standings.filter((s) => s.kind === 'not_settled').filter((s) => s.event.type !== 'verification_withdrawn' && !eventInvalidated(s.event, s.record.events));
   const corrected = data.findings.flatMap((record) => record.events.filter((event) => event.runId === run.id && (event.type === 'verification_withdrawn' || eventInvalidated(event, record.events))).map((event) => ({ record, event })));
   const unreliablePasses = rows.filter(({ result }) => result && result.outcome === 'pass' && resultReliability(result).reliability !== 'normal').length;
   const verdicts = rows.filter(({ result }) => result && hasVerdict(result) && !(result.outcome === 'pass' && resultReliability(result).reliability !== 'normal')).length;
@@ -671,7 +686,7 @@ export function runExportMarkdown(data: RunExport, site: ExportSite): string {
     '## Fixed or no longer flagged in this review',
     settled.length ? settled.map((s) => settledLine(s, site)).join('\n') : noneSettled,
     ...(settledBefore.length ? ['Settled by this review at first, but not by what the records say now:', settledBefore.map((s) => settledBeforeLine(s, runs, site)).join('\n')] : []),
-    ...(corrected.length ? ['## Withdrawn verification history', corrected.map(({ record, event }) => `- **${inline(record.finding.title)}** (${code(record.finding.id)}): ${findingEventLabel(event, record.events)}. ${sentence(inline(event.detail))}${RESOLVED_EVENTS.has(event.type) && record.weakEventIds?.includes(event.id) ? ` ${WEAK_RESULT_NOTE}` : ''}`).join('\n')] : []),
+    ...(corrected.length ? ['## Withdrawn verification history', corrected.map((c) => withdrawnLine(c, runs)).join('\n')] : []),
     '## Checks',
     ...rows.map((row, i) => checkSection(row, i, run)),
     '## Model use',

@@ -4,14 +4,17 @@ import type { Finding } from '../../src/core/types.ts';
 import { observedCommitsSinceResolved, reconcileCompletedRun } from '../../src/reviews/reconcile.ts';
 import { compareReports } from '../../src/reviews/compare.ts';
 import { CHECK_INPUT_NOT_LOGGED } from '../../src/checks/catalog.ts';
-import { C1, C2, C3, cookieResult, eventsOf, token, world } from './helpers.ts';
+import { C1, C2, C3, cookieResult, eventsOf, testEntry, token, world } from './helpers.ts';
 import type { CheckResultV1 } from '../../src/lab/contract.ts';
 
 const KEY = 'input:/notes:body';
 function input(version: string, outcome: 'pass' | 'fail' | 'skipped'): CheckResultV1 {
   const result = cookieResult(outcome);
   result.check = { ...CHECK_INPUT_NOT_LOGGED, version };
-  if (result.observations[0]) result.observations[0].key = KEY;
+  if (result.observations[0]) {
+    result.observations[0].key = KEY;
+    result.observations[0].evidence = [testEntry({ in_logs: outcome === 'fail' })];
+  }
   return result;
 }
 
@@ -39,7 +42,7 @@ function scenario() {
 const finding = { id: 'finding', lastSeenCommitSha: 'second', status: 'verification_required' } as Finding;
 
 function history(types: Array<[string, string]>) {
-  const events = types.map(([type, runId]) => ({ type, runId }));
+  const events = types.map(([type, runId], index) => ({ id: `event-${index}`, findingId: finding.id, projectId: 'project', type, runId, detail: type }));
   return {
     getFinding: () => ({ events }),
     getRunUnscoped: (id: string) => ({ commitSha: id }),

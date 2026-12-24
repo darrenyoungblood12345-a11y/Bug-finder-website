@@ -292,9 +292,10 @@ describe('real GitHub provider: snapshots', () => {
   it('follows a redirect without sending the token to the other origin', async () => {
     const { provider, gh, user, snapshotDir } = setup(redirecting());
     const { snapshotId } = await provider.prepareSnapshot(user.id, APPROVED, SHA1);
-    expect(snapshotId).toBe(createHash('sha256').update(tarball).digest('hex'));
     const file = path.join(snapshotDir, `${snapshotId}.tar.gz`);
-    expect(fs.readFileSync(file).equals(tarball)).toBe(true);
+    const written = fs.readFileSync(file);
+    expect(snapshotId).toBe(createHash('sha256').update(written).digest('hex'));
+    expect(written.subarray(0, tarball.length).equals(tarball)).toBe(true);
     expect(fs.statSync(file).mode & 0o777).toBe(0o600);
     expect(fs.statSync(snapshotDir).mode & 0o777).toBe(0o700);
     expect(fs.readdirSync(snapshotDir)).toEqual([`${snapshotId}.tar.gz`]);
@@ -324,9 +325,10 @@ describe('real GitHub provider: snapshots', () => {
         }),
         { status: 200 },
       );
-    const { provider, user, snapshotDir } = setup(redirecting(streamed), { maxSnapshotBytes: 10_000 });
+    const { provider, user, store, snapshotDir } = setup(redirecting(streamed), { maxSnapshotBytes: 10_000 });
     await expect(provider.prepareSnapshot(user.id, APPROVED, SHA1)).rejects.toThrow('The repository snapshot is too large');
     expect(fs.readdirSync(snapshotDir)).toEqual([]);
+    expect(store.listSnapshotArchives()).toEqual([]);
   });
 
   it('refuses a declared size over the limit', async () => {

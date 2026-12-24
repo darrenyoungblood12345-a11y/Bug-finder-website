@@ -41,7 +41,7 @@ describe('checks clip a line before they redact it', () => {
     const started = performance.now();
     const result = inputLoggingResult({
       ...p,
-      probe: { reachable: true, signIn: { status: 302, cookieCount: 1 }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, submissions: p.submissions.map(() => ({ status: 303 })), error: null },
+      probe: { reachable: true, signIn: { status: 302, cookieCount: 1 }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, signedInAgain: { status: 302, page: 200 }, submissions: p.submissions.map(() => ({ status: 303 })), error: null },
       output: `listening\n${hostile.join('\n')}\n`,
       outputComplete: true,
       password: 'SyntheticPassword-0123456789abcd',

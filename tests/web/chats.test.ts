@@ -4,7 +4,7 @@ import { fixedClock } from '../../src/core/clock.ts';
 import { ValidationError } from '../../src/core/errors.ts';
 import type { Chat, ChatSummary } from '../../src/core/types.ts';
 import { ASSISTANT_STARTERS } from '../../src/web/views/assistant.ts';
-import { NEW_CHAT_HINT, chatRail } from '../../src/web/views/chats.ts';
+import { NEW_CHAT_HINT, NO_QUESTION_TEXT, chatRail } from '../../src/web/views/chats.ts';
 import type { ChatListView } from '../../src/web/views/chats.ts';
 import { PERSONAL_STARTERS } from '../../src/web/views/personal-agent.ts';
 import { Client, NOTES, SHOP, addProject, closeWorlds, escapeHtml, makeWorld, signIn, userIdOf } from './helpers.ts';
@@ -28,7 +28,7 @@ function listed(body: string): Array<{ href: string; title: string; meta: string
   const item = /<a class="chat-list__item( chat-list__item--current)?" href="([^"]+)"( aria-current="true")?>\s*<span class="chat-list__title">([^<]*)<\/span>\s*<span class="chat-list__meta">([^<]*)<\/span>/g;
   return [...body.matchAll(item)].map((m) => ({ href: m[2]!, title: m[4]!, meta: m[5]!, current: m[1] !== undefined && m[3] !== undefined }));
 }
-const questionsShown = (body: string) => [...body.matchAll(/conversation__message--user"[^>]*>\s*<p[^>]*>.*?<\/p>\s*<div class="prewrap">([^<]*)</g)].map((m) => m[1]);
+const questionsShown = (body: string) => [...body.matchAll(/conversation__message--user"[^>]*>\s*<p[^>]*>.*?<\/p>\s*<div class="prewrap"[^>]*>([^<]*)</g)].map((m) => m[1]);
 
 /** The two places with chats, so that every rule below is checked for both. */
 interface Place {
@@ -115,7 +115,11 @@ describe.each(PLACES)('chats of the $name', (place) => {
     const other = await ask(alex, `${base}/chats/new/ask`, 'Which findings are open?');
     const found = await alex.get(`${base}/chats/${other}?q=${encodeURIComponent('COOKIE flags')}`);
     expect(found.status).toBe(200);
-    expect(listed(found.body).map((c) => c.href)).toEqual([`${base}/chats/${cookies}`]);
+    // The match is in the title and in the answer or question it names: the chat opens at that message.
+    const [match] = listed(found.body).map((c) => c.href);
+    expect(match).toMatch(new RegExp(`^${base}/chats/${cookies}\\?at=(msg_[0-9a-z]+)#\\1$`));
+    const opened = await alex.get(match!.replace(/#.*$/, ''));
+    expect(opened.body).toContain(`id="${/#(.*)$/.exec(match!)![1]}"`);
     expect(found.body).toContain('1 chat found.');
     expect(found.body).toContain(`<a href="${base}/chats/${other}">Show all chats</a>`);
     expect(found.body).toContain('name="q" value="COOKIE flags"');
@@ -350,6 +354,63 @@ describe('chats that were there before chats existed', () => {
     expect(questionsShown(page.body)).toEqual(['asked long ago']);
     expect(await ask(alex, `/agent/chats/${chat.id}/ask`, 'asked today')).toBe(chat.id);
     expect(questionsShown((await alex.get(`/agent/chats/${chat.id}`)).body)).toEqual(['asked long ago', 'asked today']);
+  });
+});
+
+describe.each(PLACES)('a long chat of the $name', (place) => {
+  const contents = (body: string) => [...body.matchAll(/<div class="prewrap" id="msg_[0-9a-z]+">([^<]*)</g)].map((m) => m[1]);
+  const more = (body: string, text: string) => new RegExp(`<li class="conversation__more"><a href="([^"]+)">${text}</a></li>`).exec(body)?.[1];
+
+  it('has every message within reach, and an answer that came late with its question', async () => {
+    const world = makeWorld();
+    const alex = await signIn(world.app);
+    const base = await place.open(world, alex);
+    const { store } = world.services;
+    const userId = userIdOf(world, alex);
+    const projectId = /^\/projects\/(prj_[0-9a-z]+)\//.exec(base)?.[1] ?? null;
+    const chat = store.createChat({ userId, projectId, title: 'Long' });
+    const add = (role: 'user' | 'assistant', content: string, turnId: string) => {
+      const message = { userId, chatId: chat.id, role, content, citations: [], source: role === 'user' ? ('user' as const) : ('records' as const), turnId };
+      if (projectId === null) store.addPersonalAgentMessage(message);
+      else store.addAssistantMessage({ ...message, projectId });
+    };
+    add('user', 'slow question', 'slow');
+    for (let i = 1; i <= 120; i++) {
+      add('user', `question ${i}`, `t${i}`);
+      add('assistant', `answer ${i}`, `t${i}`);
+    }
+    add('assistant', 'the late reply', 'slow');
+    add('assistant', 'a reply to a question that was deleted', 'gone');
+    const address = `${base}/chats/${chat.id}`;
+
+    // The newest page says that there is more; the one before it, and the first, are links away.
+    const newest = (await alex.get(address)).body;
+    expect(contents(newest).at(-1)).toBe('a reply to a question that was deleted');
+    expect(newest.split(NO_QUESTION_TEXT)).toHaveLength(2);
+    expect(newest).toContain('Delete this chat and its 243 messages?');
+    expect(more(newest, 'Show later messages')).toBeUndefined();
+    const seen = new Set(contents(newest));
+    let body = newest;
+    for (let link = more(body, 'Show earlier messages'); link; link = more(body, 'Show earlier messages')) {
+      body = (await alex.get(link)).body;
+      expect(body).not.toContain('id="newest"');
+      for (const text of contents(body)) seen.add(text);
+    }
+    expect(seen.size).toBe(243);
+    expect(contents(body).slice(0, 3)).toEqual(['slow question', 'the late reply', 'question 1']);
+    // And back again to the newest.
+    for (let link = more(body, 'Show later messages'); link; link = more(body, 'Show later messages')) body = (await alex.get(link)).body;
+    expect(contents(body)).toEqual(contents(newest));
+    expect(body).toContain('id="newest"');
+
+    // A search opens the chat at the message that has the text.
+    const [found] = listed((await alex.get(`${base}?q=late+reply`)).body);
+    const opened = (await alex.get(found!.href.replace(/#.*$/, ''))).body;
+    expect(contents(opened).slice(0, 2)).toEqual(['slow question', 'the late reply']);
+    expect(opened).toContain(`<div class="prewrap" id="${/#(.*)$/.exec(found!.href)![1]}">the late reply</div>`);
+
+    // An address that names no message of this chat shows the newest page.
+    for (const at of ['msg_0000000000000000', '%3Cb%3E', '']) expect(contents((await alex.get(`${address}?at=${at}`)).body)).toEqual(contents(newest));
   });
 });
 

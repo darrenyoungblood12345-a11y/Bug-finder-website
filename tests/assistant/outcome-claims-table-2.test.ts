@@ -33,6 +33,7 @@ function project() {
     lastSeenRunId: P3.id,
     lastSeenCommitSha: P3.commitSha,
   });
+  w.store.addFindingEvent({ findingId: Fi.id, projectId: w.project.id, runId: P2.id, observationId: null, type: 'opened', detail: 'First seen.' });
   const Ns = w.store.insertFinding({
     projectId: w.project.id,
     checkId: SOURCE.id,

@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -59,7 +60,10 @@ function storage() {
     memories,
     write: (file: string, text: string) => fs.writeFileSync(path.join(memories, file), text),
     held: () => Object.fromEntries(fs.readdirSync(memories).sort().map((file) => [file, fs.readFileSync(path.join(memories, file), 'utf8')])),
-    run: (files: unknown) => start([SCRIPT, SHOP], files),
+    run: (files: unknown, ...flags: string[]) => start([SCRIPT, ...flags, SHOP], files),
+    /** The note of the version before this one, which said the same of what it had written and of what it had only concluded. */
+    noteOfBefore: (files: Record<string, string>) =>
+      fs.writeFileSync(path.join(home, '.bug-finder-memory-import'), JSON.stringify({ version: 1, files: Object.fromEntries(Object.entries(files).map(([file, text]) => [file, { sha256: createHash('sha256').update(text).digest('hex'), written: true }])) })),
     runWithFullDiskAt: (failing: string, files: unknown) => start(['-c', FULL_DISK, SCRIPT, failing, SHOP], files),
   };
 }
@@ -132,18 +136,59 @@ describe.skipIf(!python)("the container's script that brings an agent's memory a
     learned.write('USER.md', OLD['USER.md']);
     expect(learned.run(OLD)).toMatchObject({ code: 3, answer: { state: 'already' } });
 
-    // It never leaves an empty file: this one the agent emptied itself.
-    const dropped = storage();
-    dropped.write('MEMORY.md', OLD['MEMORY.md']);
-    dropped.write('USER.md', '');
-    expect(dropped.run(OLD)).toMatchObject({ code: 3, answer: { state: 'already' } });
-
     // Here nobody can tell whether the old USER.md ever arrived, so it does not count as moved.
     const unclear = storage();
     unclear.write('MEMORY.md', OLD['MEMORY.md']);
     unclear.write('USER.md', 'Something it learned since.\n');
     expect(unclear.run(OLD)).toMatchObject({ code: 3, answer: { state: 'conflict' } });
     expect(unclear.held()['USER.md']).toBe('Something it learned since.\n');
+  });
+
+  it.each(['USER.md', 'MEMORY.md'] as const)('regression: does not take an empty %s that no note explains for one the agent emptied', (empty) => {
+    const s = storage();
+    const other = empty === 'USER.md' ? 'MEMORY.md' : 'USER.md';
+    s.write(other, OLD[other]);
+    s.write(empty, '\n');
+    for (let i = 0; i < 2; i++) {
+      expect(s.run(OLD)).toMatchObject({ code: 3, answer: { error: 'has_memory', state: 'unclear', unclear: [empty] } });
+      expect(s.held()).toEqual({ [other]: OLD[other], [empty]: '\n' }); // it writes nothing, and notes nothing that it does not know
+    }
+
+    // Somebody decides that it never arrived.
+    expect(s.run(OLD, '--fill-empty')).toMatchObject({ code: 0, answer: { written: [empty] } });
+    expect(s.held()).toEqual(OLD);
+    s.write(empty, '');
+    expect(s.run(OLD)).toMatchObject({ code: 3, answer: { state: 'already' } }); // now it is known that it had
+  });
+
+  it('is done when somebody decides that the agent dropped it, by emptying it in the old home', () => {
+    const s = storage();
+    s.noteOfBefore(OLD);
+    s.write('MEMORY.md', 'Something it learned since.\n§\nThe shop signs its cookies.\n');
+    s.write('USER.md', '');
+    expect(s.run(OLD)).toMatchObject({ code: 3, answer: { state: 'unclear', unclear: ['USER.md'] } });
+    expect(s.run({ ...OLD, 'USER.md': '' })).toMatchObject({ code: 3, answer: { state: 'already' } });
+  });
+
+  it('regression: does not believe the note of an earlier version about a file that holds nothing of the memory', () => {
+    const s = storage();
+    s.noteOfBefore(OLD);
+    s.write('MEMORY.md', `${OLD['MEMORY.md']}§\nIt moved to Postgres.\n`);
+    s.write('USER.md', 'Something it learned since.\n');
+    expect(s.run(OLD)).toMatchObject({ code: 3, answer: { state: 'unclear', unclear: ['USER.md'] } });
+    // Never written over, whatever is asked for.
+    expect(s.run(OLD, '--fill-empty')).toMatchObject({ code: 3, answer: { state: 'unclear' } });
+    expect(s.held()['USER.md']).toBe('Something it learned since.\n');
+    // With one of its entries there, it had arrived.
+    s.write('USER.md', 'Something it learned since.\n§\nLikes short answers.\n');
+    expect(s.run(OLD)).toMatchObject({ code: 3, answer: { state: 'already' } });
+  });
+
+  it('brings a file that is missing beside the other one, whichever it is', () => {
+    const s = storage();
+    s.write('USER.md', OLD['USER.md']);
+    expect(s.run(OLD)).toMatchObject({ code: 0, answer: { written: ['MEMORY.md'] } });
+    expect(s.held()).toEqual(OLD);
   });
 
   it('writes nothing for an agent that has memory of its own', () => {

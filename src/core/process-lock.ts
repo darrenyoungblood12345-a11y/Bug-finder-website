@@ -5,16 +5,25 @@
  *
  * A second process started on the same directory must not clean up after, or take over the
  * work of, one that still runs, so each takes its lock before it does either, and exits if it
- * cannot. Node has no portable `flock`, so the lock is a file created with an atomic hard link
- * (it either appears complete or not at all) that names the owning process. A lock left by a
- * process that crashed is taken over only when that process is known to be gone.
+ * cannot. The lock has two parts:
  *
- * It tells processes on one machine apart. Two machines, or two containers that do not see
- * each other's processes, must not be given the same directory.
+ *  - The guard, `<file>.guard`: an empty file that the holder keeps locked in the kernel. The
+ *    kernel gives it to one process at a time and takes it back when that process ends, however
+ *    it ends, so nobody ever has to guess whether its holder is gone. Node has no `flock`;
+ *    SQLite, which the site has anyway, locks files on every system, and an open exclusive
+ *    transaction is such a lock.
+ *  - The lock file: created with an atomic hard link (it either appears complete or not at
+ *    all), it names the owning process. It is what a refused start tells the operator, and all
+ *    that versions from before the guard know: they respect it, and they are kept out by it. It
+ *    is looked at, taken over from a process that is known to be gone, and written only by the
+ *    one who has the guard.
+ *
+ * It tells processes on one machine apart. Two machines must not be given the same directory.
  */
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import Database from 'better-sqlite3';
 
 /** Whose lock it is, for the file's name and for what a refused start tells the operator. */
 export interface LockSubject {
@@ -33,7 +42,14 @@ export interface ProcessLock {
    * holder starts elsewhere can carry it, so that a holder only ever cleans up its own.
    */
   readonly ownerKey: string;
-  /** Whether the lock file on disk is still this process's. */
+  /** Names the holding process, to be kept with what it leaves behind elsewhere. `holderGone` reads it. */
+  readonly identity: string;
+  /** What to tell the operator when the guard could not be had here and only the lock file counts. Usually null. */
+  readonly warning: string | null;
+  /**
+   * Whether this process still holds the lock: true for as long as it has the guard, unless the
+   * lock file names another process (one of a version from before the guard).
+   */
   held(): boolean;
   /** Removes the lock file if it is still this process's. Safe to call more than once. */
   release(): void;
@@ -136,8 +152,87 @@ export function lockIsHeld(dir: string, file: string, probe: LockProbe = systemP
   return record !== null && lockOwnerAlive(record, probe);
 }
 
+/**
+ * Whether the process a lock's `identity` was given to is known to be gone. False when it may
+ * still run, and when `identity` is not one.
+ */
+export function holderGone(identity: string, probe: LockProbe = systemProbe): boolean {
+  const record = parseRecord(identity);
+  return record !== null && !lockOwnerAlive(record, probe);
+}
+
 export function ownerKeyFor(dir: string): string {
   return createHash('sha256').update(fs.realpathSync(dir)).digest('hex').slice(0, 16);
+}
+
+const isMissing = (file: string) => fs.lstatSync(file, { throwIfNoEntry: false }) === undefined;
+
+/** How long a starter waits for a guard whose holder is not named: it is about to start, or to stop. */
+const GUARD_WAIT_MS = 1000;
+
+/** `held` keeps the kernel's lock until it is closed. `unusable`: this file system or this machine has no such locks. */
+type Guard = { state: 'held'; close(): void } | { state: 'busy' } | { state: 'unusable'; reason: string };
+
+/**
+ * Tries to lock a guard file, waiting at most `waitMs`. Nothing is ever written to it.
+ *
+ * Nothing else in this process may open the file: the kernel drops a process's lock as soon as
+ * that process closes any handle on the file. SQLite knows that and takes care for its own.
+ */
+function lockGuard(guardPath: string, waitMs: number): Guard {
+  if (isMissing(guardPath)) {
+    try {
+      fs.writeFileSync(guardPath, '', { mode: 0o600, flag: 'wx' });
+      // Made by root, for example by a command run by hand: the account the directory belongs to needs it next.
+      if (process.getuid?.() === 0) {
+        const { uid, gid } = fs.statSync(path.dirname(guardPath));
+        try {
+          fs.chownSync(guardPath, uid, gid);
+        } catch {
+          // A root that may not give files away, as in a container without that right. It can lock its own.
+        }
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err; // Another starter made it.
+    }
+  }
+  const notOurs = () => new ProcessLockError(`The file ${guardPath} cannot be locked: it is another account's, or read-only, or something was written to it. It must be an empty file of the account that runs this. If nothing runs here, delete it and start again.`);
+  try {
+    // SQLite opens a file it may only read as well, and then takes a lock that several can have.
+    fs.accessSync(guardPath, fs.constants.W_OK);
+  } catch (err) {
+    if (['EACCES', 'EPERM', 'EROFS'].includes((err as NodeJS.ErrnoException).code ?? '')) throw notOurs();
+    throw err;
+  }
+  let db: Database.Database | null = null;
+  try {
+    db = new Database(guardPath, { timeout: waitMs });
+    // No journal file is made beside it.
+    db.pragma('journal_mode = MEMORY');
+    db.exec('BEGIN EXCLUSIVE');
+    const holding = db;
+    return { state: 'held', close: () => void holding.close() };
+  } catch (err) {
+    db?.close();
+    const code = err instanceof Database.SqliteError ? err.code : '';
+    if (code.startsWith('SQLITE_BUSY')) return { state: 'busy' };
+    if (/^SQLITE_(CANTOPEN|READONLY|NOTADB|CORRUPT)/.test(code)) {
+      throw notOurs();
+    }
+    return { state: 'unusable', reason: (err instanceof Error ? err.message : String(err)).split('\n')[0] ?? '' };
+  }
+}
+
+/** Whether files can be locked in `dir` at all: some network file systems call every file "busy". */
+function locksWork(dir: string, file: string): boolean {
+  const trial = path.join(dir, `${file}.${randomBytes(16).toString('hex')}.tmp`);
+  try {
+    const guard = lockGuard(trial, 0);
+    if (guard.state === 'held') guard.close();
+    return guard.state === 'held';
+  } finally {
+    fs.rmSync(trial, { force: true });
+  }
 }
 
 /**
@@ -147,6 +242,41 @@ export function ownerKeyFor(dir: string): string {
 export function acquireProcessLock(dir: string, subject: LockSubject, probe: LockProbe = systemProbe): ProcessLock {
   const { file, holder, guards } = subject;
   const lockPath = path.join(dir, file);
+  const guardPath = `${lockPath}.guard`;
+
+  const refuseIfHeld = () => {
+    const existing = parseRecord(readText(lockPath));
+    if (existing === null || !lockOwnerAlive(existing, probe)) return;
+    throw new ProcessLockError(
+      `Another ${holder} (process ${existing.pid}) holds ${lockPath}. Only one ${holder} may use a ${guards}; this one is not starting. ` +
+        `If no ${holder} is running on this ${guards} (process ${existing.pid} is then another program that reused the number), delete ${lockPath} and start again.`,
+    );
+  };
+
+  let guard = lockGuard(guardPath, 0);
+  if (guard.state === 'busy') {
+    refuseIfHeld();
+    // Its holder has not written its name yet, or has just removed it: a moment decides.
+    guard = lockGuard(guardPath, GUARD_WAIT_MS);
+  }
+  if (guard.state === 'busy') {
+    refuseIfHeld();
+    if (locksWork(dir, file)) {
+      throw new ProcessLockError(`Another ${holder} is starting or running: it keeps ${guardPath} locked. Only one ${holder} may use a ${guards}; this one is not starting.`);
+    }
+    guard = { state: 'unusable', reason: 'every file there counts as locked' };
+  }
+
+  try {
+    return takeLockFile(dir, subject, probe, guard, refuseIfHeld);
+  } catch (err) {
+    if (guard.state === 'held') guard.close();
+    throw err;
+  }
+}
+
+function takeLockFile(dir: string, { file, holder, guards }: LockSubject, probe: LockProbe, guard: Exclude<Guard, { state: 'busy' }>, refuseIfHeld: () => void): ProcessLock {
+  const lockPath = path.join(dir, file);
   const token = randomBytes(16).toString('hex');
   const record: LockRecord = {
     pid: probe.pid,
@@ -155,20 +285,31 @@ export function acquireProcessLock(dir: string, subject: LockSubject, probe: Loc
     procStart: probe.procStart(probe.pid),
     startedAt: new Date().toISOString(),
   };
-  const ownerKey = ownerKeyFor(dir);
 
-  const held = () => parseRecord(readText(lockPath))?.token === token;
+  let released = false;
+  const named = () => parseRecord(readText(lockPath))?.token === token;
   const lock: ProcessLock = {
     path: lockPath,
-    ownerKey,
-    held,
+    ownerKey: ownerKeyFor(dir),
+    identity: JSON.stringify(record),
+    warning:
+      guard.state === 'held'
+        ? null
+        : `files in ${dir} cannot be locked (${guard.reason}): two copies started in the same moment may not be told apart there. Never start a second ${holder} on this ${guards}.`,
+    // A lock file that was only deleted, by hand, is nobody else's while this process has the guard.
+    held: () => !released && (named() || (guard.state === 'held' && isMissing(lockPath))),
     release() {
-      if (!held()) return;
-      try {
-        fs.unlinkSync(lockPath);
-      } catch {
-        // Already gone.
+      if (released) return;
+      if (named()) {
+        try {
+          fs.unlinkSync(lockPath);
+        } catch {
+          // Already gone.
+        }
       }
+      released = true;
+      // The file stays: one that came and went could be locked by two processes, each its own.
+      if (guard.state === 'held') guard.close();
     },
   };
 
@@ -190,12 +331,7 @@ export function acquireProcessLock(dir: string, subject: LockSubject, probe: Loc
         `The lock file ${lockPath} exists but cannot be read. If no ${holder} is running on this ${guards}, delete the file and start again.`,
       );
     }
-    if (lockOwnerAlive(existing, probe)) {
-      throw new ProcessLockError(
-        `Another ${holder} (process ${existing.pid}) holds ${lockPath}. Only one ${holder} may use a ${guards}; this one is not starting. ` +
-          `If no ${holder} is running on this ${guards} (process ${existing.pid} is then another program that reused the number), delete ${lockPath} and start again.`,
-      );
-    }
+    refuseIfHeld();
     breakStaleLock(lockPath, existing, holder);
   }
   throw new ProcessLockError(`Could not take the lock ${lockPath}: others kept starting at the same time.`);
@@ -251,14 +387,15 @@ function tryCreate(lockPath: string, record: LockRecord): boolean {
 }
 
 /**
- * Moves a dead process's lock aside. Two starters can find the same stale lock at once: the
- * rename is atomic, and the content check afterwards makes sure we moved the stale lock and
- * not a fresh one another starter created in between. If we did move a fresh one, it is put
- * back and we give up.
+ * Moves a dead process's lock file aside. Starters that have the guard do this one after the
+ * other. Those of a version from before the guard, and all of them where files cannot be locked,
+ * can find the same stale file at once: the rename is atomic, and the content check afterwards
+ * makes sure we moved the stale file and not a fresh one another starter created in between. If
+ * we did move a fresh one, it is put back and we give up.
  *
- * One interleaving still leaves two starters believing they hold the lock: A takes over the
- * stale lock; B, acting on its older reading, moves A's new lock aside; C creates a lock in
- * that gap, so B cannot put A's back. C's lock is then the one on disk, and A finds out
+ * Without the guard one interleaving still leaves two starters believing they hold the lock: A
+ * takes over the stale one; B, acting on its older reading, moves A's new one aside; C creates
+ * one in that gap, so B cannot put A's back. C's is then the one on disk, and A finds out
  * through held(). So start code checks held() before each step that touches what the lock
  * guards (see src/lab/worker-startup.ts), and A stops there.
  */

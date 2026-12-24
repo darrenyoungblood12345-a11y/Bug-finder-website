@@ -15,13 +15,13 @@ The styling in `public/style.css` is a deliberate placeholder.
 
 | | |
 |---|---|
-| Works today, tested here | Fixture mode end to end: sign-in, projects, reviews, findings, comparison, assistant and personal agent answers from records, separate chats in both, report export, model and token display, JSON API. 2,933 automated tests. The demo path below was also clicked through in headless Chrome. |
+| Works today, tested here | Fixture mode end to end: sign-in, projects, reviews, findings, comparison, assistant and personal agent answers from records, separate chats in both, report export, model and token display, JSON API. 3,504 automated tests. The demo path below was also clicked through in headless Chrome. |
 | Built and unit tested, not yet run for real | Live mode: GitHub App sign-in and snapshots (tested against a fake GitHub), the HTTP lab worker (tested over real local HTTP), the Docker executor (tested with a fake `docker` command, and tried by hand with a real Docker on the demo repositories and a stand-in model), the local model client and model source review (tested against a local fake server). The input-logging check runs the real demo apps in tests, but with stand-in writers instead of local models. |
 | Built and unit tested, with only a first few questions asked of a real Hermes and model | The Personal agent section: one personal agent per user, a Hermes agent about all of their projects. The section also works without an agent, with answers from the records. |
 | Built, and run against a real Hermes with a stand-in model | Project agents, behind the per-project assistant: one Hermes agent per user and project, each with its own home and memory. Twelve more tests drive a real Hermes Agent 0.19.0 gateway (run them with `REAL_HERMES_BIN`); a thirteenth, for a personal agent, is written but has not been run. Not yet run against a real model. See [deploy/hermes](deploy/hermes/README.md). |
 | Built, and run with real Docker and a real Hermes with a stand-in model | One container per user for the Hermes agents (`AGENT_ISOLATION=containers`, off by default): each user's agents in a container of their own with its own storage, key and private network, behind an agent door that is the only way in and the only way out to the model. Twelve tests drive real containers (run them with `REAL_AGENT_IMAGE` and `REAL_DOOR_IMAGE`), including a look from inside one user's container for a way to another's, to the machine or around the door. Needs Docker 28 or later. Not yet run under rootless Docker or with a real model. See [deploy/hermes](deploy/hermes/README.md#one-container-per-user). |
 | Built and tested here, the agent host's part not yet run on a real install | The Stats page (`/stats`): each user's agent memory (read-only), storage used and token use. The token counts of agent answers rest on what Hermes Agent 0.19.0 reports with a finished run, which was read in its source and not yet seen from a real run with a real model. The read of a stopped container's storage ran against a real Docker with the real agent image (`tests/hermes/real-stats-read.test.ts`). |
-| Not built | Deployment scripts, a reverse proxy or TLS setup, clean-up of old snapshots, any check beyond the four listed below. |
+| Not built | Deployment scripts, a reverse proxy or TLS setup, any check beyond the four listed below. |
 
 ## Requirements
 
@@ -85,7 +85,7 @@ for the input-logging check (see the last step of the demo path). Every page car
 "Fixture mode" banner, and fixture records are kept in their own database file.
 
 ```sh
-npm test             # 2,933 tests, about a minute
+npm test             # 3,504 tests, about a minute
 npm run typecheck
 ```
 
@@ -104,7 +104,7 @@ npm run typecheck
 4. Compare the two runs from the project page: the change labels are "Verified fixed",
    "No longer flagged" and "Not evaluated (not a pass, not a fix)" for the skipped model review.
 5. Start a review of commit `c3d5e7f` ("Load settings from a config file"). The app does not
-   start, so the assertion ends as **Error (no verdict)** with the app's last output, and no
+   start, so the assertion ends as **Error (no verdict)** with the errors the app printed, and no
    finding changes.
 6. Add `fixture-lab/demo-notes` (a Python app) and review it: both runnable checks end as
    **Unsupported (did not run)**.
@@ -240,13 +240,16 @@ change a result.
   doubt: a statement that names a project (or follows the mention of one) and rests on another
   project's record is kept with the "not checked" note. So is every reply that cites a record and
   holds a sentence the records were not found to support, in the assistant and here alike.
+  A pass stored by an earlier version of a check that could report one without proving it is
+  called unconfirmed in both places, and supports no statement that something passed or was fixed.
 - Both places keep separate chats. The past chats are listed beside the open one, newest
   first, each with its title, the time of its last message and its number of messages. "+ New
   chat" starts an empty one, which is stored with its first question and named after it. A chat
   can be renamed, deleted with its messages, and found again with the search box, which looks
-  in titles and in message text. A question is sent with the earlier exchanges of its own chat
-  only. The agent, its memory and the line of questions stay one per user (or per user and
-  project), so a new chat is a fresh conversation, not a fresh agent. Conversations from before
+  in titles and in message text and opens the chat at the message it found. A chat shows its
+  newest 50 questions with their answers, and links to the ones before them. A question is sent
+  with the earlier exchanges of its own chat only. The agent, its memory and the line of
+  questions stay one per user (or per user and project), so a new chat is a fresh conversation, not a fresh agent. Conversations from before
   chats existed are kept as one chat called "Earlier conversation". A page that was already open
   when chats were added still works: its question goes to that chat, and if that chat was
   deleted, the page asks which chat is meant before anything is stored or sent. On a narrow
@@ -342,9 +345,10 @@ report as one block of Markdown to paste into a chat, an issue or a document.
   exported too, and the text says so. It also says so when the lab could not be reached.
 - Each earlier finding stands in one place of a run export, by what the records say at that
   moment. A pass that counted as a fix only once GitHub confirmed how the commits relate is
-  listed as a fix, with the date of what was recorded before. A fix that was withdrawn (the
-  finding was opened again, or an earlier review settles it) is not counted, and is listed with
-  its date and the state now. The run page follows the same rule.
+  listed as a fix, with the date of what was recorded before. A fix that does not stand any more
+  (the finding was opened again, or an earlier review settles it) is not counted, and is listed
+  with its date and the state now. One whose evidence turned out not to show a fix stands under
+  "Withdrawn verification history". The run page follows the same rule.
 - Addresses in the text begin with `PUBLIC_BASE_URL`, so they work outside the site.
 - A project export has every finding, open ones first, with the evidence of the review that last
   saw it, and the limits of the latest finished review.
@@ -361,30 +365,35 @@ report as one block of Markdown to paste into a chat, an issue or a document.
 
 | Id | Kind | What it does |
 |---|---|---|
-| `session-cookie-httponly@1` | assertion (runs the app) | Starts the app from the snapshot, signs in with a synthetic account (`POST /login`), and checks that every cookie set by the sign-in response carries `HttpOnly`. It gives a verdict only when the sign-in is confirmed: the page the sign-in redirects to (else `/`) must accept the request with those cookies and turn it away (redirect, 401 or 403) without them, and also with the cookies of a second sign-in made with a wrong password. Otherwise the result is an error, never a pass. Cookie values are never stored. |
+| `session-cookie-httponly@1` | assertion (runs the app) | Starts the app from the snapshot, signs in with a synthetic account (`POST /login`), and checks that every cookie set by the sign-in response carries `HttpOnly`. It gives a verdict only when the sign-in is confirmed: the page the sign-in redirects to (else `/`) must accept the request with those cookies and turn it away (redirect, 401 or 403) without them, and also with the cookies of a second sign-in made with a wrong password. After that the right password must open the page once more, so that a locked account is not read as a refused password. Otherwise the result is an error, never a pass. Cookie values are never stored. |
 | `input-not-logged@3` | assertion (runs the app, needs local models) | Local models play four kinds of users (new user, power user, messy paste, other language) and write text for every form field declared in `bugfinder.json`. The lab signs in with a synthetic account, posts that text with a unique marker in each entry, and fails the check if a marker or the sign-in password appears in the app's stdout or stderr. The text of an entry found without its marker gives no verdict. A pass is evidence about these entries only, not proof about all user input. |
 | `cookie-flags-source@1` | source review (rule based) | Reads JavaScript and TypeScript files and flags places where a cookie appears to be set without `HttpOnly`. |
 | `model-source-review@1` | source review (local model) | Asks the local model for concerns, and keeps only those whose file and line match the real source. |
 
 Only an assertion can pass or fail. A source review can only flag or not flag.
 
-**Upgrading to input-logging version 3:** Versions 1 and 2 could report satisfied fields
-after an unprocessed sign-in redirect; version 1 also had output-truncation limitations.
-Their satisfied observations no longer establish a fix, but observed violations still count.
-At startup, historical input-logging resolutions are audited; unsupported fix claims can become
-verification required while their history is retained (see the database upgrade instructions
-below). For disposable demo data,
-configure a fresh `DATA_DIR` and rerun reviews; this does not delete old data. Older workers
-refuse version 3 jobs, so update the worker too (see "Upgrade order" under the job contract).
-In-flight version 1 and 2 jobs can still finish and be stored under their original versions.
+**Findings closed by an older version:** a pass closes a finding only when its stored evidence
+shows that the item was looked at. These do not, and a comparison calls them "not evaluated":
 
-**Older session-cookie results:** the first releases of `session-cookie-httponly@1` passed a
-sign-in response without confirming that the sign-in had succeeded. A pass whose evidence does
-not show that confirmation (stored back then, or sent by a lab worker that is not updated yet)
-no longer resolves a finding, and a comparison calls it "not evaluated"; its failures count as
-before. As above, statuses are not repaired: a finding such a pass already closed stays closed
-until the check fails again. The page of such a finding, the page of the run that closed it and
-the exports say so. Run the check again on the newest commit to be sure.
+- a result of version 1 or 2 of `input-not-logged`, which could report a field satisfied after a
+  sign-in redirect that the app had not completed (version 1 also on output that was cut off);
+- a result of version 3 that looked only for the markers of an entry and not for its text;
+- a pass of the first releases of `session-cookie-httponly@1`, which did not confirm the sign-in;
+- a source review that does not say which files it read, or that did not read the file.
+
+When the website starts, the stored findings are brought in line with this once. One that such a
+result had closed is shown as "Verification required": its history keeps the old event, marked as
+invalidated, and says why it was withdrawn and that this is not a new failure (see the database
+upgrade instructions below). Run the check on the newest commit to settle it. Problems such
+results reported still count.
+
+Results keep the words of the lab version that ran the check. Where an older version of
+`input-not-logged` said more than it had looked for, pages and exports show a sentence written
+from the stored evidence instead. An older worker refuses version 3 jobs, so the website offers
+this check only once the worker is updated too (see "Upgrade order" under the job contract).
+Results of version 1 and 2 jobs that finish after the website was updated are still stored, under
+their own version and with its limits. For disposable demo data, a fresh `DATA_DIR` and new
+reviews are simpler; that does not delete the old data.
 
 Supported stack for the assertions: `node-server-js@1`, a `server.js` at the repository root
 with no dependencies to install. Anything else is reported as unsupported.
@@ -407,11 +416,13 @@ unsupported.
   account it gets in `LAB_SYNTHETIC_USER` and `LAB_SYNTHETIC_PASSWORD`, set a session cookie,
   and let the lab confirm that the cookie signs it in: either the page the sign-in leads to
   accepts the cookie and turns a request without it away (a redirect, 401 or 403), or the first
-  declared route turns away a post without it (a redirect to the sign-in path, a client error
-  such as 401, 403, 404 or 422, or a redirect where the signed-in post got a success status).
-  The lab always sends one such post, with the text `lab control request` in every field; a
-  route that takes posts from anyone will store it. Otherwise the check has no verdict, since
-  the posts may never have been processed.
+  declared route accepts a post with it and turns away the same post without it (a redirect to
+  the sign-in path, a client error such as 401, 403, 404 or 422, or a redirect where the
+  signed-in post got a success status). After the inputs the lab signs in with a wrong password,
+  which must be turned away in the same way, and with the right one again, which must be accepted.
+  Up to four of these posts are made, with the text `lab control request` and a number in every
+  field; a route stores those it accepts. Otherwise the check has no verdict, since the posts may
+  never have been processed.
 - Paths are same-origin paths such as `/notes`: no host, query, `.` or `..`. At most 5 inputs
   and 8 fields in all. Field names `__proto__`, `constructor` and `prototype` are refused.
   Every input is posted as a form (`application/x-www-form-urlencoded`) with the session
@@ -426,10 +437,13 @@ Entries are dealt to the models field by field, so every configured model writes
 and each field gets text from several models; with fewer entries than models, the kinds of
 users come round again. Each entry is `bfm-<8 hex digits>`, the model's text, then
 `ref bfm-<16 hex digits>`: the short marker at the start survives an app that logs only the
-beginning of a value. Both markers are searched for in any case, as is the password. So are the
-first 24 characters of a text at least that long (as typed, form-encoded, percent-encoded or
-JSON-escaped), but words found without a marker prove nothing by themselves, because the app may
-print the same words on its own: they never count as a leak, and the entry is not evaluated.
+beginning of a value. Both markers are searched for in any case, as is the password. So is
+every run of 24 characters of the text, or all of a shorter text (as typed, form-encoded,
+percent-encoded or JSON-escaped). Runs that are mostly symbols are left out, and the result
+records how much of each text was looked for. To a text that is too short to search for the lab
+adds a few words before it submits it. Words found without a marker prove nothing by themselves,
+because the app may print the same words on its own: they never count as a leak, and the entry is
+not evaluated.
 What the app printed counts even when the sign-in was refused: a password or marker found then
 is still reported, and nothing else is evaluated.
 A password found in what the app printed before the lab sent the sign-in is reported as a
@@ -475,19 +489,18 @@ Every request carries `Authorization: Bearer <shared secret>`.
   Do not restart any of those old processes against it while the newer store is in use. The new
   website's database lock does not protect against versions from before the lock, and there is
   no automatic detection of all old writers. Opening the new store audits historical input-logging
-  resolutions and may mark unsupported fix claims as verification required; the original history
-  is retained and the withdrawal is not a new observed failure. This also happens when the
-  standalone `src/github/forget-approval.ts` maintenance command opens the store, not only on
-  website startup; stop the website and other database users before running that command. Deploy
-  the compatible worker after the website; a reliable newer check can subsequently verify a fix.
+  resolutions, and starting the website then goes through all other findings. Unsupported fix
+  claims become verification required; the original history is retained and the withdrawal is not
+  a new observed failure. The audit also runs when the standalone
+  `src/github/forget-approval.ts` maintenance command opens the store; stop the website and other
+  database users before running that command. Deploy the compatible worker after the website; a
+  reliable newer check can subsequently verify a fix.
 - **Going back to an older worker**: a worker from before `model_usage` can read every job file
   this release writes: the usage of a finished job is in a file of its own next to it
   (`<job_id>.model-usage`), which the older worker leaves alone. So a finished job that the
   website has not fetched yet, or never linked to its run, is still there after such a rollback.
-  The exception is a job that finished under the one release that kept the usage inside the job
-  file: the older worker skips it, so let the website fetch those results (with that release or
-  this one) before going back.
-
+  Files of the one release that kept the usage inside the job file are rewritten this way when
+  this release starts.
 - **Duplicate submission**: the same `idempotency_key` returns the existing job. The same key
   with a different body is refused as `idempotency_conflict`.
 - **Worker interruption**: jobs are kept on disk. A job that was running when the worker
@@ -496,8 +509,10 @@ Every request carries `Authorization: Bearer <shared secret>`.
 - **Time**: a job has one time limit (`LAB_JOB_TIMEOUT_MS`), and each check gets a part of what
   is left of it, so that the checks after it can still run and what it started can be removed.
   A check that uses up its part ends with no verdict of its own and the job keeps its other
-  results. Within a short part the lab asks the app less than usual: what it did not get to is
-  not evaluated, and a leak that it did see still counts.
+  results, also when the whole job runs out of time. Within a short part the lab asks the app
+  less than usual: what it did not get to is not evaluated, and a leak that it did see still
+  counts. While the containers of one check are not confirmed gone, the next check that starts
+  the app waits a little for that, then ends with no verdict.
 - **Health**: `ok` is `false`, with a `detail`, while the worker cannot safely take a job: a
   timed-out job has not stopped, a job's result could not be saved to disk yet, or the executor
   reports that it is not ready. Queued jobs wait meanwhile. A job's state only becomes
@@ -507,12 +522,18 @@ Every request carries `Authorization: Bearer <shared secret>`.
   snapshot, checks in order, and each result's kind). Anything else fails the run as
   `lab_mismatch` and stores nothing.
 - The website records a run, with its exact job, before it calls the lab, then links the job
-  id the lab answers with. If that answer is lost (a timeout, a restart), the next sync sends
-  the same job again with the same key and links the job the lab already has. Only a refusal
-  fails such a run (`lab_refused`); a linked job the lab no longer knows fails as
-  `lab_lost_job`. A refusal speaks only for the attempt it answers: when two website
-  processes overlap (an update, for example) and the other one linked the job, or is waiting to
-  hear about its own attempt, the run is kept and followed.
+  id the lab answers with. A recorded run is never removed: when the lab refuses the job, the
+  person who started the review is told at once, and the run stays in the list as incomplete
+  (`lab_refused`). If the answer is lost (a timeout, a restart), the next sync sends the same
+  job again with the same key and links the job the lab already has. Only a refusal fails such
+  a run. When the lab does not know a linked job, for example while an older worker that skips
+  its job files is running, the run waits, says so, and still gets the results if the job
+  comes back; after 24 hours it fails as `lab_lost_job`. A refusal speaks only for the attempt
+  it answers: when two website processes overlap (an update, for example) and the other one
+  linked the job, or its attempt has no answer yet or lost it, the run is kept and followed. A
+  run from the release that did not keep the exact job yet can only be linked with the name
+  its repository had then; if the repository was renamed since and no record holds the old
+  name, the run fails as `lab_request_not_kept`, and the review has to be started again.
 
 ## Live mode
 
@@ -563,12 +584,14 @@ Every request carries `Authorization: Bearer <shared secret>`.
      The same goes for the directory in which missing parents are created.
 
    If the website's own account made `SNAPSHOT_DIR` before the setting was turned on, the
-   website opens it to the directory's group with the next snapshot; that group must be the
-   shared one, so run the `install` line for an existing directory too. Archives written before
-   the setting was turned on keep their private mode, so a worker under another account still
-   cannot read them: a review already queued on one fails, and starting a new review of that
-   commit writes the archive again, readable by the group. Restart both services after changing
-   group membership. On a shared mount the two accounts must see the same group id.
+   website opens it to the directory's group; that group must be the shared one, so run the
+   `install` line for an existing directory too. When it starts with the setting on, the website
+   also opens the archives of reviews that are still waiting or running, and no others. So turn
+   the setting on and restart the website before the worker starts under its own account: a worker
+   that takes a job it cannot read the archive of fails it as `snapshot_invalid`. If
+   `SNAPSHOT_DIR` changes too, move its archives along or let those reviews finish first. Restart
+   both services after changing group membership. On a shared mount the two accounts must see the
+   same group id.
 
 6. Optional: Hermes agents (project agents and personal agents). Follow
    [deploy/hermes/README.md](deploy/hermes/README.md) on the agent host, then set the
@@ -598,26 +621,37 @@ Notes from a first install on a small Linux machine:
   checks that start the app.
 - Only one worker may use a jobs directory. The worker holds `worker.lock` in `LAB_JOBS_DIR`
   while it runs and refuses to start if another live worker holds it; a lock left by a crashed
-  worker is taken over. At start-up the worker removes only its own leftover containers
-  (label `bug-finder-worker`, plus unlabelled ones from versions before it) and its own stale
-  scratch directories in `LAB_WORK_DIR`. If Docker does not confirm a cleanup, the worker
-  reports itself not ready and retries until it can.
+  worker is taken over. The empty file `worker.lock.guard` beside it stays (the website and the
+  agent manager have such files too): the process that runs keeps it locked, which is how several
+  that start at the same moment are told apart. Delete it only when nothing runs. On a file system
+  that cannot lock files the log says so, and nothing may be started twice there.
+  At start-up, and every few minutes after that, the worker removes only
+  its own leftover containers and networks (label `bug-finder-worker`), and at start-up its own
+  stale scratch directories in `LAB_WORK_DIR`. Those of versions before that label may belong to
+  an older worker that still runs, so they are removed once they are two hours old, longer than
+  any job. If Docker does not confirm the cleanup of its own, the worker reports itself not ready
+  and retries until it can.
 - Only one website may use a database. The website holds `app.db.lock` (`fixture.db.lock` in
   fixture mode) next to the database while it runs, and a second one refuses to start, on any
   port, without touching anything; a lock left by a crashed website is taken over. A version from
-  before this lock does not hold it. Stop all old website and maintenance processes before opening
-  the database with the new store, as described under "Database upgrade for withdrawn verification".
-  A port conflict is not an upgrade guard: the new website opens and upgrades the database before
-  it attempts to bind the port, and old writers on another port may not be detected at all.
+  before this lock does not hold it. Stop all old website and maintenance processes before you
+  start a new version, as described under "Database upgrade for withdrawn verification". A port
+  conflict is not an upgrade guard: the new website opens and upgrades the database before it
+  attempts to bind the port. If an old one still has the port, the new one then gives up without
+  ending an answer or a review; the old one works on until it is stopped, what it still stores is
+  kept and shown, and it cannot be started on that database again. On another port both run, and
+  the new one leaves an answer that an agent is giving to the old one alone.
 - Live mode needs `ALLOWED_GITHUB_LOGINS`: the invite list, or `*` to let any GitHub account
   sign in. Read [docs/testers.md](docs/testers.md) before inviting people.
 - A live database belongs to one GitHub instance. The first live start records
   `GITHUB_API_BASE_URL` in it, and the website refuses to start if the setting later names
   another instance, because GitHub account ids are only unique within one instance. Moving to
   another instance needs a new `DATA_DIR`. A database from a version before this check has no
-  instance on record and takes the address of its first live start on the new version. If you
-  are upgrading and changing the GitHub address, start the new version once with the old
-  address first; otherwise the old accounts are taken to belong to the new instance.
+  instance on record, so nothing says whose its accounts are: everybody signs in once more, and
+  an account is only given to someone with the same id and the same login. Whoever has changed
+  their login since is refused until the operator, who knows that the site never used another
+  instance, confirms all accounts with `node --env-file=.env src/github/confirm-instance.ts`. The
+  same command corrects a wrong address on record while nobody has signed in with it.
 
 ### Environment variables
 
@@ -637,7 +671,7 @@ Every value in `.env.example` is a placeholder.
 | `GITHUB_APP_SLUG`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | website | The GitHub App. Required in live mode |
 | `GITHUB_API_BASE_URL`, `GITHUB_WEB_BASE_URL` | website | Only for GitHub Enterprise. Must be `https://`; plain `http://` is only accepted for a loopback address. The API address cannot change once a live database has used it |
 | `ALLOWED_GITHUB_LOGINS` | website | Invite list: comma-separated GitHub user names. Only these accounts can sign in, and the sessions of an account that is off the list are refused. `*` on its own lets any GitHub account sign in. Required in live mode: an empty list is refused, it never means everyone |
-| `APPROVED_REPOS` | website | Comma-separated `owner/name` list. Only these can be reviewed. `*` on its own means any repository the GitHub App is installed on and the signed-in account can read; it needs `ALLOWED_GITHUB_LOGINS` to be a list of names. On first sight a listed name is bound to the repository id of the oldest existing project with that name, or, if there is none, to the repository it is seen with. If the name later belongs to a different repository, that one is refused until you run `node --env-file=.env src/github/forget-approval.ts owner/name` |
+| `APPROVED_REPOS` | website | Comma-separated `owner/name` list. Only these can be reviewed. `*` on its own means any repository the GitHub App is installed on and the signed-in account can read; it needs `ALLOWED_GITHUB_LOGINS` to be a list of names. When the site starts, a listed name is bound to the repository id of the oldest existing project with that name, or, if there is none, on first sight to the repository it is seen with. (A version before these bindings may already have replaced the name of a project whose repository was renamed; such a name is bound to the next repository seen with it.) If the name later belongs to a different repository, that one is refused until you run `node --env-file=.env src/github/forget-approval.ts owner/name` |
 | `MAX_SNAPSHOT_BYTES` | website | Largest snapshot download accepted |
 | `LAB_URL` | website | Base URL of the lab worker. Required in live mode |
 | `LAB_SHARED_SECRET` | both | At least 32 characters. Both the live website and the worker refuse to start with a shorter one. Not needed in fixture mode |
@@ -697,11 +731,14 @@ Every value in `.env.example` is a placeholder.
   (a startup log tail, logged lines) and source lines kept by a check go through one shared
   redactor (`src/lab/redact.ts`) that removes values after secret-like names, credentials in
   URLs, authorization values, cookie values, tokens in known formats, long token-like strings
-  and email addresses. A line cited by a source check also loses every quoted text that is not a
-  name, a route, a plain address, a version or a fixed word, and the model's text about it loses
-  the same values. It is conservative but pattern based: a secret in an unusual shape (an
-  ordinary word after "password", an unquoted value in a comment) can still get through, so
-  checks prefer a file and line or a count to raw text.
+  and email addresses. A line cited by the cookie rules keeps only the shape of the call: names in
+  the code, the cookie's name, its options and attributes. A line cited by the model review loses
+  every quoted text that is not a name, a route, a plain address, a version or a fixed word, and
+  the model's text about it loses the same values. Of an app that did not start, only the lines
+  that read as an error are kept, and every kept line of output loses its quoted texts and the
+  words with digits in them. Except for the cookie rules this is pattern based: a secret in an
+  unusual shape (an ordinary word after "password", an unquoted value in a comment) can still get
+  through, so checks prefer a file and line or a count to raw text.
 - A project agent or personal agent is named by the website from ids it has already
   authorized, never from anything a user sent. The agent manager can only create a home with such a name from the
   operator's template; neither the browser nor an agent can choose a path, a command, a
@@ -726,15 +763,21 @@ Every value in `.env.example` is a placeholder.
 - A source finding is only shown as no longer flagged when the review read its file in full. A
   symbolic link to a directory or out of the repository, and files that `.gitattributes` keeps out of
   GitHub's archives (`export-ignore`), can hide any file, so in a repository with them source
-  findings stay open unless the pattern names one source file. A `.gitattributes` that also keeps
-  itself out of the archive cannot be noticed: files it hides then look deleted.
-- A finding that has been observed on more than about 60 different commits can no longer be
-  resolved automatically, because commit relations are only computed for a bounded set.
-- Old snapshots are not cleaned up yet.
+  findings stay open unless the pattern names one source file. Before a review closes a source
+  finding because it did not flag it, the website also asks GitHub whether the archive may have
+  been made without the file. While GitHub cannot say, the finding stays open.
+- At most 60 questions about commits and files go to GitHub each time a review is recorded. What
+  is left, or was not answered, is asked again later, so a finding can stay open for some minutes
+  (up to a day after repeated failures) although a newer commit passed.
+- Each review has a snapshot archive of its own, which the website removes when the review ends, or
+  at its next start after a crash. Archives from earlier versions and unfinished downloads
+  (`.download-*.part`) stay in `SNAPSHOT_DIR`: another website may be using them. Delete them by
+  hand while no website that uses the directory has a review waiting or running.
 - Only one application stack is supported by the assertion checks.
 - The session-cookie check gives a verdict only when the page the sign-in leads to (its
   redirect target, else `/`) accepts the request with the sign-in's cookies and turns it away
-  without them. An app that signs in without such a page gets no verdict.
+  without them. An app that signs in without such a page gets no verdict, and neither does one
+  that locks the account, or refuses further sign-ins, after a single wrong password.
 - The input-logging check reads only what the app prints to stdout and stderr, at most 256 KB.
   Log files written to disk, logs sent to other services and stored data are not examined, and
   an app that prints more than that ends with no verdict unless an entry was already found.
@@ -742,12 +785,12 @@ Every value in `.env.example` is a placeholder.
   encoding (base64, for example) of what users type, or only a piece of it that holds neither
   marker and is shorter than 24 characters. Such an app passes: a pass says that the markers were
   not in the captured output, not that user content is never logged.
-- The input-logging check gives no verdict for an app with a declared sign-in whose first
-  declared route takes posts from anyone and whose landing page is public, or which sends a
-  stranger to a page other than the declared sign-in path with the same kind of redirect a
-  signed-in post gets. A route that always redirects to the sign-in path (a sign-up form, for
-  example) counts as not accepted. Without a declared sign-in nothing is confirmed: a post
-  that is answered with a success or a redirect counts as processed.
+- The input-logging check gives no verdict for an app with a declared sign-in and a public
+  landing page whose first declared route takes posts from anyone, refuses the lab's short fixed
+  text, or sends a stranger to a page other than the declared sign-in path with the same kind of
+  redirect a signed-in post gets. A route that always redirects to the sign-in path (a sign-up
+  form, for example) counts as not accepted. Without a declared sign-in nothing is confirmed: a
+  post that is answered with a success or a redirect counts as processed.
 - The input-logging check passes an app only when the app finished on its own: after the last
   response the lab makes it stop listening and gives it ten seconds to complete whatever it
   still has scheduled. An app that has not finished by then (one with a repeating timer or a

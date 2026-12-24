@@ -8,6 +8,8 @@ import type { AppConfig } from './config.ts';
 import type { Clock } from './core/clock.ts';
 import { systemClock } from './core/clock.ts';
 import type { AgentDirectory, AssistantService, AuthService, GitHubProvider, LabAdapter, ModelClient, PersonalAgentService, ReviewService, StatsService, Store } from './core/ports.ts';
+import { holderGone } from './core/process-lock.ts';
+import type { LockProbe } from './core/process-lock.ts';
 import type { LabEngine } from './lab/ports.ts';
 import { openStore } from './db/index.ts';
 import { createAuthService } from './auth/index.ts';
@@ -61,7 +63,9 @@ export interface Services {
   labEngine: LabEngine | null;
   /**
    * Takes up what an earlier process of the site left unfinished: its runs on the agent host are
-   * stopped and cleaned up, and the in-process lab runs its interrupted jobs again. Not done by
+   * stopped and cleaned up, reviews it was submitting are submitted again with the next sync, and
+   * the in-process lab runs its interrupted jobs again. Findings an earlier version recorded by
+   * another rule are brought in line with their evidence. Not done by
    * composing the services, because done beside another site that still runs it would hit that
    * one's live work. src/startup.ts calls it once that is ruled out, before the first request.
    */
@@ -82,6 +86,14 @@ export interface Services {
 /** Longest a stopping site waits for the agent host to confirm that a run was stopped and cleaned up. */
 export const AGENT_STOP_LIMIT_MS = 15_000;
 
+/**
+ * How long a starting site brings stored findings in line with their evidence before it answers
+ * its first request, and how long at each poll after that. A project whose turn has not come by
+ * the time its owner opens a page is done then (see requireAuth in src/web/context.ts).
+ */
+const SETTLE_AT_START_MS = 15_000;
+const SETTLE_PER_POLL_MS = 200;
+
 /** Replace real parts with fakes. Used by tests. */
 export interface ServiceOverrides {
   clock?: Clock;
@@ -95,12 +107,13 @@ export interface ServiceOverrides {
   trafficWriters?: TrafficWriter[];
 }
 
-export function composeServices(config: AppConfig, overrides: ServiceOverrides = {}): Services {
+/** `owner` is this process as its lock names it, and what that lock is judged by (src/startup.ts). */
+export function composeServices(config: AppConfig, overrides: ServiceOverrides = {}, owner?: { identity: string; probe?: LockProbe }): Services {
   const clock = overrides.clock ?? systemClock;
   const logger = overrides.logger ?? consoleLogger;
 
   fs.mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
-  const store = openStore({ path: config.databasePath, clock });
+  const store = openStore({ path: config.databasePath, clock, owner: owner?.identity });
 
   const auth = createAuthService({ config, store, clock, fetch: overrides.fetch });
   const github = overrides.github ?? createGitHubProvider({ config, store, clock, fetch: overrides.fetch });
@@ -136,7 +149,7 @@ export function composeServices(config: AppConfig, overrides: ServiceOverrides =
     overrides.agents !== undefined
       ? overrides.agents
       : config.mode === 'live' && config.hermes.baseUrl
-        ? createHermesAgents({ hermes: config.hermes, model: config.model, fetch: overrides.fetch, logger, runs: store })
+        ? createHermesAgents({ hermes: config.hermes, model: config.model, fetch: overrides.fetch, logger, runs: store, process: owner && { identity: owner.identity, gone: (other) => holderGone(other, owner.probe) } })
         : null;
   /** Aborted when the site stops, so that a question to the bare model does not hold that up. */
   const stopped = new AbortController();
@@ -184,6 +197,7 @@ export function composeServices(config: AppConfig, overrides: ServiceOverrides =
 
   let timer: NodeJS.Timeout | null = null;
   let ticking = false;
+  let catchingUp = false;
 
   return {
     config,
@@ -202,11 +216,21 @@ export function composeServices(config: AppConfig, overrides: ServiceOverrides =
     labEngine,
     start() {
       agents?.recover?.();
+      reviews.recover?.();
       labEngine?.start();
+      reviews.settleFindings?.({ budgetMs: SETTLE_AT_START_MS });
     },
     startPolling() {
       if (timer) return;
       timer = setInterval(() => {
+        reviews.settleFindings?.({ budgetMs: SETTLE_PER_POLL_MS });
+        // GitHub can take long to answer; the runs are followed meanwhile.
+        if (!catchingUp && reviews.catchUp) {
+          catchingUp = true;
+          void reviews.catchUp().finally(() => {
+            catchingUp = false;
+          });
+        }
         if (ticking) return;
         ticking = true;
         reviews.syncActiveRuns().finally(() => {

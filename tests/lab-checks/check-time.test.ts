@@ -8,7 +8,7 @@ import type { ModelClient } from '../../src/core/ports.ts';
 import { startCheckTime } from '../../src/lab/check-time.ts';
 import { createModelSourceReviewer } from '../../src/lab/checks/model-source-review.ts';
 import { checkRefKey } from '../../src/lab/contract.ts';
-import type { CheckRef, JobStatusV1 } from '../../src/lab/contract.ts';
+import type { CheckRef, CheckResultV1, JobStatusV1 } from '../../src/lab/contract.ts';
 import { createLabEngine } from '../../src/lab/engine.ts';
 import { runChecksInOrder } from '../../src/lab/executors/common.ts';
 import type { CheckHandler } from '../../src/lab/executors/common.ts';
@@ -16,8 +16,8 @@ import { createDockerExecutor } from '../../src/lab/executors/docker.ts';
 import type { DockerExecutor, DockerRunResult } from '../../src/lab/executors/docker.ts';
 import { runFixtureInputs } from '../../src/lab/executors/fixture.ts';
 import { createMemoryJobStore } from '../../src/lab/job-store.ts';
-import type { SourceReviewer } from '../../src/lab/ports.ts';
-import { makeTempDirs, ok, PROBE_PASS_LINE, stateDocker, TEST_DOCKER, writeProbeDir, writeSnapshot } from './docker-fakes.ts';
+import type { JobExecutor, SourceReviewer } from '../../src/lab/ports.ts';
+import { makeTempDirs, mountedAt, ok, PROBE_PASS_LINE, stateDocker, TEST_DOCKER, writeProbeDir, writeSnapshot } from './docker-fakes.ts';
 import { expectValidResult, makeContext, makeJob } from './helpers.ts';
 import { fakeWriters } from './traffic-helpers.ts';
 
@@ -76,6 +76,25 @@ describe('the time one check may use', () => {
     setTimeout(() => controller.abort(new Error('job stopped')), 20);
     await expect(runChecksInOrder(job, jobOf(60_000, controller.signal), handlers)).rejects.toThrow('job stopped');
   });
+
+  it('hands each result to the engine at once, so a later check that does not stop cannot lose it', async () => {
+    const job = makeJob({ repository: 'a/b', commitSha: 'a'.repeat(40), snapshotId: 'b'.repeat(64), checks: [CHECK_COOKIE_FLAGS_SOURCE, CHECK_MODEL_SOURCE_REVIEW] });
+    let release = (_result: CheckResultV1) => {};
+    const quick: CheckHandler = async (check) => ({ check, kind: 'source_review', outcome: 'nothing_flagged', summary: 'ok', reason: null, observations: [], duration_ms: 1 });
+    const stuck: CheckHandler = () => new Promise((resolve) => (release = resolve));
+    const handlers = new Map([[checkRefKey(CHECK_COOKIE_FLAGS_SOURCE), quick], [checkRefKey(CHECK_MODEL_SOURCE_REVIEW), stuck]]);
+    const executor: JobExecutor = { runner: 'fixture', modes: ['fixture'], supportedChecks: () => job.checks, execute: (request, ctx) => runChecksInOrder(request, ctx, handlers) };
+    const engine = createLabEngine({ executor, jobs: createMemoryJobStore(), workerId: 'lab-test', maxAttempts: 1, jobTimeoutMs: 60 });
+    engine.start();
+    try {
+      const { job_id } = engine.submit(job);
+      await expect.poll(() => engine.status(job_id)!.state, { timeout: 5000, interval: 5 }).toBe('complete');
+      expect(engine.status(job_id)!.results!.map((r) => r.outcome)).toEqual(['nothing_flagged', 'error']);
+    } finally {
+      release(await quick(CHECK_MODEL_SOURCE_REVIEW, startCheckTime(jobOf(60), 0)));
+      await engine.stop();
+    }
+  });
 });
 
 interface Fake {
@@ -85,6 +104,8 @@ interface Fake {
   probe?: DockerRunResult;
   /** The app never finishes by itself. */
   neverDrains?: boolean;
+  /** Commands that do not come back at all, not even when they are stopped. */
+  silent?: (args: string[]) => boolean;
   reviewer?: SourceReviewer;
 }
 
@@ -101,6 +122,7 @@ async function setup(checks: CheckRef[], fake: Fake, revision = 'team-notes/rev-
   let values: string[] = [];
   let password = '';
   const docker = stateDocker((args, opts) => {
+    if (fake.silent?.(args)) return new Promise(() => {});
     if (args[0] === 'run' && args.includes('-d')) password = args.find((a) => a.startsWith('LAB_SYNTHETIC_PASSWORD='))!.split('=')[1]!;
     if (args[0] === 'wait' && fake.neverDrains) return hangs(opts);
     if (args[0] === 'logs') return fake.logs?.(values, password, args, opts.signal) ?? ok('listening\n');
@@ -109,12 +131,12 @@ async function setup(checks: CheckRef[], fake: Fake, revision = 'team-notes/rev-
     const seen = { timeoutMs: opts.timeoutMs, endsInMs: endsAt - Date.now(), submissions: 0 };
     probes.push(seen);
     if (!args.includes('--inputs')) return undefined;
-    const plan = JSON.parse(readFileSync(path.join(args[args.indexOf('-v') + 1]!.replace(/:\/probe:ro$/, ''), 'inputs.json'), 'utf8')) as { submissions: Array<{ fields: Record<string, string> }> };
+    const plan = JSON.parse(readFileSync(path.join(mountedAt(args, '/probe'), 'inputs.json'), 'utf8')) as { submissions: Array<{ fields: Record<string, string> }> };
     values = plan.submissions.flatMap((s) => Object.values(s.fields));
     seen.submissions = plan.submissions.length;
     if (fake.probe) return fake.probe;
-    const { session, wrongPassword } = JSON.parse(PROBE_PASS_LINE);
-    return ok(JSON.stringify({ reachable: true, signIn: { status: 302, cookieCount: 1 }, signInSentAt: 1, session, wrongPassword, submissions: plan.submissions.map(() => ({ status: 303, toSignIn: false })), error: null }));
+    const { session, wrongPassword, signedInAgain } = JSON.parse(PROBE_PASS_LINE);
+    return ok(JSON.stringify({ reachable: true, signIn: { status: 302, cookieCount: 1 }, signInSentAt: 1, session, wrongPassword, signedInAgain, submissions: plan.submissions.map(() => ({ status: 303, toSignIn: false })), error: null }));
   });
   const snapshotDir = temps.make();
   const snapshotId = await writeSnapshot(snapshotDir, revision);
@@ -216,12 +238,57 @@ describe('a check that runs out of time costs the job no other result', () => {
     expect(status.results![1]!.summary).toContain('The output was incomplete');
   }, 15_000);
 
+  it('regression: a cleanup that Docker does not answer takes no more than its part, and no other app is started after it', async () => {
+    const status = await runJob(6000, MIXED, { silent: (args) => args[0] === 'rm' });
+    expect(status).toMatchObject({ state: 'complete', failure: null });
+    expect(status.results!.map((r) => r.outcome)).toEqual(['pass', 'error', 'nothing_flagged']);
+    expect(status.results![1]!.reason).toContain('of an earlier check of this review are gone');
+  }, 15_000);
+
+  it('regression: a leak it read is kept when Docker answers nothing after that', async () => {
+    let read = false;
+    const status = await runJob(6000, [CHECK_INPUT_NOT_LOGGED, CHECK_COOKIE_FLAGS_SOURCE], {
+      logs: (values) => ((read = true), ok(`saved ${values[0]}\n`)),
+      silent: () => read,
+    });
+    expect(status).toMatchObject({ state: 'complete', failure: null });
+    expect(status.results!.map((r) => r.outcome)).toEqual(['fail', 'nothing_flagged']);
+    expect(status.results![0]!.summary).toContain('The output was incomplete');
+  }, 15_000);
+
+  it.each([1000, 1500, 3000])('keeps every result of an app that never drains, in a job of %d ms', async (jobTimeoutMs) => {
+    const quiet = await runJob(jobTimeoutMs, MIXED, { neverDrains: true });
+    expect(quiet).toMatchObject({ state: 'complete', failure: null });
+    expect(quiet.results!.map((r) => r.outcome)).toEqual(['pass', 'error', 'nothing_flagged']);
+    const leaking = await runJob(jobTimeoutMs, MIXED, { neverDrains: true, logs: (values) => ok(`saved ${values[0]}\n`) });
+    expect(leaking.results!.map((r) => r.outcome)).toEqual(['pass', 'fail', 'nothing_flagged']);
+  }, 15_000);
+
   it('keeps a password it read when there is no time left to find out where it came from', async () => {
     const status = await runJob(4000, [CHECK_INPUT_NOT_LOGGED], {
       logs: (_values, password, args, signal) => (args.includes('--until') ? hangs({ timeoutMs: 30_000, ...(signal ? { signal } : {}) }) : ok(`config ${password}\n`)),
     });
     expect(status.results?.[0]?.observations.find((o) => o.key === 'sign-in-password')).toMatchObject({ status: 'violated', title: 'Synthetic password written to the logs' });
   }, 15_000);
+
+  it('regression: the source rules keep what they found when their time runs out between two files', async () => {
+    const dir = path.join(temps.make(), 'rev');
+    mkdirSync(dir);
+    for (const name of ['a.js', 'b.js', 'c.js']) writeFileSync(path.join(dir, name), "res.cookie('sid', id);\n");
+    const { executor, job } = await setup([CHECK_COOKIE_FLAGS_SOURCE], {}, path.relative(FIXTURE_REPOS_DIR, dir));
+    // The job goes on; only the part of this check is used up, once the first file has been read.
+    let reading = false;
+    let asked = 0;
+    const ctx = makeContext().ctx;
+    const results = await executor.execute(job, {
+      ...ctx,
+      onProgress: (p) => void (reading = p.phase === 'running cookie-flags-source'),
+      timeLeftMs: () => (reading && ++asked > 3 ? 0 : 60_000),
+    });
+    results.forEach(expectValidResult);
+    expect(results[0]).toMatchObject({ outcome: 'flagged', coverage: { complete: false, unreviewed_paths: ['b.js', 'c.js'] } });
+    expect(results[0]!.observations).toHaveLength(1);
+  });
 
   /** A model that answers after `ms`, or stops when it is told to, as the real client does. */
   const slowModel = (ms: number, content: string): ModelClient => ({

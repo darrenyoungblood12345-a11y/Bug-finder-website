@@ -2,15 +2,19 @@ import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 import { Worker } from 'node:worker_threads';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { MIGRATIONS, migrate } from '../../src/db/schema.ts';
 
+/** The version before the migration that rebuilds the findings table, and so that migration's index. */
+const BEFORE_REBUILD = MIGRATIONS.findIndex((sql) => sql.includes('CREATE TABLE findings_new'));
+
 function legacy(): Database.Database {
   const db = new Database(':memory:');
   db.pragma('foreign_keys = ON');
-  for (const sql of MIGRATIONS.slice(0, MIGRATIONS.length - 1)) db.exec(sql);
-  db.pragma(`user_version = ${MIGRATIONS.length - 1}`);
+  for (const sql of MIGRATIONS.slice(0, BEFORE_REBUILD)) db.exec(sql);
+  db.pragma(`user_version = ${BEFORE_REBUILD}`);
   return db;
 }
 
@@ -19,7 +23,7 @@ describe('findings migration', () => {
     const db = new Database(':memory:');
     try {
       for (const sql of MIGRATIONS.slice(0, 11)) db.exec(sql);
-      db.exec(MIGRATIONS[MIGRATIONS.length - 1]!);
+      db.exec(MIGRATIONS[BEFORE_REBUILD]!);
       db.exec(`INSERT INTO users VALUES ('u', NULL, 'user', 'User', 1, '2026');
         INSERT INTO projects VALUES ('p', 'u', 'fixture', 1, 'x/y', NULL, 'main', 'ok', NULL, '2026');
         INSERT INTO runs (id, project_id, user_id, mode, commit_sha, commit_summary, checks_requested, idempotency_key, snapshot_id, state, attempt, commit_relations, reconciled, created_at)
@@ -58,7 +62,7 @@ describe('findings migration', () => {
       db.transaction(() => {
         expect(() => migrate(db)).toThrow(/transaction/i);
         expect(db.prepare('SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name').all()).toEqual(before);
-        expect(db.pragma('user_version', { simple: true })).toBe(MIGRATIONS.length - 1);
+        expect(db.pragma('user_version', { simple: true })).toBe(BEFORE_REBUILD);
       })();
       expect(db.pragma('foreign_keys', { simple: true })).toBe(1);
     } finally { db.close(); }
@@ -72,7 +76,7 @@ describe('findings migration', () => {
       expect(() => migrate(db)).toThrow(/temporary schema/i);
       expect(db.prepare('SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name').all()).toEqual(before);
       expect(db.prepare('SELECT * FROM temp_findings').all()).toEqual([]);
-      expect(db.pragma('user_version', { simple: true })).toBe(MIGRATIONS.length - 1);
+      expect(db.pragma('user_version', { simple: true })).toBe(BEFORE_REBUILD);
     } finally { db.close(); }
   });
   it('rejects custom findings columns before changing schema or data', () => {
@@ -82,7 +86,7 @@ describe('findings migration', () => {
       const before = db.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name").all();
       expect(() => migrate(db)).toThrow(/unsupported.*findings.*schema/i);
       expect(db.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name").all()).toEqual(before);
-      expect(db.pragma('user_version', { simple: true })).toBe(MIGRATIONS.length - 1);
+      expect(db.pragma('user_version', { simple: true })).toBe(BEFORE_REBUILD);
       expect(db.pragma('foreign_keys', { simple: true })).toBe(1);
     } finally { db.close(); }
   });
@@ -95,12 +99,12 @@ describe('findings migration', () => {
     try {
       const initial = MIGRATIONS[0]!.replace('    UNIQUE (project_id, check_id, key),', `    UNIQUE (project_id, check_id, key)${constraint},`);
       db.exec(initial);
-      for (const sql of MIGRATIONS.slice(1, MIGRATIONS.length - 1)) db.exec(sql);
-      db.pragma(`user_version = ${MIGRATIONS.length - 1}`);
+      for (const sql of MIGRATIONS.slice(1, BEFORE_REBUILD)) db.exec(sql);
+      db.pragma(`user_version = ${BEFORE_REBUILD}`);
       const before = db.prepare('SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name').all();
       expect(() => migrate(db)).toThrow(/unsupported.*findings.*schema/i);
       expect(db.prepare('SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name').all()).toEqual(before);
-      expect(db.pragma('user_version', { simple: true })).toBe(MIGRATIONS.length - 1);
+      expect(db.pragma('user_version', { simple: true })).toBe(BEFORE_REBUILD);
     } finally { db.close(); }
   });
 
@@ -136,7 +140,7 @@ describe('findings migration', () => {
     } finally { db.close(); }
   });
   it('rereads the version under the write lock when another connection migrates', async () => {
-    const dir = mkdtempSync(join(process.env.TMPDIR!, 'migration-race-'));
+    const dir = mkdtempSync(join(tmpdir(), 'migration-race-'));
     const path = join(dir, 'db.sqlite');
     const db = new Database(path);
     for (const sql of MIGRATIONS.slice(0, 11)) db.exec(sql);
@@ -193,7 +197,7 @@ describe('findings migration', () => {
       db.exec("INSERT INTO sessions VALUES ('token', 'missing', 'csrf', 'now', 'later')");
       db.pragma('foreign_keys = ON');
       expect(() => migrate(db)).toThrow('Foreign key check failed');
-      expect(db.pragma('user_version', { simple: true })).toBe(MIGRATIONS.length - 1);
+      expect(db.pragma('user_version', { simple: true })).toBe(BEFORE_REBUILD);
       expect(db.pragma('foreign_keys', { simple: true })).toBe(1);
       expect(db.prepare("SELECT name FROM sqlite_schema WHERE name = 'custom_findings'").get()).toEqual({ name: 'custom_findings' });
       expect(db.prepare("SELECT name FROM sqlite_schema WHERE name = 'audit_versions'").get()).toBeUndefined();

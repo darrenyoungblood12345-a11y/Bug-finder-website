@@ -146,6 +146,61 @@ describe('going back to a worker from before the model use was counted', () => {
   });
 });
 
+/** A job file as the one release wrote it that kept the model use inside. */
+function writeInside(dir: string, job: Record<string, unknown> & { job_id: string }): string {
+  const file = path.join(dir, `${job.job_id}.json`);
+  fs.writeFileSync(file, JSON.stringify({ format: 1, ...job }));
+  return file;
+}
+
+describe('job files of the release that kept the model use inside', () => {
+  it('regression: this release makes them readable for an older worker when it starts, usage and lookup kept', async () => {
+    const dir = tempDir();
+    const done = finished();
+    const failed = finished({ job_id: 'job_rollback0002', seq: 1, request: makeRequest(), state: 'failed', results: null, failure: { code: 'timeout', message: 'Too long.' }, model_usage: [] });
+    for (const job of [done, failed]) expect(olderJobFile.safeParse(JSON.parse(fs.readFileSync(writeInside(dir, { ...job }), 'utf8'))).success).toBe(false);
+    const engine = engineOn(dir);
+    const { results: _results, model_usage: _usage, ...plain } = done;
+    expect(olderWorkerReads(dir)).toEqual([expect.objectContaining(plain), expect.objectContaining({ job_id: failed.job_id, state: 'failed' })]);
+    // Its status, its numbers and the lookup by key are what they were, now and after the next start.
+    for (const running of [engine, engineOn(dir)]) {
+      expect(running.status(done.job_id)).toMatchObject({ state: 'complete', model_usage: [USAGE] });
+      expect(running.status(failed.job_id)).toMatchObject({ state: 'failed', model_usage: [] });
+      expect(running.submit(done.request)).toMatchObject({ job_id: done.job_id, duplicate: true });
+    }
+  });
+
+  it('a file whose numbers cannot be read keeps its job', () => {
+    const dir = tempDir();
+    writeInside(dir, { ...finished(), model_usage: [{ model: 'x' }] });
+    const job = createFileJobStore(dir, { logger: quietLogger }).get('job_rollback0001');
+    expect(job?.state).toBe('complete');
+    expect(job).not.toHaveProperty('model_usage');
+    expect(olderWorkerReads(dir)).toHaveLength(1);
+  });
+
+  it('one that cannot be written again stays whole, is still read, and is tried at the next start', () => {
+    const dir = tempDir();
+    const file = writeInside(dir, { ...finished() });
+    const before = fs.readFileSync(file, 'utf8');
+    for (const refused of ['.model-usage', '.json']) {
+      const rename = fs.renameSync.bind(fs);
+      vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+        if (String(to).endsWith(refused)) throw new Error('simulated full disk');
+        rename(from, to);
+      });
+      const warnings: string[] = [];
+      const store = createFileJobStore(dir, { logger: { warn: (m) => warnings.push(m) } });
+      vi.restoreAllMocks();
+      expect(store.get('job_rollback0001')).toMatchObject({ state: 'complete', model_usage: [USAGE] });
+      expect(fs.readFileSync(file, 'utf8')).toBe(before);
+      expect(warnings).toEqual([expect.stringContaining('job_rollback0001')]);
+    }
+    expect(createFileJobStore(dir, { logger: quietLogger }).get('job_rollback0001')?.model_usage).toEqual([USAGE]);
+    expect(olderWorkerReads(dir)).toHaveLength(1);
+  });
+});
+
 describe('the model use kept next to a job file', () => {
   it('is read from inside a job file that still has it there', () => {
     const dir = tempDir();

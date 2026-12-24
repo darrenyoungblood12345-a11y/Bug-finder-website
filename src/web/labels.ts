@@ -1,5 +1,6 @@
 import type { CheckKind, CheckOutcome, CommitRelation, FindingEvent, FindingEventType, FindingKind, FindingStatus, Location, RunState } from '../core/types.ts';
 import type { ComparisonSideState, ObservationChange } from '../core/ports.ts';
+import { eventInvalidated } from '../reviews/history.ts';
 import { html } from './html.ts';
 import type { SafeHtml } from './html.ts';
 
@@ -81,10 +82,7 @@ export const FINDING_EVENT_LABELS: Record<FindingEventType, string> = {
   passed_unrelated_commit: 'Check passed on a commit that is not newer (not counted as a fix)',
 };
 
-/** Only an explicitly identified historical event is superseded; a run can contain multiple fixes. */
-export function eventInvalidated(event: FindingEvent, events: readonly FindingEvent[]): boolean {
-  return event.type === 'verified_fixed' && events.some((other) => other.type === 'verification_withdrawn' && other.findingId === event.findingId && other.projectId === event.projectId && other.detail.startsWith(`Audit withdrawal of verification event ${event.id}:`));
-}
+export { eventInvalidated };
 
 export function findingEventLabel(event: FindingEvent, events: readonly FindingEvent[]): string {
   return `${FINDING_EVENT_LABELS[event.type]}${eventInvalidated(event, events) ? ' (invalidated)' : ''}`;

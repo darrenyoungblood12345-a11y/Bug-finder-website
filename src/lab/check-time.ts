@@ -4,8 +4,8 @@ import type { ExecutionContext } from './ports.ts';
 export { stepTimeMs };
 
 /**
- * The time one check may use. A job has one time limit for all of its checks, and the engine
- * drops every result when it passes. So each check gets a part of what is left, and one that
+ * The time one check may use. A job has one time limit for all of its checks, and a check that is
+ * not done when it passes has no verdict. So each check gets a part of what is left, and one that
  * uses it up ends without a verdict of its own, with time left to clean up after it and to run
  * the checks that follow. What a check waits for takes its limit from `leftMs` (see stepTimeMs).
  */
@@ -14,6 +14,11 @@ export interface CheckTime {
   readonly signal: AbortSignal;
   /** Milliseconds until it is up. Infinity when the job has no known limit. */
   leftMs(): number;
+  /**
+   * Milliseconds left to stop the app and remove what the check created, which starts when the
+   * check is done or its time is up. A check does not wait longer than this for its cleanup.
+   */
+  cleanupMs(): number;
   /** Whether it is this time that is up. False when the job was stopped. */
   isUp(): boolean;
 }
@@ -37,6 +42,7 @@ export function startCheckTime(job: Pick<ExecutionContext, 'signal' | 'timeLeftM
   return {
     signal: AbortSignal.any([job.signal, up.signal]),
     leftMs,
+    cleanupMs: () => Math.max(0, jobLeftMs() - forLater),
     isUp: () => up.signal.aborted && !job.signal.aborted,
     end: () => clearTimeout(timer),
   };

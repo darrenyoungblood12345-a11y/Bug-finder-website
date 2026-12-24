@@ -1,5 +1,6 @@
 import { CHAT_LIST_LIMIT, MAX_CHAT_SEARCH, MAX_CHAT_TITLE } from '../../chats/index.ts';
-import type { Chat, ChatSummary } from '../../core/types.ts';
+import type { ChatPage } from '../../chats/exchanges.ts';
+import type { AssistantMessage, Chat, ChatSummary } from '../../core/types.ts';
 import { html } from '../html.ts';
 import type { SafeHtml } from '../html.ts';
 import { shortTime } from '../labels.ts';
@@ -48,6 +49,8 @@ export const NEW_CHAT_SLUG = 'new';
 export const NEW_CHAT_HINT = 'Type a question below, or pick a past chat from the list.';
 
 export const chatHref = (base: string, chatId: string): string => `${base}/chats/${chatId}`;
+/** The part of a chat with this message, opened at it. */
+export const messageHref = (chatAddress: string, messageId: string): string => `${chatAddress}?at=${messageId}#${messageId}`;
 /** Where a question for this chat is sent; for no chat, it starts a new one. */
 export const askAction = (base: string, chat: Chat | null): string => `${chatHref(base, chat ? chat.id : NEW_CHAT_SLUG)}/ask`;
 
@@ -56,7 +59,8 @@ const count = (n: number, one: string, many: string): string => `${n} ${n === 1 
 function listItem(view: ChatListView, chat: ChatSummary): SafeHtml {
   const current = view.current?.id === chat.id;
   const state = view.answering.has(chat.id) ? 'answering' : count(chat.messageCount, 'msg', 'msgs');
-  return html`<li><a class="chat-list__item${current ? ' chat-list__item--current' : ''}" href="${chatHref(view.base, chat.id)}"${current ? html` aria-current="true"` : ''}>
+  const address = chatHref(view.base, chat.id);
+  return html`<li><a class="chat-list__item${current ? ' chat-list__item--current' : ''}" href="${chat.match ? messageHref(address, chat.match) : address}"${current ? html` aria-current="true"` : ''}>
     <span class="chat-list__title">${chat.title}</span>
     <span class="chat-list__meta">${shortTime(chat.lastMessageAt)} · ${state}</span>
   </a></li>`;
@@ -102,6 +106,23 @@ export function chatRail(view: ChatListView): SafeHtml {
         : ''}
     </div>
   </nav>`;
+}
+
+/** Which part of the open chat its messages are. Left out: they are the whole chat. */
+export type ShownPart = Omit<ChatPage<unknown>, 'messages'>;
+
+/** The messages of the open chat as list items, with links to what comes before and after them. */
+export function withMoreMessages(chatAddress: string, part: ShownPart | undefined, items: SafeHtml[]): SafeHtml {
+  const more = (at: string | null | undefined, text: string) => (at ? html`<li class="conversation__more"><a href="${chatAddress}?at=${at}">${text}</a></li>` : '');
+  return html`${more(part?.earlier, 'Show earlier messages')}${items}${more(part?.later, 'Show later messages')}`;
+}
+
+export const NO_QUESTION_TEXT = 'The question this answers is not in this chat any more.';
+
+/** Tells of an answer that its question is not there. `messages` are shown together, and an answer always with its question. */
+export function lacksQuestion(messages: Pick<AssistantMessage, 'role' | 'turnId'>[]): (message: Pick<AssistantMessage, 'role' | 'turnId'>) => boolean {
+  const asked = new Set(messages.filter((m) => m.role === 'user').map((m) => m.turnId));
+  return (m) => m.role === 'assistant' && Boolean(m.turnId) && !asked.has(m.turnId);
 }
 
 /** The title of the open chat, with the forms that rename and delete it folded away beside it. */

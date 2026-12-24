@@ -6,7 +6,7 @@ import { code, fenced, inline } from '../../src/reviews/markdown.ts';
 import { noModelUsageLine } from '../../src/reviews/model-use.ts';
 import { collectProjectExport, collectRunExport, exportFileName, modelUsageLines, projectExportMarkdown, runExportMarkdown } from '../../src/reviews/export.ts';
 import type { RunExport } from '../../src/reviews/export.ts';
-import { ALL_CHECKS, C1, C2, C3, COOKIE, MODEL, SOURCE, cookieResult, scriptedLab, service, sourceResult, token, world } from './helpers.ts';
+import { ALL_CHECKS, C1, C2, C3, COOKIE, MODEL, SOURCE, cookieResult, scriptedLab, service, sourceResult, testEntry, token, world } from './helpers.ts';
 import type { Script } from './helpers.ts';
 
 const NOW = '2026-12-20T09:00:00.000Z';
@@ -484,6 +484,17 @@ describe('evidence', () => {
     expect(text).toContain('"status": 500');
     expect(text).toContain('"details": {');
   });
+
+  it('says how much of the text of an entry was looked for when it was not found', async () => {
+    const ctx = setup();
+    const result = cookieResult('fail');
+    const long = 'my card pin is 4711, please do not tell anybody about it';
+    result.observations[0]!.evidence = [testEntry(), testEntry({ text: long }), testEntry({ text: 'hi there', text_searched: false })];
+    const text = textOf(ctx, await review(ctx, C1, [result]));
+    expect(text).toContain('Written by m as New user. Marker and text not found in the captured output.\n');
+    expect(text).toContain('Written by m as New user. Marker and the first 24 characters of the text not found in the captured output (the rest was not looked for).\n');
+    expect(text).toContain('Written by m as New user. Marker not found in the captured output (the text was not looked for).\n');
+  });
 });
 
 describe('hostile text', () => {
@@ -671,7 +682,7 @@ describe('one statement per finding, by what the records say now', () => {
     expect(section(text, NOT_SETTLED)).toMatch(new RegExp(`Recorded 2026-12-19 12:01:00 UTC\\. State now: Verified fixed, by run \`${fixed.id}\``));
   });
 
-  it('says of a fix that rests on a result which is not evidence any more that it does, everywhere it is counted or shown', async () => {
+  it('does not count or show a fix that the evidence on record does not show, and says why', async () => {
     const ctx = setup();
     await review(ctx, C1, [cookieResult('fail')]);
     // As the first releases of the check stored a pass, and as the site of that time closed the finding with it.
@@ -683,19 +694,51 @@ describe('one statement per finding, by what the records say now', () => {
     ctx.w.store.addFindingEvent({ findingId: finding!.id, projectId: ctx.w.shop.id, runId: run.id, observationId: null, type: 'verified_fixed', detail: 'The check passed, so this is verified fixed.' });
     const skipped = await review(ctx, C2, [cookieResult('skipped')]);
 
-    const note = 'It no longer counts as evidence of a fix: run the check again on the newest commit to be sure.';
+    const why = 'its result does not show that the sign-in was confirmed';
     const text = textOf(ctx, run);
-    expect(settledCount(text)).toBe('1 verified fixed, 0 no longer flagged (1 of them on a result that no longer counts as evidence)');
-    expect(section(text, FIXES)).toContain(note);
-    expect(textOf(ctx, skipped)).not.toContain(note); // it has nothing to do with this finding
+    expect(settledCount(text)).toBe('0 verified fixed, 0 no longer flagged');
+    expect(section(text, FIXES)).toContain('None.');
+    const withdrawn = section(text, '## Withdrawn verification history')!.split('\n');
+    expect(withdrawn).toHaveLength(2);
+    expect(withdrawn[0]).toMatch(/Verified fixed \(invalidated\)\. The check passed, so this is verified fixed\..*It no longer counts as evidence of a fix/);
+    expect(withdrawn[1]).toMatch(new RegExp(`Verification withdrawn \\(not a new failure\\)\\. The recorded resolution is withdrawn: .*${why}`));
+    expect(textOf(ctx, skipped)).not.toContain(why); // it has nothing to do with this finding
     const project = projectText(ctx);
-    expect(project).toContain('1 verified fixed, 0 no longer flagged (1 of them on a result that no longer counts as evidence)');
-    expect(project).toMatch(/\*\*State now:\*\* Verified fixed, by run .*It no longer counts as evidence of a fix/);
+    expect(project).toContain('0 open, 1 verification required, 0 verified fixed, 0 no longer flagged');
+    expect(project).toMatch(/\*\*State now:\*\* Verification required$/m);
+    expect(project).toContain(why);
 
     const confirmed = await review(ctx, C3, [cookieResult('pass')]);
     expect(settledCount(textOf(ctx, confirmed))).toBe('1 verified fixed, 0 no longer flagged');
-    expect(textOf(ctx, run)).toContain(note); // superseded weak fixes remain qualified history
-    expect(projectText(ctx)).toContain(note); // historical events must also remain qualified
+    expect(textOf(ctx, run)).toContain('Verified fixed (invalidated)'); // superseded weak fixes remain qualified history
+    expect(projectText(ctx)).toContain('Verified fixed (invalidated)'); // historical events must also remain qualified
+    expect(projectText(ctx)).toMatch(/\*\*State now:\*\* Verified fixed, by run /);
+  });
+
+  it('gives a withdrawn fix its date and the state now, also once another review settled the finding', async () => {
+    const ctx = setup();
+    await review(ctx, C1, [cookieResult('fail')]);
+    const pass = cookieResult('pass');
+    pass.observations[0]!.evidence[0]!.data = { attributes: ['Path=/'] };
+    const run = await review(ctx, C2, [pass]);
+    const [finding] = ctx.w.store.listFindings(ctx.w.alex.id, ctx.w.shop.id);
+    // A second run that an earlier version named before this one: its fix is withdrawn with the other.
+    const named = await review(ctx, C2, [pass]);
+    for (const by of [named, run]) {
+      ctx.w.store.addFindingEvent({ findingId: finding!.id, projectId: ctx.w.shop.id, runId: by.id, observationId: null, type: 'verified_fixed', detail: 'The check passed, so this is verified fixed.' });
+      ctx.w.store.updateFinding(finding!.id, { status: 'verified_fixed', resolvedRunId: by.id });
+    }
+    await review(ctx, C2, [cookieResult('skipped')]);
+    const withdrawn = (by: Run) => section(textOf(ctx, by), '## Withdrawn verification history')!.split('\n').filter((line) => line.startsWith('- '));
+
+    expect(withdrawn(run)).toHaveLength(2);
+    for (const line of [...withdrawn(run), ...withdrawn(named)]) expect(line).toMatch(/ Recorded 2026-12-19 [0-9:]+ UTC\. State now: Verification required\.$/);
+    expect(withdrawn(named)).toHaveLength(1);
+    expect(section(textOf(ctx, named), NOT_SETTLED) ?? '').not.toContain('so this is verified fixed');
+
+    const confirmed = await review(ctx, C3, [cookieResult('pass')]);
+    expect(withdrawn(run)[1]).toContain('So the finding is not settled any more.');
+    for (const line of withdrawn(run)) expect(line).toContain(`State now: Verified fixed, by run \`${confirmed.id}\``);
   });
 
   it('follows the finding where older records moved it to this review without an event', async () => {

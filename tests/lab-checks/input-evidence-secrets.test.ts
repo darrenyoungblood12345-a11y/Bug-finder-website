@@ -78,7 +78,7 @@ describe('input-logging: stored log lines keep no cookie value or token', () => 
       probe: {
         reachable: true,
         signIn: { status: 302, cookieCount: 2, cookieNames: ['sid', 'connect.sid'] },
-        session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 },
+        session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, signedInAgain: { status: 302, page: 200 },
         submissions: submissions.map(() => ({ status: 201 })),
         error: null,
       },
@@ -96,11 +96,9 @@ describe('input-logging: stored log lines keep no cookie value or token', () => 
   });
 
   it('a piece of text made of rules or spaces is not taken for the entry', async () => {
-    const { leakNeedles } = await import('../../src/lab/checks/input-logging.ts');
-    const marker = 'bfm-0123456789abcdef';
-    const headMarker = 'bfm-01234567';
-    expect(leakNeedles({ marker, headMarker, text: '-'.repeat(40) })).toEqual([marker, headMarker]);
-    expect(leakNeedles({ marker, headMarker, text: 'I could not find my order history page' })).toContain('i could not find my orde');
+    const { textPieces } = await import('../../src/lab/checks/input-logging.ts');
+    expect(textPieces('-'.repeat(40)).pieces).toEqual([]);
+    expect(textPieces('I could not find my order history page').pieces).toContain('i could not find my orde');
   });
 
   it('handles a long hostile line quickly', async () => {

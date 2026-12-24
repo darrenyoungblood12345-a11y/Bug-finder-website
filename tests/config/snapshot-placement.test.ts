@@ -131,6 +131,7 @@ describe('directory permissions with SNAPSHOT_SHARED_GROUP in live mode', () => 
   it('refuses a snapshot directory that is itself a link, and accepts one below a link', () => {
     const root = tempRoot();
     fs.mkdirSync(path.join(root, 'volume', 'snapshots'), { recursive: true });
+    fs.chmodSync(path.join(root, 'volume'), 0o755); // whatever the umask here
     fs.symlinkSync('volume/snapshots', path.join(root, 'link'));
     fs.symlinkSync('volume', path.join(root, 'mounted'));
     expectRefusedFor(path.join(root, 'data'), path.join(root, 'link'), /link is a link or not a directory/);

@@ -6,6 +6,7 @@ import type { JobStore, StoredJob } from './job-store.ts';
 import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
 import { isId, newId } from '../core/ids.ts';
+import { outOfTimeResult } from './checks/common.ts';
 
 export interface EngineLogger {
   info(msg: string): void;
@@ -98,6 +99,8 @@ interface RunningJob {
   recorded: boolean;
   /** Set when the grace after a timeout ran out and the executor still had not settled. */
   overdue: boolean;
+  /** The results the executor handed over so far, by their place in the request. */
+  finished: Map<number, CheckResultV1>;
 }
 
 function short(text: string, max: number): string {
@@ -126,19 +129,26 @@ function describeFirstIssue(issues: ReadonlyArray<{ path: PropertyKey[]; message
   return short(`${short(where, 100)}: ${short(issue.message, 200)}`, 400);
 }
 
-/** Returns why the executor's output is not acceptable, or null if it is. */
-function resultsProblem(request: JobRequestV1, output: unknown): { problem: string } | { results: CheckResultV1[] } {
+/** One result of the executor for the check at `index`, or why it is not acceptable. */
+function readResult(request: JobRequestV1, index: number, value: unknown): { problem: string } | { result: CheckResultV1 } {
+  const parsed = checkResultSchema.safeParse(value);
+  if (!parsed.success) return { problem: `result ${index} is not valid: ${describeFirstIssue(parsed.error.issues)}` };
+  const want = request.checks[index];
+  if (!want || checkRefKey(parsed.data.check) !== checkRefKey(want)) return { problem: `result ${index} is not for the requested check` };
+  return { result: parsed.data };
+}
+
+/** Returns why the executor's output is not acceptable, or its results if it is. */
+function readResults(request: JobRequestV1, output: unknown): { problem: string } | { results: CheckResultV1[] } {
   if (!Array.isArray(output)) return { problem: 'executor did not return a list' };
   if (output.length !== request.checks.length) {
     return { problem: `executor returned ${output.length} results for ${request.checks.length} checks` };
   }
   const results: CheckResultV1[] = [];
   for (let i = 0; i < output.length; i++) {
-    const parsed = checkResultSchema.safeParse(output[i]);
-    if (!parsed.success) return { problem: `result ${i} is not valid: ${describeFirstIssue(parsed.error.issues)}` };
-    const want = request.checks[i];
-    if (!want || checkRefKey(parsed.data.check) !== checkRefKey(want)) return { problem: `result ${i} is not for the requested check` };
-    results.push(parsed.data);
+    const read = readResult(request, i, output[i]);
+    if ('problem' in read) return read;
+    results.push(read.result);
   }
   return { results };
 }
@@ -253,6 +263,16 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
     const final = structuredClone(record);
     markFailed(final, code, message);
     return final;
+  }
+
+  /**
+   * The end of a job whose time is over: the checks that were done by then keep their results and
+   * the others get no verdict. Without any result the whole job failed.
+   */
+  function markTimedOut(record: StoredJob, finished: ReadonlyMap<number, CheckResultV1>): void {
+    if (finished.size === 0) return markFailed(record, 'timeout', `The job did not finish within ${jobTimeoutMs} ms.`);
+    const why = `The whole job has a time limit of ${jobTimeoutMs} ms, and it passed before this check was done.`;
+    markComplete(record, record.request.checks.map((check, i) => finished.get(i) ?? outOfTimeResult(check, why, 0)));
   }
 
   function fail(record: StoredJob, code: FailureCode, message: string): void {
@@ -378,7 +398,7 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
     }
 
     const controller = new AbortController();
-    const job: RunningJob = { record, controller, settled: Promise.resolve(), abandoned: false, timedOut: false, recorded: false, overdue: false };
+    const job: RunningJob = { record, controller, settled: Promise.resolve(), abandoned: false, timedOut: false, recorded: false, overdue: false, finished: new Map() };
     running = job;
     log.info(`job ${record.job_id} started (attempt ${record.attempt})`);
 
@@ -394,7 +414,9 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
         log.error(`job ${record.job_id} did not stop after its timeout; the worker reports not ready until it does`);
         if (job.recorded) return;
         job.recorded = true;
-        void persistFinal(finalFailed(record, 'timeout', `The job did not finish within ${jobTimeoutMs} ms.`));
+        const final = structuredClone(record);
+        markTimedOut(final, job.finished);
+        void persistFinal(final);
       }, Math.min(jobTimeoutMs, MAX_TIMEOUT_GRACE_MS));
     }, jobTimeoutMs);
 
@@ -409,6 +431,13 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
           return;
         }
         record.progress = parsed.data;
+      },
+      // Also after the time is up, for as long as the outcome is open: it is a finished result.
+      onResult(index: number, result: unknown) {
+        if (running !== job || job.recorded || job.abandoned) return;
+        const read = readResult(record.request, index, result);
+        if ('result' in read) job.finished.set(index, read.result);
+        else log.warn(`job ${record.job_id}: executor handed over an invalid result; ignored: ${read.problem}`);
       },
       // Kept in memory like progress: an interrupted attempt loses its counts, and the next starts anew.
       onModelUsage(usage: unknown) {
@@ -443,9 +472,9 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
           // The running record stays as it is: status shows it until the final state is durable.
           const final = structuredClone(record);
           if (job.timedOut) {
-            markFailed(final, 'timeout', `The job did not finish within ${jobTimeoutMs} ms.`);
+            markTimedOut(final, job.finished);
           } else if (outcome.ok) {
-            const checked = resultsProblem(record.request, outcome.output);
+            const checked = readResults(record.request, outcome.output);
             if ('results' in checked) {
               markComplete(final, checked.results);
             } else {

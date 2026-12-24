@@ -322,9 +322,9 @@ export function createFixtureExecutor(options: FixtureExecutorOptions = {}): Job
         [checkRefKey(CHECK_INPUT_NOT_LOGGED), async (_check, time) => runFixtureInputs(dir, writers, startupTimeoutMs, time, trafficDeadlineMs(jobMs, time.leftMs()))],
         [
           checkRefKey(CHECK_COOKIE_FLAGS_SOURCE),
-          async (_check, { signal }) => {
-            const read = await untilAborted(readSources(), signal);
-            return cookieFlagsSourceResult(read.files, { signal, omitted: read.omitted });
+          async (_check, time) => {
+            const read = await untilAborted(readSources(), time.signal);
+            return cookieFlagsSourceResult(read.files, { signal: ctx.signal, leftMs: time.leftMs, omitted: read.omitted });
           },
         ],
         [

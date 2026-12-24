@@ -61,13 +61,14 @@ describe('a session-cookie pass that does not show a confirmed session', () => {
     expect(compared(second, third)).toMatchObject({ change: 'not_evaluated', explanation: expect.stringContaining('cannot be called new') });
   });
 
-  it('leaves a finding it closed before as it is, until a confirmed result says more', () => {
+  it('no longer keeps a finding closed that it closed before, with the next run at the latest', () => {
     const { w, run, finding } = setup();
     run(C1, cookieResult('fail'));
     const old = run(C2, weakPass(), false);
     w.store.updateFinding(finding().id, { status: 'verified_fixed', resolvedRunId: old.id });
     run(C2, cookieResult('error'));
-    expect(finding()).toMatchObject({ status: 'verified_fixed', resolvedRunId: old.id });
+    expect(finding()).toMatchObject({ status: 'verification_required', resolvedRunId: null });
+    expect(eventsOf(w.store, w.alex.id, finding().id).at(-1)).toMatchObject({ type: 'verification_withdrawn', runId: old.id, detail: expect.stringContaining('does not show that the sign-in was confirmed') });
     const confirmed = run(C3, cookieResult('pass'));
     expect(finding()).toMatchObject({ status: 'verified_fixed', resolvedRunId: confirmed.id });
   });
@@ -91,7 +92,7 @@ describe('a session-cookie pass that does not show a confirmed session', () => {
           reachable: true,
           signIn: { status: 302, cookieCount: 1, withoutHttpOnly: httpOnly ? 0 : 1, cookies: [{ name: 'sid', valueLength: 43, attributes: ['Path=/'], unknownAttributes: 0, httpOnly, secure: false, sameSite: null }] },
           session: { target: 'redirect', withCookies: 200, withoutCookies: 302 },
-          wrongPassword: { status: 401, sameCookies: false, page: 302 },
+          wrongPassword: { status: 401, sameCookies: false, page: 302 }, signedInAgain: { status: 302, page: 200 },
           error: null,
         },
         startupTimeoutMs: 1000,

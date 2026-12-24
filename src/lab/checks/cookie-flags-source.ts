@@ -4,6 +4,9 @@ import type { CheckResultV1, ObservationV1 } from '../contract.ts';
 import type { SourceFile } from '../ports.ts';
 import { redactText, redactWindow } from '../redact.ts';
 import { clipText, elapsedMs, EXPORT_IGNORE_NOTE, isExportIgnore, noVerdictResult, omittedCoverage, plainText, sourceCoverage } from './common.ts';
+import { cookieLineShapes } from './cookie-line.ts';
+import type { LineShape } from './cookie-line.ts';
+import { MAX_FAILED_REGEX_SCANS_PER_LINE, regexEnd, regexMayStartAt } from './regex-literal.ts';
 
 const KIND = 'source_review' as const;
 const SOURCE_EXTENSIONS = ['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.jsx', '.tsx'];
@@ -36,8 +39,6 @@ export const MAX_LINE_CHARS = 2_000;
 const STATEMENT_MAX_CHARS = 4_000;
 /** Characters after `.cookie(` looked at to find its arguments. */
 const CALL_MAX_CHARS = 2_000;
-/** Regex-literal scans on one line that may run to the end of the line without finding the closing slash. */
-const MAX_FAILED_REGEX_SCANS_PER_LINE = 8;
 /**
  * Lexing reads every character once, and a line is part of the statement or call window of at
  * most a few neighbouring lines, so that reading is a small multiple of the source size. Reading
@@ -78,12 +79,6 @@ const HTTPONLY_TRUE = /\bhttpOnly['"]?\s*:\s*true\b/i;
 const HTTPONLY_FALSE = /\bhttp_?only['"]?\s*[:=]\s*false\b/i;
 const COOKIE_CALL = /\.cookie\s*\(/g;
 
-/** Characters after which a slash starts a regular expression, not a division. */
-const REGEX_AFTER_CHAR = new Set('(,=:[!&|?{};+-*%<>~^'.split(''));
-/** Words after which a slash starts a regular expression. */
-const REGEX_AFTER_WORD = new Set(['return', 'typeof', 'case', 'in', 'of', 'do', 'else', 'void', 'delete', 'throw', 'new', 'yield', 'await', 'instanceof']);
-const WORD_CHAR = /[A-Za-z0-9_$]/;
-
 interface StringLiteral {
   /** The literal with its quotes. */
   text: string;
@@ -109,40 +104,6 @@ function templateEnd(line: string, from: number): number {
   for (let j = from; j < line.length; j++) {
     if (line[j] === '\\') j++;
     else if (line[j] === '`') return j;
-  }
-  return -1;
-}
-
-/** Whether a slash at `index` can start a regular expression, judged from what comes before it. */
-function regexMayStartAt(line: string, index: number): boolean {
-  let k = index - 1;
-  while (k >= 0 && (line[k] === ' ' || line[k] === '\t')) k--;
-  if (k < 0) return true;
-  const ch = line[k] as string;
-  // `i++ / 2` and `i-- / 2` divide.
-  if ((ch === '+' || ch === '-') && line[k - 1] === ch) return false;
-  if (REGEX_AFTER_CHAR.has(ch)) return true;
-  // Just after a block comment that closed on this line.
-  if (ch === '/' && line[k - 1] === '*') return true;
-  if (!WORD_CHAR.test(ch)) return false;
-  let start = k;
-  while (start > 0 && k - start < 12 && WORD_CHAR.test(line[start - 1] as string)) start--;
-  return REGEX_AFTER_WORD.has(line.slice(start, k + 1));
-}
-
-/** Index just past a regular expression literal that starts at `index`, or -1 if it does not close on this line. */
-function regexEnd(line: string, index: number): number {
-  let inClass = false;
-  for (let j = index + 1; j < line.length; j++) {
-    const ch = line[j];
-    if (ch === '\\') j++;
-    else if (inClass) inClass = ch !== ']';
-    else if (ch === '[') inClass = true;
-    else if (ch === '/') {
-      let end = j + 1;
-      while (end < line.length && /[a-z]/.test(line[end] as string)) end++;
-      return end;
-    }
   }
   return -1;
 }
@@ -505,42 +466,15 @@ const RULE_TEXT: Record<CookieRule, { title: string; observed: (where: string) =
 
 const NOT_RUN = ' This is a suspicion from reading the source; the code was not run, so it is not an observed failure.';
 
-/** Quoted text of a flagged line that says how a cookie is set, and holds no value. */
-const COOKIE_WORD = /^(?:set-cookie|lax|strict|none|\/|\[redacted\])$/i;
-const COOKIE_ATTRIBUTE_PART = /^(?:path|domain|expires|max-age|samesite|secure|httponly|partitioned|priority)(?:=.*)?$/i;
-const COOKIE_PAIR_WITHOUT_VALUE = /^[A-Za-z0-9_.$\-{}]+=(?:\[redacted\]|\$\{[^{}]*\}|\.)*$/;
-const LITERAL_IN_LINE = /(\.cookie\s{0,20}\(\s{0,20})?(?:"((?:\\.|[^"\\])*)("|$)|'((?:\\.|[^'\\])*)('|$)|`((?:\\.|[^`\\])*)(`|$))/g;
-
-/**
- * Every flagged line sets a cookie, so any quoted text left in it may be the cookie's value in a
- * shape the shared redactor does not know. Only the cookie's name in `.cookie(name, ...)` and
- * text that describes the cookie are kept; the file and line lead to the rest.
- */
-function hideOtherLiterals(line: string): { text: string; count: number } {
-  let count = 0;
-  const text = line.replace(LITERAL_IN_LINE, (whole, call: string | undefined, a?: string, _a?: string, b?: string, _b?: string, c?: string) => {
-    const inner = (a ?? b ?? c ?? '').trim();
-    const parts = inner.split(';').map((part) => part.trim());
-    const describesCookie = COOKIE_WORD.test(inner) || parts.every((part) => part === '' || COOKIE_ATTRIBUTE_PART.test(part) || COOKIE_PAIR_WITHOUT_VALUE.test(part));
-    if (call !== undefined || describesCookie || /^(?:\$\{[^{}]*\}\s*)+$/.test(inner)) return whole;
-    count++;
-    const q = whole[0] as string;
-    return `${q}[redacted]${whole.length > 1 && whole.endsWith(q) ? q : ''}`;
-  });
-  return { text, count };
-}
-
-function toObservation(hit: CookieRuleHit, key: string): ObservationV1 {
+function toObservation(hit: CookieRuleHit, shape: LineShape, key: string): ObservationV1 {
   const filePath = plainText(hit.path);
   const where = `Line ${hit.line} of ${clipText(filePath, 300)}`;
-  // The flagged line is repository text: hard-coded values in it are removed before it is kept.
-  let hidden = 0;
-  const redacted = redactWindow(hit.text.trim(), EXCERPT_MAX, (window) => {
-    const known = redactText(window, 'source');
-    const rest = hideOtherLiterals(known.text);
-    hidden = rest.count;
-    return { ...known, text: rest.text };
-  });
+  // Values are taken out by where they stand in the code; the shared redactor then looks for known shapes in what is left.
+  const redacted = redactWindow(shape.text, EXCERPT_MAX, (window) => redactText(window, 'source'));
+  const removed: string[] = [];
+  if (shape.cookieValues > 0) removed.push(`${shape.cookieValues} cookie value${shape.cookieValues === 1 ? '' : 's'}`);
+  if (shape.others > 0) removed.push(`${shape.others} other value${shape.others === 1 ? '' : 's'} written in the line`);
+  if (shape.comments > 0) removed.push('a comment');
   const excerpt = clipText(plainText(redacted.text), EXCERPT_MAX);
   return {
     key,
@@ -558,15 +492,20 @@ function toObservation(hit: CookieRuleHit, key: string): ObservationV1 {
         type: 'source_excerpt',
         summary: clipText(`${filePath}, line ${hit.line}`, 500),
         data: { path: clipText(filePath, 400), line: hit.line, text: excerpt },
-        redactions: [...redacted.redactions, ...(hidden > 0 ? [`${hidden} other quoted value${hidden === 1 ? '' : 's'} in the line`] : [])],
+        redactions: [...removed, ...redacted.redactions],
       },
     ],
   };
 }
 
 export interface CookieFlagsSourceOptions {
-  /** Stops the review: the returned promise rejects with the signal's reason. */
+  /** The job was stopped: the returned promise rejects with the signal's reason. */
   signal?: AbortSignal;
+  /**
+   * Milliseconds this check has left. At 0 it reads no further file and reports what it found in
+   * the ones it did read, with the others named as not reviewed.
+   */
+  leftMs?: () => number;
   /** Paths the snapshot reader left out (too large, binary, over the source budget). */
   omitted?: ReadonlyArray<{ path: string; reason?: string }>;
   /** Characters of call arguments that may be read across all files. Default: see CALL_SCAN_BASE_CHARS. */
@@ -584,6 +523,7 @@ export async function cookieFlagsSourceResult(files: readonly SourceFile[], opti
   const throwIfAborted = () => {
     if (signal?.aborted) throw signal.reason ?? new DOMException('The review was aborted.', 'AbortError');
   };
+  const timeIsUp = () => (options.leftMs?.() ?? 1) <= 0;
   throwIfAborted();
   const sources = files.filter((file) => isSourceCodePath(file.path));
   const omitted = options.omitted ?? [];
@@ -605,6 +545,8 @@ export async function cookieFlagsSourceResult(files: readonly SourceFile[], opti
 
   const budget = newScanBudget(sources.reduce((sum, file) => sum + file.content.length, 0), options.callScanChars);
   const hits: CookieRuleHit[] = [];
+  /** What may be stored of each hit's line. */
+  const shapes: LineShape[] = [];
   let longLines = 0;
   let filesWithLongLines = 0;
   let unclosedCommentFiles = 0;
@@ -612,6 +554,7 @@ export async function cookieFlagsSourceResult(files: readonly SourceFile[], opti
   let filesWithCallsNotRead = 0;
   let filesRead = 0;
   let outOfBudget = false;
+  let outOfTime = false;
   let pausedAt = 0;
   /** Files not read, or read only in part (a skipped long line, a call too long to read, a stop inside the file). */
   const unreviewed: string[] = [];
@@ -625,8 +568,17 @@ export async function cookieFlagsSourceResult(files: readonly SourceFile[], opti
       await pause();
       throwIfAborted();
     }
+    // Asked here and not learned from a timer, which cannot fire while files are being read.
+    if (timeIsUp()) {
+      outOfTime = true;
+      break;
+    }
     const scan = scanCookieRules(file, MAX_OBSERVATIONS - hits.length, budget);
     hits.push(...scan.hits);
+    if (scan.hits.length > 0) {
+      const byLine = cookieLineShapes(file.content, new Set(scan.hits.map((hit) => hit.line)));
+      shapes.push(...scan.hits.map((hit) => byLine.get(hit.line) as LineShape));
+    }
     if (scan.longLinesSkipped > 0) filesWithLongLines++;
     longLines += scan.longLinesSkipped;
     if (scan.unclosedComment) unclosedCommentFiles++;
@@ -664,6 +616,17 @@ export async function cookieFlagsSourceResult(files: readonly SourceFile[], opti
   const limitNote = limits.length > 0 ? ` ${limits.join(' ')}` : '';
 
   if (hits.length === 0) {
+    if (outOfTime) {
+      return noVerdictResult(
+        check,
+        KIND,
+        'error',
+        'The time for this check ran out, so it has no verdict.',
+        `${notFullyRead} of ${sources.length} JavaScript/TypeScript file(s) were not read in the time this check had, so no conclusion was drawn. ` +
+          'The operator of the lab can give jobs more time with LAB_JOB_TIMEOUT_MS.',
+        elapsedMs(started),
+      );
+    }
     if (outOfBudget) {
       // No suspicion and an unfinished read is not "nothing flagged".
       return noVerdictResult(
@@ -692,20 +655,22 @@ export async function cookieFlagsSourceResult(files: readonly SourceFile[], opti
 
   const observations: ObservationV1[] = [];
   const keys = new Set<string>();
-  for (const hit of hits) {
+  for (const [i, hit] of hits.entries()) {
     const base = observationKey(hit.path, hit.rule, hit.text);
     let key = base;
     for (let n = 2; keys.has(key); n++) key = `${base}-${n}`;
     keys.add(key);
-    observations.push(toObservation(hit, key));
+    observations.push(toObservation(hit, shapes[i] as LineShape, key));
   }
   const stopped = hits.length >= MAX_OBSERVATIONS;
-  const count = stopped || outOfBudget ? `at least ${hits.length}` : String(hits.length);
+  const count = stopped || outOfBudget || outOfTime ? `at least ${hits.length}` : String(hits.length);
   let shown = '';
   if (stopped) {
     shown = ` (the review stopped after the first ${MAX_OBSERVATIONS}${notFullyRead > 0 ? `, and ${notFullyRead} file(s) were not read` : ''})`;
   } else if (outOfBudget) {
     shown = ` (the review stopped early because the source needed more reading than this check allows; ${notFullyRead} of ${sources.length} file(s) were not fully read)`;
+  } else if (outOfTime) {
+    shown = ` (the time for this check ran out, and ${notFullyRead} of ${sources.length} file(s) were not read)`;
   }
   return {
     check: { id: check.id, version: check.version },

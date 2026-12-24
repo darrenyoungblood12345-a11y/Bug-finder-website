@@ -1,10 +1,10 @@
 import { NON_VERDICT_OUTCOMES, checkRefKey } from '../lab/contract.ts';
 import { CHECK_CATALOG, CHECK_INPUT_NOT_LOGGED, catalogTitle } from '../checks/catalog.ts';
+import { inputEvidence } from '../checks/input-evidence.ts';
 import type { CheckComparison, ComparisonSideState, ObservationChange, RunComparison, Store } from '../core/ports.ts';
 import type { CheckRef, CheckResultWithObservations, CommitRelation, Finding, ObservationWithEvidence, Run, RunReport } from '../core/types.ts';
-import { commitsNotBehind, evidenceReader, isUnconfirmedSession, observationPath, projectFinding, relationLookup, speaksFor, speaksForItem } from './ledger.ts';
+import { commitsNotBehind, evidenceReader, isUnconfirmedSession, observationPath, projectFinding, relationLookup, speaksFor, speaksForItem, whyUnproven } from './ledger.ts';
 import type { EvidenceReader, Relation } from './ledger.ts';
-import { inputEvidence } from './reconcile.ts';
 import { observationReliability, resultReliability } from './reliability.ts';
 import { clause, outcomeWords, relationWords, shortSha } from './text.ts';
 
@@ -92,6 +92,12 @@ function passedFor(result: CheckResultWithObservations, o: ObservationWithEviden
   return result.kind === 'assertion' ? speaksForItem(result, o, null) : result.outcome === 'pass' || o?.status === 'satisfied';
 }
 
+/** Why the result of one side called an item satisfied without having shown it; null when that is not so. */
+function whyUnprovenOn(side: Side, o: ObservationWithEvidence | null): string | null {
+  const unproven = side.result === null ? null : whyUnproven(side.result, o);
+  return unproven === null ? null : `the ${side.label} run (commit ${shortSha(side.run.commitSha)}) reported this item satisfied, but ${unproven}`;
+}
+
 function judge(
   base: Side,
   head: Side,
@@ -124,17 +130,24 @@ function judge(
       if (isUnconfirmedSession(baseResult, bObs)) {
         return { change: 'not_evaluated', explanation: `The head run reported this item, but the base run's pass on commit ${baseShort} does not show that the sign-in was confirmed, so it cannot be called new.` };
       }
+      const unproven = whyUnproven(baseResult, bObs);
+      if (unproven !== null) {
+        return { change: 'not_evaluated', explanation: `The head run reported this item. The base run on commit ${baseShort} called it satisfied, but ${unproven}, so it cannot be called new.` };
+      }
       return { change: 'not_evaluated', explanation: `The head run reported this item, but the base run on commit ${baseShort} did not evaluate it, so it cannot be called new.` };
     }
     return { change: 'new', explanation: `Reported on commit ${headShort} but not in the base run on commit ${baseShort}.` };
   }
   if (bObs?.status === 'violated') {
     if (!passedFor(headResult, hObs)) {
+      const unproven = whyUnproven(headResult, hObs);
       return {
         change: 'not_evaluated',
         explanation: isUnconfirmedSession(headResult, hObs)
           ? `The check passed in the head run on commit ${headShort}, but its result does not show that the sign-in was confirmed, so it does not count as evidence and is not a fix.`
-          : `The head run on commit ${headShort} did not provide reliable satisfied evidence for this item, so it is not a pass and not a fix.`,
+          : unproven !== null
+          ? `The head run on commit ${headShort} reported this item satisfied, but ${unproven}, so it does not count as evidence and is not a fix.`
+          : `The head run on commit ${headShort} did not report on this item, so it is not a pass and not a fix.`,
       };
     }
     // The input-logging check speaks for one item and only for what the lab submitted: say so.
@@ -179,7 +192,7 @@ function judge(
   });
   if (unreported.length > 0) {
     const reasons = unreported.map((s) => s.result?.checkId === CHECK_INPUT_NOT_LOGGED.id
-      ? `in the ${s.label} run (commit ${shortSha(s.run.commitSha)}) the check did not provide reliable satisfied evidence for this item`
+      ? whyUnprovenOn(s, s.label === 'base' ? bObs : hObs) ?? `in the ${s.label} run (commit ${shortSha(s.run.commitSha)}) the check did not report a satisfied observation for this item`
       : isUnconfirmedSession(s.result as CheckResultWithObservations, s.label === 'base' ? bObs : hObs)
       ? `the result of the ${s.label} run (commit ${shortSha(s.run.commitSha)}) does not show that the sign-in was confirmed`
       : `in the ${s.label} run (commit ${shortSha(s.run.commitSha)}) the check ${s.result?.outcome === 'pass' ? 'passed' : 'failed'} on other items without reporting on this one`);
@@ -272,7 +285,7 @@ export function compareReports(store: Store, baseReport: RunReport, headReport: 
       }
       if (finding && (change === 'fixed' || change === 'no_longer_flagged') && finding.status !== 'open' && finding.status !== 'verification_required') {
         const projection = projectFinding(store, reader, finding, lookup);
-        if (!projection.anchorsKnown || commitsNotBehind(projection, head.commitSha, lookup).length > 0 ||
+        if (!projection.commitsKnown || commitsNotBehind(projection, head.commitSha, lookup).length > 0 ||
             !projection.candidates.some(s => s.result.id === headSide.result?.id)) {
           const assertion = change === 'fixed';
           change = assertion ? 'passed_not_newer' : 'not_flagged_not_newer';

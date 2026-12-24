@@ -1,4 +1,5 @@
 import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
@@ -7,7 +8,7 @@ import { expect, it } from 'vitest';
 import { openStore } from '../../src/db/index.ts';
 
 it('serializes concurrent startup audits before either store is returned', async () => {
-  const dir = mkdtempSync(join(process.env.TMPDIR!, 'audit-race-'));
+  const dir = mkdtempSync(join(tmpdir(), 'audit-race-'));
   const path = join(dir, 'db.sqlite');
   const store = openStore({ path });
   store.close();

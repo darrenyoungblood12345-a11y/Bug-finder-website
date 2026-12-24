@@ -60,6 +60,7 @@ function install(world: World): Fake {
     idle: async () => undefined,
     stop: async () => undefined,
     history: (userId, chatId) => (chatId === undefined || chatId === chatIdOf(userId) ? (fake.conversations.get(userId) ?? []) : []),
+    page: (userId, chatId) => ({ messages: fake.history(userId, chatId), earlier: null, later: null, stored: fake.history(userId, chatId).length }),
     chats: (userId) => (fake.conversations.has(userId) ? [{ ...chatOf(userId), messageCount: fake.history(userId).length }] : []),
     chat: (userId, chatId) => (fake.conversations.has(userId) && chatId === chatIdOf(userId) ? chatOf(userId) : null),
     renameChat: (userId) => chatOf(userId),
@@ -195,7 +196,7 @@ describe('personal agent: the conversation', () => {
     expect([...body.matchAll(/<p class="conversation__meta"><strong>([^<]*)<\/strong>/g)].map((m) => m[1])).toEqual(['You', 'Your agent', 'Outage notice', 'From the records']);
     expect(body).toContain('2026-12-19 12:00:00 UTC');
     expect(body).toContain('Why &lt;img src=x onerror=1&gt;?');
-    expect(body).toContain('<div class="prewrap">&lt;script&gt;alert(1)&lt;/script&gt;\nSee ');
+    expect(body).toContain('<div class="prewrap" id="msg_00000000cccc">&lt;script&gt;alert(1)&lt;/script&gt;\nSee ');
     expect(withoutSiteScript(body)).not.toContain('<script');
     expect(body).not.toContain('<img');
     expect(body.split(`href="/runs/${RUN_ID}"`)).toHaveLength(2); // the second mention has no citation
@@ -362,11 +363,11 @@ describe('personal agent: the project of each cited record', () => {
       '&lt;b&gt;See&lt;/b&gt; [<a href="/runs/run_00000000aaaa">run_00000000aaaa</a>],\n[<a href="/findings/fnd_00000000bbbb">fnd_00000000bbbb</a>] &amp; [run_00000000dddd].';
     expect(linkCitations(content, citations).value).toBe(before);
     world.services.store.createChat({ userId: userIdOf(world, alex), projectId, title: 'A chat' });
-    world.services.assistant.history = () => [{ ...message('agent', content, citations), projectId }];
+    world.services.assistant.page = () => ({ messages: [{ ...message('agent', content, citations), projectId }], earlier: null, later: null, stored: 1 });
     const { body } = await alex.get(`/projects/${projectId}/assistant`);
     expect(body).toContain(`<li class="conversation__message conversation__message--agent" id="newest">
             <p class="conversation__meta"><strong>Your agent</strong> <span class="muted">2026-12-19 12:00:00 UTC</span></p>
-            <div class="prewrap">${before}</div>
+            <div class="prewrap" id="msg_00000000cccc">${before}</div>
           </li>`);
     expect(body).not.toContain(CITATION_NOTE);
   });
@@ -404,6 +405,7 @@ describe('personal agent: who answers', () => {
     ['no agent host', { ...FIXTURE, mode: 'live' }, 'Personal agents are not set up on this site: answers come straight from the records', 'records'],
     ['ready', READY, 'Your own personal agent is available. It covers all of your projects and keeps its memory for you alone.', 'agent'],
     ['pending', { ...READY, agent: 'pending' }, 'Your own personal agent will be set up when you ask your first question. It covers all of your projects', 'agent'],
+    ['unchecked', { ...READY, agent: 'unchecked' }, 'Your questions go to your own personal agent. Whether it can answer is checked when you ask; if it cannot, the records answer.', 'agent'],
     ['agent unavailable', { ...READY, available: false, agent: 'unavailable' }, `The agent host is reachable, but your personal agent is not ready. ${STILL_TRIED}`, 'doubtful'],
     ['gateway unavailable', { ...READY, available: false, agent: 'unavailable', gateway: false }, `Your personal agent looks unavailable right now. ${STILL_TRIED}`, 'doubtful'],
     ['pending behind an unavailable gateway', { ...READY, available: false, agent: 'pending', gateway: false }, `Your personal agent looks unavailable right now. ${STILL_TRIED}`, 'doubtful'],

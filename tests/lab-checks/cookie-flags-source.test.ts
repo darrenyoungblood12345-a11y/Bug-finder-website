@@ -244,6 +244,37 @@ describe('cookie-flags-source never hides code silently (regression)', () => {
     expect(rules(`res.cookie('sid', token, {\n${props}\n  httpOnly: true,\n});`)).toEqual([]);
   });
 
+  describe('regression: when the time of the check is up between two files', () => {
+    const flagged = { path: 'src/a.js', content: "res.cookie('sid', id);\n" };
+    const rest = ['src/b.js', 'src/c.js'].map((name) => ({ path: name, content: "res.cookie('other', id);\n" }));
+    /** Time for the first `files` files. */
+    const timeFor = (files: number) => () => (files-- > 0 ? 100 : 0);
+
+    it('keeps what it found and names every file it did not read', async () => {
+      const result = await cookieFlagsSourceResult([flagged, ...rest], { leftMs: timeFor(1) });
+      expectValidResult(result);
+      expect(result.outcome).toBe('flagged');
+      expect(result.observations.map((o) => o.location)).toEqual([{ type: 'source', path: 'src/a.js', line_start: 1, line_end: 1 }]);
+      expect(result.summary).toContain('at least 1 place(s)');
+      expect(result.summary).toContain('the time for this check ran out, and 2 of 3 file(s) were not read');
+      expect(result.coverage).toEqual({ complete: false, unreviewed_paths: ['src/b.js', 'src/c.js'], indeterminate: false });
+    });
+
+    it('has no verdict when it found nothing by then', async () => {
+      const clean = { path: 'src/a.js', content: 'const a = 1;\n' };
+      const result = await cookieFlagsSourceResult([clean, ...rest], { leftMs: timeFor(1) });
+      expectValidResult(result);
+      expect(result).toMatchObject({ outcome: 'error', observations: [], summary: 'The time for this check ran out, so it has no verdict.' });
+      expect(result.coverage).toBeUndefined();
+    });
+
+    it('is not affected when the time runs out after the last file, and still stops with the job', async () => {
+      const result = await cookieFlagsSourceResult([flagged, ...rest], { leftMs: timeFor(3) });
+      expect(result).toMatchObject({ outcome: 'flagged', coverage: { complete: true } });
+      await expect(cookieFlagsSourceResult([flagged], { signal: AbortSignal.abort(new Error('stopped')), leftMs: () => 0 })).rejects.toThrow('stopped');
+    });
+  });
+
   it('an already aborted signal rejects', async () => {
     await expect(cookieFlagsSourceResult([], { signal: AbortSignal.abort(new Error('gone')) })).rejects.toThrow('gone');
   });

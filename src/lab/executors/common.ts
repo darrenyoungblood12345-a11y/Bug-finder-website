@@ -4,14 +4,13 @@ import {
   CHECK_INPUT_NOT_LOGGED,
   CHECK_MODEL_SOURCE_REVIEW,
   CHECK_SESSION_COOKIE_HTTPONLY,
-  findCatalogEntry,
 } from '../../checks/catalog.ts';
 import { checkRefKey } from '../contract.ts';
-import type { CheckKind, CheckRef, CheckResultV1, JobRequestV1 } from '../contract.ts';
+import type { CheckRef, CheckResultV1, JobRequestV1 } from '../contract.ts';
 import type { ExecutionContext } from '../ports.ts';
 import { startCheckTime } from '../check-time.ts';
 import type { CheckTime } from '../check-time.ts';
-import { elapsedMs, noVerdictResult } from '../checks/common.ts';
+import { elapsedMs, kindOf, noVerdictResult, outOfTimeResult } from '../checks/common.ts';
 
 export const ALL_LAB_CHECKS: readonly CheckRef[] = [
   CHECK_SESSION_COOKIE_HTTPONLY,
@@ -29,12 +28,25 @@ export function abortError(signal: AbortSignal): unknown {
 
 /** Settles with `promise`, or rejects as soon as the signal aborts, whichever comes first. */
 export function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(abortError(signal));
+  if (signal.aborted) {
+    // Nobody waits for it any more, so its failure is nobody's either.
+    promise.catch(() => {});
+    return Promise.reject(abortError(signal));
+  }
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => reject(abortError(signal));
     signal.addEventListener('abort', onAbort, { once: true });
     promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
   });
+}
+
+/** Waits until `promise` settles, but no longer than `ms`. Never rejects. */
+export async function waitAtMost(promise: Promise<unknown>, ms: number): Promise<void> {
+  const settled = promise.then(() => {}, () => {});
+  if (!Number.isFinite(ms)) return settled;
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([settled, new Promise<void>((resolve) => (timer = setTimeout(resolve, ms)))]);
+  clearTimeout(timer);
 }
 
 /**
@@ -44,7 +56,7 @@ export function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promi
  * it stops listening, drops its connections, and is then left to finish whatever it still has
  * scheduled. A Node process ends by itself when nothing is left to run; the preload marks that
  * end with DRAINED_EXIT_CODE, but only when it can account for everything that could still have
- * printed (see DRAIN_PRELOAD). Output read to its end after such an exit is complete. An app
+ * printed (see drainPreload). Output read to its end after such an exit is complete. An app
  * that does not get there within DRAIN_WAIT_MS, or less when the check has less time left (a
  * repeating timer, a long batch), crashes, ends itself with process.exit(), or leaves anything
  * behind may have had more to print, so its output is not complete.
@@ -68,11 +80,12 @@ export const DRAIN_WAIT_MS = 10_000;
  *   thread, no native library loaded since the start, and no active handle (socket, pipe, child
  *   process, file watcher, message port, signal handler) besides those every process has. Its
  *   timer handles say nothing: Node and V8 use some themselves, so timers are tracked here;
- * - no child process is alive, also one that was handed over by a child that ended. In a
- *   container the app is process 1, and every other process ends with it;
+ * - no child process is alive. With `ownContainer` that is every process but the app and those
+ *   that started it, so also one that a child left behind when it ended: all of them end with
+ *   the container, and so with the app;
  * - nothing written to stdout or stderr is still waiting there.
  */
-const DRAIN_PRELOAD = `
+const drainPreload = (ownContainer: boolean) => `
 import { createHook } from 'node:async_hooks';
 import { readdirSync, readFileSync } from 'node:fs';
 import net from 'node:net';
@@ -133,8 +146,9 @@ if (isMainThread) {
 
   const childAlive = () => {
     if (process.platform !== 'linux') return false;
+    const parents = new Map();
     for (const name of readdirSync('/proc')) {
-      if (!/^[0-9]+$/.test(name) || Number(name) === process.pid) continue;
+      if (!/^[0-9]+$/.test(name)) continue;
       let stat;
       try {
         stat = readFileSync('/proc/' + name + '/stat', 'utf8');
@@ -143,9 +157,15 @@ if (isMainThread) {
         throw err;
       }
       const [state, parent] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-      if (state !== 'Z' && state !== 'X' && (process.pid === 1 || Number(parent) === process.pid)) return true;
+      if (state !== 'Z' && state !== 'X') parents.set(Number(name), Number(parent));
     }
-    return false;
+    if (!${ownContainer}) return [...parents.values()].includes(process.pid);
+    for (let pid = process.pid; parents.has(pid);) {
+      const parent = parents.get(pid);
+      parents.delete(pid);
+      pid = parent;
+    }
+    return parents.size > 0;
   };
   const passive = new Set(['loop', 'check', 'idle', 'prepare', 'timer', 'async']);
   const nothingLeft = () => {
@@ -199,8 +219,11 @@ if (isMainThread) {
 }
 `;
 
+const drainNodeArgs = (ownContainer: boolean): readonly string[] => ['--import', `data:text/javascript,${encodeURIComponent(drainPreload(ownContainer))}`];
 /** Arguments for `node`, before the app's script, that let the app be drained. */
-export const DRAIN_NODE_ARGS: readonly string[] = ['--import', `data:text/javascript,${encodeURIComponent(DRAIN_PRELOAD)}`];
+export const DRAIN_NODE_ARGS = drainNodeArgs(false);
+/** The same for an app that has a container to itself. The runtime image, or Docker, may put an init process before it. */
+export const CONTAINER_DRAIN_NODE_ARGS = drainNodeArgs(true);
 
 /** How long an app's output must stay the same before the input-logging check asks the app to finish. */
 export const OUTPUT_QUIET_MS = 500;
@@ -245,7 +268,8 @@ export async function readWhenQuiet<T>(
 
 /**
  * Runs the requested checks one after another, in request order, reporting progress. A check
- * whose time is up has no verdict; the others still run and keep theirs.
+ * whose time is up has no verdict; the others still run and keep theirs. Each result is handed
+ * over at once, so nothing that happens later in the job can lose it.
  */
 export async function runChecksInOrder(
   job: JobRequestV1,
@@ -265,10 +289,12 @@ export async function runChecksInOrder(
       result = handler ? await handler(check, time) : notOffered(check);
     } catch (err) {
       if (!time.isUp()) throw err;
-      result = outOfTime(check, elapsedMs(started));
+      const why = 'The check was stopped before the time limit of the whole job, so that the job keeps the results of its other checks.';
+      result = outOfTimeResult(check, why, elapsedMs(started));
     } finally {
       time.end();
     }
+    ctx.onResult?.(index, result);
     if (ctx.signal.aborted) throw abortError(ctx.signal);
     results.push(result);
   }
@@ -276,23 +302,6 @@ export async function runChecksInOrder(
   return results;
 }
 
-function kindOf(check: CheckRef): CheckKind {
-  return findCatalogEntry(check)?.kind ?? 'assertion';
-}
-
-function outOfTime(check: CheckRef, durationMs: number): CheckResultV1 {
-  return noVerdictResult(
-    check,
-    kindOf(check),
-    'error',
-    'The time for this check ran out, so it has no verdict.',
-    'The check was stopped before the time limit of the whole job, so that the job keeps the results of its other checks. ' +
-      'The operator of the lab can give jobs more time with LAB_JOB_TIMEOUT_MS.',
-    durationMs,
-  );
-}
-
 function notOffered(check: CheckRef): CheckResultV1 {
-  const kind = kindOf(check);
-  return noVerdictResult(check, kind, 'error', 'This lab does not run this check.', `The check ${checkRefKey(check)} is not offered by this lab, so it did not run.`, 0);
+  return noVerdictResult(check, kindOf(check), 'error', 'This lab does not run this check.', `The check ${checkRefKey(check)} is not offered by this lab, so it did not run.`, 0);
 }

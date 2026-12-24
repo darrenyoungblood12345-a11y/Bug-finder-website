@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EARLIER_CHAT_TITLE } from '../../src/chats/index.ts';
 import { NotFoundError } from '../../src/core/errors.ts';
 import { isId } from '../../src/core/ids.ts';
@@ -145,6 +145,34 @@ describe('chats', () => {
     expect(w.store.listChats(w.alice.id, w.aliceProject.id, { search: 'httponly' }).map((c) => c.id)).toEqual([shop.id]);
     // A search of the personal agent's chats does not reach into a project's.
     expect(found('again')).toEqual([]);
+
+    // It names the newest message with the text, and none when only the title has it.
+    const flag = personal(w, w.alice.id, other.id, 'the flag once more');
+    personal(w, w.alice.id, other.id, 'something else');
+    expect(w.store.listChats(w.alice.id, null, { search: 'FLAG' }).map((c) => [c.id, c.match])).toEqual([[other.id, flag.id], [cookies.id, undefined]]);
+    expect(w.store.listChats(w.alice.id, null).every((c) => c.match === undefined)).toBe(true);
+  });
+
+  it('reads the messages for a search only, not each time the chats are listed', () => {
+    const pragma = vi.spyOn(Database.prototype, 'pragma');
+    const w = world();
+    const db = pragma.mock.contexts[0] as Database.Database;
+    pragma.mockRestore();
+    const read: unknown[] = [];
+    db.function('lower', { deterministic: true }, (text) => {
+      read.push(text);
+      return String(text).toLowerCase();
+    });
+    const own = w.store.createChat({ userId: w.alice.id, projectId: null, title: 'One' });
+    const shop = w.store.createChat({ userId: w.alice.id, projectId: w.aliceProject.id, title: 'Two' });
+    personal(w, w.alice.id, own.id, 'a long story');
+    inProject(w, w.alice.id, w.aliceProject.id, shop.id, 'another one');
+
+    expect(w.store.listChats(w.alice.id, null).map((c) => c.id)).toEqual([own.id]);
+    expect(w.store.listChats(w.alice.id, w.aliceProject.id).map((c) => c.id)).toEqual([shop.id]);
+    expect(read).toEqual([]);
+    expect(w.store.listChats(w.alice.id, null, { search: 'story' })).toHaveLength(1);
+    expect(read).toContain('a long story');
   });
 
   it('renames and deletes only for the owner, and a deleted chat takes its messages along', () => {

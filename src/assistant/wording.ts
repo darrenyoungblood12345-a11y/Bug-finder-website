@@ -2,6 +2,7 @@ import { catalogTitle, findCatalogEntry } from '../checks/catalog.ts';
 import type { CheckComparison } from '../core/ports.ts';
 import type { CheckOutcome, CommitRelation, Run } from '../core/types.ts';
 import { NON_VERDICT_OUTCOMES } from '../lab/contract.ts';
+import type { Unconfirmed } from './shown.ts';
 
 export function shortSha(sha: string): string {
   return sha.slice(0, 7);
@@ -15,7 +16,7 @@ export function isNonVerdict(outcome: CheckOutcome): boolean {
   return NON_VERDICT_OUTCOMES.includes(outcome);
 }
 
-export function describeOutcome(outcome: CheckOutcome, reason: string | null): string {
+export function describeOutcome(outcome: CheckOutcome | Unconfirmed, reason: string | null): string {
   switch (outcome) {
     case 'pass':
       return 'passed';
@@ -25,6 +26,8 @@ export function describeOutcome(outcome: CheckOutcome, reason: string | null): s
       return 'flagged suspicions';
     case 'nothing_flagged':
       return 'flagged nothing';
+    case 'unconfirmed':
+      return 'reported a pass that does not count, because that version of the check could report one without proving it';
     default:
       return `did not produce a verdict (${outcome}${reason ? `: ${reason}` : ''})`;
   }

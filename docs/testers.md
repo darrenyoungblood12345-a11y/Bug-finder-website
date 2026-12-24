@@ -42,7 +42,8 @@ Changing either list needs a restart of the website.
 
 - Reviews queue. One model server answers one request at a time, and the lab runs a bounded
   number of jobs.
-- Snapshots and reports accumulate in `DATA_DIR`; old snapshots are not cleaned up yet.
+- Reports accumulate in `DATA_DIR`. A snapshot is removed when its review ends; those from earlier
+  versions stay.
 - To remove a tester, take their name off `ALLOWED_GITHUB_LOGINS` and restart. Their sessions
   are refused from their next request on, for as long as the name is off the list. Reviews
   they already started still finish, and their projects and reports stay in the database.

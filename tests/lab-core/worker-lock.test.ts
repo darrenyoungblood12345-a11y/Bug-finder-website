@@ -1,9 +1,10 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs, { mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { breakStaleLock, ownerKeyFor, systemProbe } from '../../src/core/process-lock.ts';
+import Database from 'better-sqlite3';
+import { breakStaleLock, holderGone, ownerKeyFor, systemProbe } from '../../src/core/process-lock.ts';
 import type { LockProbe, LockRecord } from '../../src/core/process-lock.ts';
 import { acquireWorkerLock, WorkerLockError } from '../../src/lab/worker-lock.ts';
 
@@ -28,6 +29,15 @@ function probe(pid: number, running: Record<number, string>, bootId = 'boot-a'):
   };
 }
 
+/** What a process that was killed leaves: the lock file with its name, and a guard nobody holds. */
+function leftBy(dir: string, pid: number, procStart: string | null = '5000', bootId: string | null = 'boot-a'): LockRecord {
+  const record = { pid, token: String(pid).padStart(32, '0'), bootId, procStart, startedAt: '' };
+  writeFileSync(path.join(dir, 'worker.lock'), JSON.stringify(record));
+  return record;
+}
+
+const FILES = ['worker.lock', 'worker.lock.guard'];
+
 describe('worker lock', () => {
   it('lets one worker hold a jobs directory, and refuses a second while the first runs', () => {
     const dir = tempDir();
@@ -36,36 +46,36 @@ describe('worker lock', () => {
     expect(() => acquireWorkerLock(dir, probe(200, { 100: '5000', 200: '6000' }))).toThrow(WorkerLockError);
     expect(() => acquireWorkerLock(dir, probe(200, { 100: '5000', 200: '6000' }))).toThrow(/process 100/);
     expect(first.held()).toBe(true);
-    // Nothing but the lock file is left behind by the attempts.
-    expect(readdirSync(dir)).toEqual(['worker.lock']);
+    // Nothing but the lock's two files is left behind by the attempts.
+    expect(readdirSync(dir)).toEqual(FILES);
 
     first.release();
-    expect(readdirSync(dir)).toEqual([]);
+    expect(first.held()).toBe(false);
+    expect(readdirSync(dir)).toEqual(['worker.lock.guard']);
     const second = acquireWorkerLock(dir, probe(200, { 200: '6000' }));
     expect(second.held()).toBe(true);
   });
 
   it('takes over the lock of a worker that crashed', () => {
     const dir = tempDir();
-    acquireWorkerLock(dir, probe(100, { 100: '5000' }));
-    // Process 100 is gone.
+    leftBy(dir, 100);
     const next = acquireWorkerLock(dir, probe(200, { 200: '6000' }));
     expect(next.held()).toBe(true);
     expect(JSON.parse(readFileSync(path.join(dir, 'worker.lock'), 'utf8')).pid).toBe(200);
-    expect(readdirSync(dir)).toEqual(['worker.lock']);
+    expect(readdirSync(dir)).toEqual(FILES);
   });
 
   it('takes over when the pid was reused by another process, after a reboot, or is our own', () => {
     const dir = tempDir();
-    acquireWorkerLock(dir, probe(100, { 100: '5000' }));
+    leftBy(dir, 100);
     expect(acquireWorkerLock(dir, probe(200, { 100: '9999', 200: '6000' })).held()).toBe(true);
 
     const rebooted = tempDir();
-    acquireWorkerLock(rebooted, probe(100, { 100: '5000' }, 'boot-a'));
+    leftBy(rebooted, 100);
     expect(acquireWorkerLock(rebooted, probe(300, { 100: '5000', 300: '1' }, 'boot-b')).held()).toBe(true);
 
     const container = tempDir();
-    acquireWorkerLock(container, probe(1, { 1: '10' }, 'boot-a'));
+    leftBy(container, 1, '10');
     expect(acquireWorkerLock(container, probe(1, { 1: '10' }, 'boot-a')).held()).toBe(true);
   });
 
@@ -116,13 +126,23 @@ describe('worker lock', () => {
     }
   });
 
-  it('release leaves a lock that another worker has since taken', () => {
+  it('gives up a lock that names another process since, and leaves that one\'s file', () => {
     const dir = tempDir();
     const first = acquireWorkerLock(dir, probe(100, { 100: '5000' }));
-    const second = acquireWorkerLock(dir, probe(200, { 200: '6000' })); // 100 is considered gone
+    // A worker of a version that knows the lock file only, started after somebody deleted that file.
+    const other = leftBy(dir, 200, '6000');
     expect(first.held()).toBe(false);
     first.release();
-    expect(second.held()).toBe(true);
+    expect(JSON.parse(readFileSync(path.join(dir, 'worker.lock'), 'utf8'))).toEqual(other);
+  });
+
+  it('keeps a lock whose file was deleted under it', () => {
+    const dir = tempDir();
+    const first = acquireWorkerLock(dir, probe(100, { 100: '5000' }));
+    rmSync(path.join(dir, 'worker.lock'));
+    expect(first.held()).toBe(true);
+    expect(() => acquireWorkerLock(dir, probe(200, { 100: '5000', 200: '6000' }))).toThrow(/is starting or running: it keeps .*worker\.lock\.guard locked/);
+    expect(first.held()).toBe(true);
   });
 
   it('works with the real process probe, and derives the same owner key for the same directory', () => {
@@ -139,7 +159,7 @@ describe('worker lock', () => {
     const dir = tempDir();
     // No process start times (macOS): only whether the pid exists can be told.
     const noProc = (pid: number, running: number[]): LockProbe => ({ pid, bootId: () => null, procStart: () => null, pidExists: (p) => running.includes(p) });
-    acquireWorkerLock(dir, noProc(100, [100]));
+    leftBy(dir, 100, null, null);
     const lockPath = path.join(dir, 'worker.lock');
     // Process 100 is gone, but another program now has that number.
     const err = (() => {
@@ -172,35 +192,158 @@ describe('worker lock', () => {
 
     const lock = acquireWorkerLock(dir, probe(200, { 200: '6000', 400: '1' }));
     expect(lock.held()).toBe(true);
-    expect(readdirSync(dir).sort()).toEqual([live, unreadableNew, 'worker.lock'].sort());
+    expect(readdirSync(dir).sort()).toEqual([live, unreadableNew, ...FILES].sort());
   });
 
-  it('regression: A takes over a stale lock, B moves it aside on an old reading, C locks in the gap -> A sees it no longer holds the lock', () => {
+  it('regression: of several that find the same stale lock, one takes it over and the rest are refused, whatever the order', () => {
+    const dir = tempDir();
+    const running = { 200: '6000', 300: '7000', 400: '8000' };
+    leftBy(dir, 100);
+    const others: Array<ReturnType<typeof acquireWorkerLock> | Error> = [];
+    const tryToStart = (pid: number) => {
+      try {
+        others.push(acquireWorkerLock(dir, probe(pid, running)));
+      } catch (error) {
+        others.push(error as Error);
+      }
+    };
+    // B has read the stale lock and moves it aside. Just before that A starts, and just after it C.
+    const rename = fs.renameSync.bind(fs);
+    vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      vi.mocked(fs.renameSync).mockRestore();
+      tryToStart(200);
+      rename(from, to);
+      tryToStart(400);
+    });
+    tryToStart(300);
+
+    const locks = others.flatMap((one) => (one instanceof Error ? [] : [one]));
+    expect(locks.map((lock) => lock.held())).toEqual([true]);
+    for (const refused of others.filter((one) => one instanceof Error)) expect(refused).toBeInstanceOf(WorkerLockError);
+    expect(others).toHaveLength(3);
+    expect(readdirSync(dir)).toEqual(FILES);
+  }, 20_000);
+
+  it('regression: holds among real processes that start at once, and is free again when its holder is killed', { timeout: 60_000 }, async () => {
+    const dir = tempDir();
+    leftBy(dir, 2 ** 22 + 1, null, null); // more than any process id there is
+    const program = `
+      import { acquireWorkerLock } from ${JSON.stringify(path.resolve(import.meta.dirname, '../../src/lab/worker-lock.ts'))};
+      process.stdout.write('ready ');
+      process.stdin.once('data', () => {
+        try { const lock = acquireWorkerLock(${JSON.stringify(dir)}); process.stdout.write('held'); setInterval(() => lock.held(), 1000); }
+        catch (error) { process.stdout.write('refused: ' + error.name); process.exit(0); }
+      });`;
+    const start = () => {
+      const child = spawn(process.execPath, ['--input-type=module', '-e', program], { stdio: ['pipe', 'pipe', 'ignore'] });
+      const seen = { child, said: '' };
+      child.stdout.on('data', (data) => (seen.said += String(data)));
+      return seen;
+    };
+    const starters = Array.from({ length: 6 }, start);
+    try {
+      await vi.waitFor(() => expect(starters.every((one) => one.said === 'ready ')).toBe(true), { timeout: 30_000 });
+      for (const { child } of starters) child.stdin.write('go');
+      await vi.waitFor(() => expect(starters.every((one) => /held|refused/.test(one.said))).toBe(true), { timeout: 20_000 });
+      expect(starters.map((one) => one.said.slice(6)).sort()).toEqual(['held', ...Array(5).fill('refused: ProcessLockError')]);
+
+      const holder = starters.find((one) => one.said.endsWith('held'))!;
+      const ended = new Promise((resolve) => holder.child.once('exit', resolve));
+      holder.child.kill('SIGKILL');
+      await ended;
+      expect(acquireWorkerLock(dir).held()).toBe(true);
+    } finally {
+      for (const { child } of starters) child.kill('SIGKILL');
+    }
+  });
+
+  it('is respected by, and respects, a version that knows the lock file only', () => {
+    const dir = tempDir();
+    leftBy(dir, 100);
+    expect(() => acquireWorkerLock(dir, probe(200, { 100: '5000', 200: '6000' }))).toThrow(/process 100/);
+    // The refused start keeps nothing: the next one, with that worker gone, is not held up.
+    const next = acquireWorkerLock(dir, probe(300, { 300: '7000' }));
+    // Such a version finds a complete lock file that names a process that runs.
+    expect(JSON.parse(readFileSync(path.join(dir, 'worker.lock'), 'utf8'))).toMatchObject({ pid: 300, procStart: '7000', bootId: 'boot-a', token: expect.stringMatching(/^[0-9a-f]{32}$/) });
+    expect(next.warning).toBeNull();
+  });
+
+  it('a version that knows the lock file only and takes it over in the same moment is noticed', () => {
     const dir = tempDir();
     const lockPath = path.join(dir, 'worker.lock');
-    // A stale lock from process 100, which is gone.
-    acquireWorkerLock(dir, probe(100, { 100: '5000' }));
-    const stale = JSON.parse(readFileSync(lockPath, 'utf8')) as LockRecord;
-
-    // A finds it stale and takes over.
+    const stale = leftBy(dir, 100);
     const a = acquireWorkerLock(dir, probe(200, { 200: '6000' }));
-    expect(a.held()).toBe(true);
 
-    // B read the stale lock before A replaced it, and now breaks it. C creates its lock in
-    // the gap between B's rename and B's attempt to put A's lock back.
-    let c: ReturnType<typeof acquireWorkerLock> | null = null;
+    // Such a B read the stale file before A replaced it, and now moves A's aside. C, another one, makes
+    // its own in the gap between that and B's attempt to put A's back.
     const rename = fs.renameSync.bind(fs);
     vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
       rename(from, to);
       vi.mocked(fs.renameSync).mockRestore();
-      c = acquireWorkerLock(dir, probe(400, { 200: '6000', 300: '7000', 400: '8000' }));
+      leftBy(dir, 400, '8000');
     });
     expect(() => breakStaleLock(lockPath, stale, 'lab worker')).toThrow(WorkerLockError);
 
-    expect(c).not.toBeNull();
-    expect(c!.held()).toBe(true);
-    // A's lock is gone from disk, and A can tell: the start code stops on this.
+    // A can tell: the start code stops on this.
     expect(a.held()).toBe(false);
-    expect(readdirSync(dir)).toEqual(['worker.lock']);
+    expect(JSON.parse(readFileSync(lockPath, 'utf8')).pid).toBe(400);
+  });
+
+  it('works by the lock file alone, and says so, where files cannot be locked', () => {
+    const dir = tempDir();
+    const noLocks = (code: string) =>
+      vi.spyOn(Database.prototype, 'exec').mockImplementation(() => {
+        throw new Database.SqliteError('no locks here', code);
+      });
+    // Some file systems refuse to lock, some call every file locked.
+    for (const code of ['SQLITE_IOERR_LOCK', 'SQLITE_BUSY']) {
+      noLocks(code);
+      const first = acquireWorkerLock(dir, probe(100, { 100: '5000' }));
+      expect(first.warning).toMatch(/cannot be locked .*Never start a second lab worker/);
+      expect(first.held()).toBe(true);
+      expect(() => acquireWorkerLock(dir, probe(200, { 100: '5000', 200: '6000' }))).toThrow(/process 100/);
+      rmSync(path.join(dir, 'worker.lock'));
+      expect(first.held()).toBe(false);
+      vi.restoreAllMocks();
+    }
+    expect(readdirSync(dir)).toEqual(['worker.lock.guard']);
+  });
+
+  it('refuses with what to do when the guard is not a file it can lock', () => {
+    const dir = tempDir();
+    writeFileSync(path.join(dir, 'worker.lock.guard'), 'somebody wrote this');
+    expect(() => acquireWorkerLock(dir, probe(100, { 100: '5000' }))).toThrow(/worker\.lock\.guard cannot be locked.*delete it and start again/);
+    expect(readdirSync(dir)).toEqual(['worker.lock.guard']);
+  });
+
+  it.skipIf(process.platform === 'win32')('regression: does not take a guard it may only read for one it has', () => {
+    const dir = tempDir();
+    const guard = path.join(dir, 'worker.lock.guard');
+    writeFileSync(guard, '', { mode: 0o400 });
+    const program = `
+      import { acquireWorkerLock } from ${JSON.stringify(path.resolve(import.meta.dirname, '../../src/lab/worker-lock.ts'))};
+      try { console.log('held', acquireWorkerLock(${JSON.stringify(dir)}).held()); } catch (error) { console.log(error.name, error.message); }`;
+    // Root may write to it all the same, so there it takes a process of another account.
+    const account = process.getuid?.() === 0 ? { uid: 65534, gid: 65534 } : {};
+    if (account.uid !== undefined) for (const file of [dir, guard]) fs.chownSync(file, account.uid, account.gid);
+    const { stdout, stderr } = spawnSync(process.execPath, ['--input-type=module', '-e', program], { ...account, encoding: 'utf8' });
+    expect(stdout, stderr).toMatch(/^ProcessLockError .*worker\.lock\.guard cannot be locked.*delete it and start again/);
+    expect(readdirSync(dir)).toEqual(['worker.lock.guard']);
+  });
+
+  it('regression: starts as a root that may not give files away', () => {
+    vi.spyOn(process, 'getuid').mockReturnValue(0);
+    vi.spyOn(fs, 'chownSync').mockImplementation(() => {
+      throw Object.assign(new Error('EPERM: operation not permitted, chown'), { code: 'EPERM' });
+    });
+    expect(acquireWorkerLock(tempDir(), probe(100, { 100: '5000' })).held()).toBe(true);
+  });
+
+  it('knows from its identity whether a holder is gone, and does not guess', () => {
+    const { identity } = acquireWorkerLock(tempDir(), probe(100, { 100: '5000' }));
+    expect(holderGone(identity, probe(200, { 100: '5000' }))).toBe(false);
+    expect(holderGone(identity, probe(200, {}))).toBe(true);
+    expect(holderGone(identity, probe(200, { 100: '9999' }))).toBe(true);
+    expect(holderGone('not an identity', probe(200, {}))).toBe(false);
   });
 });

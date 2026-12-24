@@ -3,7 +3,7 @@ import { CHECK_INPUT_NOT_LOGGED } from '../../src/checks/catalog.ts';
 import type { CheckResultV1 } from '../../src/lab/contract.ts';
 import { evidenceReader, projectFinding, relationLookup } from '../../src/reviews/ledger.ts';
 import { reconcileCompletedRun } from '../../src/reviews/reconcile.ts';
-import { C1, C2, C3, cookieResult, eventsOf, scriptedLab, service, token, world } from './helpers.ts';
+import { C1, C2, C3, cookieResult, eventsOf, scriptedLab, service, testEntry, token, world } from './helpers.ts';
 
 const BODY = 'input:/notes:body';
 const TITLE = 'input:/notes:title';
@@ -12,6 +12,7 @@ function input(version: string, outcome: 'pass' | 'fail', key: string): CheckRes
   const result = cookieResult(outcome);
   result.check = ref(version);
   result.observations[0]!.key = key;
+  result.observations[0]!.evidence = [testEntry({ in_logs: outcome === 'fail' })];
   return result;
 }
 function mixed(version: string): CheckResultV1 {
@@ -89,8 +90,9 @@ describe('legacy input evidence', () => {
     const head = run(C2, input(version, 'pass', BODY));
     const mixedHead = run(C3, mixed(version));
     const finding = w.store.findFinding(w.shop.id, CHECK_INPUT_NOT_LOGGED.id, BODY)!;
-    expect(finding.status).toBe('open');
-    expect(finding.resolvedRunId).toBeNull();
+    expect(finding).toMatchObject({ status: 'open', resolvedRunId: null });
+    expect(eventsOf(w.store, w.alex.id, finding.id).filter((e) => e.runId !== base.id)).toEqual([head, mixedHead].map((r) =>
+      expect.objectContaining({ type: 'not_evaluated', runId: r.id, detail: expect.stringContaining(version === '1' ? 'without having read all of the output' : 'after a sign-in that the app had not completed') })));
     expect(reviews.compareRuns(w.alex.id, base.id, head.id)!.checks[0]!.observations.find(o => o.key === BODY)!.change).toBe('not_evaluated');
     expect(reviews.compareRuns(w.alex.id, base.id, mixedHead.id)!.checks[0]!.observations.find(o => o.key === BODY)!.change).toBe('not_evaluated');
     expect(w.store.findFinding(w.shop.id, CHECK_INPUT_NOT_LOGGED.id, TITLE)!.status).toBe('open');

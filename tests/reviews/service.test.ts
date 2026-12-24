@@ -246,10 +246,14 @@ describe('sync', () => {
     expect(back.labUnreachableSince).toBeNull();
   });
 
-  it('fails the run when the lab does not know the job', async () => {
+  it('fails the run when the lab does not know the job for a whole day', async () => {
     const ctx = setup();
     await run(ctx, C1, [cookieResult('fail')]);
-    const lost = await run(ctx, C2, { kind: 'null' });
+    const waiting = await run(ctx, C2, { kind: 'null' });
+    expect(waiting.state).toBe('queued');
+    expect(types(ctx, cookieFinding(ctx).id)).toEqual(['opened']);
+    ctx.w.clock.advance(24 * 3_600_000);
+    const lost = (await ctx.reviews.syncRun(ctx.w.alex.id, waiting.id))!;
     expect(lost.state).toBe('failed');
     expect(lost.failure?.code).toBe('lab_lost_job');
     expect(lost.finishedAt).not.toBeNull();

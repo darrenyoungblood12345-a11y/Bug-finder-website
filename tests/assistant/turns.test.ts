@@ -3,10 +3,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
-import { completePairs, createAssistantService, transcript } from '../../src/assistant/index.ts';
+import { completePairs, createAssistantService } from '../../src/assistant/index.ts';
+import { exchangesOf } from '../../src/chats/exchanges.ts';
 import { openStore } from '../../src/db/index.ts';
 import { MIGRATIONS } from '../../src/db/schema.ts';
-import { fakeModel, fakeReviews, world } from './helpers.ts';
+import { chatIn, fakeModel, fakeReviews, world } from './helpers.ts';
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -59,8 +60,8 @@ describe('overlapping questions', () => {
     const base = { userId: 'u', projectId: 'p', citations: [], createdAt: '2026-01-01T00:00:00.000Z' };
     const m = (id: string, role: 'user' | 'assistant', source: 'user' | 'model' | 'outage' | 'records', turnId: string | null) => ({ ...base, id, role, source, content: id, turnId });
     const rows = [m('q1', 'user', 'user', 't1'), m('q2', 'user', 'user', 't2'), m('a2', 'assistant', 'model', 't2'), m('o1', 'assistant', 'outage', 't1'), m('r1', 'assistant', 'records', 't1')];
-    expect(completePairs(rows).map((r) => r.id)).toEqual(['q2', 'a2']);
-    expect(transcript(rows).map((r) => r.id)).toEqual(['q1', 'o1', 'r1', 'q2', 'a2']);
+    expect(completePairs(exchangesOf(rows)).map((r) => r.id)).toEqual(['q2', 'a2']);
+    expect(exchangesOf(rows).flat().map((r) => r.id)).toEqual(['q1', 'o1', 'r1', 'q2', 'a2']);
   });
 });
 
@@ -70,8 +71,8 @@ describe('turns that are not complete', () => {
 
   it('shows a question whose answer never arrived on its own, and keeps it out of the history', () => {
     const rows = [row('q1', 't1'), row('q2', 't2'), row('a2', 't2'), row('q3', 't3')];
-    expect(ids(transcript(rows))).toEqual(['q1', 'q2', 'a2', 'q3']);
-    expect(ids(completePairs(rows))).toEqual(['q2', 'a2']);
+    expect(ids(exchangesOf(rows).flat())).toEqual(['q1', 'q2', 'a2', 'q3']);
+    expect(ids(completePairs(exchangesOf(rows)))).toEqual(['q2', 'a2']);
   });
 
   it('keeps a failed turn from taking the answer of an overlapping one', async () => {
@@ -101,8 +102,10 @@ describe('turns that are not complete', () => {
     expect(model.requests.at(-1)!.messages.slice(0, -1).map((m) => m.content)).toEqual(['question-two', 'answer-two']);
   });
 
-  it('does not show an answer under another question when its own is older than the list', () => {
-    expect(ids(transcript([row('q2', 't2'), row('a1', 't1'), row('a2', 't2')]))).toEqual(['q2', 'a2']);
+  it('never puts an answer under another question when its own is not stored, and keeps it out of the history', () => {
+    const rows = [row('q2', 't2'), row('a1', 't1'), row('a2', 't2')];
+    expect(exchangesOf(rows).map(ids)).toEqual([['q2', 'a2'], ['a1']]);
+    expect(ids(completePairs(exchangesOf(rows)))).toEqual(['q2', 'a2']);
   });
 });
 
@@ -116,7 +119,27 @@ describe('messages stored before turn ids', () => {
     ['an outage between two exchanges', ['q1', 'a1', 'q2', 'o2', 'r2', 'q3', 'a3'], ['q1', 'a1', 'q3', 'a3']],
     ['a list that starts inside an overlap', ['q2', 'a1', 'a2', 'q3', 'a3'], ['q3', 'a3']],
   ])('pairs only what is certain: %s', (_name, stored, expected) => {
-    expect(completePairs(old(...stored)).map((m) => m.id)).toEqual(expected);
+    expect(completePairs(exchangesOf(old(...stored))).map((m) => m.id)).toEqual(expected);
+  });
+
+  it('sends no pair that only looks like one because older messages were not read', async () => {
+    const w = world();
+    const chatId = chatIn(w.store, w.alice.id, w.project.id);
+    const add = (content: string, source: 'user' | 'model' | 'outage' | 'records', turnId: string | null) =>
+      w.store.addAssistantMessage({ userId: w.alice.id, projectId: w.project.id, chatId, role: source === 'user' ? 'user' : 'assistant', content, citations: [], source, turnId });
+    add('old-one', 'user', null);
+    add('old-two', 'user', null);
+    add('answer to old-one', 'model', null); // old-two never got one
+    // Exactly as many messages as make the newest fifty, with the new question, begin at old-two.
+    for (let i = 0; i < 16; i++) {
+      add(`q${i}`, 'user', `t${i}`);
+      if (i > 0) add('no model', 'outage', `t${i}`);
+      add('records', 'records', `t${i}`);
+    }
+    const model = fakeModel({ reply: () => 'new-answer' });
+    const assistant = createAssistantService({ store: w.store, model, reviews: fakeReviews(w.store), mode: 'live' });
+    await assistant.ask(w.alice, w.project.id, 'new-question');
+    expect(model.requests[0]!.messages.slice(0, -1)).toEqual([]);
   });
 
   it('migrates an existing database and still shows and pairs its old messages', async () => {

@@ -50,14 +50,18 @@ personal agent, answers questions about all of the user's projects together.
    flag. `skipped`, `unsupported`, `error` and a failed job are shown as such and never
    counted as a pass. A missing check is not a fix.
 3. **A finding is `verified_fixed` only** when one run of the same check reported the item
-   satisfied (a pass that did not report it says nothing about it, and neither does a session-cookie
-   pass whose evidence does not show a confirmed sign-in) on a commit that descends, as confirmed by GitHub, from every commit
+   satisfied (a pass that did not report it says nothing about it, and neither does a result whose
+   evidence does not show that the item was looked at, see `whyUnproven`) on a commit that descends, as confirmed by GitHub, from every commit
    where the problem was observed. A run on one of those commits, or on a commit whose
    relation to any of them is unknown, resolves nothing. The status is projected from all
    stored results, so it does not depend on the order runs finish in; when several runs
    qualify, the earliest one is the resolving run. A source suspicion is `no_longer_flagged`
    under the same rule, and only when that review's coverage shows that the flagged file was
    read. A comparison never calls a pair "Verified fixed" while the finding itself is open.
+   This holds for every stored finding: `FINDING_RULE` in `src/reviews/ledger.ts` is the version of
+   the rule, and `settled_findings` in the database says under which one a project's findings were
+   last brought in line. The site does that at its start for every project that is not up to date,
+   and withdraws a resolution that nothing on record supports. Raise the version with the rule.
 4. **Secrets stay on the trusted server.** GitHub tokens are encrypted at rest and never
    reach the browser, the lab, a model prompt or a log line. What the lab itself puts in
    evidence never holds the values of cookies it received or its synthetic password. App output
@@ -92,25 +96,34 @@ sits beside the per-project assistant (`/projects/:projectId/assistant`) and doe
   (`src/personal-agent/claims.ts`): a statement that names a project, or follows the mention of
   one, and rests on another project's record is kept with the "not checked" note. So is
   every reply that cites a record and holds a sentence not positively checked
-  (`src/assistant/verified.ts`). To make the binding visible either way, each link
-  names its record's project, looked up in the user's stored records when the page is rendered.
+  (`src/assistant/verified.ts`). What a stored result shows is decided in one place,
+  `src/assistant/shown.ts`, by the ledger's rule for evidence: a pass that is not evidence is
+  "unconfirmed" in the site's own answers, in the records sent to a model and in this check. To
+  make the binding visible either way, each link names its record's project, looked up in the
+  user's stored records when the page is rendered.
 - **Storage.** Messages are stored per user in `personal_agent_messages`, each in one chat.
 - **Chats.** Table `chats` holds the chats of both places: a personal chat has no project, an
   assistant chat has one. Every message row names its chat, and deleting a chat deletes its
   messages. A question names its chat or asks for a new one (`src/chats/index.ts`); a chat is
   created with its first question, never before.
   Only the exchanges of that chat go into the prompt. A chat with a question that has no answer
-  yet cannot be deleted. The migration that added the table put each existing conversation into
-  one chat titled "Earlier conversation". Table `earlier_chats` says which chat that is, since a
-  title can be edited: `POST /agent/ask` and `POST /projects/:projectId/assistant/ask`, which only
-  pages from before chats send to, put their question there. With no earlier conversation they
+  yet cannot be deleted. `src/chats/exchanges.ts` groups all messages of a chat into exchanges, a
+  question with its own answers by turn id, before anything is cut: the page shows 50 exchanges at
+  a time with links to the ones before and after (`?at=<message>`), and a pair of which it is not
+  certain that it is one never goes into the prompt.
+  The migration that added the table put each existing conversation into one chat titled "Earlier
+  conversation". Table `earlier_chats` says which chat that is, since a title can be edited:
+  `POST /agent/ask` and `POST /projects/:projectId/assistant/ask`, which only pages from before
+  chats send to, put their question there. With no earlier conversation they
   start a chat; when the earlier chat was deleted, or may have been, they store nothing and
   answer with the typed question and the chats to choose from.
   A site of the version before chats, still running after a newer one upgraded the database,
   stores its messages without a chat. Two triggers in the database put each of them, as it is
   stored, into the chat of the question with the same turn id, or else into the earlier
-  conversation, which is made when there is none. The migration that adds the triggers does the
-  same for messages left without a chat by an upgrade before it.
+  conversation, which is made when there never was one. When it was deleted, or may have been,
+  they go into a chat of their own (`late_chat_id`), which never takes the deleted one's place for
+  the two addresses above. The migration that added the triggers did the same for messages left
+  without a chat by an upgrade before it.
 - **No agent.** In fixture mode, and in live mode without an agent host, answers come straight
   from the records and the page says so. There is no fallback to the bare model, because the
   section is about the person's own agent.
@@ -128,10 +141,12 @@ sits beside the per-project assistant (`/projects/:projectId/assistant`) and doe
   unanswered ones from the records with the reason, and stops the run on the agent host before
   the database closes (`stopAnswering` in `src/compose.ts`, at most 15 seconds). A run is recorded
   in `agent_runs` from before it is started until it is over and its session is deleted. Rows
-  found at a start are runs left behind: they are stopped and their sessions deleted before their
-  agent is asked anything else. The rows do not say whose run it is, so only the one website that
-  holds the lock next to the database and has its port does this (`src/startup.ts`); the same goes
-  for the interrupted jobs of the in-process lab. No question is ever asked again by the site itself.
+  whose process is gone are runs left behind: they are stopped and their sessions deleted before
+  their agent is asked anything else. A row names the process that recorded it. For one that does
+  not (from before that was recorded), the process counts as gone once nobody else has the
+  database open. Only the one website that holds the lock next to the database and has its port
+  does this (`src/startup.ts`); the same goes for the interrupted jobs of the in-process lab. No
+  question is ever asked again by the site itself.
 - **No reply.** When the agent cannot be reached or set up, does not pass the checks made
   before a question, or its run fails, times out or ends without an answer, the user gets an
   outage notice followed by an answer from the records.

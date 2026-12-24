@@ -29,6 +29,8 @@ it('presents a real audit withdrawal without invalidating a v3 fix in the same r
       VALUES (?, ?, 'p', 'input-not-logged', ?, 'assertion', ?, 'result', 1, ?)`);
     const observation = db.prepare(`INSERT INTO observations (id, check_result_id, run_id, project_id, key, title, status, severity, expected, observed, location, position)
       VALUES (?, ?, ?, 'p', 'field', 'Field', ?, 'high', 'x', 'x', '{"type":"scenario","scenario":"test"}', 0)`);
+    const note = db.prepare(`INSERT INTO evidence (id, observation_id, check_result_id, run_id, project_id, type, summary, data, redactions, position)
+      VALUES (?, ?, ?, ?, 'p', 'note', 'x', ?, '[]', 0)`);
     for (const [id, run, version, outcome, status, position] of [
       ['base-result', 'base', '1', 'fail', 'violated', 0],
       ['legacy-result', 'mixed', '1', 'pass', 'satisfied', 0],
@@ -36,6 +38,7 @@ it('presents a real audit withdrawal without invalidating a v3 fix in the same r
     ] as const) {
       result.run(id, run, version, outcome, position);
       observation.run(`${id}-obs`, id, run, status);
+      note.run(`${id}-note`, `${id}-obs`, id, run, JSON.stringify({ text: 'a test entry', text_searched: true, in_logs: status === 'violated' }));
     }
     db.prepare("INSERT INTO findings VALUES ('f', 'p', 'input-not-logged', 'field', 'failed_assertion', 'Field', 'high', 'verified_fixed', 'base', 'base', ?, 'mixed', ?, ?)").run(c1, at, at);
     const event = db.prepare("INSERT INTO finding_events VALUES (?, 'f', 'p', 'mixed', ?, 'verified_fixed', ?, ?)");

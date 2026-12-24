@@ -12,6 +12,7 @@ import { replyReserveTokens } from '../model/limits.ts';
  *   GET  /p/<agent>/v1/runs/<id>          the run's status, and its answer once it has one
  *   POST /p/<agent>/v1/runs/<id>/stop     interrupt it
  *   DELETE /p/<agent>/api/sessions/<id>   remove the run's stored conversation
+ *   GET  /p/<agent>/api/sessions          what is stored, to find a run whose id was never learned
  *
  * Runs are used rather than chat completions because they can be stopped and watched until
  * Hermes has really finished with the agent's home, because every run is a session of its
@@ -69,7 +70,20 @@ export interface HermesEndpoint {
   timeoutMs: number;
 }
 
-const startedSchema = z.object({ run_id: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/) });
+const RUN_ID = /^[A-Za-z0-9_-]{1,128}$/;
+const startedSchema = z.object({ run_id: z.string().regex(RUN_ID) });
+/** Every run is stored as a session with the run's id. */
+const sessionsSchema = z.object({ data: z.array(z.object({ id: z.string() })), has_more: z.boolean().optional() });
+/** Hermes lists at most so many sessions at a time, and 50 when it is not told. More than all pages together are not read. */
+const SESSIONS_PER_PAGE = 200;
+const SESSION_PAGES = 20;
+/** What Hermes begins the ids of runs with. A session without it is somebody's who used the agent by hand. */
+const RUN_ID_PREFIX = 'run_';
+/**
+ * Failures to connect: nothing was sent, so nothing was started. After any other failure of the
+ * request that starts a run, the run may have started all the same.
+ */
+const NOT_CONNECTED = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
 /** No run comes near this: a larger count is not believed, and reads as not sent. */
 const tokenCount = z.number().int().min(0).max(1_000_000_000);
 const statusSchema = z.object({
@@ -132,7 +146,8 @@ export class AgentRunAbandonedError extends InferenceUnavailableError {
 
 /**
  * Keeps track of runs outside this process. A run is recorded before Hermes is asked to start
- * it, and removed once it has ended and its session is gone (or was given up, with a warning).
+ * it, and removed once it is known to have ended and its session is gone (or could not be
+ * removed, with a warning). A run whose end was not seen stays recorded.
  */
 export type AgentRunJournal = Pick<Store, 'beginAgentRun' | 'setAgentRunId' | 'endAgentRun'>;
 
@@ -153,10 +168,23 @@ export interface HermesAgentClient extends ModelClient {
    */
   cleanupDone(): Promise<void>;
   /**
-   * Stops a run that an earlier process of the site left behind and removes its session. The
-   * question is not asked again. Resolves, and never rejects, when that is done or given up.
+   * Stops a run that is recorded but that nobody follows any more, and removes its session. The
+   * question is not asked again. Resolves, and never rejects, to whether the run is known to be
+   * over; only then is its record removed.
    */
-  cleanUpAfterRestart(run: AgentRun): Promise<void>;
+  cleanUp(run: AgentRun, how: CleanUp): Promise<boolean>;
+}
+
+export interface CleanUp {
+  /** Longest to watch for the run's end, in milliseconds. */
+  within: number;
+  /**
+   * The ids of this agent's other recorded runs, which are not to be taken for a run whose id is
+   * not known. Null while somebody else may be starting one, whose id is not recorded yet.
+   */
+  others(): ReadonlySet<string> | null;
+  /** Ends the watch early. */
+  signal?: AbortSignal;
 }
 
 export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesClientDeps = {}): HermesAgentClient {
@@ -238,14 +266,21 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
     void cleanup.then(() => cleanups.delete(cleanup));
   }
 
-  /** Asks Hermes to stop the run, then watches until it has ended or the watch gives up. Resolves to what the run used, if that was reported. */
-  async function settle(runId: string): Promise<ModelChatResponse['usage']> {
+  /** Sleeps, but not on after the signal. */
+  const pause = (ms: number, signal: AbortSignal | undefined) => (signal ? orAborted(sleep(ms), signal, () => new Error('stopped')).catch(() => undefined) : sleep(ms));
+
+  /**
+   * Asks Hermes to stop the run, then watches until it has ended, and removes its session.
+   * `over` is false when the watch gave up first: the run may still be going. `usage` is what the
+   * run used, if that was reported.
+   */
+  async function settle(runId: string, within = settleMs, signal?: AbortSignal): Promise<{ over: boolean; usage: ModelChatResponse['usage'] }> {
     try {
       await discard(await control('POST', `/v1/runs/${runId}/stop`));
     } catch {
       // The status below still tells whether the run ended.
     }
-    const giveUpAt = now() + settleMs;
+    const giveUpAt = now() + within;
     let usage: ModelChatResponse['usage'] = null;
     let wait = POLL_FIRST_MS;
     for (;;) {
@@ -255,32 +290,90 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
         usage = usageOf(status);
         break;
       }
+      if (signal?.aborted) return { over: false, usage: null };
       if (now() >= giveUpAt) {
         deps.logger?.warn(`hermes: agent ${endpoint.agentName} did not confirm that a stopped run ended`);
-        break;
+        return { over: false, usage: null };
       }
-      await sleep(wait);
+      await pause(wait, signal);
       wait = Math.min(wait * 2, POLL_MAX_MS);
     }
     await forget(runId);
-    return usage;
+    return { over: true, usage };
   }
 
-  async function cleanUpAfterRestart(run: AgentRun): Promise<void> {
+  /** The ids of the sessions Hermes has stored for this agent; null when they could not all be read this time. */
+  async function storedSessions(): Promise<string[] | null> {
+    const ids: string[] = [];
     try {
-      if (run.runId !== null) {
-        await settle(run.runId);
-      } else {
-        // The site stopped before Hermes said what the run is called, if it started one at all.
-        // It cannot be stopped or watched, so it is given the time any stopped run gets.
-        const left = Date.parse(run.startedAt) + settleMs - now();
-        if (left > 0) await sleep(Math.min(left, settleMs));
-        deps.logger?.warn(`hermes: agent ${endpoint.agentName}: the site stopped while it was starting a run. If the run started, its session could not be removed (see deploy/hermes/README.md)`);
+      for (let page = 0; page < SESSION_PAGES; page++) {
+        const response = await control('GET', `/api/sessions?limit=${SESSIONS_PER_PAGE}&offset=${ids.length}`);
+        if (!response.ok) {
+          await discard(response);
+          return null;
+        }
+        const parsed = sessionsSchema.safeParse(await readJson(response, RUN_ANSWER_BYTES));
+        if (!parsed.success) return null;
+        ids.push(...parsed.data.data.map((s) => s.id));
+        if (!parsed.data.has_more) return ids;
       }
+      return null;
     } catch {
-      // Only a logger that throws gets here: there is nothing more to do for this run.
+      return null;
     }
-    record((runs) => runs.endAgentRun(run.id));
+  }
+
+  /**
+   * Finds and stops a run whose id never reached the website, if there is one. Every run is
+   * stored as a session, so it is looked for there, among those that belong to no other record.
+   * Resolves to true once a run was found and has ended, or once there is none although it has
+   * had the time to show up: the request that starts a run may be worked on after the site is gone.
+   */
+  async function settleUnnamed(run: AgentRun, how: CleanUp): Promise<boolean> {
+    const begun = now();
+    const wouldShowBy = Math.min(Date.parse(run.startedAt), begun) + settleMs;
+    /** Sessions of no run: somebody used the agent by hand. Asked after once, there may be many. */
+    const byHand = new Set<string>();
+    let wait = POLL_FIRST_MS;
+    for (;;) {
+      const stored = await storedSessions();
+      // Read after the sessions: whatever is among them was recorded before.
+      const others = how.others();
+      let sure = stored !== null && others !== null;
+      let found = false;
+      if (stored !== null && others !== null) {
+        for (const id of stored) {
+          if (others.has(id) || byHand.has(id) || !RUN_ID.test(id)) continue;
+          const status = await readStatus(id);
+          if (status === null) sure = false;
+          else if (status === 'gone') {
+            // Hermes has restarted since: nothing runs, but what was sent is still stored.
+            if (id.startsWith(RUN_ID_PREFIX)) await forget(id);
+            else byHand.add(id);
+          } else {
+            // One that had already ended may be from before, so the search goes on after it.
+            const going = !ENDED.has(status.status);
+            if (!(await settle(id, Math.max(0, begun + how.within - now()), how.signal)).over) sure = false;
+            else if (going) found = true;
+          }
+        }
+      }
+      if (sure && (found || now() >= wouldShowBy)) return true;
+      if (how.signal?.aborted || now() >= begun + how.within) return false;
+      await pause(wait, how.signal);
+      wait = Math.min(wait * 2, POLL_MAX_MS);
+    }
+  }
+
+  async function cleanUp(run: AgentRun, how: CleanUp): Promise<boolean> {
+    let over = false;
+    try {
+      over = run.runId !== null ? (await settle(run.runId, how.within, how.signal)).over : await settleUnnamed(run, how);
+    } catch {
+      // Only a logger or a journal that throws gets here. The run stays recorded.
+    }
+    if (over) record((runs) => runs.endAgentRun(run.id));
+    return over;
   }
 
   async function chat(request: ModelChatRequest): Promise<ModelChatResponse> {
@@ -299,6 +392,9 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
     const recordId = deps.runs?.beginAgentRun(endpoint.recordAs ?? endpoint.agentName) ?? '';
     const over = () => record((runs) => runs.endAgentRun(recordId));
 
+    /** It cannot be told whether a run was started: it stays recorded, for whoever asked this client to look for it (cleanUp). */
+    const unnamed = () => deps.logger?.warn(`hermes: agent ${endpoint.agentName}: a run may have been started without its id reaching the website`);
+
     let response: Response;
     try {
       response = await doFetch(url('/v1/runs'), {
@@ -309,12 +405,16 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
         // The prompt holds this user's records: it is sent to the configured agent host and nowhere else.
         redirect: 'error',
       });
-    } catch {
-      over();
+    } catch (error) {
+      if (neverConnected(error)) over();
+      else unnamed();
       throw new InferenceUnavailableError('The agent could not be reached');
     }
     if (!response.ok) {
-      over();
+      // A refusal starts nothing. An error of the host, or of the door in front of it, may come
+      // after it has; 503 is the one that says it did not begin.
+      if (response.status < 500 || response.status === 503) over();
+      else unnamed();
       await discard(response);
       throw new AgentHttpError(response.status);
     }
@@ -322,18 +422,20 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
     try {
       runId = startedSchema.parse(await readJson(response, SHORT_ANSWER_BYTES)).run_id;
     } catch {
-      // Without a run id the run can be neither followed nor stopped.
-      over();
+      // Without a run id the run cannot be followed.
+      unnamed();
       throw new InferenceUnavailableError("The agent's reply could not be read");
     }
 
     record((runs) => runs.setAgentRunId(recordId, runId));
 
-    const ended = (usage: ModelChatResponse['usage']) => {
-      over();
-      return usage;
+    const abandon = (message: string) => {
+      const settled = settle(runId).then((end) => {
+        if (end.over) over();
+        return end.usage;
+      });
+      return new AgentRunAbandonedError(message, settled.catch(() => null));
     };
-    const abandon = (message: string) => new AgentRunAbandonedError(message, settle(runId).then(ended).catch(() => null));
     let wait = POLL_FIRST_MS;
     let failedPolls = 0;
     for (;;) {
@@ -400,8 +502,15 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
     async cleanupDone() {
       while (cleanups.size > 0) await Promise.all([...cleanups]);
     },
-    cleanUpAfterRestart,
+    cleanUp,
   };
+}
+
+function neverConnected(error: unknown): boolean {
+  const cause = error instanceof Error ? (error.cause as { code?: unknown; errors?: unknown } | undefined) : undefined;
+  // Several addresses were tried: every one of them has to have failed that way.
+  const all = Array.isArray(cause?.errors) && cause.errors.length > 0 ? (cause.errors as Array<{ code?: unknown }>) : [cause];
+  return all.every((e) => typeof e?.code === 'string' && NOT_CONNECTED.has(e.code));
 }
 
 async function discard(response: Response): Promise<void> {

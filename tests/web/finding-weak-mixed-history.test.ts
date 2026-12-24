@@ -58,6 +58,8 @@ it('attributes mixed same-run history to the exact observation, not another resu
 
 it('warns for an eventless current weak resolution without leaking across users', async () => {
   const world = makeWorld();
+  // A finding that cannot be brought in line with its evidence is left as it is, so the pages have to warn.
+  delete world.services.reviews.settleFindings;
   const client = await signIn(world.app);
   const other = await signIn(world.app, 'fixture-blake');
   const projectId = await addProject(client, SHOP.id);

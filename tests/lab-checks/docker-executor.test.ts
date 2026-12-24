@@ -17,6 +17,7 @@ import { createModelSourceReviewer } from '../../src/lab/checks/model-source-rev
 import { createTrafficWriters } from '../../src/lab/traffic.ts';
 import { createModelClient } from '../../src/model/client.ts';
 import { fakeWriters } from './traffic-helpers.ts';
+import { mountedAt } from './docker-fakes.ts';
 
 const ALL: CheckRef[] = [CHECK_SESSION_COOKIE_HTTPONLY, CHECK_COOKIE_FLAGS_SOURCE, CHECK_MODEL_SOURCE_REVIEW];
 const REPOSITORY = 'example-org/shop-app';
@@ -68,7 +69,7 @@ const probeLine = (httpOnly: boolean) =>
       withoutHttpOnly: httpOnly ? 0 : 1,
       cookies: [{ name: 'sid', valueLength: 43, attributes: httpOnly ? ['Path=/', 'HttpOnly', 'SameSite=Lax'] : ['Path=/', 'SameSite=Lax'], unknownAttributes: 0, httpOnly, secure: false, sameSite: 'Lax' }],
     },
-    session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 },
+    session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, signedInAgain: { status: 302, page: 200 },
     error: null,
   });
 
@@ -211,12 +212,10 @@ describe('docker executor', () => {
     expect(hasSequence(probe.args, ['--network', network])).toBe(true);
     expect(hasSequence(app.args, ['--network-alias', 'app'])).toBe(true);
 
-    const appMount = app.args[app.args.indexOf('-v') + 1]!;
-    expect(appMount).toMatch(/:\/app:ro$/);
-    expect(appMount.startsWith(workDir)).toBe(true);
+    expect(mountedAt(app.args, '/app').startsWith(workDir)).toBe(true);
     expect(app.args.slice(-3)).toEqual([DOCKER.runtimeImage, 'node', 'server.js']);
-    const probeMount = probe.args[probe.args.indexOf('-v') + 1]!;
-    expect(probeMount).toMatch(/\/probe:\/probe:ro$/);
+    const probeMount = mountedAt(probe.args, '/probe');
+    expect(probeMount).toMatch(/\/probe$/);
     expect(probeMount.startsWith(workDir)).toBe(true);
     expect(probe.args.slice(-4)).toEqual([DOCKER.runtimeImage, 'node', '/probe/probe.mjs', 'http://app:8080']);
 
@@ -237,7 +236,7 @@ describe('docker executor', () => {
     const fake = fakeDocker({
       other: (args) => {
         if (args[0] === 'run' && args.includes('--rm')) {
-          const dir = args[args.indexOf('-v') + 1]!.replace(/:\/probe:ro$/, '');
+          const dir = mountedAt(args, '/probe');
           seen = { dir: statSync(dir).mode & 0o777, file: statSync(path.join(dir, 'probe.mjs')).mode & 0o777, text: readFileSync(path.join(dir, 'probe.mjs'), 'utf8') };
         }
         return undefined;
@@ -506,16 +505,19 @@ describe('docker executor', () => {
     for (const call of fake.calls.slice(-8)) expect(call.hadSignal).toBe(false);
   });
 
-  it('sweepLabLeftovers removes this worker\'s and unowned containers and networks, confirms, and never throws', async () => {
+  it('sweepLabLeftovers removes this worker\'s and old unowned containers and networks, confirms, and never throws', async () => {
     const calls: string[][] = [];
-    const removed = { containers: false, networks: false };
+    const removed = { containers: false, networks: false, unowned: false };
+    const hoursAgo = (hours: number) => new Date(Date.now() - hours * 3_600_000).toISOString().replace('Z', '123456Z');
     const run: DockerRun = async (args) => {
       calls.push(args);
       if (args[0] === 'rm') removed.containers = true;
-      if (args[0] === 'network' && args[1] === 'rm') removed.networks = true;
+      if (args[0] === 'network' && args[1] === 'rm') removed[args[2]!.startsWith('d') ? 'unowned' : 'networks'] = true;
+      // Unowned: one from long ago, one that an older worker may be using now, and one of unknown age.
+      if (args[0] === 'network' && args[1] === 'inspect') return { code: 1, stdout: `${'d'.repeat(64)} "${hoursAgo(3)}"\n${'e'.repeat(64)} "${hoursAgo(1)}"\n${'f'.repeat(64)} null\n`, stderr: 'No such network' };
       // Another worker's container is never removed, and stays listed.
       if (args[0] === 'ps') return { code: 0, stdout: `${removed.containers ? '' : `${'a'.repeat(64)} ${OWNER}\n`}${'b'.repeat(64)} someone-else\n`, stderr: '' };
-      if (args[0] === 'network' && args[1] === 'ls') return { code: 0, stdout: removed.networks ? '' : `${'c'.repeat(64)} ${OWNER}\n${'d'.repeat(64)} \n`, stderr: '' };
+      if (args[0] === 'network' && args[1] === 'ls') return { code: 0, stdout: `${removed.networks ? '' : `${'c'.repeat(64)} ${OWNER}\n`}${removed.unowned ? '' : `${'d'.repeat(64)} \n`}${'e'.repeat(64)} \n${'f'.repeat(64)} \n`, stderr: '' };
       return { code: 0, stdout: '', stderr: '' };
     };
     const outcome = await sweepLabLeftovers(run, OWNER);
@@ -525,8 +527,14 @@ describe('docker executor', () => {
       ['ps', '-a', '--no-trunc', '--filter', 'label=bug-finder-lab=1', ...format],
       ['rm', '-f', 'a'.repeat(64)],
       ['network', 'ls', '--no-trunc', '--filter', 'label=bug-finder-lab=1', ...format],
-      ['network', 'rm', 'c'.repeat(64), 'd'.repeat(64)],
+      ['network', 'rm', 'c'.repeat(64)],
       ['ps', '-a', '--no-trunc', '--filter', 'label=bug-finder-lab=1', ...format],
+      ['network', 'ls', '--no-trunc', '--filter', 'label=bug-finder-lab=1', ...format],
+      // Then the unowned ones, by age.
+      ['ps', '-a', '--no-trunc', '--filter', 'label=bug-finder-lab=1', ...format],
+      ['network', 'ls', '--no-trunc', '--filter', 'label=bug-finder-lab=1', ...format],
+      ['network', 'inspect', '--format', '{{.Id}} {{json .Created}}', 'd'.repeat(64), 'e'.repeat(64), 'f'.repeat(64)],
+      ['network', 'rm', 'd'.repeat(64)],
       ['network', 'ls', '--no-trunc', '--filter', 'label=bug-finder-lab=1', ...format],
     ]);
 
@@ -537,7 +545,7 @@ describe('docker executor', () => {
         return { code: 0, stdout: '', stderr: '' };
       }, OWNER),
     ).toEqual({ found: { containers: 0, networks: 0 }, removed: { containers: 0, networks: 0 }, confirmed: true, answered: true });
-    expect(empty.map((a) => a[0])).toEqual(['ps', 'network', 'ps', 'network']);
+    expect(empty.map((a) => a[0])).toEqual(['ps', 'network', 'ps', 'network', 'ps', 'network']);
 
     await expect(
       sweepLabLeftovers(async () => {
@@ -564,9 +572,9 @@ describe('docker executor: generated input not in captured output', () => {
           return undefined;
         }
         if (args[0] === 'run' && args.includes('--rm')) {
-          const dir = args[args.indexOf('-v') + 1]!.replace(/:\/probe:ro$/, '');
+          const dir = mountedAt(args, '/probe');
           plan = JSON.parse(readFileSync(path.join(dir, 'inputs.json'), 'utf8')) as Plan;
-          const line = { reachable: true, signIn: { status: 302, cookieCount: 1 }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, submissions: plan.submissions.map(() => ({ status: probeStatus })), error: null };
+          const line = { reachable: true, signIn: { status: 302, cookieCount: 1 }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, signedInAgain: { status: 302, page: 200 }, submissions: plan.submissions.map(() => ({ status: probeStatus })), error: null };
           return { code: 0, stdout: `${JSON.stringify(line)}\n`, stderr: '' };
         }
         if (args[0] === 'logs') return { code: 0, stdout: appOutput(plan!, password), stderr: '' };

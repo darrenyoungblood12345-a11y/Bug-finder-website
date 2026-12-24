@@ -1,11 +1,15 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import type { DockerRun } from '../../src/hermes/containers.ts';
 import { DOOR_KEY_HEADER, DOOR_ROUTES, doorAccessKeyFor } from '../../src/hermes/door.ts';
+import { folderId } from '../../src/hermes/install.ts';
 
 type Result = { code: number; stdout: string; stderr: string };
 const ok = (stdout = ''): Result => ({ code: 0, stdout: stdout === '' ? '' : `${stdout}\n`, stderr: '' });
 const fail = (stderr: string, code = 1): Result => ({ code, stdout: '', stderr });
 
 export interface FakeContainer {
+  id: string;
   name: string;
   image: string;
   /** What the image's name stood for when it was started. */
@@ -17,6 +21,8 @@ export interface FakeContainer {
   labels: Record<string, string>;
   networks: Set<string>;
   running: boolean;
+  /** The folder it has mounted, whatever is at that path later. */
+  mounted: string | null;
 }
 
 export interface FakeDocker {
@@ -88,6 +94,11 @@ function matching<T extends { labels: Record<string, string> }>(all: Map<string,
  * Docker would, so a test can look at what was really set up, not only at what was typed.
  */
 export function fakeDocker(doorPort: number, clock: () => number): FakeDocker {
+  let started = 0;
+  /** Docker takes an id wherever it takes the name of a container. */
+  const nameOf = (nameOrId: string) => [...world.containers.values()].find((c) => c.id === nameOrId)?.name ?? nameOrId;
+  /** Puts an item's labels into a format that asks for them. */
+  const withLabels = (format: string, at: string, labels: Record<string, string>) => format.replace(new RegExp(`\\{\\{index ${at} "([^"]+)"\\}\\}`, 'g'), (_all, label: string) => labels[label] ?? '');
   const idOf = (image: string) => world.imageIds.get(image) ?? 'sha256:abc';
   /** What `ls` and `ps` print: names, with a label after them when the format asks for one. */
   const lines = (names: string[], all: Map<string, { labels: Record<string, string> }>, args: string[]) => {
@@ -125,7 +136,7 @@ export function fakeDocker(doorPort: number, clock: () => number): FakeDocker {
       world.calls.push({ args, env: options.env ?? {}, input: options.input });
       if (!world.up) return fail('Cannot connect to the Docker daemon');
       const [command, sub] = args;
-      const last = args.at(-1) as string;
+      const last = nameOf(args.at(-1) as string);
 
       if (command === 'version') return ok('29.0.0');
       if (command === 'info') return ok(world.limits);
@@ -141,7 +152,7 @@ export function fakeDocker(doorPort: number, clock: () => number): FakeDocker {
         if (!container && command === 'inspect' && (world.networks.has(last) || world.volumes.has(last))) return fail('template parsing error: map has no entry for key "State"');
         if (!container) return fail(command === 'inspect' ? `Error: No such object: ${last}` : `Error response from daemon: No such container: ${last}`);
         const format = valueOf(args, '--format') ?? '';
-        return ok(format.replaceAll('{{.State.Running}}', String(container.running)).replaceAll('{{.Image}}', container.imageId).replace(/\{\{index \.Config\.Labels "([^"]+)"\}\}/g, (_all, label: string) => container.labels[label] ?? ''));
+        return ok(withLabels(format, '\\.Config\\.Labels', container.labels).replaceAll('{{.Id}}', container.id).replaceAll('{{.State.Running}}', String(container.running)).replaceAll('{{.Image}}', container.imageId));
       }
       if (command === 'run') {
         const name = valueOf(args, '--name') as string;
@@ -151,8 +162,17 @@ export function fakeDocker(doorPort: number, clock: () => number): FakeDocker {
         if (!world.networks.has(network)) return fail(`network ${network} not found`, 125);
         const volume = valueOf(args, '--volume')?.split(':')[0];
         if (volume !== undefined && !world.volumes.has(volume)) return fail(`volume ${volume} not found`, 125);
-        world.containers.set(name, { name, image: last, imageId: idOf(last), args, env: options.env ?? {}, labels: labelsOf(args), networks: new Set([network]), running: true });
-        return ok('0123456789ab');
+        const home = volume === undefined ? undefined : world.volumes.get(volume)?.device;
+        // The gateway keeps something in the user's storage from its first start.
+        if (home !== undefined && fs.existsSync(home)) fs.writeFileSync(path.join(home, 'started'), 'yes');
+        const id = `id-${String(++started).padStart(4, '0')}`;
+        world.containers.set(name, { id, name, image: last, imageId: idOf(last), args, env: options.env ?? {}, labels: labelsOf(args), networks: new Set([network]), running: true, mounted: home === undefined ? null : folderId(home) });
+        return ok(id);
+      }
+      if (command === 'port') {
+        const container = world.containers.get(args[1] as string);
+        const published = container && /^(127\.0\.0\.1:\d+):8080$/.exec(valueOf(container.args, '--publish') ?? '')?.[1];
+        return container?.running && published ? ok(published) : fail(`Error: No public port '8080/tcp' published for ${last}`);
       }
       if (command === 'stop') {
         const container = world.containers.get(last);
@@ -170,7 +190,7 @@ export function fakeDocker(doorPort: number, clock: () => number): FakeDocker {
         if (sub === 'inspect') {
           const network = world.networks.get(last);
           if (!network) return fail(`Error response from daemon: network ${last} not found`);
-          if (!(valueOf(args, '--format') ?? '').includes('.Internal')) return ok(last);
+          if (!(valueOf(args, '--format') ?? '').includes('.Internal')) return ok(withLabels(valueOf(args, '--format') ?? '', '\\.Labels', network.labels));
           return ok(`${network.internal} ${network.ipv6} ${network.labels['bugfinder.instance'] ?? ''} [${network.hostOnIt ? '172.30.0.1' : 'invalid IP'}]${network.ipv6 ? ' [fd00::1]' : ''}`);
         }
         if (sub === 'create') {
@@ -205,10 +225,12 @@ export function fakeDocker(doorPort: number, clock: () => number): FakeDocker {
           const asked = args.slice(args.indexOf(format) + 1);
           const missing = asked.find((name) => !world.volumes.has(name));
           if (missing !== undefined) return fail(`Error response from daemon: get ${missing}: no such volume`);
-          return ok(asked.map((name) => format.replace('{{.Name}}', name).replace('{{index .Options "device"}}', world.volumes.get(name)?.device ?? '')).join('\n'));
+          return ok(asked.map((name) => withLabels(format, '\\.Labels', world.volumes.get(name)?.labels ?? {}).replace('{{.Name}}', name).replace('{{index .Options "device"}}', world.volumes.get(name)?.device ?? '')).join('\n'));
         }
         if (sub === 'rm') return world.volumes.delete(last) ? ok(last) : fail('no such volume');
         if (sub === 'create') {
+          // One that is there is kept as it is, without a word about it.
+          if (world.volumes.has(last)) return ok(last);
           const device = args.find((arg) => arg.startsWith('device='))?.slice('device='.length) ?? '';
           world.volumes.set(last, { device, labels: labelsOf(args) });
           return ok(last);
@@ -219,6 +241,7 @@ export function fakeDocker(doorPort: number, clock: () => number): FakeDocker {
         const rest = args.slice(1).filter((arg) => arg !== '--interactive');
         const container = world.containers.get(rest[0] as string);
         if (!container?.running) return fail(`Error response from daemon: container ${rest[0]} is not running`);
+        if (rest[1] === 'stat') return ok(container.mounted ?? '');
         if (rest[1] === 'du') return ok(`${world.storageKb(container.name)}\t/data`);
         const agent = rest.at(-1) as string;
         const profiles = world.profiles.get(container.name) ?? new Set<string>();

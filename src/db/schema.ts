@@ -282,8 +282,8 @@ export const MIGRATIONS: readonly string[] = [
   CREATE INDEX personal_agent_messages_user ON personal_agent_messages (user_id, created_at);
   `,
   // Runs on the agent host that are not known to be over: written before a run is started and
-  // removed once it has ended and its session is deleted. What is left at a start was left behind
-  // by the process before, and is stopped and cleaned up (src/hermes/agents.ts). `run_id` is NULL
+  // removed once it has ended and its session is deleted. What a process left behind is stopped and
+  // cleaned up by the next one (src/hermes/agents.ts). `run_id` is NULL
   // until the host has said it. No question and no user is in here, only the agent's name.
   `
   CREATE TABLE agent_runs (
@@ -483,6 +483,170 @@ export const MIGRATIONS: readonly string[] = [
   ALTER TABLE findings_new RENAME TO findings;
   CREATE INDEX findings_project_status ON findings (project_id, status, updated_at);
   CREATE TABLE audit_versions (name TEXT PRIMARY KEY, version INTEGER NOT NULL);
+  `,
+  // Which process of the site recorded a run on the agent host, as its lock names it
+  // (src/core/process-lock.ts), so that another one can tell whether it is gone. NULL in what
+  // versions before this one recorded, whose process may still be running.
+  `
+  ALTER TABLE agent_runs ADD COLUMN owner TEXT;
+  `,
+  // The submission of a review, kept so that nothing said about it is taken back or lost.
+  // run_submissions holds each attempt to hand a run to the lab that has no answer yet, so that a
+  // refusal of one attempt does not end a run the lab may have taken with another. An attempt is
+  // inconclusive when the answer to another one was lost while it was under way.
+  // A recorded run is never removed, whatever the lab answers. A site of an earlier version can
+  // still be running on the database, and it removes a run whose first attempt is refused: the
+  // trigger keeps the row, and that site then goes on as for any run it still has to submit.
+  // Removing a whole project (or user) still removes its runs.
+  // project_former_names remembers what a repository was called before it was renamed: the request
+  // of a run from before requests were kept can only be rebuilt with the name of that time. A
+  // trigger, because a site of an earlier version records a new name too.
+  // lab_job_missing_since: since when the lab has said that it does not know the job it took. NULL
+  // while it knows it.
+  // snapshot_archives names the archives this site wrote into the snapshot directory. Another site,
+  // with a database of its own, may use the same directory: only what is listed here is removed.
+  `
+  ALTER TABLE runs ADD COLUMN lab_job_missing_since TEXT;
+
+  CREATE TABLE run_submissions (
+    id           TEXT PRIMARY KEY,
+    run_id       TEXT NOT NULL REFERENCES runs (id) ON DELETE CASCADE,
+    sent_at      TEXT NOT NULL,
+    inconclusive INTEGER NOT NULL DEFAULT 0 CHECK (inconclusive IN (0, 1))
+  );
+  CREATE INDEX run_submissions_run ON run_submissions (run_id);
+
+  CREATE TRIGGER runs_stay_recorded
+  BEFORE DELETE ON runs
+  WHEN OLD.lab_job_id IS NULL AND OLD.state = 'queued' AND EXISTS (SELECT 1 FROM projects WHERE id = OLD.project_id)
+  BEGIN
+    SELECT RAISE(IGNORE);
+  END;
+
+  CREATE TABLE project_former_names (
+    project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+    full_name  TEXT NOT NULL,
+    PRIMARY KEY (project_id, full_name)
+  );
+  CREATE TRIGGER projects_former_names
+  AFTER UPDATE OF repo_full_name ON projects WHEN OLD.repo_full_name <> NEW.repo_full_name
+  BEGIN
+    INSERT INTO project_former_names (project_id, full_name) VALUES (OLD.id, OLD.repo_full_name) ON CONFLICT DO NOTHING;
+  END;
+
+  CREATE TABLE snapshot_archives (snapshot_id TEXT PRIMARY KEY);
+  `,
+  // Where the pages from before chats existed go on, and where a message without a chat is kept,
+  // are two questions. A chat deleted by its owner answers the first for good: earlier_chats keeps
+  // its row with chat_id NULL, and no chat ever takes the deleted one's place, or a question typed
+  // under the deleted conversation would be put into another one. Messages that still come without
+  // a chat are then kept in `late_chat_id`, a chat of their own.
+  // The triggers did give such a chat the place of the deleted one. Those are told from the real
+  // earlier chats by their age: the real ones were made when chats were added, so before any chat
+  // the site made itself (its rowid is higher) and before any answer was counted in token_use.
+  `
+  ALTER TABLE earlier_chats ADD COLUMN late_chat_id TEXT REFERENCES chats (id) ON DELETE SET NULL;
+  UPDATE earlier_chats SET late_chat_id = chat_id, chat_id = NULL
+    WHERE EXISTS (
+      SELECT 1 FROM chats e WHERE e.id = earlier_chats.chat_id AND (
+        EXISTS (SELECT 1 FROM chats c WHERE c.rowid < e.rowid AND (length(c.id) <> 29 OR substr(c.id, 6) GLOB '*[^0-9a-f]*'))
+        OR e.created_at > (SELECT MIN(created_at) FROM token_use)));
+
+  DROP TRIGGER personal_agent_messages_without_chat;
+  CREATE TRIGGER personal_agent_messages_without_chat
+  AFTER INSERT ON personal_agent_messages WHEN NEW.chat_id IS NULL
+  BEGIN
+    UPDATE personal_agent_messages SET chat_id =
+      (SELECT q.chat_id FROM personal_agent_messages q
+       WHERE q.user_id = NEW.user_id AND q.turn_id = NEW.turn_id AND q.role = 'user' AND q.chat_id IS NOT NULL)
+      WHERE id = NEW.id;
+    INSERT INTO chats (id, user_id, project_id, title, created_at, last_message_at)
+      SELECT 'chat_' || lower(hex(randomblob(12))), NEW.user_id, NULL, 'Earlier conversation', NEW.created_at, NEW.created_at
+      WHERE EXISTS (SELECT 1 FROM personal_agent_messages WHERE id = NEW.id AND chat_id IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM earlier_chats WHERE user_id = NEW.user_id AND project_id IS NULL AND ifnull(chat_id, late_chat_id) IS NOT NULL);
+    INSERT INTO earlier_chats (user_id, project_id, chat_id)
+      SELECT NEW.user_id, NULL, c.id FROM chats c
+      WHERE c.rowid = last_insert_rowid()
+        AND EXISTS (SELECT 1 FROM personal_agent_messages WHERE id = NEW.id AND chat_id IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM earlier_chats WHERE user_id = NEW.user_id AND project_id IS NULL AND ifnull(chat_id, late_chat_id) IS NOT NULL)
+      ON CONFLICT (user_id, ifnull(project_id, '')) DO UPDATE SET late_chat_id = excluded.chat_id;
+    UPDATE personal_agent_messages SET chat_id = (SELECT ifnull(chat_id, late_chat_id) FROM earlier_chats WHERE user_id = NEW.user_id AND project_id IS NULL)
+      WHERE id = NEW.id AND chat_id IS NULL;
+    UPDATE chats SET last_message_at = MAX(last_message_at, NEW.created_at)
+      WHERE id = (SELECT chat_id FROM personal_agent_messages WHERE id = NEW.id);
+  END;
+
+  DROP TRIGGER assistant_messages_without_chat;
+  CREATE TRIGGER assistant_messages_without_chat
+  AFTER INSERT ON assistant_messages WHEN NEW.chat_id IS NULL
+  BEGIN
+    UPDATE assistant_messages SET chat_id =
+      (SELECT q.chat_id FROM assistant_messages q
+       WHERE q.user_id = NEW.user_id AND q.project_id = NEW.project_id AND q.turn_id = NEW.turn_id AND q.role = 'user' AND q.chat_id IS NOT NULL)
+      WHERE id = NEW.id;
+    INSERT INTO chats (id, user_id, project_id, title, created_at, last_message_at)
+      SELECT 'chat_' || lower(hex(randomblob(12))), NEW.user_id, NEW.project_id, 'Earlier conversation', NEW.created_at, NEW.created_at
+      WHERE EXISTS (SELECT 1 FROM assistant_messages WHERE id = NEW.id AND chat_id IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM earlier_chats WHERE user_id = NEW.user_id AND project_id = NEW.project_id AND ifnull(chat_id, late_chat_id) IS NOT NULL);
+    INSERT INTO earlier_chats (user_id, project_id, chat_id)
+      SELECT NEW.user_id, NEW.project_id, c.id FROM chats c
+      WHERE c.rowid = last_insert_rowid()
+        AND EXISTS (SELECT 1 FROM assistant_messages WHERE id = NEW.id AND chat_id IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM earlier_chats WHERE user_id = NEW.user_id AND project_id = NEW.project_id AND ifnull(chat_id, late_chat_id) IS NOT NULL)
+      ON CONFLICT (user_id, ifnull(project_id, '')) DO UPDATE SET late_chat_id = excluded.chat_id;
+    UPDATE assistant_messages SET chat_id = (SELECT ifnull(chat_id, late_chat_id) FROM earlier_chats WHERE user_id = NEW.user_id AND project_id = NEW.project_id)
+      WHERE id = NEW.id AND chat_id IS NULL;
+    UPDATE chats SET last_message_at = MAX(last_message_at, NEW.created_at)
+      WHERE id = (SELECT chat_id FROM assistant_messages WHERE id = NEW.id);
+  END;
+
+  -- The GitHub instance each account was signed in with. NULL for the accounts of a database that
+  -- has none on record: nothing says that the next start is with the instance they are from.
+  ALTER TABLE users ADD COLUMN github_issuer TEXT;
+  UPDATE users SET github_issuer = (SELECT value FROM instance_settings WHERE key = 'github_issuer') WHERE is_fixture = 0;
+  `,
+  // The status of a finding follows from what is stored, so it has to be worked out again when the
+  // rule changes or more evidence comes in (see settleProject in src/reviews/reconcile.ts).
+  // settled_findings has the projects whose findings are in line with their evidence, and under
+  // which version of the rule. New evidence takes the row away, whoever stores it: a site of an
+  // earlier version that is still running on the database, too.
+  // archive_files has what GitHub said about a file that a source review did not mention: whether
+  // the commit still has it, and whether the archive the review read could have held it.
+  `
+  CREATE TABLE settled_findings (
+    project_id TEXT PRIMARY KEY REFERENCES projects (id) ON DELETE CASCADE,
+    rule       INTEGER NOT NULL
+  );
+
+  CREATE TABLE archive_files (
+    project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+    commit_sha TEXT NOT NULL,
+    path       TEXT NOT NULL,
+    state      TEXT NOT NULL CHECK (state IN ('deleted', 'in_archive', 'left_out', 'unknown')),
+    checked_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, commit_sha, path)
+  );
+
+  CREATE TRIGGER settled_findings_new_result AFTER INSERT ON check_results
+  BEGIN
+    DELETE FROM settled_findings WHERE project_id = NEW.project_id;
+  END;
+  CREATE TRIGGER settled_findings_new_relation AFTER INSERT ON commit_relations
+  BEGIN
+    DELETE FROM settled_findings WHERE project_id = NEW.project_id;
+  END;
+  CREATE TRIGGER settled_findings_other_relation AFTER UPDATE OF relation ON commit_relations WHEN NEW.relation <> OLD.relation
+  BEGIN
+    DELETE FROM settled_findings WHERE project_id = NEW.project_id;
+  END;
+  CREATE TRIGGER settled_findings_new_file AFTER INSERT ON archive_files
+  BEGIN
+    DELETE FROM settled_findings WHERE project_id = NEW.project_id;
+  END;
+  CREATE TRIGGER settled_findings_other_file AFTER UPDATE OF state ON archive_files WHEN NEW.state <> OLD.state
+  BEGIN
+    DELETE FROM settled_findings WHERE project_id = NEW.project_id;
+  END;
   `,
 ];
 

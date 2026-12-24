@@ -30,6 +30,8 @@ function verdict(probe: ProbeResult) {
 
 /** A wrong password the app refused, and whose attempt did not open the page. */
 const REFUSED = { status: 401, sameCookies: false, page: 302 };
+/** The right password after that, which opens the page once more. */
+const AGAIN = { status: 302, page: 200 };
 
 let server: Server | null = null;
 
@@ -79,20 +81,20 @@ describe('session-cookie check needs a confirmed session (regression)', () => {
   });
 
   it('decides an established session from the status codes only', () => {
-    expect(sessionEstablished(undefined, REFUSED)).toBe(false);
-    expect(sessionEstablished({ target: 'redirect', withCookies: 200, withoutCookies: 302 }, REFUSED)).toBe(true);
-    expect(sessionEstablished({ target: 'root', withCookies: 204, withoutCookies: 401 }, REFUSED)).toBe(true);
-    expect(sessionEstablished({ target: 'root', withCookies: 200, withoutCookies: 403 }, REFUSED)).toBe(true);
-    expect(sessionEstablished({ target: 'root', withCookies: 200, withoutCookies: 200 }, REFUSED)).toBe(false);
-    expect(sessionEstablished({ target: 'root', withCookies: 302, withoutCookies: 302 }, REFUSED)).toBe(false);
-    expect(sessionEstablished({ target: 'root', withCookies: 0, withoutCookies: 302 }, REFUSED)).toBe(false);
-    expect(sessionEstablished({ target: 'root', withCookies: 200, withoutCookies: 0 }, REFUSED)).toBe(false);
-    expect(sessionEstablished({ target: 'root', withCookies: 200, withoutCookies: 500 }, REFUSED)).toBe(false);
+    expect(sessionEstablished(undefined, REFUSED, AGAIN)).toBe(false);
+    expect(sessionEstablished({ target: 'redirect', withCookies: 200, withoutCookies: 302 }, REFUSED, AGAIN)).toBe(true);
+    expect(sessionEstablished({ target: 'root', withCookies: 204, withoutCookies: 401 }, REFUSED, AGAIN)).toBe(true);
+    expect(sessionEstablished({ target: 'root', withCookies: 200, withoutCookies: 403 }, REFUSED, AGAIN)).toBe(true);
+    expect(sessionEstablished({ target: 'root', withCookies: 200, withoutCookies: 200 }, REFUSED, AGAIN)).toBe(false);
+    expect(sessionEstablished({ target: 'root', withCookies: 302, withoutCookies: 302 }, REFUSED, AGAIN)).toBe(false);
+    expect(sessionEstablished({ target: 'root', withCookies: 0, withoutCookies: 302 }, REFUSED, AGAIN)).toBe(false);
+    expect(sessionEstablished({ target: 'root', withCookies: 200, withoutCookies: 0 }, REFUSED, AGAIN)).toBe(false);
+    expect(sessionEstablished({ target: 'root', withCookies: 200, withoutCookies: 500 }, REFUSED, AGAIN)).toBe(false);
   });
 
   it('needs a control sign-in that was answered and did not open the page', () => {
     const session = { target: 'redirect' as const, withCookies: 200, withoutCookies: 302 };
-    const confirmed = (control: Parameters<typeof sessionEstablished>[1]) => sessionEstablished(session, control);
+    const confirmed = (control: Parameters<typeof sessionEstablished>[1]) => sessionEstablished(session, control, AGAIN);
     // A probe older than the control says nothing about it.
     expect(confirmed(undefined)).toBe(false);
     expect(confirmed({ status: 401 })).toBe(false);
@@ -113,7 +115,10 @@ describe('session-cookie check needs a confirmed session (regression)', () => {
     expect(verdict(base).reason).toContain('no control sign-in with a wrong password was made');
     expect(verdict({ ...base, wrongPassword: { status: 429 } }).reason).toContain('could not be completed (it got HTTP 429)');
     expect(verdict({ ...base, wrongPassword: { ...REFUSED, page: 200 } }).reason).toContain('HTTP 200 with the cookies of a sign-in with a wrong password');
-    expect(verdict({ ...base, wrongPassword: REFUSED }).outcome).toBe('pass');
+    expect(verdict({ ...base, wrongPassword: REFUSED }).reason).toContain('no second sign-in with the right password was made');
+    expect(verdict({ ...base, wrongPassword: REFUSED, signedInAgain: { status: 423 } }).reason).toContain('the right password was not accepted again after a wrong one (the second sign-in got HTTP 423)');
+    expect(verdict({ ...base, wrongPassword: REFUSED, signedInAgain: { status: 302, page: 302 } }).reason).toContain('(that page answered HTTP 302 after it)');
+    expect(verdict({ ...base, wrongPassword: REFUSED, signedInAgain: AGAIN }).outcome).toBe('pass');
   });
 
   it('parses the follow-up and rejects a malformed one', () => {
@@ -186,7 +191,8 @@ describe('runSignInProbe follow-up request', () => {
     const result = await probe(baseUrl);
     expect(result.session).toEqual({ target: 'redirect', withCookies: 200, withoutCookies: 302 });
     expect(result.wrongPassword).toEqual({ status: 302, sameCookies: false, page: 302 });
-    expect(seenCookies).toEqual(['sid=abc123', undefined, 'flash=no']);
+    expect(result.signedInAgain).toEqual({ status: 302, page: 200 });
+    expect(seenCookies).toEqual(['sid=abc123', undefined, 'flash=no', 'sid=abc123']);
     expect(JSON.stringify(result)).not.toContain('abc123');
     const checked = verdict(result);
     expect(checked.outcome).toBe('pass');
@@ -214,7 +220,9 @@ describe('runSignInProbe follow-up request', () => {
       const result = await probe(baseUrl);
       expect(elsewhere).toEqual([]);
       // The control sign-in gets the same redirect, and its cookies go to the same page only.
-      expect(here.slice(-4)).toEqual([`GET //${otherHost}/account?x=1 sid=abc123`, `GET //${otherHost}/account?x=1 -`, 'POST /login -', `GET //${otherHost}/account?x=1 sid=abc123`]);
+      expect(here.slice(-6)).toEqual([
+        `GET //${otherHost}/account?x=1 sid=abc123`, `GET //${otherHost}/account?x=1 -`, 'POST /login -', `GET //${otherHost}/account?x=1 sid=abc123`, 'POST /login -', `GET //${otherHost}/account?x=1 sid=abc123`,
+      ]);
       expect(verdict(result).outcome).toBe('error');
     } finally {
       other.closeAllConnections();
@@ -305,9 +313,9 @@ describe('the control sign-in with a wrong password', () => {
   it.each([['pass', 'sid=s1; Path=/; HttpOnly'], ['fail', 'sid=s1; Path=/']])('an app that establishes a session still gets its verdict: %s', async (outcome, cookie) => {
     const { checked, passwords, result } = await app((right) => (right ? { location: '/account', cookie } : { location: '/login/failed', cookie: 'flash=bad; HttpOnly' }), gated('sid'));
     expect(checked.outcome).toBe(outcome);
-    expect(checked.observations[0]!.observed).toContain('HTTP 200 with these cookies and HTTP 302 without them, and HTTP 302 after a sign-in with a wrong password.');
+    expect(checked.observations[0]!.observed).toContain('HTTP 200 with these cookies and HTTP 302 without them, HTTP 302 after a sign-in with a wrong password, and HTTP 200 after another one with the right password.');
     // The real sign-in comes first, so a lockout after a wrong password cannot spoil it.
-    expect(passwords).toEqual(['Right-Password-1', wrongPasswordFor('Right-Password-1')]);
+    expect(passwords).toEqual(['Right-Password-1', wrongPasswordFor('Right-Password-1'), 'Right-Password-1']);
     expect(JSON.stringify([result, checked])).not.toContain(passwords[1]);
     expect(JSON.stringify([result, checked])).not.toContain('Right-Password-1');
   });
@@ -347,8 +355,36 @@ describe('the control sign-in with a wrong password', () => {
       (right) => (right ? { location: '/account', cookie: 'sid=s1; HttpOnly' } : { location: 'http://example.invalid/failed', cookie: 'flash=bad' }),
       gated('sid'),
     );
-    expect(seen).toEqual(['GET / -', 'POST /login -', 'GET /account sid=s1', 'GET /account -', 'POST /login -', 'GET /account flash=bad']);
+    expect(seen).toEqual(['GET / -', 'POST /login -', 'GET /account sid=s1', 'GET /account -', 'POST /login -', 'GET /account flash=bad', 'POST /login -', 'GET /account sid=s1']);
     expect(checked.outcome).toBe('pass');
+  });
+
+  // Regression: a refusal of the control was taken for a refusal of its password, whatever caused it.
+  it('refused sign-ins that each get a cookie and a page of their own give no verdict', async () => {
+    const { checked, result } = await app(
+      (_right, attempt) => ({ location: `/failed/${attempt}`, cookie: `flash_${attempt}=x; HttpOnly` }),
+      (path, cookie) => (cookie === `flash_${path.split('/').at(-1)}=x` ? {} : { location: '/login' }),
+    );
+    expect(result.session).toEqual({ target: 'redirect', withCookies: 200, withoutCookies: 302 });
+    expect(result.wrongPassword).toMatchObject({ sameCookies: false, page: 302 });
+    expect(checked).toMatchObject({ outcome: 'error', observations: [] });
+    expect(checked.reason).toContain('the right password was not accepted again after a wrong one');
+  });
+
+  it.each([
+    ['an app that takes one sign-in and refuses the ones after it', (_right: boolean, attempt: number) => attempt === 1],
+    ['an app that locks the account after one wrong password', (right: boolean, attempt: number) => right && attempt === 1],
+  ])('%s gives no verdict', async (_, takes) => {
+    const { checked } = await app((right, attempt) => (takes(right, attempt) ? { location: '/account', cookie: 'sid=s1; HttpOnly' } : { status: 403 }), gated('sid'));
+    expect(checked).toMatchObject({ outcome: 'error', observations: [] });
+    expect(checked.reason).toContain('(the second sign-in got HTTP 403), so a locked account or a limit on sign-ins may explain');
+  });
+
+  it('a rule about passwords treats the wrong one like the right one, so an unknown account shows itself', async () => {
+    const rule = /^(?=.*[A-Z])(?=.*[0-9])(?=.*-).{12,}$/;
+    const { checked, passwords } = await app(() => ({ location: '/failed', cookie: 'flash=unknown-account; HttpOnly' }), gated('flash'));
+    expect(passwords.map((password) => rule.test(password))).toEqual([true, true, true]);
+    expect(checked.outcome).toBe('error');
   });
 
   it('makes a password that is certainly another one, and never one that holds the real one', () => {
@@ -359,6 +395,8 @@ describe('the control sign-in with a wrong password', () => {
       expect(wrong[0]!.toLowerCase()).not.toBe(real[0]!.toLowerCase());
       expect(wrong).toHaveLength(real.length);
       expect(wrongPasswordFor(real)).toBe(wrong);
+      const kinds = (text: string) => text.slice(1).replace(/[a-z]/g, 'a').replace(/[A-Z]/g, 'A').replace(/[0-9]/g, '0');
+      expect(kinds(wrong)).toBe(kinds(real));
     }
     expect(wrongPasswordFor('')).not.toBe('');
   });

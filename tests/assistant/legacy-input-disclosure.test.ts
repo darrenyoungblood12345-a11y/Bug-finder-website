@@ -14,7 +14,7 @@ describe.each(['1', '2'])('legacy input v%s disclosure', (version) => {
     const run = addRun(w.store, w.project, { results: [mixed(version)] });
     const check = runRecord(w.store.getRunReport(w.alice.id, run.id)!).checks[0]!;
     expect(JSON.stringify(check)).toMatch(/satisfied.*unreliable|unreliable.*satisfied/i);
-    expect(check.observations.map((o) => o.status)).toEqual(['satisfied', 'violated']);
+    expect(check.observations.map((o) => o.status)).toEqual(['unconfirmed', 'violated']);
     expect(runOutcomeLine(w.store, w.alice.id, run, 'Latest').text).toMatch(/satisfied.*unreliable|unreliable.*satisfied/i);
   });
   it('does not show an unqualified historical pass and adds a specific limitation to qualified history', async () => {

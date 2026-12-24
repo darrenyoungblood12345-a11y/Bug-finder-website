@@ -1,5 +1,4 @@
 import { html } from '../html.ts';
-import { formatTime } from '../labels.ts';
 import { layout, notice } from '../layout.ts';
 import type { PageContext } from '../layout.ts';
 
@@ -10,8 +9,8 @@ export interface ExportView {
   back: { href: string; label: string };
   /** True when the lab could not be asked, so the text is made from an older stored state. */
   syncFailed?: boolean;
-  /** Set while the lab cannot be reached for this run, as on the run page. */
-  labUnreachableSince?: string | null;
+  /** What the run page says while the lab has nothing new to say about this run. */
+  labNotes?: string[];
 }
 
 /**
@@ -25,7 +24,7 @@ export function renderExport(ctx: PageContext, view: ExportView): string {
     scripts: ['copy.js'],
     body: html`<h1>${view.heading}</h1>
       ${view.syncFailed ? notice('warning', 'The latest status could not be fetched from the lab. This export is made from the stored run.') : ''}
-      ${view.labUnreachableSince ? notice('warning', `The lab has been unreachable since ${formatTime(view.labUnreachableSince)}. This export shows the stored state as of that time.`) : ''}
+      ${(view.labNotes ?? []).map((note) => notice('warning', `${note} This export is made from the stored run.`))}
       <p>The whole report as one block of Markdown, to paste into a chat, an issue or a document. It quotes text from the reviewed repository: check it before you share it outside your team.</p>
       <p class="export__actions">
         <button type="button" class="button button--primary" data-copy="export-text" hidden>Copy</button>

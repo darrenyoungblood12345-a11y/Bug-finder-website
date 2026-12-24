@@ -6,7 +6,7 @@ import { createDockerExecutor, defaultDockerRun } from '../../src/lab/executors/
 import type { DockerExecutor, DockerRunResult } from '../../src/lab/executors/docker.ts';
 import { expectValidResult, makeContext, makeJob } from './helpers.ts';
 import { fakeWriters } from './traffic-helpers.ts';
-import { makeTempDirs, ok, stateDocker, TEST_DOCKER, writeProbeDir, writeSnapshot } from './docker-fakes.ts';
+import { makeTempDirs, mountedAt, ok, stateDocker, TEST_DOCKER, writeProbeDir, writeSnapshot } from './docker-fakes.ts';
 
 const CAP = 256 * 1024;
 const temps = makeTempDirs();
@@ -33,12 +33,12 @@ async function runCheck(logs: (args: string[], plan: Plan, password: string) => 
       return undefined;
     }
     if (args[0] === 'run' && args.includes('--rm')) {
-      const dir = args[args.indexOf('-v') + 1]!.replace(/:\/probe:ro$/, '');
+      const dir = mountedAt(args, '/probe');
       plan = JSON.parse(readFileSync(path.join(dir, 'inputs.json'), 'utf8')) as Plan;
       const line = {
         reachable: true,
         signIn: { status: 302, cookieCount: 1 },
-        session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 },
+        session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, signedInAgain: { status: 302, page: 200 },
         submissions: plan.submissions.map(() => ({ status: 303, toSignIn: false })),
         error: null,
         ...probeExtra,
@@ -80,6 +80,15 @@ describe('docker executor: app output larger than the lab reads', () => {
     expect(Buffer.byteLength(result.stdout)).toBeGreaterThanOrEqual(CAP);
     const quiet = await run(['-e', 'process.stdout.write("ok")'], { timeoutMs: 20_000 });
     expect(quiet).toEqual({ code: 0, stdout: 'ok', stderr: '' });
+  });
+
+  it('regression: the runner ends at its time limit also when the command pays no attention to a stop signal', async () => {
+    // As `docker run` in the foreground, which passes the signal on to the container and waits.
+    const stubborn = "process.on('SIGTERM', () => {}); setTimeout(() => {}, 10_000); process.stdout.write('up');";
+    const started = performance.now();
+    const result = await defaultDockerRun(process.execPath)(['-e', stubborn], { timeoutMs: 1000 });
+    expect(result).toMatchObject({ code: 1, cutOff: true });
+    expect(performance.now() - started).toBeLessThan(5000);
   });
 
   it('fails on a leak found in the part that was kept when multibyte output overflowed', async () => {

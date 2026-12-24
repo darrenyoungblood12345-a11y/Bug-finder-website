@@ -79,7 +79,7 @@ describe('checks keep no secret from app output or source', () => {
     expectValidResult(result);
     expect(result.outcome).toBe('error');
     expect(result.reason).toContain('config/settings.json');
-    expect(result.reason).toContain('DB_PASSWORD=[redacted]');
+    expect(result.reason).toContain('3 other lines not shown');
     expectNoSecret(result);
   });
 
@@ -139,7 +139,7 @@ describe('checks keep no secret from app output or source', () => {
     const leaked = p.writings.map((w) => `POST /notes title=${w.value} session=hunter2-db-pass`).join('\n');
     const result = inputLoggingResult({
       ...p,
-      probe: { reachable: true, signIn: { status: 302, cookieCount: 1 }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, submissions: p.submissions.map(() => ({ status: 303 })), error: null },
+      probe: { reachable: true, signIn: { status: 302, cookieCount: 1 }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, signedInAgain: { status: 302, page: 200 }, submissions: p.submissions.map(() => ({ status: 303 })), error: null },
       output: `listening\n${leaked}\n`,
       outputComplete: true,
       password: 'SyntheticPassword-0123456789abcd',

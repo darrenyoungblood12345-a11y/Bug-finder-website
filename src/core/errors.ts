@@ -8,6 +8,7 @@ import type { ModelChatResponse } from './ports.ts';
  *   GitHubAuthRequiredError  -> ask the user to sign in with GitHub again
  *   AccessRevokedError       -> 409 with a "reconnect the repository" next action
  *   NotInvitedError          -> 403 "this account is not on the invite list"
+ *   AccountNotConfirmedError -> 403 "this account cannot be matched to the one on record"
  *   RepoNotApprovedError     -> 403 "this repository is not on the operator's approved list"
  *   LabUnavailableError      -> 503 "lab offline", nothing is recorded as run
  *   LabRejectedError         -> 502, the lab refused the job (contract problem)
@@ -50,6 +51,18 @@ export class AccessRevokedError extends AppError {
 export class NotInvitedError extends AppError {
   constructor(message = 'This GitHub account is not on the invite list for this site.') {
     super('not_invited', message);
+  }
+}
+/**
+ * An account of this GitHub id is on record from before the site recorded which GitHub instance its
+ * accounts are from, under another login. It can be this person, renamed, or someone else's account
+ * on another instance, so nobody gets in on it until the operator has said that it is this instance.
+ */
+export class AccountNotConfirmedError extends AppError {
+  constructor(
+    message = 'This site has an account with your GitHub account number on record, under another login and from before it recorded which GitHub instance its accounts are from. It cannot tell whether that account is yours. The operator can confirm it with src/github/confirm-instance.ts (see the README).',
+  ) {
+    super('account_not_confirmed', message);
   }
 }
 export class RepoNotApprovedError extends AppError {

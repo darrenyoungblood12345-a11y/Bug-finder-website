@@ -19,8 +19,9 @@ import { checkRefKey } from '../../lab/contract.ts';
 import type { RepoRef, Store } from '../../core/ports.ts';
 import type { Chat, ChatSummary, CheckRef, Citation, FindingWithEvents, Project, Run, User } from '../../core/types.ts';
 import { GITHUB_UNAVAILABLE } from '../errors.ts';
+import { labWaitNotes } from '../../reviews/lab-wait.ts';
 import { AMBIGUOUS_RESULT_NOTE, WEAK_RESULT_NOTE, dispositionOf, resolverOf, weakResultForEvent } from '../../reviews/disposition.ts';
-import { RESOLVED_EVENTS } from '../../reviews/reconcile.ts';
+import { RESOLVED_EVENTS } from '../../reviews/history.ts';
 import { UNCONFIRMED_SESSION_WARNING } from '../../reviews/reliability.ts';
 import { collectProjectExport, collectRunExport, exportFileName, projectExportMarkdown, runExportMarkdown } from '../../reviews/export.ts';
 import { formField, idParam, newRequestToken, pageContext, requireAuth, requirePost, sendHtml, textField } from '../context.ts';
@@ -93,8 +94,8 @@ export function reviewErrorMessage(err: unknown): { status: number; text: string
   if (err instanceof AccessRevokedError) return { status: 409, text: 'Access to this repository was revoked, so the review was not started. Recheck access once the GitHub App can read the repository again.' };
   if (err instanceof RepoNotApprovedError) return { status: 403, text: "This repository is not on the operator's approved list, so the review was not started." };
   if (err instanceof LabUnavailableError) return { status: 503, text: 'The lab is offline, so the review was not started and nothing was recorded. Reports stay readable.' };
-  // A review somebody opened before the refusal is kept as incomplete, so this does not say that nothing was recorded.
-  if (err instanceof LabRejectedError) return { status: 502, text: `The lab refused this review (${err.labCode}), so it did not run.` };
+  // Only a review that is already recorded reaches the lab.
+  if (err instanceof LabRejectedError) return { status: 502, text: `The lab refused this review (${err.labCode}), so it did not run. It is listed below as incomplete.` };
   if (err instanceof GitHubAuthRequiredError) return { status: 401, text: 'Your GitHub sign-in has expired. Sign in with GitHub again to start a review.' };
   if (err instanceof GitHubAccessInconclusiveError) return { status: 502, text: `The review was not started and nothing was recorded. ${err.message}` };
   if (err instanceof AppError && err.code === GITHUB_UNAVAILABLE) return { status: 502, text: 'GitHub could not be reached, so the review was not started and nothing was recorded. Try again shortly.' };
@@ -281,6 +282,12 @@ function chatList(
   return { base, chats: listed.slice(0, limit), current, search: search ?? '', more: listed.length > limit, all, answering };
 }
 
+/** The message whose part of the chat the address asks for (`at`), or undefined for the newest part. */
+function askedMessage(request: FastifyRequest): string | undefined {
+  const at = ((request.query ?? {}) as Record<string, unknown>)['at'];
+  return typeof at === 'string' ? at : undefined;
+}
+
 /** Every chat a question can be put into, to choose from. */
 function chatsToChoose(list: (options: { limit: number }) => ChatSummary[]): ChatChoiceView {
   const listed = list({ limit: ALL_CHATS_LIMIT + 1 });
@@ -300,13 +307,15 @@ const questionField = (body: unknown): string => textField(body, 'question', 'Th
 async function sendPersonalAgentPage(services: Services, request: FastifyRequest, reply: FastifyReply, user: User, chat: Chat | null, failure: ChatFailure | null = null) {
   const { personalAgent } = services;
   const waiting = personalAgent.waiting(user.id);
+  const page = chat ? personalAgent.page(user.id, chat.id, askedMessage(request)) : undefined;
   return sendHtml(
     reply,
     renderPersonalAgent(pageContext(services, request), {
       status: await personalAgent.status(user.id),
       projects: personalAgent.projects(user.id),
       chats: chatList(PERSONAL_CHATS, (options) => personalAgent.chats(user.id, options), chat, request, new Set(waiting.map((w) => w.chatId))),
-      messages: chat ? personalAgent.history(user.id, chat.id) : [],
+      messages: page?.messages ?? [],
+      part: page,
       waiting,
       projectOf: citationProjects(services, user.id),
       refused: failure?.refused ?? null,
@@ -320,6 +329,7 @@ async function sendPersonalAgentPage(services: Services, request: FastifyRequest
 /** A project's assistant page with one chat open; `chat` null is the page of a new chat. */
 async function sendAssistantPage(services: Services, request: FastifyRequest, reply: FastifyReply, user: User, project: Project, chat: Chat | null, failure: ChatFailure | null = null) {
   const { assistant } = services;
+  const page = chat ? assistant.page(user.id, project.id, chat.id, askedMessage(request)) : undefined;
   return sendHtml(
     reply,
     renderAssistant(pageContext(services, request), {
@@ -327,7 +337,8 @@ async function sendAssistantPage(services: Services, request: FastifyRequest, re
       status: await assistant.status(user.id, project.id),
       changes: assistant.whatChanged(user.id, project.id),
       chats: chatList(assistantChats(project), (options) => assistant.chats(user.id, project.id, options), chat, request, new Set()),
-      messages: chat ? assistant.history(user.id, project.id, chat.id) : [],
+      messages: page?.messages ?? [],
+      part: page,
       notes: assistant.listNotes(user.id, project.id),
       refused: failure?.refused ?? null,
       whichChat: failure?.whichChat ? chatsToChoose((options) => assistant.chats(user.id, project.id, options)) : null,
@@ -343,7 +354,7 @@ interface Export {
 }
 
 /** A run's export under the rules of the run page: synced first, and a 404 for another user's run or another mode's. */
-async function runExport(services: Services, userId: string, rawId: unknown): Promise<Export & { runId: string; syncFailed: boolean; labUnreachableSince: string | null }> {
+async function runExport(services: Services, userId: string, rawId: unknown): Promise<Export & { runId: string; syncFailed: boolean; labNotes: string[] }> {
   const runId = idParam(rawId, 'run');
   let syncFailed = false;
   try {
@@ -361,7 +372,7 @@ async function runExport(services: Services, userId: string, rawId: unknown): Pr
     fileName: exportFileName(project.repoFullName, shortSha(run.commitSha)),
     runId,
     syncFailed,
-    labUnreachableSince: run.labUnreachableSince,
+    labNotes: labWaitNotes(run, formatTime),
   };
 }
 
@@ -484,8 +495,8 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
 
   app.get('/runs/:runId/export', async (request, reply) => {
     const { user } = requireAuth(services, request);
-    const { runId, markdown, syncFailed, labUnreachableSince } = await runExport(services, user.id, params(request)['runId']);
-    const view = { heading: 'Export of this review', markdown, syncFailed, labUnreachableSince, downloadUrl: `/runs/${runId}/export.md`, back: { href: `/runs/${runId}`, label: 'Back to the review' } };
+    const { runId, markdown, syncFailed, labNotes } = await runExport(services, user.id, params(request)['runId']);
+    const view = { heading: 'Export of this review', markdown, syncFailed, labNotes, downloadUrl: `/runs/${runId}/export.md`, back: { href: `/runs/${runId}`, label: 'Back to the review' } };
     return sendHtml(reply, renderExport(pageContext(services, request), view));
   });
 

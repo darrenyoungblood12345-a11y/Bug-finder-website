@@ -41,17 +41,20 @@ function requestSignal(timeoutMs, outer) {
 const SIGN_IN_REQUESTS = 3;
 /** The sign-in with a wrong password, the same page, then the page that attempt led to, twice. */
 const WRONG_PASSWORD_REQUESTS = 4;
-/** The declared route as a stranger and as the refused attempt sees it. */
-const CONTROL_POSTS = 2;
+/** The sign-in with the right password once more, and the same page with its cookies. */
+const SIGN_IN_AGAIN_REQUESTS = 2;
+/** The declared route as a stranger, the session, the refused attempt and the second sign-in see it. */
+const CONTROL_POSTS = 4;
 
 /**
  * The most requests a probe makes once the app answers. `inputs` is the plan of the input probe,
  * null for the sign-in probe. A request added to a probe has to be counted here.
  */
 export function probeRequests(inputs) {
-  if (!inputs) return SIGN_IN_REQUESTS + WRONG_PASSWORD_REQUESTS;
+  const signIns = SIGN_IN_REQUESTS + WRONG_PASSWORD_REQUESTS + SIGN_IN_AGAIN_REQUESTS;
+  if (!inputs) return signIns;
   if (!inputs.signIn) return inputs.submissions.length;
-  return SIGN_IN_REQUESTS + WRONG_PASSWORD_REQUESTS + CONTROL_POSTS + inputs.submissions.length;
+  return signIns + CONTROL_POSTS + inputs.submissions.length;
 }
 
 /** For everything in a probe that is not waiting for the app. */
@@ -254,9 +257,13 @@ export async function runSignInProbe({ baseUrl, username, password, startupTimeo
   const followUp = followUpTarget(base, '/login', signIn.status, location);
   if (!followUp) return { reachable: true, signIn, error: null };
   const session = await checkSession(followUp, jar, pace);
-  // Last, so that an app that locks an account after a wrong password cannot spoil the real sign-in.
+  // After the real sign-in, so that an app that locks an account after a wrong password cannot spoil it.
   const wrong = await tryWrongPassword({ base, signInPath: '/login', fields: fieldsWith(wrongPasswordFor(password)), jar, followUp, session, pace });
-  return report({ reachable: true, signIn, session, wrongPassword: wrong.report, error: null });
+  const result = { reachable: true, signIn, session, wrongPassword: wrong.report };
+  if (wrong.report.status !== 0) {
+    result.signedInAgain = (await signInAgain({ base, signInPath: '/login', fields: fieldsWith(String(password ?? '')), followUp, pace })).report;
+  }
+  return report({ ...result, error: null });
 }
 
 /** A path without the slashes at its end, so "/login/" and "/login" are the same page. */
@@ -315,18 +322,31 @@ async function checkSession({ target, url }, jar, pace) {
   return { target, withCookies, withoutCookies };
 }
 
+const CHARACTER_KINDS = ['abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', '0123456789'];
+
 /**
- * A password that is certainly not `password`: as long as it, and different from its first
- * character on even when an app ignores case. Of the same length, so neither contains the other
- * and the real one is never "found" in output that holds this one. The rest comes from a hash, so
- * it does not give the real one away.
+ * A password that is certainly not `password`, and that a rule about passwords (a length, a digit,
+ * a capital) treats the same: as long as it, with the same kind of character in every place, and
+ * different from its first character on even when an app ignores case. Of the same length, so neither
+ * contains the other and the real one is never "found" in output that holds this one. Its letters
+ * and digits come from a hash, so they do not give the real ones away.
  */
 export function wrongPasswordFor(password) {
   const real = String(password ?? '');
   if (real === '') return 'wrong-password';
-  let rest = '';
-  for (let i = 0; rest.length < real.length; i++) rest += createHash('sha256').update(`${i}:${real}`).digest('hex');
-  return (real[0].toLowerCase() === 'w' ? 'x' : 'w') + rest.slice(0, real.length - 1);
+  const numbers = [];
+  for (let i = 0; numbers.length < real.length; i++) numbers.push(...createHash('sha256').update(`${i}:${real}`).digest());
+  let wrong = '';
+  for (let i = 0; i < real.length; i++) {
+    const ch = real[i];
+    const kind = CHARACTER_KINDS.find((characters) => characters.includes(ch));
+    if (kind) {
+      const at = numbers[i] % kind.length;
+      wrong += i === 0 && kind[at] === ch ? kind[(at + 1) % kind.length] : kind[at];
+    } else if (i === 0) wrong += ch === '-' ? '_' : '-';
+    else wrong += ch;
+  }
+  return wrong;
 }
 
 function sameNames(a, b) {
@@ -363,6 +383,25 @@ async function tryWrongPassword({ base, signInPath, fields, jar, followUp, sessi
     report.ownPage = { withCookies, withoutCookies };
   }
   return { jar: wrongJar, report };
+}
+
+/**
+ * The control for the refusal: signs in with the right password again, from a clean start, and asks
+ * for the same page. Only when the app still takes the right password was the wrong one refused for
+ * being wrong, and not because the account got locked, sign-ins are limited, or no sign-in ever
+ * gets the same answer twice. `jar` in the answer is for the caller only.
+ */
+async function signInAgain({ base, signInPath, fields, followUp, pace }) {
+  const jar = new Map();
+  let status;
+  try {
+    status = (await postForm(base, signInPath, fields, jar, pace)).status;
+  } catch {
+    return { jar, report: { status: 0 } };
+  }
+  const report = { status };
+  if (followUp && jar.size > 0) report.page = await statusOf(followUp.url, cookieHeader(jar), pace);
+  return { jar, report };
 }
 
 const MAX_ROUTE = 64;
@@ -474,9 +513,12 @@ function redirectsTo(base, requestPath, signInPath, status, location) {
 
 const CONTROL_VALUE = 'lab control request';
 
-/** Posts the declared route once with a fixed value and no marker, with the cookies in `jar` or none. */
-async function controlPost(base, signInPath, submission, jar, pace) {
-  const fields = Object.fromEntries(Object.keys(submission.fields).map((name) => [name, CONTROL_VALUE]));
+/**
+ * Posts the declared route once with a fixed value and no marker, with the cookies in `jar` or none.
+ * `number` is part of the value: an app may refuse the same entry twice.
+ */
+async function controlPost(base, signInPath, submission, number, jar, pace) {
+  const fields = Object.fromEntries(Object.keys(submission.fields).map((name) => [name, `${CONTROL_VALUE} ${number}`]));
   try {
     const answered = await postForm(base, submission.path, fields, jar, pace);
     return { status: answered.status, toSignIn: redirectsTo(base, submission.path, signInPath, answered.status, answered.location) };
@@ -496,7 +538,7 @@ function accepted(status) {
 /**
  * Signs in as declared (when the app has a sign-in), confirms the session, then posts every
  * submission as a form with the session cookies the app set, and last signs in with a wrong
- * password as a control. Reports status codes and whether a response redirected to the sign-in
+ * password and with the right one again as controls. Reports status codes and whether a response redirected to the sign-in
  * only: no cookie, body or value text.
  *
  * @param {{ baseUrl: string, username: string, password: string,
@@ -558,12 +600,12 @@ export async function runInputProbe({ baseUrl, username, password, signIn, submi
     // Without a session cookie the posts would only reach the app as a stranger: none is made.
     if (!accepted(signedIn.status) || jar.size === 0) return { reachable: true, signIn: signedIn, signInSentAt, submissions: [], error: null };
     // Two ways to confirm that the cookies carry a session: the page the sign-in led to, with
-    // and without them, as the sign-in probe does; and the first declared route, posted once
-    // without them (with a fixed value and no marker), which an app with a working sign-in
-    // turns away.
+    // and without them, as the sign-in probe does; and the first declared route, posted with a
+    // fixed value and no marker, which an app with a working sign-in takes with them and turns
+    // away without them.
     followUp = followUpTarget(base, signIn.path, signedIn.status, answer.location);
     if (followUp) session = await checkSession(followUp, jar, pace);
-    control = await controlPost(base, signIn.path, submissions[0], null, pace);
+    control = await controlPost(base, signIn.path, submissions[0], 1, null, pace);
   }
 
   const results = [];
@@ -581,20 +623,31 @@ export async function runInputProbe({ baseUrl, username, password, signIn, submi
       error ??= `a submission to ${submission.path} failed: ${describeError(err)}`;
     }
   }
-  // The control for the sign-in comes after everything the session is needed for: an app may lock
+  // The controls for the sign-in come after everything the session is needed for: an app may lock
   // the account, or end its sessions, after a wrong password.
+  let controlSignedIn;
   let wrongPassword;
+  let signedInAgain;
   if (signIn) {
+    // The declared route refuses a stranger only when it takes this very post from the session.
+    controlSignedIn = await controlPost(base, signIn.path, submissions[0], 2, jar, pace);
     const wrong = await tryWrongPassword({ base, signInPath: signIn.path, fields: fieldsWith(wrongPasswordFor(password)), jar: signInCookies, followUp, session, pace });
     wrongPassword = wrong.report;
-    // The declared route as the refused attempt sees it. Without cookies that is the post of a stranger, already made.
-    if (wrongPassword.status !== 0) wrongPassword.post = wrong.jar.size > 0 ? await controlPost(base, signIn.path, submissions[0], wrong.jar, pace) : control;
+    if (wrongPassword.status !== 0) {
+      // The declared route as the refused attempt sees it. Without cookies that is the post of a stranger, already made.
+      wrongPassword.post = wrong.jar.size > 0 ? await controlPost(base, signIn.path, submissions[0], 3, wrong.jar, pace) : control;
+      const again = await signInAgain({ base, signInPath: signIn.path, fields: fieldsWith(String(password ?? '')), followUp, pace });
+      signedInAgain = again.report;
+      if (again.jar.size > 0) signedInAgain.post = await controlPost(base, signIn.path, submissions[0], 4, again.jar, pace);
+    }
   }
   const result = { reachable: true, signIn: signedIn };
   if (signInSentAt !== undefined) result.signInSentAt = signInSentAt;
   if (session) result.session = session;
   if (control) result.control = control;
+  if (controlSignedIn) result.controlSignedIn = controlSignedIn;
   if (wrongPassword) result.wrongPassword = wrongPassword;
+  if (signedInAgain) result.signedInAgain = signedInAgain;
   return report({ ...result, submissions: results, error: error && clip(error, MAX_ERROR) });
 }
 

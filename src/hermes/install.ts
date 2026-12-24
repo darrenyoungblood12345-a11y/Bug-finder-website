@@ -6,6 +6,10 @@
  * once, kept in its storage folder and put as a label on what it makes. An install that finds
  * another one's id under its own name, or storage volumes that all lead to another folder, must
  * touch nothing: it would stop the other's containers and write to the other's storage.
+ *
+ * Of two installs that start at the same moment, neither finds anything of the other yet. So each
+ * first makes one volume with a fixed name and its id on it. Docker makes a volume of a name only
+ * once and leaves one that is there as it is: whose id is on it afterwards has the name.
  */
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
@@ -20,6 +24,8 @@ const USER_RESOURCE = /^bfu-[0-9a-f]{24}(?=$|-net$|:\/)/;
 
 export interface InstallNames {
   door: string;
+  /** The volume that says whose the name is. Nothing is ever kept in it. */
+  claim: string;
   /** An argument of a Docker command, with the install's name on it when it names something of a user's. */
   inDocker(arg: string): string;
   /** The other way round: what Docker lists, by the name it has in requests, in the door's routes and in the storage folder. */
@@ -35,6 +41,7 @@ export function installNames(instance: string): InstallNames {
   const prefix = instance === DEFAULT_INSTANCE ? '' : `${instance}-`;
   return {
     door: `${instance}-door`,
+    claim: `${instance}-install`,
     inDocker: (arg) => (USER_RESOURCE.test(arg) ? prefix + arg : arg),
     fromDocker: (name) => (name.startsWith(prefix) ? name.slice(prefix.length) : name),
     bridge: (container) => `bfu${(prefix === '' ? container.slice(4) : createHash('sha256').update(`${instance}:${container}`, 'utf8').digest('hex')).slice(0, 12)}`,
@@ -98,6 +105,16 @@ export function holdsData(folder: string): boolean {
   }
 }
 
+/**
+ * What a folder is, whatever path leads to it: its device and number, as `stat -c %d:%i` prints
+ * them, also inside a container that has it mounted. A folder that was moved away and made again
+ * under the same name, or a link that leads somewhere else now, has another. Null when there is none.
+ */
+export function folderId(folder: string): string | null {
+  const seen = fs.statSync(folder, { bigint: true, throwIfNoEntry: false });
+  return seen?.isDirectory() ? `${seen.dev}:${seen.ino}` : null;
+}
+
 /** Where a volume leads: to the folder it should, to another one whose content was copied to where it should, or to another one. */
 export type VolumePlace = 'here' | 'copied' | 'elsewhere';
 
@@ -119,6 +136,10 @@ export interface Evidence {
   sameDoor: boolean;
   /** Where the users' storage volumes lead, one entry for each. */
   volumes: readonly VolumePlace[];
+  /** What was made under the name says that it was made for this storage folder. Older versions did not say. */
+  madeForHere: boolean;
+  /** There is nothing under the name but the claim to it. */
+  bare: boolean;
   /** An agent manager has kept things in this storage folder before. */
   usedBefore: boolean;
 }
@@ -135,9 +156,10 @@ export function judgeOwner(seen: Evidence): { ours: true; id: string | null } | 
   if (dataElsewhere && !dataHere) return { ours: false };
   if ([...ids].some((id) => id !== ownId)) {
     // The folder may have been copied, or put back from a backup, without the file that holds the
-    // id. An empty one is no such folder: it may be the place of a drive that is not mounted.
+    // id. An empty one is no such folder: it may be the place of a drive that is not mounted. It is
+    // no matter when Docker has nothing either: then a first start ended before the id was written.
     const [only] = ids;
-    const known = ownId === null && ids.size === 1 && dataHere && !dataElsewhere && seen.usedBefore;
+    const known = ownId === null && ids.size === 1 && !dataElsewhere && (seen.usedBefore ? dataHere || seen.madeForHere : seen.madeForHere && seen.bare);
     return known && only !== undefined ? { ours: true, id: only } : { ours: false };
   }
   if (ids.size > 0 || seen.sameDoor || !seen.containers) return { ours: true, id: ownId };

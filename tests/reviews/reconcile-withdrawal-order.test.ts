@@ -3,13 +3,14 @@ import { CHECK_INPUT_NOT_LOGGED } from '../../src/checks/catalog.ts';
 import type { CheckResultV1 } from '../../src/lab/contract.ts';
 import type { Run } from '../../src/core/types.ts';
 import { observedCommitsSinceResolved, reconcileCompletedRun } from '../../src/reviews/reconcile.ts';
-import { C1, C2, C3, cookieResult, eventsOf, token, world } from './helpers.ts';
+import { C1, C2, C3, cookieResult, eventsOf, testEntry, token, world } from './helpers.ts';
 
 const KEY = 'input:/notes:body';
 function result(version: string, outcome: 'pass' | 'fail'): CheckResultV1 {
   const r = cookieResult(outcome);
   r.check = { ...CHECK_INPUT_NOT_LOGGED, version };
   r.observations[0]!.key = KEY;
+  r.observations[0]!.evidence = [testEntry({ in_logs: outcome === 'fail' })];
   return r;
 }
 function setup() {
@@ -71,7 +72,7 @@ describe('withdrawal reconciliation ordering', () => {
     // Simulate historical ordering: an older legacy event, then the current v3 event,
     // followed by the audit's targeted correction of the legacy event.
     const legacy = h.s.addFindingEvent({ findingId: h.finding().id, projectId: h.w.shop.id, runId: fix.id, observationId: null, type: 'verified_fixed', detail: 'Legacy verification.' });
-    const current = h.s.addFindingEvent({ findingId: h.finding().id, projectId: h.w.shop.id, runId: fix.id, observationId: valid.observationId, type: 'verified_fixed', detail: 'Current v3 verification.' });
+    const current = h.s.addFindingEvent({ findingId: h.finding().id, projectId: h.w.shop.id, runId: fix.id, observationId: valid.observationId, type: 'verified_fixed', detail: valid.detail });
     h.s.addFindingEvent({ findingId: h.finding().id, projectId: h.w.shop.id, runId: fix.id, observationId: null, type: 'verification_withdrawn', detail: `Audit withdrawal of verification event ${legacy.id}: historical correction.` });
     const next = h.create(C3, [result('2', 'pass')]);
     h.finish(next);

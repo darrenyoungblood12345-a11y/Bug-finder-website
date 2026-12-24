@@ -186,6 +186,21 @@ describe('model source review keeps no secret of the file it cites', () => {
     expect(JSON.stringify(result)).not.toContain('hunter2');
   });
 
+  // Regression: such a line has no quotes of its own, so its values were kept.
+  it('a value in the middle of a text over several lines', async () => {
+    const content = `const seed = \`\n  INSERT INTO users VALUES ('ada', ${VALUE})\n  \${VALUE_OF_ROW} is kept\n\`;\n`;
+    const result = await review('seed.js', content, `INSERT INTO users VALUES ('ada', ${VALUE})`, { explanation: `The row holds ${VALUE}.` });
+    expect(result.observations[0]!.evidence[0]!.data.text).toBe("  INSERT INTO users VALUES ('ada', [redacted])");
+    expect(JSON.stringify(result)).not.toContain('hunter2');
+  });
+
+  it('keeps the query a text over several lines is cited for', async () => {
+    const cited = "  WHERE owner = '${req.query.owner}' AND id = ${req.query.id}";
+    const result = await review('list.js', `db.query(\`\n  SELECT * FROM orders\n${cited}\n\`);\n`, cited, { explanation: 'req.query.owner is put into the query.' });
+    expect(result.observations[0]!.evidence[0]!.data.text).toBe(cited);
+    expect(result.observations[0]!.observed).toBe('req.query.owner is put into the query.');
+  });
+
   it('one line of a private key, cited or repeated alone', async () => {
     const body = 'abcdefghijklmnopqrstuvwxyzabcdef';
     const result = await review('key.js', `const k = \`-----BEGIN PRIVATE KEY-----\n${body}\n-----END PRIVATE KEY-----\`;\n`, body, { explanation: `The key holds ${body}.` });
@@ -219,7 +234,7 @@ describe('text the app chose', () => {
   it('session-cookie: names and attributes are redacted', () => {
     const cookie = { name: TOKEN, valueLength: 3, attributes: [`Path=/${TOKEN}`], unknownAttributes: 0, httpOnly: false, secure: false, sameSite: TOKEN };
     const result = sessionCookieResult({
-      probe: { reachable: true, signIn: { status: 302, cookieCount: 1, withoutHttpOnly: 1, cookies: [cookie] }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, error: null },
+      probe: { reachable: true, signIn: { status: 302, cookieCount: 1, withoutHttpOnly: 1, cookies: [cookie] }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, signedInAgain: { status: 302, page: 200 }, error: null },
       startupTimeoutMs: 1000,
       durationMs: 1,
     });

@@ -3,7 +3,7 @@ import { CHECK_INPUT_NOT_LOGGED } from '../../src/checks/catalog.ts';
 import type { Finding, FindingEvent, Run } from '../../src/core/types.ts';
 import type { CheckRef, CheckResultV1 } from '../../src/lab/contract.ts';
 import { reconcileCompletedRun } from '../../src/reviews/reconcile.ts';
-import { COOKIE, COOKIE_KEY, SOURCE, SOURCE_KEY, cookieResult, eventsOf, sourceResult, token, world } from './helpers.ts';
+import { COOKIE, COOKIE_KEY, SOURCE, SOURCE_KEY, cookieResult, eventsOf, sourceResult, testEntry, token, world } from './helpers.ts';
 
 /*
  * The same runs, created in the same order, are imported in every possible order. Whatever
@@ -86,6 +86,7 @@ function input(status: 'pass' | 'fail', key: string, also: CheckResultV1 | null 
   const result = cookieResult(status);
   result.check = { ...CHECK_INPUT_NOT_LOGGED };
   result.observations[0]!.key = key;
+  result.observations[0]!.evidence = [testEntry({ in_logs: status === 'fail' })];
   if (also) result.observations.push(...also.observations);
   return result;
 }

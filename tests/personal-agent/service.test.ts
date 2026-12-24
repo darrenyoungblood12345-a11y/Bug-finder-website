@@ -230,12 +230,27 @@ describe('the conversation', () => {
     expect(promptText(agent.requests.at(-1))).not.toContain('during-the-outage');
   });
 
-  it('shows the newest 100 messages', async () => {
+  it('shows the newest 50 exchanges, and the others a page away', async () => {
     const w = liveWorld();
-    for (let i = 0; i < 101; i++) w.store.addPersonalAgentMessage({ userId: w.alice.id, chatId: chatIn(w.store, w.alice.id), role: 'user', content: `q${i}`, citations: [], source: 'user', turnId: `t${i}` });
-    const shown = service(w).history(w.alice.id);
+    const chatId = chatIn(w.store, w.alice.id);
+    const add = (role: 'user' | 'assistant', content: string, turnId: string) =>
+      w.store.addPersonalAgentMessage({ userId: w.alice.id, chatId, role, content, citations: [], source: role === 'user' ? 'user' : 'agent', turnId });
+    for (let i = 0; i < 51; i++) {
+      add('user', `q${i}`, `t${i}`);
+      if (i > 0) add('assistant', `a${i}`, `t${i}`);
+    }
+    add('assistant', 'a0, late', 't0'); // after everything else, but still the answer to q0
+    const personal = service(w);
+    const shown = personal.history(w.alice.id);
     expect(shown).toHaveLength(100);
     expect(shown[0]!.content).toBe('q1');
+    const newest = personal.page(w.alice.id, chatId);
+    expect(newest).toMatchObject({ messages: shown, later: null, stored: 102 });
+    const first = personal.page(w.alice.id, chatId, newest.earlier!);
+    expect(first.messages.slice(0, 4).map((m) => m.content)).toEqual(['q0', 'a0, late', 'q1', 'a1']);
+    expect(first).toMatchObject({ earlier: null, stored: 102 });
+    expect(personal.page(w.alice.id, chatId, first.later!)).toEqual(newest);
+    expect(personal.page(w.bob.id, chatId)).toEqual({ messages: [], earlier: null, later: null, stored: 0 });
   });
 
   it("leaves out turns that cite the other mode's projects", async () => {

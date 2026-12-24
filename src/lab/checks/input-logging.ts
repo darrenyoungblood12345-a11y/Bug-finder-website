@@ -2,11 +2,12 @@ import { z } from 'zod';
 import { CHECK_INPUT_NOT_LOGGED, SCENARIO_DECLARED_INPUT } from '../../checks/catalog.ts';
 import type { CheckResultV1, EvidenceV1, ObservationV1 } from '../contract.ts';
 import { wrongPasswordFor, type InputProbeResult } from '../../../lab-probe/probe.mjs';
-import { DEFAULT_TRAFFIC_DEADLINE_MS, submissionsFrom, writeTraffic, type Submission, type TrafficWriter, type Writing } from '../traffic.ts';
+import { DEFAULT_TRAFFIC_DEADLINE_MS, submissionsFrom, submittedValue, writeTraffic, type Submission, type TrafficWriter, type Writing } from '../traffic.ts';
 import { redactClipped, redactText } from '../redact.ts';
-import { clipTail, clipText, elapsedMs, noVerdictResult, plainText } from './common.ts';
+import { clipText, elapsedMs, noVerdictResult, plainText } from './common.ts';
 import { readInputManifest, type DeclaredSignIn, type InputManifest } from './input-manifest.ts';
-import { outOfTimeSchema, sessionEstablished, wrongPasswordAnswered, wrongPasswordSchema } from './session-cookie.ts';
+import { hideOutputValues, startupDiagnostics, withoutTerminalCodes } from './output-lines.ts';
+import { outOfTimeSchema, sessionEstablished, signedInAgainSchema, wrongPasswordAnswered, wrongPasswordSchema } from './session-cookie.ts';
 import { detectStack } from './stack.ts';
 
 export type { InputProbeResult } from '../../../lab-probe/probe.mjs';
@@ -24,7 +25,9 @@ export const inputProbeResultSchema = z.strictObject({
     .nullable(),
   session: z.strictObject({ target: z.enum(['redirect', 'root']), withCookies: httpStatus, withoutCookies: httpStatus }).optional(),
   control: z.strictObject({ status: httpStatus, toSignIn: z.boolean() }).optional(),
+  controlSignedIn: z.strictObject({ status: httpStatus, toSignIn: z.boolean() }).optional(),
   wrongPassword: wrongPasswordSchema,
+  signedInAgain: signedInAgainSchema,
   submissions: z.array(z.strictObject({ status: httpStatus, toSignIn: z.boolean().optional() })).max(100),
   error: z.string().max(1000).nullable(),
   outOfTime: outOfTimeSchema,
@@ -97,7 +100,7 @@ function accepted(status: number | undefined): boolean {
   return status !== undefined && status >= 200 && status <= 399;
 }
 
-/** Text of an entry at least this long (in characters) is looked for by its start. Shorter text is looked for whole. */
+/** Every run of this many characters of an entry's text is looked for. Shorter text is looked for whole. */
 export const MIN_TEXT_PIECE = 24;
 /**
  * The least text that is looked for whole, in bytes of UTF-8. An app prints many short words of
@@ -145,29 +148,66 @@ function distinctive(text: string): boolean {
   return (text.match(/[\p{L}\p{N}]/gu)?.length ?? 0) >= Array.from(text).length / 2;
 }
 
-/** What to look for of an entry's text: its start when it is long, all of it when it is short, null when that is too little. */
-function textToFind(text: string): string | null {
-  const chars = Array.from(text);
-  const piece = chars.slice(0, MIN_TEXT_PIECE).join('');
-  if (chars.length >= MIN_TEXT_PIECE && distinctive(piece)) return piece;
-  return Buffer.byteLength(text) >= MIN_WHOLE_TEXT && distinctive(text) ? text : null;
+/**
+ * What to look for of an entry's text, in lowercase: every run of MIN_TEXT_PIECE characters of a long
+ * one, since an app may log any part of it, and all of a short one. Runs that are mostly symbols
+ * are left out, and so is a text of a word or two. `chars` says how many of the text's characters
+ * that covers, of `of`.
+ */
+export function textPieces(text: string): { pieces: string[]; chars: number; of: number } {
+  const lower = text.toLowerCase();
+  const of = lower.length;
+  if (of < MIN_TEXT_PIECE) return Buffer.byteLength(text) >= MIN_WHOLE_TEXT && distinctive(text) ? { pieces: [lower], chars: of, of } : { pieces: [], chars: 0, of };
+  const pieces = new Set<string>();
+  let chars = 0;
+  let coveredTo = 0;
+  for (let at = 0; at + MIN_TEXT_PIECE <= of; at++) {
+    const piece = lower.slice(at, at + MIN_TEXT_PIECE);
+    if (!distinctive(piece)) continue;
+    pieces.add(piece);
+    chars += at + MIN_TEXT_PIECE - Math.max(at, coveredTo);
+    coveredTo = at + MIN_TEXT_PIECE;
+  }
+  return { pieces: [...pieces], chars, of };
 }
 
-/** A text as an app may write it out: as typed, form-encoded, percent-encoded and JSON-escaped, in lowercase. */
-function writtenForms(text: string): string[] {
-  return [text, new URLSearchParams({ v: text }).toString().slice(2), encodeURIComponent(text), JSON.stringify(text).slice(1, -1)].map((form) => form.toLowerCase());
+const JSON_ESCAPES: Record<string, string> = { b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
+
+/**
+ * The output read in every way an app may have written a text into it: as typed, form- or
+ * percent-encoded, and JSON-escaped. In lowercase, so an app that changes the case of what it logs
+ * is still caught.
+ */
+function readings(output: string): string[] {
+  const decoded = output.replace(/\+/g, ' ').replace(/(?:%[0-9a-f]{2})+/gi, (run) => Buffer.from(run.replaceAll('%', ''), 'hex').toString('utf8'));
+  const unescaped = output.replace(/\\(?:u([0-9a-f]{4})|(["\\/bfnrt]))/gi, (_escape, code: string | undefined, ch: string) =>
+    code === undefined ? (JSON_ESCAPES[ch] ?? ch) : String.fromCharCode(Number.parseInt(code, 16)),
+  );
+  return [...new Set([output, decoded, unescaped].map((text) => text.toLowerCase()))];
 }
 
 /**
- * Lowercase strings to look for in the lowercased output. The entry's markers confirm that it
- * reached the logs (the short one at the start survives an app that logs only the start of a
- * value). Then its text, or the start of it (see textToFind), in every form an app may write it:
- * found alone, that only shows that the entry may have been logged. Lowercase, so an app that
- * changes the case of what it logs is still caught.
+ * Which of `pieces` are in the output, other than in a value of `leaked` that stands there whole:
+ * its words do not say that another entry with the same words was printed too. One pass over the
+ * output, however many pieces of MIN_TEXT_PIECE characters there are.
  */
-export function leakNeedles(writing: Pick<Writing, 'marker' | 'headMarker' | 'text'>): string[] {
-  const text = textToFind(writing.text);
-  return [...new Set([...markersOf(writing), ...(text === null ? [] : writtenForms(text))])];
+function piecesIn(output: string, pieces: Iterable<string>, leaked: readonly Writing[]): Set<string> {
+  const runs = new Set<string>();
+  const whole: string[] = [];
+  for (const piece of pieces) {
+    if (piece.length === MIN_TEXT_PIECE) runs.add(piece);
+    else whole.push(piece);
+  }
+  const seen = new Set<string>();
+  for (const reading of readings(output)) {
+    const text = leaked.reduce((rest, w) => rest.replaceAll(w.value.toLowerCase(), '\n'), reading);
+    for (const piece of whole) if (text.includes(piece)) seen.add(piece);
+    for (let at = 0; runs.size > 0 && at + MIN_TEXT_PIECE <= text.length; at++) {
+      const run = text.slice(at, at + MIN_TEXT_PIECE);
+      if (runs.has(run)) seen.add(run);
+    }
+  }
+  return seen;
 }
 
 /** The entry's two markers, as looked for in the lowercased output. */
@@ -183,37 +223,31 @@ function processed(answer: ProbeAnswer): boolean {
 }
 
 /**
- * Whether the sign-in's cookies carry a session: the page it led to accepts them and turns away a
- * request without them or with those of a wrong password (as the session-cookie check confirms a
- * session), or the first declared route turns both of those away: with a redirect to the sign-in,
- * a client error other than "too many requests" (401 and 403, and also the 400, 404, 405 or 422
- * some apps answer a stranger with), or a redirect where the same post with the cookies got a
- * success status. The cookies of the right password made the difference in each case. The second
- * way only counts together with the posts made with the cookies being processed, which the caller
- * requires.
+ * Whether the sign-in's cookies carry a session. Either the page it led to shows it (as the
+ * session-cookie check confirms a session), or the first declared route does: it takes a post with
+ * the cookies of the sign-in, and later one with those of a second sign-in with the right password,
+ * and turns the same post away without cookies and with those of a wrong password. To turn away is a
+ * redirect to the sign-in, a client error other than "too many requests" (401 and 403, and also the
+ * 400, 404, 405 or 422 some apps answer a stranger with), or a redirect where the post with the
+ * cookies got a success status. The posts are the same but for a number, so what is refused is the
+ * sender and not the text: an app that refuses the text refuses it to everyone.
  */
 function sessionConfirmed(probe: InputProbeResult): boolean {
-  if (sessionEstablished(probe.session, probe.wrongPassword)) return true;
-  const withCookies = probe.submissions[0];
-  const turnedAway = (post: InputProbeResult['control']): boolean => {
+  if (sessionEstablished(probe.session, probe.wrongPassword, probe.signedInAgain)) return true;
+  const own = probe.controlSignedIn;
+  if (!own || !processed(own) || !processed(probe.signedInAgain?.post)) return false;
+  const turnedAway = (post: ProbeAnswer): boolean => {
     if (post === undefined) return false;
     if (post.toSignIn) return true;
     if (post.status >= 400 && post.status < 500 && post.status !== 429) return true;
-    return post.status >= 300 && post.status < 400 && withCookies !== undefined && withCookies.status >= 200 && withCookies.status < 300;
+    return post.status >= 300 && post.status < 400 && own.status >= 200 && own.status < 300;
   };
   return turnedAway(probe.control) && wrongPasswordAnswered(probe.wrongPassword) && turnedAway(probe.wrongPassword.post);
 }
 
-/**
- * What was not found, for `total` entries of which the text of `short` was not looked for: only
- * the markers of those were. `nor`: something else that was not found either; `where`: the output.
- */
-function notFoundSentence(total: number, short: number, nor: string, where: string): string {
-  if (short === 0) return `Neither their markers nor their text${nor ? `, nor ${nor},` : ''} were found in ${where}.`;
-  return (
-    `Neither their markers nor the text of ${total - short} of them${nor ? `, nor ${nor},` : ''} were found in ${where}; ` +
-    `the text of the other ${short} was not looked for (too short, or mostly symbols).`
-  );
+/** `nor`: something else that was not found either; `where`: the output. Only for entries whose text was looked for. */
+function notFoundSentence(nor: string, where: string): string {
+  return `Neither their markers nor their text${nor ? `, nor ${nor},` : ''} were found in ${where}.`;
 }
 
 function plural(count: number, one: string, many: string = `${one}s`): string {
@@ -268,7 +302,28 @@ export async function planInputLogging(
       : 'A local model did not write its input, so the check did not run.';
     return { result: noVerdictResult(check, KIND, 'error', summary, clipText(written.reason, 1000), elapsedMs(startedAt)) };
   }
-  return { plan: { manifest: reading.manifest, writings: written.writings, submissions: submissionsFrom(written.writings) } };
+  const writings = searchableWritings(written.writings);
+  return { plan: { manifest: reading.manifest, writings, submissions: submissionsFrom(writings) } };
+}
+
+/**
+ * The writings with words added to a text of which nothing could be looked for (a word or two, or
+ * mostly symbols), so that an app that logs it without its marker is still noticed.
+ */
+export function searchableWritings(writings: readonly Writing[]): Writing[] {
+  return writings.map((w) => {
+    if (textPieces(w.text).pieces.length > 0) return w;
+    const addedText = `test entry written as a ${w.userType.title.toLowerCase()}`;
+    const text = `${w.text} ${addedText}`;
+    return { ...w, text, addedText, value: submittedValue(w.headMarker, text, w.marker) };
+  });
+}
+
+function describeAnswer(answer: ProbeAnswer, probe: InputProbeResult, manifest: InputManifest): string {
+  if (answer === undefined && probe.outOfTime) return 'was not made';
+  if (answer === undefined || answer.status === 0) return 'got no response';
+  if (answer.toSignIn && manifest.signIn) return `answered HTTP ${answer.status} with a redirect to the sign-in (${manifest.signIn.path})`;
+  return `answered HTTP ${answer.status}`;
 }
 
 /** Why the declared sign-in gives the lab no session to judge the submissions by, or null when it does. */
@@ -276,7 +331,7 @@ function describeSignInProblem(
   signIn: DeclaredSignIn,
   manifest: InputManifest,
   probe: InputProbeResult,
-  mask: (text: string, max?: number) => string,
+  mask: (text: string, max: number) => string,
 ): { summary: string; reason: string } | null {
   const where = `POST ${signIn.path}`;
   if (!probe.signIn) {
@@ -318,11 +373,20 @@ function describeSignInProblem(
       };
     }
     const first = manifest.inputs[0]?.path ?? '/';
+    if (probe.submissions.length > 0 && !probe.submissions.some(processed)) {
+      return {
+        summary: 'The app did not accept every declared input, so the check has no verdict.',
+        reason:
+          `The sign-in declared in bugfinder.json (${where}) set a cookie, but no post made with it was accepted: POST ${first} ${describeAnswer(probe.submissions[0], probe, manifest)}. ` +
+          'So nothing showed that the sign-in succeeded either.',
+      };
+    }
     return {
       summary: 'The lab could not confirm the declared sign-in, so the check did not run.',
       reason:
         `The sign-in declared in bugfinder.json (${where}) set a cookie, but nothing showed that it signed the lab in: neither the page it led to nor a post to ${first} ` +
-        `turned away (with a client error such as HTTP 401 or 403, or a redirect to ${signIn.path}) both a request without the cookie and one with the cookies of a sign-in with a wrong password. ` +
+        `turned away (with a client error such as HTTP 401 or 403, or a redirect to ${signIn.path}) both a request without the cookie and one with the cookies of a sign-in with a wrong password, ` +
+        'while it took the same request with the cookies of the right password, before and after that. ' +
         'Without a confirmed session the posts may never have been processed.',
     };
   }
@@ -346,9 +410,9 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
   /**
    * Output as shown in reports: markers and the password replaced, then anything that looks like
    * a secret the app printed (a token, a credential in a URL, a value after a secret-like name)
-   * removed by the shared redactor, as plain text.
+   * removed by the shared redactor.
    */
-  const mask = (text: string, max?: number): string => {
+  const redacted = (text: string, max?: number): string => {
     // Any case, and any piece of a marker an app that shortens its lines left behind.
     let masked = text.replace(ANY_MARKER, '[marker]');
     if (password) masked = masked.replace(passwordPattern!, '[password]');
@@ -365,10 +429,11 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     }
     if (cookieValues > 0) removedKinds.add('cookie values');
     // A line can be 256 KB: it is clipped first and only the part that is kept is redacted.
-    const redacted = max === undefined ? redactText(masked, 'output') : redactClipped(masked.trim(), max, 'output');
-    for (const kind of redacted.redactions) removedKinds.add(kind.replace(/^\d+ /, ''));
-    return plainText(redacted.text);
+    const result = max === undefined ? redactText(masked, 'output') : redactClipped(masked.trim(), max, 'output');
+    for (const kind of result.redactions) removedKinds.add(kind.replace(/^\d+ /, ''));
+    return result.text;
   };
+  const mask = (text: string, max: number): string => plainText(redacted(text, max));
 
   if (probe.invalidPlan) {
     return noVerdictResult(
@@ -392,10 +457,9 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     let reason = outOfTime ? `The time for this check ran out before the app had the ${seconds} seconds it may take to start` : `The app did not start within ${seconds} seconds`;
     if (typeof input.exitCode === 'number') reason += ` (it exited with code ${input.exitCode})`;
     reason += '.';
-    // Only the end is shown, but all of it is redacted first: a secret such as a private key is
+    // Only some lines are shown, but all of it is redacted first: a secret such as a private key is
     // recognized by its first line, which may be far above.
-    const tail = clipTail(mask(input.output).trim(), 500);
-    if (tail) reason += ` Last output (secret-like values removed): ${tail}`;
+    reason += startupDiagnostics(redacted(withoutTerminalCodes(input.output)));
     const summary = outOfTime ? 'The time for this check ran out before the app answered, so it has no verdict.' : 'The app could not be started, so the check did not run.';
     return noVerdictResult(check, KIND, 'error', summary, clipText(reason, 1000), durationMs);
   }
@@ -417,7 +481,6 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     return index === -1 ? undefined : probe.submissions[index];
   };
   const lowerOutput = input.output.toLowerCase();
-  const textForms = writings.map((w) => writtenForms(w.text));
   /** Entries whose own marker is in the output. Markers are random, so only a submission puts them there. */
   const found = new Set(writings.filter((w) => markersOf(w).some((marker) => lowerOutput.includes(marker))).map((w) => w.marker));
   /**
@@ -426,14 +489,13 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
    * so a match on it alone neither confirms a leak nor clears the entry.
    */
   const textOnly = new Set<string>();
+  const searched = new Map(writings.map((w) => [w, textPieces(w.text)] as const));
+  const seen = piecesIn(input.output, new Set([...searched.values()].flatMap((text) => text.pieces)), writings.filter((w) => found.has(w.marker)));
   for (const w of writings) {
-    for (const needle of leakNeedles(w).filter((n) => !markersOf(w).includes(n) && lowerOutput.includes(n))) {
-      // The words may also be anywhere in another entry's text, not just at its start.
-      for (const [i, forms] of textForms.entries()) {
-        const candidate = writings[i]!;
-        if (!found.has(candidate.marker) && (candidate === w || forms.some((form) => form.includes(needle)))) textOnly.add(candidate.marker);
-      }
-    }
+    if (found.has(w.marker)) continue;
+    // The words may be all of a short text of one entry and stand inside the longer text of another.
+    const lower = w.text.toLowerCase();
+    for (const piece of seen) if (lower.includes(piece)) textOnly.add(w.marker);
   }
   const passwordFound = checkPassword && lowerOutput.includes(password.toLowerCase());
 
@@ -456,18 +518,12 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
   const rejected = submissions
     .map((submission, index) => ({ path: submission.path, answer: probe.submissions[index] }))
     .filter((s) => !processed(s.answer));
-  const describeAnswer = (answer: ProbeAnswer): string => {
-    if (answer === undefined && probe.outOfTime) return 'was not made';
-    if (answer === undefined || answer.status === 0) return 'got no response';
-    if (answer.toSignIn && manifest.signIn) return `answered HTTP ${answer.status} with a redirect to the sign-in (${manifest.signIn.path})`;
-    return `answered HTTP ${answer.status}`;
-  };
 
   if (found.size === 0 && !passwordFound) {
     if (rejected.length > 0) {
       const listed = rejected
         .slice(0, 3)
-        .map((s) => `POST ${s.path} ${describeAnswer(s.answer)}`)
+        .map((s) => `POST ${s.path} ${describeAnswer(s.answer, probe, manifest)}`)
         .join('; ');
       const detail = probe.error ? ` (${mask(probe.error, 200)})` : '';
       // Without an answer, nothing says that the app would not have accepted them.
@@ -507,15 +563,19 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
   }
 
   /** Lines of output holding any of `needles` (lowercase), masked and clipped. */
-  const linesWith = (needles: string[]): string[] =>
-    input.output
-      .split('\n')
-      .filter((line) => {
-        const lower = line.toLowerCase();
-        return needles.some((needle) => lower.includes(needle));
-      })
-      .slice(0, MAX_LOG_LINES)
-      .map((line) => clipText(mask(line, MAX_LOG_LINE).trim(), MAX_LOG_LINE));
+  const linesWith = (needles: string[]): string[] => {
+    const lines = input.output.split('\n').filter((line) => {
+      const lower = line.toLowerCase();
+      return needles.some((needle) => lower.includes(needle));
+    });
+    // The lab signs in with the same password twice, so an app that prints it may do so in two equal lines.
+    return [...new Set(lines)].slice(0, MAX_LOG_LINES).map((line) => {
+      const masked = mask(withoutTerminalCodes(line), MAX_LOG_LINE).trim();
+      const shown = hideOutputValues(masked);
+      if (shown !== masked) removedKinds.add('other texts and numbers in these lines');
+      return clipText(shown, MAX_LOG_LINE);
+    });
+  };
 
   const logEvidence = (needles: string[], what: string, redactions: string[]): EvidenceV1 => {
     removedKinds.clear();
@@ -529,16 +589,16 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     };
   };
 
-  /** Entries whose text was looked for, not only their markers. */
-  const textSearched = new Set(writings.filter((w) => textToFind(w.text) !== null).map((w) => w.marker));
-  const isSearched = (w: Writing) => textSearched.has(w.marker);
-  // An app that logs a field without the marker does so for every entry in it, so one entry whose
-  // text can be looked for speaks for the field. With none, only markers were looked for.
+  /** Whether the entry's text was looked for, and not only its markers. */
+  const isSearched = (w: Writing) => (searched.get(w)?.pieces.length ?? 0) > 0;
+  // An app can log the text without its marker, so an entry of which only the markers were looked
+  // for shows nothing, and the others in its field do not speak for it. The lab adds words to such a
+  // text before it submits it (see searchableWritings), so this is for writings that skipped that.
   const tooShort = manifest.inputs.flatMap((declared) =>
     declared.fields
       .filter((field) => {
         const own = writings.filter((w) => w.path === declared.path && w.field === field);
-        return own.length > 0 && !own.some((w) => isSearched(w) || found.has(w.marker));
+        return !own.every(isSearched) && !own.some((w) => found.has(w.marker));
       })
       .map((field) => `${declared.label} \u203a ${field}`),
   );
@@ -549,7 +609,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
       'error',
       'The text written for a field was too short to look for, so the check has no verdict.',
       clipText(
-        `Every test entry for ${plural(tooShort.length, 'field')} (${tooShort.slice(0, 3).join(', ')}) was a word or two, which the app may print by itself, so only the markers could be looked for. ` +
+        `At least one test entry for ${plural(tooShort.length, 'field')} (${tooShort.slice(0, 3).join(', ')}) was a word or two, which the app may print by itself, so only its markers could be looked for. ` +
           'None was found, but an app can log the text without its marker. Another run writes new text.',
         1000,
       ),
@@ -572,11 +632,10 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
         unconfirmed++;
         continue;
       }
-      if (!violated && (!input.outputComplete || !own.some(isSearched))) continue;
-      const short = own.filter((w) => !isSearched(w)).length;
+      if (!violated && (!input.outputComplete || !own.every(isSearched))) continue;
       const name = clipText(`${declared.label} \u203a ${field}`, 120);
-      // Every entry (at most six, one per model), so that what is said of the stored result can count
-      // those whose text was not looked for. The contract takes ten, one of them for the log lines.
+      // Every entry (at most six, one per model), so that what is said of the stored result can go by
+      // how much of each text was looked for. The contract takes ten, one of them for the log lines.
       const evidence: EvidenceV1[] = own.slice(0, 9).map((w) => ({
         type: 'note',
         summary: clipText(`Written by ${w.model} as ${w.userType.title}`, 500),
@@ -590,20 +649,24 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
           in_logs: found.has(w.marker) ? true : input.outputComplete && !problem && !textOnly.has(w.marker) && processed(answerTo(w)) ? false : null,
           // False: the text was too short, or mostly symbols, so only the markers were looked for.
           text_searched: isSearched(w),
+          // How much of the text was looked for: runs of symbols in it are not.
+          text_searched_chars: searched.get(w)?.chars ?? 0,
+          text_chars: searched.get(w)?.of ?? w.text.length,
+          ...(w.addedText ? { text_added_by_lab: w.addedText } : {}),
         },
         redactions: [],
       }));
       if (violated) evidence.push(logEvidence(leaked.flatMap(markersOf), 'a test marker', ['test markers', ...(password ? ['synthetic password'] : [])]));
       observations.push({
         key: clipText(`input:${declared.path}:${field}`, 120),
-        title: `Input "${name}": ${violated ? 'test marker found' : short > 0 ? 'test markers not found' : 'test entries not found'} in the app output`,
+        title: `Input "${name}": ${violated ? 'test marker found' : 'test entries not found'} in the app output`,
         status: violated ? 'violated' : 'satisfied',
         severity: 'medium',
         expected: INPUT_EXPECTED,
         observed: clipText(
           violated
             ? `The markers of ${leaked.length} of ${own.length} test entries ${input.probe === null || probe.outOfTime ? 'written for' : 'submitted in'} this field were found in the captured app output.`
-            : `${own.length} generated test entries were submitted in this field. ${notFoundSentence(own.length, short, '', `the ${input.output.length} characters of captured output`)} ${ABSENCE_NOTE}`,
+            : `${own.length} generated test entries were submitted in this field. ${notFoundSentence('', `the ${input.output.length} characters of captured output`)} ${ABSENCE_NOTE}`,
           1000,
         ),
         location: { type: 'scenario', scenario: SCENARIO_DECLARED_INPUT, step: clipText(`POST ${declared.path} field ${field}`, 100) },
@@ -664,7 +727,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
   } else {
     summary =
       `The lab submitted ${writings.length} test entries written by ${plural(models.length, 'local model')} for ${plural(fieldCount, 'declared field')}. ` +
-      `${notFoundSentence(writings.length, writings.filter((w) => !isSearched(w)).length, checkPassword ? 'the sign-in password' : '', 'the captured app output')} ${ABSENCE_NOTE}`;
+      `${notFoundSentence(checkPassword ? 'the sign-in password' : '', 'the captured app output')} ${ABSENCE_NOTE}`;
   }
 
   return {

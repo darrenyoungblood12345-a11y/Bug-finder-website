@@ -35,7 +35,7 @@ function mapError(error: unknown): Mapped | null {
   if (error instanceof AccessRevokedError) return { status: 409, code: error.code, message: 'Access to this repository was revoked. Reconnect the repository through the GitHub App, then recheck access.' };
   if (error instanceof RepoNotApprovedError) return { status: 403, code: error.code, message: "This repository is not on the operator's approved list." };
   if (error instanceof LabUnavailableError) return { status: 503, code: error.code, message: 'The lab is offline. Nothing was recorded as a run.' };
-  if (error instanceof LabRejectedError) return { status: 502, code: error.code, message: `The lab refused the job (${error.labCode}).` };
+  if (error instanceof LabRejectedError) return { status: 502, code: error.code, message: `The lab refused the job (${error.labCode}), so the review did not run. It is recorded as incomplete.` };
   if (error instanceof InferenceUnavailableError) return { status: 503, code: error.code, message: 'The local model is unavailable. Reports are unaffected.' };
   // Same code as an outage (nothing is recorded), but retrying will not help, so its own reason is shown.
   if (error instanceof GitHubAccessInconclusiveError) return { status: 502, code: error.code, message: error.message };

@@ -7,8 +7,8 @@ import { csrfField, layout, notice } from '../layout.ts';
 import type { PageContext } from '../layout.ts';
 import { SOURCE_LABELS, linkCitations } from './assistant.ts';
 import type { CitationProject } from './assistant.ts';
-import { NEWEST_MESSAGE_ID, askAction, chatHead, chatHref, chatLayout, newChatIntro, whichChatForm } from './chats.ts';
-import type { ChatChoiceView, ChatListView } from './chats.ts';
+import { NEWEST_MESSAGE_ID, NO_QUESTION_TEXT, askAction, chatHead, chatHref, chatLayout, lacksQuestion, newChatIntro, whichChatForm, withMoreMessages } from './chats.ts';
+import type { ChatChoiceView, ChatListView, ShownPart } from './chats.ts';
 
 export { NEWEST_MESSAGE_ID };
 
@@ -17,8 +17,9 @@ export interface PersonalAgentView {
   projects: PersonalAgentProject[];
   /** The user's chats with their agent, and the one that is open (none: a new chat). */
   chats: ChatListView;
-  /** The open chat's messages, oldest first, each question followed by its own answers. */
+  /** The open chat's messages, or the part of them that `part` names, oldest first, each question followed by its own answers. */
   messages: PersonalAgentMessage[];
+  part?: ShownPart | undefined;
   /** The user's questions that are being answered or waiting in line (see PersonalAgentService.waiting). */
   waiting: PersonalAgentWaiting[];
   /** Looked up in the user's own records, never taken from a message. */
@@ -60,6 +61,7 @@ export function personalStatusLine(status: PersonalAgentStatus): string {
   }
   if (status.agent === 'pending') return `Your own personal agent will be set up when you ask your first question. ${SCOPE}`;
   if (status.agent === 'ready') return `Your own personal agent is available. ${SCOPE}`;
+  if (status.agent === 'unchecked') return `Your questions go to your own personal agent. Whether it can answer is checked when you ask; if it cannot, the records answer. ${SCOPE}`;
   // The agent host could not say whether the agent exists yet, so neither does the page.
   return `Your questions go to your own personal agent, which is set up on the first question if it does not exist yet. ${SCOPE}`;
 }
@@ -116,10 +118,10 @@ function projectList(view: PersonalAgentView): SafeHtml {
     </ul>`;
 }
 
-function messageItem(message: PersonalAgentMessage, newest: boolean, projectOf: CitationProject): SafeHtml {
+function messageItem(message: PersonalAgentMessage, newest: boolean, noQuestion: boolean, projectOf: CitationProject): SafeHtml {
   return html`<li class="conversation__message conversation__message--${message.source}"${newest ? html` id="${NEWEST_MESSAGE_ID}"` : ''}>
-    <p class="conversation__meta"><strong>${SOURCE_LABELS[message.source]}</strong> <span class="muted">${formatTime(message.createdAt)}</span></p>
-    <div class="prewrap">${linkCitations(message.content, message.citations, projectOf)}</div>
+    <p class="conversation__meta"><strong>${SOURCE_LABELS[message.source]}</strong> <span class="muted">${formatTime(message.createdAt)}</span></p>${noQuestion ? html`<p class="muted">${NO_QUESTION_TEXT}</p>` : ''}
+    <div class="prewrap" id="${message.id}">${linkCitations(message.content, message.citations, projectOf)}</div>
   </li>`;
 }
 
@@ -134,13 +136,18 @@ export function renderPersonalAgent(ctx: PageContext, view: PersonalAgentView): 
   // Answers from the records need no such care; an agent's earlier answers do, even once it is gone.
   const agentSpeaks = expected !== 'records' || messages.some((m) => m.source === 'agent');
   const chatAddress = chat ? chatHref(base, chat.id) : base;
+  const noQuestion = lacksQuestion(messages);
   const conversation =
     messages.length === 0
       ? html`<p class="muted">No questions yet.</p>`
-      : html`<ol class="conversation" id="${CONVERSATION_ID}" data-source="${chatAddress}"${stillWaiting ? html` data-pending="true"` : ''}>${messages.flatMap((m, i) => [
-          messageItem(m, i === messages.length - 1, view.projectOf),
-          ...(m.role === 'user' && m.turnId !== null && !answered.has(m.turnId) ? [unansweredItem(waitingOf.get(m.turnId), chatAddress)] : []),
-        ])}</ol>`;
+      : html`<ol class="conversation" id="${CONVERSATION_ID}" data-source="${chatAddress}"${stillWaiting ? html` data-pending="true"` : ''}>${withMoreMessages(
+          chatAddress,
+          view.part,
+          messages.flatMap((m, i) => [
+            messageItem(m, i === messages.length - 1 && !view.part?.later, noQuestion(m), view.projectOf),
+            ...(m.role === 'user' && m.turnId !== null && !answered.has(m.turnId) ? [unansweredItem(waitingOf.get(m.turnId), chatAddress)] : []),
+          ]),
+        )}</ol>`;
   const choice = view.whichChat ? whichChatForm(ctx, base, view.whichChat, { label: QUESTION_LABEL, question: refused?.question ?? '', waiting: 'Sending…' }) : null;
   return layout(ctx, {
     section: 'agent',
@@ -153,7 +160,7 @@ export function renderPersonalAgent(ctx: PageContext, view: PersonalAgentView): 
       ${choice ?? chatLayout(
         view.chats,
         html`${chat
-            ? html`${chatHead(ctx, base, chat, messages.length)}${conversation}`
+            ? html`${chatHead(ctx, base, chat, view.part?.stored ?? messages.length)}${conversation}`
             : newChatIntro(ctx, base, { heading: expected === 'records' ? 'New chat' : 'New chat with your agent', starters: PERSONAL_STARTERS, waiting: 'Sending…' })}
           ${agentSpeaks ? html`<p class="muted">${CITATION_NOTE}</p>` : ''}
           <form method="post" action="${askAction(base, chat)}" class="stack-form" data-waiting="Sending…">

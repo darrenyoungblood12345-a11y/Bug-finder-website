@@ -1,7 +1,8 @@
 import { catalogTitle, CHECK_INPUT_NOT_LOGGED } from '../checks/catalog.ts';
+import { inputEvidence } from '../checks/input-evidence.ts';
 import type { ChangeSummary, CheckComparison, ReviewService, Store } from '../core/ports.ts';
 import type { Citation, Finding, Run } from '../core/types.ts';
-import { inputEvidence } from '../reviews/reconcile.ts';
+import { shownOutcome } from './shown.ts';
 import { checkTitle, cite, describeOutcome, describeRunState, isNonVerdict, isSourceReviewCheck, relationPhrase, shortSha } from './wording.ts';
 import { hasLegacyInputSatisfaction, isLegacyInputPass, LEGACY_INPUT_SATISFIED_WARNING, LEGACY_INPUT_WARNING } from './legacy-input.ts';
 import { hasUnconfirmedSession, SESSION_WARNING } from './weak-result.ts';
@@ -33,7 +34,7 @@ export function openFindingLine(finding: Finding): SummaryLine {
 
 export function runOutcomeLine(store: Store, userId: string, run: Run, lead: string): SummaryLine {
   const report = store.getRunReport(userId, run.id);
-  const outcomes = (report?.checks ?? []).map((c) => `${catalogTitle(c.checkId)}: ${describeOutcome(c.outcome, c.reason)}${isLegacyInputPass(c) ? ` (${LEGACY_INPUT_WARNING})` : ''}${hasLegacyInputSatisfaction(c) ? ` (${LEGACY_INPUT_SATISFIED_WARNING})` : ''}`);
+  const outcomes = (report?.checks ?? []).map((c) => `${catalogTitle(c.checkId)}: ${describeOutcome(shownOutcome(c), c.reason)}${isLegacyInputPass(c) ? ` (${LEGACY_INPUT_WARNING})` : ''}${hasLegacyInputSatisfaction(c) ? ` (${LEGACY_INPUT_SATISFIED_WARNING})` : ''}`);
   const results = (outcomes.length > 0 ? ` Results: ${outcomes.join('; ')}.` : ' It has no stored check results.') + (report && hasUnconfirmedSession(report) ? ` ${SESSION_WARNING}` : '');
   return {
     text: `${lead} run ${cite(run.id)} on commit ${shortSha(run.commitSha)} ("${run.commitSummary}").${results}`,

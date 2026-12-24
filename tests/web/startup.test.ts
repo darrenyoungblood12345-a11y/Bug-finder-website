@@ -10,6 +10,7 @@ import type { AppConfig } from '../../src/config.ts';
 import { ConfigError } from '../../src/config.ts';
 import type { LockProbe } from '../../src/core/process-lock.ts';
 import type { LabAdapter } from '../../src/core/ports.ts';
+import { openStore } from '../../src/db/index.ts';
 import { agentNameFor } from '../../src/hermes/names.ts';
 import type { TrafficWriter } from '../../src/lab/traffic.ts';
 import { WebsiteStartError, startWebsite } from '../../src/startup.ts';
@@ -18,6 +19,7 @@ import { buildApp } from '../../src/web/app.ts';
 import { FIXTURE_REPOS } from '../../fixtures/manifest.ts';
 import { fakeHost, hermesConfig } from '../hermes/helpers.ts';
 import type { FakeHost } from '../hermes/helpers.ts';
+import { COOKIE, COOKIE_KEY, cookieResult } from '../reviews/helpers.ts';
 import { addProject, fixtureConfig, liveConfig, signIn, startReview, userIdOf } from './helpers.ts';
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -64,7 +66,8 @@ async function startedWithoutLock(config: AppConfig, overrides: ServiceOverrides
   return { app, services };
 }
 
-const lockFiles = (dir: string) => fs.readdirSync(dir).filter((name) => name.includes('.lock'));
+/** The guard beside each one stays, so that it is always the same file. */
+const lockFiles = (dir: string) => fs.readdirSync(dir).filter((name) => name.endsWith('.lock'));
 const moment = () => new Promise<void>((resolve) => setTimeout(resolve, 30));
 async function until(what: string, test: () => boolean): Promise<void> {
   for (let i = 0; i < 400; i++) {
@@ -129,6 +132,71 @@ async function reviewing(start: (config: AppConfig, overrides: ServiceOverrides)
     },
   };
 }
+
+describe('starting a website after one that stopped while it was submitting a review', () => {
+  it('takes the review up as one whose answer was lost', async () => {
+    const dir = dataDir();
+    const config = fixtureConfig(dir);
+    const store = openStore({ path: config.databasePath });
+    const user = store.ensureFixtureUser({ login: 'fixture-alex', displayName: 'Alex' });
+    const project = store.createProject({ userId: user.id, mode: 'fixture', repoId: 1, repoFullName: 'demo/shop', installationId: null, defaultBranch: 'main' });
+    const run = store.createRun({
+      projectId: project.id,
+      userId: user.id,
+      mode: 'fixture',
+      commitSha: 'a'.repeat(40),
+      commitSummary: 'x',
+      commitCommittedAt: null,
+      checksRequested: [{ id: 'cookie-flags-source', version: '1' }],
+      idempotencyKey: 'rv_interrupted-submission',
+      snapshotId: 'b'.repeat(64),
+      commitRelations: {},
+    });
+    store.beginSubmission(run.id);
+    store.close();
+
+    const site = await started(config, { lab }, asProcess(1001));
+    expect(site.services.store.listSubmissions(run.id)).toEqual([]);
+    expect(site.services.store.getRunUnscoped(run.id)).toMatchObject({ state: 'queued', labUnreachableSince: expect.any(String) });
+  });
+});
+
+describe('starting a website on findings that an earlier version recorded', () => {
+  it('brings them in line before the first request, and asks GitHub for the rest while it runs', async () => {
+    const config = fixtureConfig(dataDir());
+    const repo = FIXTURE_REPOS[0]!;
+    const store = openStore({ path: config.databasePath });
+    const user = store.ensureFixtureUser({ login: 'fixture-alex', displayName: 'Alex' });
+    const project = store.createProject({ userId: user.id, mode: 'fixture', repoId: repo.id, repoFullName: repo.fullName, installationId: null, defaultBranch: 'main' });
+    const [failed, passed] = (['fail', 'pass'] as const).map((outcome, i) => {
+      const run = store.createRun({
+        projectId: project.id,
+        userId: user.id,
+        mode: 'fixture',
+        commitSha: repo.commits[i]!.sha,
+        commitSummary: 'x',
+        commitCommittedAt: null,
+        checksRequested: [COOKIE],
+        idempotencyKey: `rv_${outcome}`,
+        snapshotId: 'b'.repeat(64),
+        commitRelations: {},
+      });
+      store.saveRunResults(run.id, [cookieResult(outcome)]);
+      return store.updateRun(run.id, { state: 'complete', reconciled: true });
+    });
+    // Closed, though nothing on record says that the commit it passed on is newer.
+    const { id } = store.insertFinding({ projectId: project.id, checkId: COOKIE.id, key: COOKIE_KEY, kind: 'failed_assertion', title: 'x', severity: 'high', firstRunId: failed!.id, lastSeenRunId: failed!.id, lastSeenCommitSha: failed!.commitSha });
+    store.updateFinding(id, { status: 'verified_fixed', resolvedRunId: passed!.id });
+    store.close();
+
+    const { services } = await started({ ...config, lab: { ...config.lab, pollIntervalMs: 10 } }, { lab }, asProcess(1001));
+    const finding = () => services.store.getFinding(user.id, id)!.finding;
+    expect(finding()).toMatchObject({ status: 'verification_required', resolvedRunId: null });
+    services.startPolling();
+    await until('GitHub to be asked how the two commits relate', () => finding().status !== 'verification_required');
+    expect(finding()).toMatchObject({ status: 'verified_fixed', resolvedRunId: passed!.id });
+  });
+});
 
 describe('starting a second website on a database that one is serving', () => {
   it('touches neither the answer in progress nor the database, and says what to do', async () => {
@@ -208,6 +276,59 @@ describe('starting the website on a port that is taken', () => {
     expect(jobs()).toEqual(before);
     expect(asked.second).toBe(0);
     expect(await ends()).toMatchObject({ state: 'complete' });
+  });
+});
+
+describe('starting the website beside one that the lock does not know of', () => {
+  it('leaves the answer in progress to the site that is giving it, and cleans up once that site is gone', async () => {
+    const dir = dataDir();
+    const host = fakeHost();
+    const services = composeServices(live(dir), { lab, fetch: host.fetch, logger: silentLogger });
+    cleanups.push(() => services.close());
+    const { answers, finish, recorded } = await askedOn({ services }, host);
+
+    // Another port, so nothing keeps the second one from starting.
+    const second = await started(live(dir), { lab, fetch: host.fetch }, asProcess(1002));
+    await moment();
+    expect(host.stops).toEqual([]);
+    expect(host.deletedSessions).toEqual([]);
+    expect(second.services.store.listAgentRuns()).toEqual(recorded);
+    finish();
+    expect((await answers).map((m) => m.source)).toContain('agent');
+    await until('the first site to end its own run', () => second.services.store.listAgentRuns().length === 0);
+
+    // This time it is killed while the agent answers.
+    services.store.setAgentRunId(services.store.beginAgentRun(recorded[0]!.agentName), 'run_left0001');
+    host.runs.set('run_left0001', { id: 'run_left0001', agent: recorded[0]!.agentName, body: {}, status: 'running', stopRequested: false });
+    await stop(second);
+    const third = await started(live(dir), { lab, fetch: host.fetch }, asProcess(1002));
+    await moment();
+    expect(host.stops).toEqual([]);
+    services.store.close();
+    await until('the run to be cleaned up', () => third.services.store.listAgentRuns().length === 0);
+    expect(host.stops).toEqual(['run_left0001']);
+    expect(host.deletedSessions).toContain('run_left0001');
+  });
+
+  it('knows a run by the process that recorded it, whoever else reads the database', async () => {
+    const dir = dataDir();
+    const host = fakeHost();
+    const agent = agentNameFor('usr_alice', 'prj_shop');
+    host.homes.add(agent);
+    host.served.add(agent);
+    for (const [id, pid] of [['run_gone0001', 1001], ['run_here0001', 1003]] as const) {
+      const owner = JSON.stringify({ pid, token: 'a'.repeat(32), bootId: 'boot', procStart: '1', startedAt: '' });
+      const store = openStore({ path: path.join(dir, 'app.db'), owner });
+      host.runs.set(id, { id, agent, body: {}, status: 'running', stopRequested: false });
+      store.setAgentRunId(store.beginAgentRun(agent), id);
+      store.close();
+    }
+    const reader = openStore({ path: path.join(dir, 'app.db') });
+    cleanups.push(() => reader.close());
+    const site = await started(live(dir), { lab, fetch: host.fetch }, asProcess(1002, [1002, 1003]));
+    await until('the run of the process that is gone to be cleaned up', () => site.services.store.listAgentRuns().length === 1);
+    expect(host.stops).toEqual(['run_gone0001']);
+    expect(site.services.store.listAgentRuns()).toMatchObject([{ runId: 'run_here0001' }]);
   });
 });
 

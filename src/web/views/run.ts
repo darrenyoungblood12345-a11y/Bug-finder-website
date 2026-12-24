@@ -1,8 +1,11 @@
 import { CHECK_INPUT_NOT_LOGGED, catalogTitle, findCatalogEntry } from '../../checks/catalog.ts';
+import { entryNotFoundWords } from '../../checks/input-evidence.ts';
 import type { CheckResultWithObservations, EvidenceRecord, FindingWithEvents, ModelUsage, ObservationWithEvidence, Run, RunReport } from '../../core/types.ts';
 import { AMBIGUOUS_RESULT_NOTE, WEAK_RESULT_NOTE, dispositionOf, weakResultForEvent } from '../../reviews/disposition.ts';
+import { RESOLVED_EVENTS } from '../../reviews/history.ts';
+import { labWaitNotes } from '../../reviews/lab-wait.ts';
+import { whyUnproven } from '../../reviews/ledger.ts';
 import { observationReliability, resultReliability, UNCONFIRMED_SESSION_WARNING } from '../../reviews/reliability.ts';
-import { RESOLVED_EVENTS } from '../../reviews/reconcile.ts';
 import { countedCalls, modelTotalsLine, modelUsageNotes, noAnswerLine, noModelUsageLine } from '../../reviews/model-use.ts';
 import { html, jsonBlock } from '../html.ts';
 import type { SafeHtml } from '../html.ts';
@@ -44,6 +47,8 @@ function writingBlock(e: EvidenceRecord): SafeHtml | null {
   const text = textField(e, 'text');
   if (e.type !== 'note' || model === null || userType === null || field === null || text === null) return null;
   const input = textField(e, 'input');
+  // Words the lab put after a text that was too short to look for: not the model's.
+  const added = textField(e, 'text_added_by_lab');
   const inLogs = e.data.in_logs;
   return html`<div class="evidence evidence--writing">
     <p>
@@ -52,10 +57,11 @@ function writingBlock(e: EvidenceRecord): SafeHtml | null {
       ${inLogs === true
         ? html`<span class="badge badge--fail">Found in the captured output</span>`
         : inLogs === false
-          ? html`<span class="badge badge--neutral">${e.data.text_searched === true ? 'Marker and text not found in the captured output' : 'Marker not found in the captured output'}</span>`
+          ? html`<span class="badge badge--neutral">${entryNotFoundWords(e.data)}</span>`
           : html`<span class="badge badge--noverdict">Not evaluated</span>`}
     </p>
     <blockquote class="writing" dir="auto">${text}</blockquote>
+    ${added === null ? '' : html`<p class="muted">The lab added the words at its end, "${added}", so that the text could be looked for.</p>`}
   </div>`;
 }
 
@@ -82,13 +88,14 @@ export function evidenceBlock(e: EvidenceRecord): SafeHtml {
   </div>`;
 }
 
-export function observationBlock(o: ObservationWithEvidence, legacyInput = false, unconfirmedSession = false): SafeHtml {
+/** `unproven`: why a satisfied item is not counted as evidence (see whyUnproven); null when it is. */
+export function observationBlock(o: ObservationWithEvidence, legacyInput = false, unconfirmedSession = false, unproven: string | null = null): SafeHtml {
   return html`<div class="observation observation--${o.status}">
     <h4>${o.title}</h4>
     ${legacyInput && o.status === 'satisfied' ? html`<p class="notice notice--warning">Unreliable negative evidence: this historical satisfied observation cannot establish that input was absent from captured output.</p>` : ''}
     ${unconfirmedSession ? html`<p class="notice notice--warning">${UNCONFIRMED_SESSION_WARNING}</p>` : ''}
     <dl class="facts">
-      <dt>Status</dt><dd>${o.status}</dd>
+      <dt>Status</dt><dd>${o.status}${unproven === null ? '' : ` (not counted as evidence: ${unproven})`}</dd>
       <dt>Severity</dt><dd>${o.severity}</dd>
       <dt>Expected</dt><dd>${o.expected}</dd>
       <dt>Observed</dt><dd>${o.observed}</dd>
@@ -123,7 +130,7 @@ function checkBlock(title: string, kindLabel: string, result: CheckResultWithObs
         : html`<p class="muted">${INPUT_MARKER_NOTE}</p>`
       : ''}
     ${result.reason ? html`<p><strong>Reason:</strong> ${result.reason}</p>` : ''}
-    ${result.observations.map((observation) => observationBlock(observation, result.checkId === CHECK_INPUT_NOT_LOGGED.id && ['1', '2'].includes(result.checkVersion), result.checkId !== CHECK_INPUT_NOT_LOGGED.id && !observationReliability(result, observation).reliable))}
+    ${result.observations.map((o) => observationBlock(o, result.checkId === CHECK_INPUT_NOT_LOGGED.id && ['1', '2'].includes(result.checkVersion), result.checkId !== CHECK_INPUT_NOT_LOGGED.id && !observationReliability(result, o).reliable, whyUnproven(result, o)))}
   </article>`;
 }
 
@@ -247,10 +254,10 @@ export function renderRun(ctx: PageContext, view: RunView): string {
     body: html`<h1>Review of ${project.repoFullName}</h1>
       <p><a class="button" href="/runs/${run.id}/export">Export report</a></p>
       ${view.syncFailed ? notice('warning', 'The latest status could not be fetched from the lab. Showing the stored run.') : ''}
-      ${run.labUnreachableSince ? notice('warning', `The lab has been unreachable since ${formatTime(run.labUnreachableSince)}.`) : ''}
+      ${labWaitNotes(run, formatTime).map((note) => notice('warning', note))}
       ${failure}
       <section class="card">${status}</section>
-      ${modelSection(run, view.syncFailed || Boolean(run.labUnreachableSince))}
+      ${modelSection(run, view.syncFailed || Boolean(run.labUnreachableSince ?? run.labJobMissingSince))}
       <h2>Checks</h2>
       ${checkBlocks}
       <section class="card">

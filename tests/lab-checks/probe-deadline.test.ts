@@ -73,8 +73,8 @@ describe('how long a probe may take', () => {
 
   it('has room for the start of the app and for every request at its longest', () => {
     const limits = { startupTimeoutMs: 20_000, requestTimeoutMs: 5000 };
-    expect(probeTimeMs({ ...limits, inputs: null })).toBeGreaterThan(20_000 + 7 * 5000);
-    expect(probeTimeMs({ ...limits, inputs: { signIn: SIGN_IN, submissions: SUBMISSIONS } })).toBeGreaterThan(20_000 + 12 * 5000);
+    expect(probeTimeMs({ ...limits, inputs: null })).toBeGreaterThan(20_000 + 9 * 5000);
+    expect(probeTimeMs({ ...limits, inputs: { signIn: SIGN_IN, submissions: SUBMISSIONS } })).toBeGreaterThan(20_000 + 16 * 5000);
   });
 
   it('gives a step its own limit while the steps after it still fit, and half of what is left otherwise', () => {
@@ -144,6 +144,7 @@ describe('what the lab makes of a probe that did not get to everything', () => {
   const MANIFEST: InputManifest = { signIn: SIGN_IN, inputs: [{ path: '/notes', label: 'New note', fields: ['title', 'body'] }] };
   const CONFIRMED = { signIn: { status: 302, cookieCount: 1 }, session: { target: 'redirect' as const, withCookies: 200, withoutCookies: 302 } };
   const REFUSED = { status: 401, sameCookies: false, page: 302 };
+  const AGAIN = { status: 302, page: 200 };
 
   async function check(probe: InputProbeResult | null, output: (plan: { value: string }[]) => string, over: Partial<InputLoggingInput> = {}, manifest = MANIFEST) {
     const written = await writeTraffic(fakeWriters().writers, manifest.inputs, new AbortController().signal);
@@ -167,7 +168,7 @@ describe('what the lab makes of a probe that did not get to everything', () => {
   });
 
   it('says that the time ran out, not that the app refused, when submissions were not made', async () => {
-    const probe: InputProbeResult = { reachable: true, ...CONFIRMED, wrongPassword: REFUSED, submissions: posts(2), error: null, outOfTime: true };
+    const probe: InputProbeResult = { reachable: true, ...CONFIRMED, wrongPassword: REFUSED, signedInAgain: AGAIN, submissions: posts(2), error: null, outOfTime: true };
     const quiet = await check(probe, () => 'listening\n');
     expect(quiet).toMatchObject({ outcome: 'error', summary: 'The time for this check ran out before every declared input was submitted, so it has no verdict.' });
     expect(quiet.reason).toContain('2 submissions of 4 were not made or not answered in the time this check had left: POST /notes was not made');
@@ -209,10 +210,10 @@ describe('what the lab makes of a probe that did not get to everything', () => {
   it('confirms no session while the page of the refused sign-in has not answered', () => {
     const session = CONFIRMED.session;
     const control = (withCookies: number, withoutCookies: number) => ({ status: 302, sameCookies: true, page: 302, ownPage: { withCookies, withoutCookies } });
-    expect(sessionEstablished(session, control(200, 200))).toBe(true);
-    expect(sessionEstablished(session, control(404, 0))).toBe(true);
-    expect(sessionEstablished(session, control(0, 0))).toBe(false);
-    expect(sessionEstablished(session, control(200, 0))).toBe(false);
-    expect(sessionEstablished(session, { ...control(0, 0), sameCookies: false })).toBe(true);
+    expect(sessionEstablished(session, control(200, 200), AGAIN)).toBe(true);
+    expect(sessionEstablished(session, control(404, 0), AGAIN)).toBe(true);
+    expect(sessionEstablished(session, control(0, 0), AGAIN)).toBe(false);
+    expect(sessionEstablished(session, control(200, 0), AGAIN)).toBe(false);
+    expect(sessionEstablished(session, { ...control(0, 0), sameCookies: false }, AGAIN)).toBe(true);
   });
 });

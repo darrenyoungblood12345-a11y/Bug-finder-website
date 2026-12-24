@@ -278,6 +278,21 @@ describe('input-logging: the control sign-in with a wrong password', () => {
   });
 
   it('comes after the submissions, so an app that ends its sessions after a wrong password is still judged', async () => {
+    let session = SESSION;
+    const { result } = await check((req, res) => {
+      if (req.path === '/login') {
+        if (correctPassword(req)) return redirect(res, '/', `sid=${session}; Path=/; HttpOnly`);
+        session = `${SESSION}-2`;
+        res.statusCode = 401;
+        return;
+      }
+      if (req.method === 'POST') res.statusCode = req.cookie === `sid=${session}` ? 201 : 401;
+    });
+    expect(session).not.toBe(SESSION);
+    expect(result.outcome).toBe('pass');
+  });
+
+  it('regression: an app that locks the account after a wrong password shows nothing about the first sign-in', async () => {
     let locked = false;
     const { result } = await check((req, res) => {
       if (req.path === '/login') {
@@ -288,7 +303,34 @@ describe('input-logging: the control sign-in with a wrong password', () => {
       }
       if (req.method === 'POST') res.statusCode = signedIn(req) && !locked ? 201 : 401;
     });
-    expect(locked).toBe(true);
+    expect(result.outcome).toBe('error');
+    expect(result.summary).toBe('The lab could not confirm the declared sign-in, so the check did not run.');
+  });
+
+  // Every sign-in is refused, and the route takes any text that is long enough from anyone: the
+  // control posts were refused for their text, which was read as the refusal of a stranger.
+  it.each([400, 422])('regression: control posts refused for their text (HTTP %i) confirm nothing', async (status) => {
+    const { result, probe } = await check((req, res) => {
+      if (req.path === '/login') return redirect(res, '/', 'flash=bad; Path=/; HttpOnly');
+      if (req.method === 'POST') res.statusCode = (req.form.get('body') ?? '').startsWith('lab control request') ? status : 201;
+    });
+    expect(probe.submissions.every((s) => s.status === 201)).toBe(true);
+    expect(probe.control).toEqual({ status, toSignIn: false });
+    expect(probe.controlSignedIn).toEqual({ status, toSignIn: false });
+    expect(result.outcome).toBe('error');
+    expect(result.summary).toBe('The lab could not confirm the declared sign-in, so the check did not run.');
+  });
+
+  it('still confirms the session of an app that takes the same title only once', async () => {
+    const titles = new Set<string>();
+    const { result } = await check((req, res) => {
+      if (req.path === '/login') return correctPassword(req) ? redirect(res, '/', `sid=${SESSION}; Path=/; HttpOnly`) : redirect(res, '/login');
+      if (req.method !== 'POST') return;
+      if (!signedIn(req)) return redirect(res, '/login');
+      const title = req.form.get('title') ?? '';
+      res.statusCode = titles.has(title) ? 409 : 201;
+      titles.add(title);
+    });
     expect(result.outcome).toBe('pass');
   });
 
@@ -318,7 +360,7 @@ describe('input-logging: the control sign-in with a wrong password', () => {
       }
       if (req.method === 'POST') res.statusCode = signedIn(req) ? 201 : 401;
     });
-    expect(seen).toHaveLength(2);
+    expect(seen).toHaveLength(3);
     expect(result.outcome).toBe('fail');
     for (const password of seen) expect(JSON.stringify(result)).not.toContain(password);
   });

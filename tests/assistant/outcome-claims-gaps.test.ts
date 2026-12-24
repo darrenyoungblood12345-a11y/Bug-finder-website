@@ -3,6 +3,7 @@ import { NEUTRAL_WORDS } from '../../src/assistant/claim-words.ts';
 import { checkOutcomeClaims, markUnverified, withoutUnverifiedNote } from '../../src/assistant/citations.ts';
 import { CONTRADICTED_TEXT, createAssistantService } from '../../src/assistant/index.ts';
 import type { CheckResultV1 } from '../../src/lab/contract.ts';
+import { NEW_CHAT } from '../../src/chats/index.ts';
 import { ASSERTION, SHA_1, SHA_2, SHA_3, SOURCE, addRun, fakeModel, fakeReviews, failResult, openFinding, passResult, world } from './helpers.ts';
 
 const INPUT = { id: 'input-not-logged', version: '3' };
@@ -29,8 +30,8 @@ function project() {
   const ids = { A: A.id, U: U.id, B: B.id, F: F.id, O: O.id, V: V.id };
   const reports = [B, A].map((r) => w.store.getRunReport(w.alice.id, r.id)!);
   const findings = [F, O].map((x) => {
-    const f = w.store.getFinding(w.alice.id, x.id)!.finding;
-    return { id: f.id, status: f.status, resolvedRunId: f.resolvedRunId, check: f.checkId, title: f.title, firstRunId: f.firstRunId, lastSeenRunId: f.lastSeenRunId };
+    const { finding: f, events } = w.store.getFinding(w.alice.id, x.id)!;
+    return { id: f.id, status: f.status, resolvedRunId: f.resolvedRunId, check: f.checkId, title: f.title, firstRunId: f.firstRunId, lastSeenRunId: f.lastSeenRunId, events };
   });
   return { w, ids, supplied: { reports, findings } };
 }
@@ -142,7 +143,7 @@ function threeRuns() {
   /** How the assistant stores a reply: without a note, with the note, or replaced by the records. */
   const outcome = async (text: string, question = 'How is the project doing?'): Promise<Expected> => {
     reply = fill(text);
-    const [answer] = await assistant.ask(w.alice, w.project.id, fill(question));
+    const [answer] = await assistant.ask(w.alice, w.project.id, fill(question), NEW_CHAT); // thousands of them in one chat take a minute
     if (answer!.source === 'records') return 'contradicted';
     if (answer!.content === reply) return 'checked';
     expect(answer!.content.startsWith(`${reply}\n\n(Not checked against the records: `)).toBe(true);
@@ -151,8 +152,8 @@ function threeRuns() {
   /** The same, without the service around the check, for tests of many thousands of replies. */
   const reports = [B, Z, A].map((r) => w.store.getRunReport(w.alice.id, r.id)!);
   const findings = [F, O].map((x) => {
-    const f = w.store.getFinding(w.alice.id, x.id)!.finding;
-    return { id: f.id, status: f.status, resolvedRunId: f.resolvedRunId, check: f.checkId, title: f.title, firstRunId: f.firstRunId, lastSeenRunId: f.lastSeenRunId };
+    const { finding: f, events } = w.store.getFinding(w.alice.id, x.id)!;
+    return { id: f.id, status: f.status, resolvedRunId: f.resolvedRunId, check: f.checkId, title: f.title, firstRunId: f.firstRunId, lastSeenRunId: f.lastSeenRunId, events };
   });
   const direct = (text: string): Expected => {
     const c = checkOutcomeClaims(fill(text), { reports, findings });

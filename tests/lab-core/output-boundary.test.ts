@@ -1,16 +1,16 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { cpSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { FIXTURE_REPOS_DIR } from '../../fixtures/manifest.ts';
 import { CHECK_INPUT_NOT_LOGGED } from '../../src/checks/catalog.ts';
 import { startCheckTime } from '../../src/lab/check-time.ts';
-import { DRAIN_NODE_ARGS, DRAIN_SIGNAL, DRAINED_EXIT_CODE } from '../../src/lab/executors/common.ts';
+import { CONTAINER_DRAIN_NODE_ARGS, DRAIN_NODE_ARGS, DRAIN_SIGNAL, DRAINED_EXIT_CODE } from '../../src/lab/executors/common.ts';
 import { createDockerExecutor } from '../../src/lab/executors/docker.ts';
 import type { DockerExecutor, DockerRunResult } from '../../src/lab/executors/docker.ts';
 import { runFixtureInputs } from '../../src/lab/executors/fixture.ts';
 import { expectValidResult, makeContext, makeJob } from '../lab-checks/helpers.ts';
-import { makeTempDirs, ok, stateDocker, TEST_DOCKER, writeProbeDir, writeSnapshot } from '../lab-checks/docker-fakes.ts';
+import { makeTempDirs, mountedAt, ok, stateDocker, TEST_DOCKER, writeProbeDir, writeSnapshot } from '../lab-checks/docker-fakes.ts';
 import { fakeWriters } from '../lab-checks/traffic-helpers.ts';
 
 const temps = makeTempDirs();
@@ -50,6 +50,16 @@ describe('input-logging: the app output counts as complete only once the app fin
     expect((await runApp('setTimeout(() => console.log(note.body), 4000).unref();')).outcome).toBe('fail');
   }, 30_000);
 
+  it.each([
+    ['a child process', "require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => console.log(process.argv[1]), 3000)', note.body], { stdio: ['ignore', 'inherit', 'inherit'] });", ''],
+    ['the app on its other stream, after it closed stdout', 'setTimeout(() => console.error(note.body), 3000).unref();', 'process.stdout.end(); console.log = () => {};'],
+    ['a time limit that would not keep the app alive', "AbortSignal.timeout(3000).addEventListener('abort', () => console.log(note.body));", ''],
+    ['an exit handler', 'batch.push(note);', `${BATCH} process.on('exit', flush);`],
+    ['its own handler of the signal the lab uses', 'batch.push(note);', `${BATCH} process.on('SIGUSR2', () => setTimeout(flush, 1000).unref());`],
+  ])('finds entries printed late by %s', async (_name, onSave, setup) => {
+    expect((await runApp(onSave, setup)).outcome).toBe('fail');
+  }, 30_000);
+
   it('gives no verdict on a batch that is flushed later than the lab waits', async () => {
     const result = await runApp('batch.push(note);', `${BATCH} setInterval(flush, 60_000);`);
     expect(result.outcome).toBe('error');
@@ -80,6 +90,7 @@ describe('input-logging: an app that ends with something left behind gets no pas
     ['a file watcher that would not keep it alive', 'batch.push(note);', `${BATCH} require('node:fs').watch(__dirname, { persistent: false }, flush);`],
     ['a socket that would not keep it alive', 'batch.push(note);', `${BATCH} require('node:dgram').createSocket('udp4', flush).bind(0, '127.0.0.1').unref();`],
     ['a flush on a stop signal', 'batch.push(note);', `${BATCH} process.on('SIGTERM', () => { flush(); process.exit(); });`],
+    ['a flush some time after a stop signal', 'batch.push(note);', `${BATCH} process.on('SIGTERM', () => setTimeout(() => { flush(); process.exit(); }, 1000));`],
     ['output held back in the stream', 'process.stdout.write(note.body);', 'process.stdout.cork();'],
     ['its own exit with the code that means finished', 'batch.push(note); setTimeout(() => process.exit(93), 2000);', BATCH],
   ])('%s', async (_name, onSave, setup) => {
@@ -102,10 +113,10 @@ describe('input-logging: an app that ends with something left behind gets no pas
 });
 
 /** Runs a script with the preload, asks it to finish once it prints "ready", and returns its exit code. */
-async function drainScript(script: string): Promise<number | null> {
+async function drainScript(script: string, nodeArgs = DRAIN_NODE_ARGS): Promise<number | null> {
   const file = path.join(temps.make(), 'server.js');
   writeFileSync(file, `require('node:net').createServer().listen(0, '127.0.0.1');\n${script}`);
-  const app = spawn(process.execPath, [...DRAIN_NODE_ARGS, file], { stdio: ['ignore', 'pipe', 'ignore'] });
+  const app = spawn(process.execPath, [...nodeArgs, file], { stdio: ['ignore', 'pipe', 'ignore'] });
   let printed = '';
   app.stdout.setEncoding('utf8').on('data', (chunk: string) => {
     if (!printed.includes('ready') && (printed += chunk).includes('ready')) app.kill(DRAIN_SIGNAL);
@@ -134,15 +145,55 @@ describe('the exit code that means finished, and child processes', () => {
   }, 20_000);
 });
 
+describe('an app that has a container to itself', () => {
+  // As `docker run --init` or a runtime image with an init process: it starts the app, passes the
+  // signal on and ends with it. What a child of the app left behind becomes a child of the init.
+  const INIT = `const app = require('node:child_process').spawn(process.execPath, process.argv.slice(1), { stdio: 'inherit' });
+process.on('SIGUSR2', () => app.kill('SIGUSR2'));
+app.on('exit', (code) => process.exit(code ?? 1));`;
+
+  it('regression: did not finish while any process is left that did not start it', async () => {
+    const other = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20_000)'], { stdio: 'ignore' });
+    try {
+      expect(await drainScript("console.log('ready');")).toBe(DRAINED_EXIT_CODE);
+      const code = await drainScript("console.log('ready');", CONTAINER_DRAIN_NODE_ARGS);
+      expect(code).not.toBeNull();
+      expect(code).not.toBe(DRAINED_EXIT_CODE);
+    } finally {
+      other.kill();
+    }
+  }, 20_000);
+
+  // Needs a process namespace of its own, which not every machine lets a test make.
+  const namespace = ['--pid', '--fork', '--mount-proc', '--kill-child'];
+  const possible = spawnSync('unshare', [...namespace, 'true']).status === 0 && spawnSync('pgrep', ['-V']).status === 0;
+  it.skipIf(!possible).each([
+    ['a process its child left behind still runs', "'(sleep 3; echo late) &'", false],
+    ['only the init process is left', "'true'", true],
+  ])('regression: behind an init process, when %s', async (_name, command, drained) => {
+    const file = path.join(temps.make(), 'server.js');
+    writeFileSync(file, `require('node:net').createServer().listen(0, '127.0.0.1');
+require('node:child_process').spawn('/bin/sh', ['-c', ${command}], { stdio: 'inherit' }).on('exit', () => console.log('ready ' + process.ppid));`);
+    const box = spawn('unshare', [...namespace, process.execPath, '-e', INIT, '--', ...CONTAINER_DRAIN_NODE_ARGS, file], { stdio: ['ignore', 'pipe', 'ignore'] });
+    box.stdout.setEncoding('utf8').once('data', () => {
+      // The init process, by its number outside of its namespace.
+      process.kill(Number(spawnSync('pgrep', ['-P', String(box.pid)], { encoding: 'utf8' }).stdout.trim()), DRAIN_SIGNAL);
+    });
+    const code = await new Promise<number | null>((resolve) => box.once('exit', (value) => resolve(value)));
+    expect(code).not.toBeNull();
+    expect(code === DRAINED_EXIT_CODE).toBe(drained);
+  }, 20_000);
+});
+
 /** The same check over a fake container CLI, whose `answer` sees every command first. */
 async function runDocker(answer: (args: string[], body: () => string) => DockerRunResult | undefined) {
   let body = '';
   const docker = stateDocker((args) => {
     if (args[0] === 'run' && args.includes('--rm')) {
-      const dir = args[args.indexOf('-v') + 1]!.replace(/:\/probe:ro$/, '');
+      const dir = mountedAt(args, '/probe');
       const plan = JSON.parse(readFileSync(path.join(dir, 'inputs.json'), 'utf8')) as { submissions: Array<{ fields: Record<string, string> }> };
       body = JSON.stringify(plan.submissions[0]!.fields);
-      return ok(`${JSON.stringify({ reachable: true, signIn: { status: 302, cookieCount: 1 }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, submissions: plan.submissions.map(() => ({ status: 303 })), error: null })}\n`);
+      return ok(`${JSON.stringify({ reachable: true, signIn: { status: 302, cookieCount: 1 }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, signedInAgain: { status: 302, page: 200 }, submissions: plan.submissions.map(() => ({ status: 303 })), error: null })}\n`);
     }
     return answer(args, () => body) ?? (args[0] === 'logs' ? ok('listening\n') : undefined);
   });
@@ -170,7 +221,7 @@ describe('docker executor: the same boundary', () => {
     const { outcome, calls } = await runDocker(() => undefined);
     expect(outcome).toBe('pass');
     const app = calls.find((args) => args[0] === 'run' && args.includes('-d'))!;
-    expect(app.slice(-4)).toEqual(['node', ...DRAIN_NODE_ARGS, 'server.js']);
+    expect(app.slice(-4)).toEqual(['node', ...CONTAINER_DRAIN_NODE_ARGS, 'server.js']);
     const order = calls.map((args) => args[0]!).filter((cmd) => ['kill', 'wait', 'logs'].includes(cmd));
     expect(order).toEqual(['logs', 'logs', 'kill', 'wait', 'logs']);
   });
