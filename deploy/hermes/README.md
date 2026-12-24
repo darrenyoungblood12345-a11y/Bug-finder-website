@@ -237,10 +237,11 @@ when the secret is what changed: then an answer in progress ends.
 Back up all of `AGENT_DATA_DIR` with its owners, `install-id` among it. When a folder is put back
 without that file, the manager finds the id again by the users' volumes or by the folder's path
 on the things it made in Docker. Where neither is there (the volumes were removed, and the door is
-of a version that did not note the path), it does not start and changes nothing. Its log then
-names the id that Docker has and says whether the door there was started with this install's
-settings. If the folder is that install's, give it its id again and start the manager once more:
-`echo <id> > AGENT_DATA_DIR/install-id`.
+of a version that did not note the path), it goes by the door: when that was started with exactly
+this install's settings and secret, and the folder has files of users in it, the door's id is the
+folder's, and the log says so. Otherwise it does not start and changes nothing. Its log then names
+the id that Docker has and says what does not fit. If the folder is that install's, give it its id
+again and start the manager once more: `echo <id> > AGENT_DATA_DIR/install-id`.
 
 ### Moving the storage
 

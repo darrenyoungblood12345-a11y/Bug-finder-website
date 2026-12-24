@@ -1135,6 +1135,7 @@ describe('container manager: two installs on one Docker', () => {
       const world = setup();
       await world.containers.start();
       await world.containers.ensure(ALICE, ALICE_OWN);
+      remember(world.dataDir, ALICE);
       const id = idIn(world.dataDir);
       world.docker.containers.get(ALICE)?.networks.clear();
       world.docker.containers.delete(ALICE);
@@ -1155,17 +1156,36 @@ describe('container manager: two installs on one Docker', () => {
       expect(await next.ensure(ALICE, ALICE_OWN)).toMatchObject({ created: false });
     });
 
-    it('regression: says how to give it back when nothing names the folder, and starts then', async () => {
+    it('regression: finds its id again by a door with its settings, of a version that did not note the folder', async () => {
       const { docker, build, dataDir, id, log } = await restored(true);
+      const door = docker.containers.get(DOOR);
+      const next = build();
+      await next.start();
+      expect(idIn(dataDir)).toBe(id);
+      expect(docker.containers.get(DOOR)).toBe(door);
+      expect(log.filter((line) => line.includes(`its id ${id} is this install's`))).toHaveLength(1);
+      // From now on the claim to the name says which folder it is.
+      expect(docker.volumes.get(CLAIM)?.labels).toMatchObject({ 'bugfinder.install': id, 'bugfinder.storage': fs.realpathSync(dataDir) });
+      expect(await next.ensure(ALICE, ALICE_OWN)).toMatchObject({ created: false });
+      expect(fs.readFileSync(path.join(dataDir, 'homes', ALICE, 'hermes'), 'utf8')).toBe('kept');
+    });
+
+    it.each([
+      ['the door has another secret', { keySecret: 'n'.repeat(48) }, false, "other settings than this install's"],
+      ['there is nothing of any user in the folder', {}, true, 'no files of any user'],
+    ])('says how to give it back when %s, and starts then', async (_what, changed, emptied, said) => {
+      const { docker, build, dataDir, id, log } = await restored(true);
+      const home = path.join(dataDir, 'homes', ALICE);
+      if (emptied) for (const kept of fs.readdirSync(home)) fs.rmSync(path.join(home, kept), { recursive: true });
       const before = worldOf(docker, dataDir);
-      expect(await code(build().start())).toBe('other_install');
+      expect(await code(build(changed).start())).toBe('other_install');
       expect(worldOf(docker, dataDir)).toEqual(before);
       const file = path.join(dataDir, 'install-id');
       expect(log.at(-1)).toContain(`echo ${id} > '${file}'`);
-      expect(log.at(-1)).toContain("exactly this install's settings");
+      expect(log.at(-1)).toContain(said);
 
       fs.writeFileSync(file, `${id}\n`);
-      const next = build();
+      const next = build(changed);
       await next.start();
       expect(await next.ensure(ALICE, ALICE_OWN)).toMatchObject({ created: false });
     });

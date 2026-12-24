@@ -136,12 +136,14 @@ export interface Evidence {
   sameDoor: boolean;
   /** Where the users' storage volumes lead, one entry for each. */
   volumes: readonly VolumePlace[];
-  /** What was made under the name says that it was made for this storage folder. Older versions did not say. */
-  madeForHere: boolean;
+  /** The storage folder that what was made under the name says it was made for. Null when it says none: older versions did not. */
+  madeFor: 'here' | 'elsewhere' | null;
   /** There is nothing under the name but the claim to it. */
   bare: boolean;
   /** An agent manager has kept things in this storage folder before. */
   usedBefore: boolean;
+  /** There is something of a user's in this storage folder. */
+  keptHere: boolean;
 }
 
 /**
@@ -159,7 +161,12 @@ export function judgeOwner(seen: Evidence): { ours: true; id: string | null } | 
     // id. An empty one is no such folder: it may be the place of a drive that is not mounted. It is
     // no matter when Docker has nothing either: then a first start ended before the id was written.
     const [only] = ids;
-    const known = ownId === null && ids.size === 1 && !dataElsewhere && (seen.usedBefore ? dataHere || seen.madeForHere : seen.madeForHere && seen.bare);
+    const madeForHere = seen.madeFor === 'here';
+    // The users' volumes may be gone and the door be of a version that did not note its folder. The
+    // door still tells: only who has this install's secret can have started it with these settings.
+    // The users' files have to be here then, because nothing says any more where else they could be.
+    const knownByDoor = seen.sameDoor && seen.madeFor === null && seen.keptHere;
+    const known = ownId === null && ids.size === 1 && !dataElsewhere && (seen.usedBefore ? dataHere || madeForHere || knownByDoor : madeForHere && seen.bare);
     return known && only !== undefined ? { ours: true, id: only } : { ours: false };
   }
   if (ids.size > 0 || seen.sameDoor || !seen.containers) return { ours: true, id: ownId };
