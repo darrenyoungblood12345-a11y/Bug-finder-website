@@ -6,7 +6,7 @@ import { DEFAULT_TRAFFIC_DEADLINE_MS, submissionsFrom, submittedValue, writeTraf
 import { redactClipped, redactText } from '../redact.ts';
 import { clipText, elapsedMs, noVerdictResult, plainText } from './common.ts';
 import { readInputManifest, type DeclaredSignIn, type InputManifest } from './input-manifest.ts';
-import { hideOutputValues, startupDiagnostics, withoutTerminalCodes } from './output-lines.ts';
+import { outputLine, startupDiagnostics, withoutTerminalCodes } from './output-lines.ts';
 import { outOfTimeSchema, sessionEstablished, signedInAgainSchema, wrongPasswordAnswered, wrongPasswordSchema } from './session-cookie.ts';
 import { detectStack } from './stack.ts';
 
@@ -562,6 +562,13 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     }
   }
 
+  /** Words of what the lab itself posted, and where: in a line of output they say nothing private. The user it signs in as is called `synthetic-…`. */
+  const ownWords = new Set(
+    ['synthetic', ...writings.map((w) => w.text), ...manifest.inputs.flatMap((declared) => [declared.path, declared.label, ...declared.fields]), manifest.signIn?.path ?? '']
+      .flatMap((text) => text.toLowerCase().split(/[^\p{L}\p{M}\p{N}]+/u))
+      .filter(Boolean),
+  );
+
   /** Lines of output holding any of `needles` (lowercase), masked and clipped. */
   const linesWith = (needles: string[]): string[] => {
     const lines = input.output.split('\n').filter((line) => {
@@ -571,7 +578,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     // The lab signs in with the same password twice, so an app that prints it may do so in two equal lines.
     return [...new Set(lines)].slice(0, MAX_LOG_LINES).map((line) => {
       const masked = mask(withoutTerminalCodes(line), MAX_LOG_LINE).trim();
-      const shown = hideOutputValues(masked);
+      const shown = outputLine(masked, ownWords);
       if (shown !== masked) removedKinds.add('other texts and numbers in these lines');
       return clipText(shown, MAX_LOG_LINE);
     });

@@ -748,6 +748,8 @@ const MESSAGE_WORDS = new Set(
   ('a an the is are was not no or and of for to in on by with your you this that must be been has have wrong incorrect bad expired failed failure error denied forbidden ' +
     'unauthorized found already exists does did please try again too many cannot could unknown empty set get html json text').split(' '),
 );
+/** Words that hold no value by themselves, in lowercase: also what may stay of a line an app printed (see checks/output-lines.ts). */
+export const PLAIN_WORDS: ReadonlySet<string> = new Set([...KEY_WORDS, ...MESSAGE_WORDS]);
 /** Fixed words of a language, a protocol or a library: algorithms, encodings, methods, types, header names. */
 const FIXED_WORD =
   /^(?:\*|get|post|put|patch|delete|head|options|hex|ascii|binary|buffer|use strict|localhost|127\.0\.0\.1|0\.0\.0\.0|lax|strict|same-origin|no-store|no-cache|nosniff|aes-\d+-[a-z]{3}|(?:text|application|image|multipart)\/[a-z0-9.+-]+|(?:x|access-control|content|cache|cross-origin|strict|www|referrer|permissions|accept|user|if|set)(?:-[a-z]+)+)$/i;

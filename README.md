@@ -735,10 +735,14 @@ Every value in `.env.example` is a placeholder.
   the code, the cookie's name, its options and attributes. A line cited by the model review loses
   every quoted text that is not a name, a route, a plain address, a version or a fixed word, and
   the model's text about it loses the same values. Of an app that did not start, only the lines
-  that read as an error are kept, and every kept line of output loses its quoted texts and the
-  words with digits in them. Except for the cookie rules this is pattern based: a secret in an
-  unusual shape (an ordinary word after "password", an unquoted value in a comment) can still get
-  through, so checks prefer a file and line or a count to raw text.
+  that read as an error are kept. A kept line of output is not searched for what looks private:
+  it holds only what is on a list of what may stay, which is a fixed set of ordinary words, error
+  codes, places in the app's own files and in Node, names of settings, loopback addresses, times,
+  versions, the names JavaScript itself reports, and the words the lab submitted. A private value
+  that is itself one of those words still stays, and results stored by an earlier version keep the
+  lines they have. For lines of source this is pattern based, except for the cookie rules: a
+  secret in an unusual shape (an ordinary word after "password", an unquoted value in a comment)
+  can still get through, so checks prefer a file and line or a count to raw text.
 - A project agent or personal agent is named by the website from ids it has already
   authorized, never from anything a user sent. The agent manager can only create a home with such a name from the
   operator's template; neither the browser nor an agent can choose a path, a command, a
