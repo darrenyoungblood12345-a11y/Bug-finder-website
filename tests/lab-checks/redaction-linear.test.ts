@@ -62,6 +62,9 @@ const HOSTILE: Record<string, string> = {
   'escapes in a key line': rep('\\n', 'a', '!\n-----END PRIVATE KEY-----'),
   'url, long userinfo': rep('x', 'a://'),
   'url schemes': rep('a://'),
+  'url, many at signs': rep('a@', 'a://'),
+  'url, slashes in the password': rep('a://b:c/'),
+  'url, one long password with slashes': rep('a/', 'a://b:c'),
   'bearer then spaces': rep(' ', 'Bearer'),
   'bearer repeated': rep('Bearer '),
   // Known tokens.
@@ -116,6 +119,22 @@ const HOSTILE: Record<string, string> = {
   'env lines': rep('ENV token a\n'),
   'env lines without a value': rep('ENV token \n'),
   'env then spaces': rep(' ', 'ENV'),
+  // Commands that are given a password.
+  'commands': rep('curl '),
+  'commands, many words': rep('a ', 'mysql '),
+  'command, one long word': rep('a', 'curl '),
+  'command then spaces': rep(' ', 'mysql'),
+  'commands, options without a value': rep('mysql -p '),
+  'commands, users without a password': rep('curl -u a '),
+  'command, one long user': rep('a', 'curl -u '),
+  'commands, open quotes': rep('curl "\''),
+  'commands, quoted words': rep('mysql "a" \'b\' '),
+  'commands over several lines': rep('mysql \\\n'),
+  'command, joined addresses': rep('mysql a&'),
+  'docker login': rep('docker login '),
+  'piped words': rep('echo a|'),
+  'piped word then spaces': rep(' ', 'echo a'),
+  'netrc entries': rep('machine a login b '),
 };
 
 const BOUND_MS = withinMs(2000);

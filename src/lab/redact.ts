@@ -18,6 +18,8 @@
  *  - `source` (a line of code): only literal values (strings, numbers) after a secret-like name
  *    are removed, because an unquoted value there is an expression such as
  *    `process.env.SECRET` or `req.body.password`, not the secret itself.
+ * In each of them the password of an address (`postgres://user:abc@db`) and one given to a command
+ * (`mysql -pabc`) are removed.
  */
 
 export type RedactionMode = 'output' | 'source' | 'prose';
@@ -32,11 +34,12 @@ export interface Redacted {
 
 const MARK = '[redacted]';
 
-type Kind = 'private_key' | 'url_credentials' | 'auth_scheme' | 'known_token' | 'named_value' | 'cookie_value' | 'token_like' | 'email';
+type Kind = 'private_key' | 'url_credentials' | 'command_password' | 'auth_scheme' | 'known_token' | 'named_value' | 'cookie_value' | 'token_like' | 'email';
 
 const KIND_TEXT: Record<Kind, [string, string]> = {
   private_key: ['private key block', 'private key blocks'],
   url_credentials: ['credential in a URL', 'credentials in URLs'],
+  command_password: ['password in a command or a setting', 'passwords in commands or settings'],
   auth_scheme: ['authorization value', 'authorization values'],
   known_token: ['token in a known format', 'tokens in a known format'],
   named_value: ['value of a secret-like name', 'values of secret-like names'],
@@ -59,8 +62,14 @@ const PRIVATE_KEY = /-----BEGIN [A-Z0-9 ]{0,64}PRIVATE KEY-----[\s\S]*?(?:-----E
 const PRIVATE_KEY_END = /-----END [A-Z0-9 ]{0,64}PRIVATE KEY-----/g;
 /** One line (trimmed) of the inside of a key block, perhaps quoted or joined to the next in code. */
 const KEY_BODY_LINE = /^["'`]?[A-Za-z0-9+/=]+(?:\\[nr]|["'`,\\ ])*\+?$/;
-/** `scheme://userinfo@`: whatever is before the `@` is a user name, a password or a token. */
-const URL_CREDENTIALS = /\b([a-z][a-z0-9+.-]{0,20}:\/\/)([^\s/@'"`]+)@/gi;
+/**
+ * `scheme://userinfo@`: whatever is before the `@` is a user name, a password or a token. A password
+ * may hold an `@` itself (`admin:P@ss@db`), so the last one before the next slash ends it.
+ */
+const URL_CREDENTIALS = /\b([a-z][a-z0-9+.-]{0,20}:\/\/)([^\s/'"`]+)@/gi;
+/** `scheme://user:pass/word@host`: a slash in the password. What follows the colon of a host is a port, or stands for one. */
+const URL_SLASH_CREDENTIALS =
+  /\b([a-z][a-z0-9+.-]{0,20}:\/\/)([^\s/:@'"`]{0,100}:(?!(?:\d{0,5}|port|[$<{%[][^\s/]{0,60})\/)[^\s/'"`]{0,100}(?:\/[^\s/@'"`]{0,100}){0,3}\/[^\s/'"`]{1,100})@/gi;
 const AUTH_SCHEME = /\b(Bearer|Basic|Digest|Token)(\s{1,20})([A-Za-z0-9._~+/-]{6,}=*)/g;
 const KNOWN_TOKENS: RegExp[] = [
   /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
@@ -130,6 +139,40 @@ const COMPARED_AFTER = new RegExp(`\\s{0,20}(?:[=!]==?\\s{0,20}|\\.${EQUALS_METH
 const ELEMENT_VALUE = new RegExp(`(<${SECRET_NAME}(?:\\s[^<>]{0,200})?>)([^<>]{1,1000})(?=</)`, 'gi');
 /** `ENV DB_PASSWORD abc` in a Dockerfile, `setenv NAME abc` in a shell or server configuration: a value after a space. */
 const ENV_LINE = new RegExp(`^([ \\t]{0,20}(?:ENV|setenv)[ \\t]{1,20}${SECRET_NAME}[ \\t]{1,20})(?![= \\t])([^\\r\\n]+)`, 'gim');
+/** What stands between two words of a command. The command may go on on the next line. */
+const GAP = '(?:[ \\t]|\\\\\\r?\\n)+';
+/** One word of a command. A `;`, a `|` or an `&` outside quotes ends the command, but not the `&` inside an address. */
+const COMMAND_WORD = '(?:"[^"\\n]{0,300}"|\'[^\'\\n]{0,300}\'|[^\\s;|&"\']|&(?![&\\s]))+';
+const wordsBetween = (max: number): string => `(?:${GAP}${COMMAND_WORD}){0,${max}}?${GAP}`;
+/** A quoted value, perhaps with its quotes escaped inside a literal of code, or a bare word that is no option. */
+const COMMAND_VALUE = '\\\\?"[^"\\n]{1,200}"|\\\\?\'[^\'\\n]{1,200}\'|(?![-"\'\\\\])[^\\s;|&"\'`()]+';
+/**
+ * Passwords given to a command by an option that says nothing by itself: `-p` is a password for
+ * `sshpass`, a port for `ssh` and a folder option for `mkdir`. So each option counts only after
+ * the command it belongs to, and not where that is the name of a container (`--name mongo -p 80:80`).
+ * Each pattern has what stays, then the password.
+ */
+const COMMAND_PASSWORDS: RegExp[] = [
+  // `curl -u user:password`, `http -a user:password`. The name of the user stays.
+  `(?:curl|https?)${wordsBetween(30)}(?:-[A-Za-z]{0,8}[uU]${GAP}|-[uU]|-a${GAP}|--(?:proxy-user|user|auth)(?:${GAP}|=))\\\\?["']?[^\\s"':]{1,100}:)((?<=["'][^\\s"':]{1,100}:)[^"'\\n]{1,200}|(?!//)[^\\s;|&"'\`()]+)`,
+  // Attached only: `mysql -p shop` asks for the password and opens the database `shop`.
+  `(?:mysql(?:dump|admin|import|check|sh)?|mariadb(?:-dump|-admin)?|7za?)${wordsBetween(30)}-p)(${COMMAND_VALUE})`,
+  // First only: what follows is another command, as in `sshpass -p abc ssh -p 22 host`.
+  `sshpass${GAP}(?:-v${GAP})?-p(?:${GAP})?)(${COMMAND_VALUE})`,
+  `(?:docker|podman|nerdctl|buildah|skopeo|helm|oras|az|oc|cf)${wordsBetween(4)}login${wordsBetween(20)}-p(?:${GAP}|=)?)(${COMMAND_VALUE})`,
+  `mongo(?:sh|dump|restore|export|import)?${wordsBetween(30)}-p(?:${GAP})?)(${COMMAND_VALUE})`,
+  `redis-cli${wordsBetween(30)}-a${GAP})(${COMMAND_VALUE})`,
+  `ldap(?:search|modify|add|delete|whoami|passwd)${wordsBetween(30)}-w${GAP})(${COMMAND_VALUE})`,
+  `(?:sqlcmd|bcp|zip|unzip)${wordsBetween(30)}-P(?:${GAP})?)(${COMMAND_VALUE})`,
+  // Options and settings that say it themselves, in a way SECRET_WORD does not know.
+  `(?:-(?:src|dest)?(?:store|key)pass|(?:--)?requirepass|masterauth|insecure-password)${GAP})(${COMMAND_VALUE})`,
+  `machine${GAP}\\S{1,200}${GAP}login${GAP}\\S{1,100}${GAP}password${GAP})(${COMMAND_VALUE})`,
+].map((pattern) => new RegExp(`((?<![\\w.-])(?<!--name[ =])${pattern}`, 'g'));
+/** `echo abc | docker login --password-stdin`, `echo user:abc | chpasswd`: a password handed on to the next command. */
+const PIPED_PASSWORD = new RegExp(
+  `((?<![\\w.-])(?:echo|printf)${GAP}(?:-[neE]{1,3}${GAP})?)(${COMMAND_VALUE})(?=[ \\t]{0,20}\\|[^\\n;&]{0,200}?(?:--password-stdin|\\bchpasswd\\b|\\bpasswd${GAP}--stdin|\\bsudo${GAP}(?:-[A-Za-z]{1,5}${GAP})?-S\\b))`,
+  'g',
+);
 /** `Cookie:` and `Set-Cookie:` headers, in logs or as an object key in code. */
 const COOKIE_HEADER = /\b((?:set-)?cookie)(['"]?\s{0,20}:\s{0,20})([^\r\n]*)/gi;
 const COOKIE_NAME_CH = 'A-Za-z0-9_.!#$%&*+^|~-';
@@ -275,6 +318,11 @@ function isSpokenValue(word: string): boolean {
   return !TECHNICAL_COMPOUND.test(bare) && !FILE_LINE_NAME.test(bare.replace(/(?::\d+){1,2}$/, ''));
 }
 
+/** Whether what a command is given is no password: a sign for one (`$DB_PASS`, `%PASS%`, `<password>`, `{{ pass }}`, `***`), or two ports (`8080:80`). */
+function isNoPassword(inner: string): boolean {
+  return isMarker(inner) || KEPT_WORDS.has(inner.toLowerCase()) || /^(?:\$(?!\$)|\{|\[|<|%\w+%$|(?:\*+|x{3,}|\.{3})$|[\d.:]{0,20}\d:\d{1,5}(?:\/\w{3})?$)/i.test(inner);
+}
+
 /** A value that is a marker put there by the redactor or by a check (`[redacted]`, `[password]`): nothing left to remove. */
 function isMarker(value: string): boolean {
   return /^\[(?:redacted|marker|password)\b/.test(value);
@@ -324,13 +372,30 @@ export function redactText(input: string, mode: RedactionMode = 'output'): Redac
     return '[redacted private key]';
   });
   text = removeKeyEnds(text, (value) => note('private_key', value));
-  text = text.replace(URL_CREDENTIALS, (_whole, scheme: string, userinfo: string) => {
-    const [user = '', ...password] = userinfo.split(':');
-    const secret = password.join(':');
-    // In `postgres://postgres:postgres@db` it is only the word that names the server and the user.
-    note('url_credentials', userinfo, secret === user || onlyPlaceholders(secret) ? '' : secret);
-    return `${scheme}${MARK}@`;
-  });
+  for (const pattern of [URL_CREDENTIALS, URL_SLASH_CREDENTIALS]) {
+    text = text.replace(pattern, (_whole, scheme: string, userinfo: string) => {
+      const [user = '', ...password] = userinfo.split(':');
+      const secret = password.join(':');
+      // In `postgres://postgres:postgres@db` it is only the word that names the server and the user.
+      note('url_credentials', userinfo, secret === user || onlyPlaceholders(secret) ? '' : secret);
+      // Text about a password with an `@` or a slash in it may take a part of it for the host.
+      if (/[@/]/.test(secret)) removed.push(...secret.split(/[@/]/).filter(isSpokenValue));
+      return `${scheme}${MARK}@`;
+    });
+  }
+  const commandPassword = (whole: string, head: string, value: string): string => {
+    const [open = ''] = /^\\?["']/.exec(value) ?? [];
+    const close = open === '' ? '' : (/\\?["']$/.exec(value)?.[0] ?? '');
+    const inner = value.slice(open.length, value.length - close.length);
+    if (isNoPassword(inner)) return whole;
+    // In `mysql -uroot -proot` it is the name of the user too, which other text may repeat.
+    // `echo root:abc | chpasswd` has the name in one piece with the password.
+    const [, user = '', rest = ''] = /^([^\s:]{1,100}):(.+)$/.exec(inner) ?? [];
+    note('command_password', head.includes(inner) ? '' : inner, rest === user ? '' : rest);
+    return `${head}${open}${MARK}${close}`;
+  };
+  for (const pattern of COMMAND_PASSWORDS) text = text.replace(pattern, commandPassword);
+  text = text.replace(PIPED_PASSWORD, commandPassword);
   text = text.replace(COOKIE_HEADER, (whole, name: string, sep: string, rest: string) => {
     let changed = false;
     const list = redactCookieList(rest, (value) => {
