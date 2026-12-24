@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { CHECK_INPUT_NOT_LOGGED, SCENARIO_DECLARED_INPUT } from '../../checks/catalog.ts';
 import type { CheckResultV1, EvidenceV1, ObservationV1 } from '../contract.ts';
-import { wrongPasswordFor, type InputAccepted, type InputAnswer, type InputProbeResult } from '../../../lab-probe/probe.mjs';
+import { isId, matchLocation, matchLocations, sendsText, wrongPasswordFor, type InputAccepted, type InputAnswer, type InputProbeResult } from '../../../lab-probe/probe.mjs';
 import { DEFAULT_TRAFFIC_DEADLINE_MS, submissionsFrom, writeTraffic, type Submission, type TrafficWriter, type Writing } from '../traffic.ts';
 import { redactClipped, redactText } from '../redact.ts';
 import { clipText, elapsedMs, noVerdictResult, plainText } from './common.ts';
@@ -241,50 +241,89 @@ function taken(answer: ProbeAnswer): boolean {
   return processed(answer) && answer?.accepted === true;
 }
 
+/** Removes from a text of the app or the repository what must not be stored. */
+type Mask = (text: string, max: number) => string;
+
+/** Longer than any address or text of an answer, also with the redactor's marks in it. */
+const MAX_ANSWER_TEXT = 400;
+
 /**
- * One "location" for redirects that differ only in ids: "/notes/1" and "/notes/2" give "/notes/*".
- * Null when they differ in more: "/notes" and "/error" must not both be read as accepted.
+ * Each target of a redirect as a "location" to declare: with "*" for a part that is an id and in no
+ * other answer, so "/notes/1" and "/notes/2" both give "/notes/*". A part that some answers share
+ * stays as it is: "?status=0" and "?status=1" may be a refused entry and a taken one.
  */
-function commonLocation(targets: readonly string[]): string | null {
-  const [first = [], ...others] = targets.map((target) => target.split(/([/?&])/));
-  if (others.some((parts) => parts.length !== first.length)) return null;
-  const common = first.map((part, i) => {
-    const all = [part, ...others.map((parts) => parts[i]!)];
-    if (all.every((other) => other === part)) return part;
-    const name = part.slice(0, part.indexOf('=') + 1);
-    return all.every((other) => other.startsWith(name) && /\d/.test(other.slice(name.length))) ? `${name}*` : null;
-  });
-  return common.includes(null) ? null : common.join('');
+function locationsOf(targets: readonly string[]): string[] {
+  const split = targets.map((target) => target.split(/([/?&])/));
+  return split.map((parts, own) =>
+    parts
+      .map((part, i) => {
+        const name = part.slice(0, part.indexOf('=') + 1);
+        const others = split.flatMap((other, at) => (at !== own && other.length === parts.length && other[i]!.startsWith(name) ? [other[i]!.slice(name.length)] : []));
+        const value = part.slice(name.length);
+        return others.length > 0 && !others.includes(value) && isId(value, others) ? `${name}*` : part;
+      })
+      .join(''),
+  );
 }
 
-/** The answers as "accepted" would declare them, each kind once, in the order they came. */
-function declarationsOf(answers: readonly InputAnswer[]): string[] {
+/** The answers as "accepted" would declare them, each kind once, in the order they came, and masked. */
+function declarationsOf(answers: readonly InputAnswer[], mask: Mask): string[] {
   const targets = answers.flatMap(({ status, location }) => (status >= 300 && location !== undefined ? [location] : []));
-  const common = commonLocation(targets);
+  const locations = locationsOf(targets);
+  /** With "*" for what the redactor removed, when the line then still tells these answers. */
+  const shown = (target: string): string => {
+    const location = locations[targets.indexOf(target)]!;
+    const masked = mask(location, MAX_ANSWER_TEXT);
+    const starred = masked.replace(/\[[a-z ]+\]/g, '*');
+    const matched = matchLocations(starred, targets);
+    return targets.every((_, i) => locations[i] !== location || matched[i]) ? starred : masked;
+  };
   const all = answers.flatMap(({ status, location }): InputAccepted[] => {
-    if (status >= 300) return location === undefined ? [] : [{ status, location: common ?? location }];
+    if (status >= 300) return location === undefined ? [] : [{ status, location: shown(location) }];
+    // The manifest reader refuses this text, so a line that was copied without filling it in is noticed.
     return [status === 200 ? { status, text: '...' } : { status }];
   });
   return [...new Set(all.map((answer) => `"accepted": ${JSON.stringify(answer)}`))];
 }
 
 /** Why the answers to one declared input do not show that the app took its entries, and what to change in bugfinder.json. */
-function describeUnproven(declared: DeclaredInput, answers: readonly InputAnswer[]): string {
+function describeUnproven(declared: DeclaredInput, answers: readonly InputAnswer[], submissions: readonly Submission[], mask: Mask): string {
   const { status, location } = answers[0]!;
   const redirected = status >= 300;
-  const where = location === undefined ? 'that names no page of the app, or one with an address too long or unusual to show here' : `to ${location}`;
-  const answered = `POST ${declared.path} answered HTTP ${status}${redirected ? ` with a redirect ${where}` : ''}`;
+  const where = location === undefined ? 'that names no page of the app, or one whose address the lab does not show here (too long, unusual, or with a value of the session in it)' : `to ${mask(location, MAX_ANSWER_TEXT)}`;
+  const answered = `POST ${mask(declared.path, MAX_ANSWER_TEXT)} answered HTTP ${status}${redirected ? ` with a redirect ${where}` : ''}`;
   if (declared.accepted) {
-    const textMissing = !redirected && status === declared.accepted.status;
-    return `${answered}${textMissing ? ', without the declared text in what the lab read of the page' : ''}, but bugfinder.json declares "accepted": ${JSON.stringify(declared.accepted)}. If the app did take the entry, correct that.`;
+    const { accepted: wanted } = declared;
+    const line = JSON.stringify({ ...wanted, ...(wanted.location ? { location: mask(wanted.location, MAX_ANSWER_TEXT) } : {}), ...(wanted.text ? { text: mask(wanted.text, MAX_ANSWER_TEXT) } : {}) });
+    if (status === wanted.status && wanted.text !== undefined && sendsText(submissions, wanted.text)) {
+      return `${answered}, but the text of "accepted": ${line} is also in an entry or a "fixed" value the lab sent, and a form shown again may repeat that. Declare a text that nobody would type there, for example with the HTML tag around it.`;
+    }
+    const textMissing = !redirected && status === wanted.status;
+    const noId = wanted.location !== undefined && location !== undefined && status === wanted.status && matchLocation(wanted.location, location) !== null;
+    return `${answered}${textMissing ? ', without the declared text in what the lab read of the page' : ''}, but bugfinder.json declares "accepted": ${line}. ${noId ? '"*" stands for an id, not for a word such as "new". ' : ''}If the app did take the entry, correct that.`;
   }
-  if (redirected && location === undefined) return `${answered}: only a redirect to a path of the app itself can be declared as "accepted".`;
   // These two ask for the same post at another address, so nobody has read this one yet.
   if (status === 307 || status === 308) return `${answered}, which asks for the same post there: declare that path instead.`;
-  const [one, other] = declarationsOf(answers);
-  const add = other === undefined ? `add ${one}` : `add ${one} or ${other}`;
+  if (redirected && location === undefined) {
+    return `${answered}. If that is a page of the app and what it answers when it takes an entry, add "accepted": {"status":${status},"location":"..."} with its path and query, and "*" for an id or a part made from the entry, as in "/notes/*". A redirect to another host cannot be declared.`;
+  }
+  const declarations = declarationsOf(answers, mask);
+  // Whole lines only: a slug of the entry can make each of them long.
+  const add = declarations.filter((_, i) => i === 0 || declarations.slice(0, i + 1).join(' or ').length <= 500).join(' or ');
   const text = add.includes('"text"') ? ' (as "text", one that only the page after a taken entry shows)' : '';
-  return `${answered}: ${add}${text}${other === undefined ? ' if that is' : ', whichever is'} what the app answers when it takes an entry.`;
+  const hidden = add.includes('[') ? ' The lab removed what looks like a secret from that address: write it as the app sends it.' : '';
+  const each = declarations.length > 2 ? ' If the app answers each entry in another way, only a difference in an id can be declared: "*" stands for it in "location", as in "/notes/*".' : '';
+  return `${answered}: add ${add}${text}${declarations.length === 1 ? ' if that is' : ', whichever is'} what the app answers when it takes an entry.${hidden}${each}`;
+}
+
+/** `sentences`, one for each input, and then `advice`. Only whole sentences, as many as fit, and how many inputs were left out. */
+function reasonOf(sentences: readonly string[], advice: string): string {
+  const withFirst = (count: number): string => {
+    const left = sentences.length - count;
+    return [...sentences.slice(0, count), ...(left > 0 ? [`${plural(left, 'more declared input needs', 'more declared inputs need')} a change in bugfinder.json too.`] : []), advice].join(' ');
+  };
+  const most = sentences.findLastIndex((_, i) => withFirst(i + 1).length <= 1000) + 1;
+  return withFirst(Math.max(1, most));
 }
 
 const REFUSED_TEXT_HINT =
@@ -619,8 +658,9 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     }
     if (unproven.length > 0) {
       const undeclared = unproven.some(({ declared }) => !declared.accepted);
-      const answered = unproven.map(({ declared, answers }) => describeUnproven(declared, answers)).join(' ');
-      const advice = ` An app can answer an entry it refused with a success or redirect status too, so nothing shows that it processed these. ${REFUSED_TEXT_HINT}`;
+      // Only what the app and the repository wrote is masked, each part by itself: in a sentence, "/authors:" reads like the name of a secret.
+      const answered = unproven.map(({ declared, answers }) => describeUnproven(declared, answers, submissions, mask));
+      const advice = `An app can answer an entry it refused with a success or redirect status too, so nothing shows that it processed these. ${REFUSED_TEXT_HINT}`;
       return noVerdictResult(
         check,
         KIND,
@@ -628,8 +668,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
         undeclared
           ? 'bugfinder.json does not say what the app answers when it takes an entry, so the check has no verdict.'
           : 'The app did not answer every entry the way bugfinder.json declares for one it takes, so the check has no verdict.',
-        // Only what the app and the repository wrote: masking would take the example out of the advice.
-        mask(answered, 1000 - advice.length) + advice,
+        reasonOf(answered, advice),
         durationMs,
       );
     }

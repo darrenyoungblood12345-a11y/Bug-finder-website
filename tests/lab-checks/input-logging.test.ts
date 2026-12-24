@@ -197,9 +197,71 @@ describe('input-logging result', () => {
       expect(reason).toContain('add "accepted": {"status":303,"location":"/contact?error=1"} or "accepted": {"status":303,"location":"/thanks"}, whichever is what the app answers when it takes an entry');
     });
 
-    it('says that a redirect to another host cannot be declared', async () => {
+    it('says how to declare an address the lab does not show, and that another host cannot be declared', async () => {
       const { reason } = await answering([{ status: 303 }]);
-      expect(reason).toContain('answered HTTP 303 with a redirect that names no page of the app, or one with an address too long or unusual to show here: only a redirect to a path of the app itself can be declared as "accepted"');
+      expect(reason).toContain('answered HTTP 303 with a redirect that names no page of the app, or one whose address the lab does not show here (too long, unusual, or with a value of the session in it)');
+      expect(reason).toContain('add "accepted": {"status":303,"location":"..."} with its path and query, and "*" for an id or a part made from the entry, as in "/notes/*". A redirect to another host cannot be declared.');
+    });
+
+    it('names one line with a star for ids, also when some have no digit', async () => {
+      const { reason } = await answering(['aBcDeFgH', 'x7Kd92Lm', 'QwErTyUi', 'pLm4kJhg'].map((id) => ({ status: 303, location: `/n/${id}` })));
+      expect(reason).toContain('add "accepted": {"status":303,"location":"/n/*"} if that is what the app answers');
+    });
+
+    it('names a line that can work for the entries that were taken when others were refused', async () => {
+      const { reason } = await answering([{ status: 303, location: '/notes/new' }, { status: 303, location: '/notes/1' }, { status: 303, location: '/notes/2' }, { status: 303, location: '/notes/new' }]);
+      expect(reason).toContain('add "accepted": {"status":303,"location":"/notes/new"} or "accepted": {"status":303,"location":"/notes/*"}, whichever is');
+    });
+
+    it('does not name one line for a number that several entries share, which may tell refused from taken', async () => {
+      const { reason } = await answering([0, 1, 1, 0].map((saved) => ({ status: 303, location: `/contact?saved=${saved}` })));
+      expect(reason).toContain('add "accepted": {"status":303,"location":"/contact?saved=0"} or "accepted": {"status":303,"location":"/contact?saved=1"}, whichever is');
+    });
+
+    it('says what can be declared when each entry led to another word', async () => {
+      const { reason } = await answering(['milk', 'garden', 'a-trip', 'bills-to-pay'].map((slug) => ({ status: 303, location: `/n/${slug}` })));
+      expect(reason).toContain('If the app answers each entry in another way, only a difference in an id can be declared: "*" stands for it in "location", as in "/notes/*".');
+    });
+
+    it('says that a star stands for an id when the app answered with a word there', async () => {
+      const starred: InputManifest = { signIn: null, inputs: [{ ...FORM.inputs[0]!, accepted: { status: 303, location: '/notes/*' } }] };
+      const { reason } = await answering([{ status: 303, accepted: false, location: '/notes/new' }], starred);
+      expect(reason).toContain('with a redirect to /notes/new, but bugfinder.json declares "accepted": {"status":303,"location":"/notes/*"}. "*" stands for an id, not for a word such as "new".');
+    });
+
+    it('says so when the lab sent the declared text itself', async () => {
+      const polite: InputManifest = { signIn: null, inputs: [{ ...FORM.inputs[0]!, fixed: { subject: 'Thank you' }, accepted: { status: 200, text: 'Thank you' } }] };
+      const { reason } = await answering([{ status: 200, accepted: false }], polite);
+      expect(reason).toContain('but the text of "accepted": {"status":200,"text":"Thank you"} is also in an entry or a "fixed" value the lab sent, and a form shown again may repeat that. Declare a text that nobody would type there');
+    });
+
+    it.each(['/authors', '/sessions', '/account/password', '/api-keys', '/tokens', '/settings/author'])('regression: names the whole line for an address that ends in a word like %s', async (location) => {
+      const { reason } = await answering([{ status: 303, location }]);
+      expect(reason).toContain(`with a redirect to ${location}: add "accepted": {"status":303,"location":"${location}"} if that is what the app answers when it takes an entry.`);
+      expect(reason).not.toContain('[redacted]');
+    });
+
+    it('puts a star, which works, where the redactor removes an id from the address', async () => {
+      const { reason } = await answering([{ status: 303, location: '/notes?session=1' }]);
+      expect(reason).toContain('with a redirect to /notes?session=[redacted]: add "accepted": {"status":303,"location":"/notes?session=*"} if that is');
+    });
+
+    it('says that a part is missing where the redactor removes a word from the address', async () => {
+      const { reason } = await answering([{ status: 303, location: '/login?auth=failed' }]);
+      expect(reason).toContain('{"status":303,"location":"/login?auth=[redacted]"}');
+      expect(reason).toContain('The lab removed what looks like a secret from that address: write it as the app sends it.');
+    });
+
+    it('regression: names only whole lines, and says how many inputs need one too', async () => {
+      const paths = ['/contact', '/feedback', '/notes', '/tickets', '/comments'];
+      const plan = await planFor({ signIn: null, inputs: paths.map((path) => ({ path, label: path, fields: ['message'] })) });
+      const probe = { ...allAccepted(0, null), submissions: plan.submissions.map((s) => ({ status: 303, location: `${s.path}?saved=1` })) };
+      const reason = inputLoggingResult(input(plan, { probe })).reason!;
+      expect(reason.length).toBeLessThanOrEqual(1000);
+      const lines = [...reason.matchAll(/POST (\S+) answered HTTP 303 with a redirect to \S+: add "accepted": (\{[^}]*\}) if that is what the app answers when it takes an entry\./g)];
+      expect(lines.map(([, path, line]) => [path, JSON.parse(line!)])).toEqual(paths.slice(0, 3).map((path) => [path, { status: 303, location: `${path}?saved=1` }]));
+      expect(reason.match(/POST /g)).toHaveLength(3);
+      expect(reason).toContain('an entry. 2 more declared inputs need a change in bugfinder.json too. An app can answer');
     });
 
     it('asks for the other path when the app wants the same post there', async () => {

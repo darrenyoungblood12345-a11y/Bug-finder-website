@@ -62,7 +62,7 @@ afterAll(() => {
   for (const dir of temps.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-async function check(app: App, input: Record<string, unknown>) {
+async function check(app: App, input: Record<string, unknown>, writers = fakeWriters().writers) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'bf-accepted-'));
   temps.push(dir);
   const manifest = { version: 1, signIn: { path: '/login', usernameField: 'username', passwordField: 'password' }, inputs: [{ path: '/contact', label: 'Contact', ...input }] };
@@ -71,7 +71,7 @@ async function check(app: App, input: Record<string, unknown>) {
   writeFileSync(path.join(dir, 'bugfinder.json'), JSON.stringify(manifest));
   const time = startCheckTime({ signal: new AbortController().signal }, 0);
   try {
-    const result = await runFixtureInputs(dir, fakeWriters().writers, 10_000, time);
+    const result = await runFixtureInputs(dir, writers, 10_000, time);
     expectValidResult(result);
     return result;
   } finally {
@@ -152,6 +152,42 @@ describe.concurrent('input-logging: an entry counts only when the app answered t
     const refused = await check({ take, refuse: FORM_AGAIN }, { fields: FIELDS, accepted });
     expect(refused.outcome).toBe('error');
     expect(refused.reason).toContain('POST /contact answered HTTP 200, without the declared text in what the lab read of the page, but bugfinder.json declares "accepted": {"status":200,"text":"Thank you"}');
+  });
+});
+
+describe.concurrent('input-logging: a declared answer that a refused entry could also give', () => {
+  const POLITE = fakeWriters(undefined, (r) => `Thank you for your message about ${r.field}, dear ${r.userType.title}`).writers;
+
+  it('regression: "/notes/*" does not cover the page "/notes/new", where the app sends a refused entry', async () => {
+    const app = { refuse: `res.writeHead(303, { location: '/notes/new' });`, take: `res.writeHead(303, { location: '/notes/' + taken });`, logs: LOGS_MESSAGE };
+    const accepted = { status: 303, location: '/notes/*' };
+    const refused = await check(app, { fields: FIELDS, accepted });
+    expect(refused.outcome).toBe('error');
+    expect(refused.observations).toEqual([]);
+    // The same line does tell the entries it takes.
+    expect((await check({ ...app, logs: undefined }, { fields: ['message'], fixed: { email: 'lab@example.com' }, accepted })).outcome).toBe('pass');
+  });
+
+  it('regression: a form that shows the typed text again does not pass by the declared text in that', async () => {
+    const refuse = `res.writeHead(200); res.write('<form>Enter a valid email<textarea>' + form.get('message') + '</textarea></form>');`;
+    const take = `res.writeHead(200); res.write('<h1>Thank you for your message</h1>');`;
+    const input = { fields: ['message'], fixed: { email: 'none' } };
+    const refused = await check({ refuse, take, logs: LOGS_MESSAGE }, { ...input, accepted: { status: 200, text: 'Thank you for your message' } }, POLITE);
+    expect(refused.outcome).toBe('error');
+    expect(refused.observations).toEqual([]);
+    expect(refused.reason).toContain('is also in an entry or a "fixed" value the lab sent');
+    // With its tag, nobody types it, and the page after a taken entry still shows it.
+    const accepted = { status: 200, text: '<h1>Thank you for your message</h1>' };
+    expect((await check({ refuse, take }, { ...input, accepted }, POLITE)).outcome).toBe('error');
+    expect((await check({ refuse, take }, { ...input, fixed: { email: 'lab@example.com' }, accepted }, POLITE)).outcome).toBe('pass');
+  });
+
+  it('never stores the session cookie that the app puts in an address', async () => {
+    const take = `res.writeHead(303, { location: '/account?s=' + /sid=([^;]+)/.exec(req.headers.cookie)[1] });`;
+    const result = await check({ take }, { fields: FIELDS });
+    expect(result.outcome).toBe('error');
+    expect(JSON.stringify(result)).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-/);
+    expect((await check({ take }, { fields: FIELDS, accepted: { status: 303, location: '/account?s=*' } })).outcome).toBe('pass');
   });
 });
 
