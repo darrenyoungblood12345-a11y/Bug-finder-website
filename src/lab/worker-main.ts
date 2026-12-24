@@ -19,7 +19,7 @@ async function main(): Promise<void> {
   const config = loadWorkerConfig();
 
   const model = createModelClient(config.model);
-  const sourceReviewer = model.describe().configured ? createModelSourceReviewer({ model }) : null;
+  const sourceReviewer = model.describe().configured ? createModelSourceReviewer({ model, secret: config.sharedSecret }) : null;
   if (!sourceReviewer) logger.warn('No local model configured: the model source review will report an error instead of running.');
   const trafficWriters = createTrafficWriters(config.model, config.traffic.models);
   if (trafficWriters.length === 0) logger.warn('TRAFFIC_MODELS is empty: the input-logging check will be skipped.');

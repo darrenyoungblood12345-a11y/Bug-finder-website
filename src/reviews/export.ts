@@ -6,6 +6,7 @@
  */
 import { CHECK_CATALOG, LEGACY_INPUT_PASS_WARNING, catalogTitle, findCatalogEntry, isUnreliableLegacyInputPass } from '../checks/catalog.ts';
 import { entryNotFoundWords } from '../checks/input-evidence.ts';
+import { shownEvidence } from './shown-evidence.ts';
 import type { Store } from '../core/ports.ts';
 import type {
   CheckRef,
@@ -375,7 +376,8 @@ function entryWords(data: Record<string, JsonValue>, checkVersion: string): stri
   return 'Not evaluated.';
 }
 
-function evidenceText(e: EvidenceRecord, index: number, location: Location, checkVersion: string): string[] {
+function evidenceText(stored: EvidenceRecord, index: number, location: Location, checkVersion: string): string[] {
+  const e = shownEvidence(stored);
   const { text, lines, ...rest } = e.data;
   const words = entryWords(e.data, checkVersion);
   const out = [`**Evidence ${index + 1} (${e.type}):** ${sentence(inline(e.summary))}${words ? ` ${words}` : ''}`];

@@ -1,0 +1,213 @@
+import { createHmac } from 'node:crypto';
+import type { EarlierFindingV1 } from '../contract.ts';
+
+/**
+ * Finds the lines that earlier model source reviews flagged in the source as it is now. The model
+ * words the same problem differently each time and leaves some out, so what became of a finding goes
+ * by its line and not by what the model said of it.
+ */
+
+/** What the redactor leaves where it took something out. */
+const MARKS = /\[redacted[a-z ]{0,20}\]/;
+/** An excerpt with fewer letters and digits than this, markers aside, says too little to know its line by. */
+const MIN_TELLING = 8;
+const CUT = '...';
+/** The start of a value that only names where the real one comes from: `${DB_PASSWORD}` (without a default), `$DB_PASSWORD`, `{{ password }}`, `$(cat /run/secrets/db)`, `!Ref DbPassword`, `op://vault/db`. */
+const REFERENCE =
+  /^["'`]?(?:\$\{\w[\w.]*(?::?\?|\}|["'`]?$)|\$(?:env:\w+|[A-Z][A-Z0-9_]*|[a-z0-9]+_\w+)["'`]?$|\$?\{\{-? ?[A-Za-z_]*\.[\w.]+|\{\{ ?[a-z_]+ ?\}\}|\$\([a-z]|%\w+%["'`]?$|#\{\w+\}#|op:\/\/|ENC\[|!(?:Ref|Sub|GetAtt|ImportValue|secret|vault) )/;
+
+export function normalizeSpace(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+/** What a line is recognized by, extra spaces aside. */
+export type Fingerprint = (line: string) => string;
+
+/**
+ * A fingerprint with a key, of its own for each project: with a plain hash, whoever sees it could try
+ * out guesses of a value that is hidden in the line, and with one key for all, in a project of their own. The part before the dot names the key, so that no line is taken to be
+ * gone because the key was changed.
+ */
+export function fingerprintWith(secret: string, project = ''): Fingerprint {
+  const key = createHmac('sha256', secret).update(`lines flagged by the model source review\n${project}`).digest();
+  const digest = (text: string): string => createHmac('sha256', key).update(text).digest('hex');
+  const name = digest('name of the key').slice(0, 8);
+  return (line) => `${name}.${digest(`line ${normalizeSpace(line)}`).slice(0, 32)}`;
+}
+
+/** Reads a stored excerpt (see earlierFindingSchema): the pieces of the line between the markers. */
+export function excerptPattern(excerpt: string) {
+  const cut = excerpt.endsWith(CUT);
+  const parts = (cut ? excerpt.slice(0, -CUT.length) : excerpt)
+    .split(MARKS)
+    // What closed a value may have been left behind it a second time: it belongs to the value.
+    .map((part, i) => (i === 0 ? part : part.replace(/^[\]"'`]+/, '')).replace(/\s+/g, ' '));
+  const first = (parts[0] ?? '').trimStart();
+  const rest = parts.slice(1);
+  const last = rest.pop();
+  const words = parts.join(' ').match(/[A-Za-z0-9_$.]+/g) ?? [];
+
+  /** What stands in a whitespace-normalized line for each marker, or null when the excerpt cannot be of that line. */
+  const valuesIn = (line: string): string[] | null => {
+    if (last === undefined) return (cut ? line.startsWith(first) : line === first.trimEnd()) ? [] : null;
+    if (!line.startsWith(first)) return null;
+    const values: string[] = [];
+    let at = first.length;
+    // A marker stands for at least one character: `PASSWORD=` is not `PASSWORD=[redacted]`.
+    for (const part of rest) {
+      const found = line.indexOf(part, at + 1);
+      if (found === -1) return null;
+      values.push(line.slice(at, found));
+      at = found + part.length;
+    }
+    const end = cut ? last : last.trimEnd();
+    const to = cut ? line.indexOf(end, at + 1) : line.length - end.length;
+    return to > at && line.startsWith(end, to) ? [...values, line.slice(at, to)] : null;
+  };
+  return {
+    valuesIn,
+    hasMarks: last !== undefined,
+    /** Whether it holds enough of the line to tell it from another one. */
+    telling: (parts.join('').match(/[\p{L}\p{N}]/gu)?.length ?? 0) >= MIN_TELLING,
+    /** A piece that the line has word for word, '' when there is none: a quick search for it rules out most lines. */
+    token: words.reduce((longest, word) => (word.length > longest.length ? word : longest), ''),
+  };
+}
+type Pattern = ReturnType<typeof excerptPattern>;
+
+export interface SearchedFile {
+  content: string;
+  /** Its lines, whitespace-normalized. */
+  lines(): readonly string[];
+  /** The numbers (1-based) of the lines that hold `token`: all of them when it is ''. */
+  linesWith(token: string): readonly number[];
+  /** A line (1-based) as it would be stored now. */
+  excerptOf(line: number): string;
+}
+
+export interface Spot {
+  path: string;
+  /** 1-based. */
+  line: number;
+  /** The line itself, whitespace-normalized. */
+  text: string;
+  /** Whether what was hidden in the line is another value now, or only a reference to one: that can be the fix. */
+  changed: boolean;
+  /** Whether it is the flagged line for sure, and not one of several that read the same. */
+  sure: boolean;
+}
+
+/** The lines of the other files that read exactly like this one. */
+export function copiesElsewhere(files: ReadonlyMap<string, SearchedFile>, path: string, text: string, excerpt: string): number {
+  const { token } = excerptPattern(excerpt);
+  let count = 0;
+  for (const [other, file] of files) {
+    if (other === path || !file.content.includes(token)) continue;
+    count += file.linesWith(token).filter((line) => file.lines()[line - 1] === text).length;
+  }
+  return count;
+}
+
+/**
+ * Where the flagged line of each finding is now, by the finding's key: null when it is nowhere any
+ * more, and no entry when its file is in the source and could not be read (`leftOut`).
+ *
+ * A line counts as still there when it stands in its file unchanged; when its file is gone and any
+ * other has it; when there are more copies of it in other files than there were, since it was moved
+ * then; and when only the secret in it is another one. Findings from before lines had a fingerprint,
+ * or from under another key, go by their excerpt. That does not tell what was hidden or how many
+ * copies there were, so when in doubt their line is still there.
+ */
+export async function locateEarlier(
+  findings: readonly EarlierFindingV1[],
+  files: ReadonlyMap<string, SearchedFile>,
+  leftOut: readonly string[],
+  fingerprint: Fingerprint,
+  pause: () => Promise<void>,
+): Promise<Map<string, Spot | null>> {
+  const keyName = fingerprint('').split('.')[0]!;
+  const prints = new Map<string, string>();
+  const textAt = (path: string, line: number): string => files.get(path)!.lines()[line - 1]!;
+  const printAt = (path: string, line: number): string => {
+    const at = `${line} ${path}`;
+    let print = prints.get(at);
+    if (print === undefined) prints.set(at, (print = fingerprint(textAt(path, line))));
+    return print;
+  };
+  const hasPrint = (finding: EarlierFindingV1): boolean => finding.line_id?.split('.')[0] === keyName;
+
+  /** Whether a line can be the one of an excerpt, with the same values hidden in it or with others, but not with none. */
+  const fits = (pattern: Pattern, excerpt: string, path: string, line: number): boolean =>
+    pattern.valuesIn(textAt(path, line)) !== null && (!pattern.hasMarks || files.get(path)!.excerptOf(line) === excerpt);
+  const onlyReferences = (pattern: Pattern, text: string): boolean => pattern.hasMarks && (pattern.valuesIn(text) ?? []).every((value) => REFERENCE.test(value.trim()));
+  /** Whether a line reads like the flagged one, as far as that is known. */
+  const isFlagged = (finding: EarlierFindingV1, pattern: Pattern) => (path: string, line: number): boolean => {
+    if (hasPrint(finding)) return printAt(path, line) === finding.line_id;
+    return pattern.telling && pattern.hasMarks ? pattern.valuesIn(textAt(path, line)) !== null : fits(pattern, finding.excerpt, path, line);
+  };
+  const spotAt = (finding: EarlierFindingV1, pattern: Pattern, path: string, line: number): Spot => {
+    const text = textAt(path, line);
+    return { path, line, text, changed: hasPrint(finding) ? printAt(path, line) !== finding.line_id : onlyReferences(pattern, text), sure: true };
+  };
+
+  /** The line of the finding's own file that `is` it, nearest to where it was; the first on a tie. */
+  const inOwnFile = (finding: EarlierFindingV1, pattern: Pattern, is: (path: string, line: number) => boolean): Spot | null => {
+    const lines = files.get(finding.path)?.lines() ?? [];
+    let best: number | null = null;
+    for (let line = 1; line <= lines.length; line++) {
+      if (lines[line - 1] === '' || (best !== null && Math.abs(best - finding.line) <= Math.abs(line - finding.line))) continue;
+      if (is(finding.path, line)) best = line;
+    }
+    return best === null ? null : spotAt(finding, pattern, finding.path, best);
+  };
+  const inOtherFiles = (finding: EarlierFindingV1, pattern: Pattern): Spot[] =>
+    [...files]
+      .filter(([path, file]) => path !== finding.path && file.content.includes(pattern.token))
+      .flatMap(([path, file]) => file.linesWith(pattern.token).filter((line) => file.lines()[line - 1] !== '' && isFlagged(finding, pattern)(path, line)).map((line) => spotAt(finding, pattern, path, line)));
+
+  const spots = new Map<string, Spot | null>();
+  // The places that are spoken for, with the flagged line they are taken by: several findings can be about one line.
+  const taken = new Map<string, string>();
+  const lineOf = (finding: EarlierFindingV1): string => `${finding.path}\n${finding.excerpt}`;
+  const placeOf = (spot: Spot): string => `${spot.path}\n${spot.text}`;
+  const isFree = (finding: EarlierFindingV1, spot: Spot): boolean => (taken.get(placeOf(spot)) ?? lineOf(finding)) === lineOf(finding);
+  const settle = (finding: EarlierFindingV1, spot: Spot): void => {
+    taken.set(placeOf(spot), lineOf(finding));
+    spots.set(finding.key, spot);
+  };
+
+  const patterns = new Map(findings.map((finding) => [finding.key, excerptPattern(finding.excerpt)] as const));
+  for (const finding of findings) {
+    await pause();
+    const pattern = patterns.get(finding.key)!;
+    const spot = inOwnFile(finding, pattern, isFlagged(finding, pattern));
+    if (spot) settle(finding, spot);
+  }
+
+  const moved: Array<{ finding: EarlierFindingV1; copies: Spot[] }> = [];
+  for (const finding of findings) {
+    const { key, path, excerpt } = finding;
+    if (spots.has(key) || leftOut.some((left) => path === left || path.startsWith(`${left}/`))) continue;
+    spots.set(key, null);
+    if (finding.resolved) continue;
+    await pause();
+    const pattern = patterns.get(key)!;
+    const gone = !files.has(path);
+    // An excerpt with something hidden in it fits examples of a settings file as well, so it is only followed when its file is gone.
+    const copies = hasPrint(finding) || !pattern.hasMarks || (gone && pattern.telling) ? inOtherFiles(finding, pattern) : [];
+    if (copies.length > (gone || !hasPrint(finding) ? 0 : finding.copies ?? 0)) moved.push({ finding, copies });
+    else if (hasPrint(finding) && finding.secret) {
+      const spot = inOwnFile(finding, pattern, (own, line) => fits(pattern, excerpt, own, line) && !onlyReferences(pattern, textAt(own, line)) && isFree(finding, spotAt(finding, pattern, own, line)));
+      if (spot) settle(finding, spot);
+    }
+  }
+  // Files that kept their name first, so that two that were moved together are not mixed up.
+  const nameOf = (path: string): string => path.split('/').at(-1) ?? path;
+  for (const sameName of [true, false]) {
+    for (const { finding, copies } of moved) {
+      const free = spots.get(finding.key) ? [] : copies.filter((spot) => isFree(finding, spot) && (!sameName || nameOf(spot.path) === nameOf(finding.path)));
+      if (free[0]) settle(finding, { ...free[0], sure: free.length === 1 });
+    }
+  }
+  return spots;
+}

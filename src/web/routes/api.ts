@@ -1,9 +1,11 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { observationReliability, resultReliability } from '../../reviews/reliability.ts';
+import { shownEvidence } from '../../reviews/shown-evidence.ts';
 import type { Services } from '../../compose.ts';
 import { NotFoundError, ValidationError } from '../../core/errors.ts';
 import { isId } from '../../core/ids.ts';
 import type { StartReviewInput } from '../../core/ports.ts';
+import type { EvidenceRecord } from '../../core/types.ts';
 import { CsrfError, idParam, requireAuth } from '../context.ts';
 import { findingEventWarnings, ownedProject, runsCursor } from './pages.ts';
 import { AMBIGUOUS_RESULT_NOTE, dispositionOf, resolverOf, weakResultForEvent, WEAK_RESULT_NOTE } from '../../reviews/disposition.ts';
@@ -12,6 +14,10 @@ import { eventInvalidated } from '../labels.ts';
 
 function params(request: FastifyRequest): Record<string, string | undefined> {
   return (request.params ?? {}) as Record<string, string | undefined>;
+}
+
+function withShownEvidence<T extends { evidence: EvidenceRecord[] }>(observation: T): T {
+  return { ...observation, evidence: observation.evidence.map(shownEvidence) };
 }
 
 export function registerApiRoutes(app: FastifyInstance, services: Services): void {
@@ -45,7 +51,7 @@ export function registerApiRoutes(app: FastifyInstance, services: Services): voi
     const { user } = requireAuth(services, request);
     const report = store.getRunReport(user.id, idParam(params(request)['runId'], 'run'));
     if (!report || report.run.mode !== services.config.mode) throw new NotFoundError();
-    return { ...report, checks: report.checks.map((result) => ({ ...result, ...resultReliability(result), observations: result.observations.map((observation) => observationReliability(result, observation)) })) };
+    return { ...report, checks: report.checks.map((result) => ({ ...result, ...resultReliability(result), observations: result.observations.map((observation) => withShownEvidence(observationReliability(result, observation))) })) };
   });
 
   app.get('/api/v1/findings/:findingId', async (request) => {
@@ -64,7 +70,7 @@ export function registerApiRoutes(app: FastifyInstance, services: Services): voi
     const { user } = requireAuth(services, request);
     const evidence = store.getEvidence(user.id, idParam(params(request)['evidenceId'], 'evd'));
     if (!evidence) throw new NotFoundError();
-    return { evidence };
+    return { evidence: shownEvidence(evidence) };
   });
 
   app.get('/api/v1/projects/:projectId/compare', async (request) => {
@@ -74,7 +80,7 @@ export function registerApiRoutes(app: FastifyInstance, services: Services): voi
     if (!isId(query['base'], 'run') || !isId(query['head'], 'run')) throw new ValidationError('base and head must be run ids');
     const comparison = services.reviews.compareRuns(user.id, query['base'], query['head']);
     if (!comparison || comparison.base.projectId !== project.id) throw new NotFoundError();
-    return comparison;
+    return { ...comparison, checks: comparison.checks.map((check) => ({ ...check, observations: check.observations.map((o) => ({ ...o, base: o.base && withShownEvidence(o.base), head: o.head && withShownEvidence(o.head) })) })) };
   });
 
   app.post('/api/v1/projects/:projectId/reviews', async (request, reply) => {

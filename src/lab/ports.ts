@@ -5,6 +5,7 @@
 import type {
   CheckRef,
   CheckResultV1,
+  EarlierFindingV1,
   FailureCode,
   JobAcceptedV1,
   JobProgress,
@@ -101,6 +102,10 @@ export interface SourceReviewInput {
   files: SourceFile[];
   /** Files left out before the review (binary, too large, lock files), so the result can say so. */
   omitted: Array<{ path: string; reason: string }>;
+  /** The project it is for: a line has another fingerprint in every project. */
+  project?: string;
+  /** Findings of earlier runs that the review should answer for (see the job contract). */
+  earlier?: readonly EarlierFindingV1[];
   signal: AbortSignal;
   /** Counts the model calls of the job this review belongs to. */
   meter?: ModelMeter;

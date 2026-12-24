@@ -1,6 +1,6 @@
 import { NON_VERDICT_OUTCOMES, checkRefKey } from '../lab/contract.ts';
-import type { JsonValue, SourceCoverageV1 } from '../lab/contract.ts';
-import { CHECK_INPUT_NOT_LOGGED, CHECK_SESSION_COOKIE_HTTPONLY } from '../checks/catalog.ts';
+import type { EarlierAnswerV1, JsonValue, SourceCoverageV1 } from '../lab/contract.ts';
+import { CHECK_INPUT_NOT_LOGGED, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../checks/catalog.ts';
 import { entriesOf, whyInputUnproven } from '../checks/input-evidence.ts';
 import type { ItemObservation, StoredCheckResult, Store } from '../core/ports.ts';
 import type { CheckResultRecord, CheckResultWithObservations, CommitRelation, EvidenceRecord, Finding, ObservationRecord, ObservationWithEvidence, Run } from '../core/types.ts';
@@ -15,7 +15,8 @@ import { SEEN_EVENTS } from './history.ts';
  * The rule: a finding is resolved if and only if ONE stored result speaks for the item (its
  * own satisfied observation for an assertion: a pass that did not report the item says nothing
  * about it; for a source review, satisfied, or not
- * flagged with coverage showing the flagged file was reviewed) on a commit that is a proven
+ * flagged with coverage showing the flagged file was reviewed, and for the review of a model also
+ * that the flagged line is gone or what takes care of it: see settledByModelReview) on a commit that is a proven
  * descendant of every commit on which the problem was observed, by the observations on record and
  * by the finding's own history (proven by a relation GitHub
  * confirmed, or by a chain of them: see relationLookup). A result on one of those commits, or
@@ -33,10 +34,12 @@ import { SEEN_EVENTS } from './history.ts';
  * The version of this rule. Raise it whenever a change here can give a stored finding another
  * status, resolving run or resolving event: every project is then settled again when the site starts.
  */
-export const FINDING_RULE = 2;
+export const FINDING_RULE = 3;
 
 /** One stored result of a requested check, with its observation of one item (if any). */
 export interface Sample {
+  /** The item it is about. */
+  key: string;
   run: StoredCheckResult['run'];
   result: CheckResultRecord;
   observation: ItemObservation | null;
@@ -76,6 +79,22 @@ export function coverageReviewed(coverage: SourceCoverageV1 | null | undefined, 
   if (coverage.complete) return true;
   if (coverage.indeterminate || path === null) return false;
   return !coverage.unreviewed_paths.some((p) => p.replace(/^\.\//, '') === path);
+}
+
+/** What a model source review said of a finding that it was asked about and did not report; null when it said nothing of it. */
+export function earlierAnswer(result: Pick<CheckResultRecord, 'coverage'>, key: string): EarlierAnswerV1 | null {
+  return result.coverage?.earlier?.find((answer) => answer.key === key) ?? null;
+}
+
+/**
+ * Whether a model source review that did not report a finding settles it. A model leaves out on one
+ * run what it named on another, about the very same code, so that it did not mention the problem is
+ * no answer. It is one when the flagged line is gone, or when the model was asked about it and
+ * pointed to the code that takes care of the problem. Results from before the lab was asked never are.
+ */
+function settledByModelReview(result: Pick<CheckResultRecord, 'coverage'>, key: string): boolean {
+  const state = earlierAnswer(result, key)?.state;
+  return state === 'line_gone' || state === 'resolved';
 }
 
 /** An item's own observation, as the ledger's samples carry it or as a whole stored result does. */
@@ -127,11 +146,22 @@ export function whyUnproven(result: Pick<CheckResultRecord, 'checkId' | 'checkVe
 }
 
 /**
- * Whether a result counts as "not observed" for an item, given its own observation of that
+ * Whether a result counts as "not observed" for the item `key`, given its own observation of that
  * item (if any), as evidence against a problem observed at `path`. A result that reports the
  * problem itself never does.
  */
-export function speaksForItem(result: CheckResultRecord, own: OwnObservation | null, path: string | null): boolean {
+export function speaksForItem(result: CheckResultRecord, own: OwnObservation | null, path: string | null, key: string | null = own?.key ?? null): boolean {
+  if (!lookedWithoutReporting(result, own, path)) return false;
+  if (own !== null || result.checkId !== CHECK_MODEL_SOURCE_REVIEW.id) return true;
+  return key !== null && settledByModelReview(result, key);
+}
+
+/**
+ * Whether a result looked at the item, or at the file at `path`, and did not report the problem. For
+ * a model source review that is less than speaksForItem asks for: it says that the problem was not
+ * reported then, and not that it was not there.
+ */
+export function lookedWithoutReporting(result: CheckResultRecord, own: OwnObservation | null, path: string | null): boolean {
   if (!hasVerdict(result)) return false;
   if (own?.status === 'violated' || own?.status === 'suspected') return false;
   // A result that says satisfied without having shown it does not count; the problems it reports do.
@@ -142,7 +172,7 @@ export function speaksForItem(result: CheckResultRecord, own: OwnObservation | n
 
 /** As speaksForItem, for a whole stored result (comparison). */
 export function speaksFor(result: CheckResultWithObservations, key: string, path: string | null): boolean {
-  return speaksForItem(result, result.observations.find((o) => o.key === key) ?? null, path);
+  return speaksForItem(result, result.observations.find((o) => o.key === key) ?? null, path, key);
 }
 
 /**
@@ -319,7 +349,7 @@ export function evidenceReader(store: Store, projectId: string, current: Pick<Ru
     samples(checkId: string, key: string): Sample[] {
       const byResult = observationsOf(checkId).get(key);
       return resultsOf(checkId)
-        .map(({ run, result }) => ({ run, result, observation: byResult?.get(result.id) ?? null }))
+        .map(({ run, result }) => ({ key, run, result, observation: byResult?.get(result.id) ?? null }))
         .sort(byCreation);
     },
   };
@@ -344,7 +374,7 @@ export interface Projection {
   paths: Array<string | null>;
   /** False when a run that the history names cannot be read: then no result is known to be newer than every problem. */
   commitsKnown: boolean;
-  /** Results that speak for the item for every problem (satisfied, or reviewed and not flagged), oldest first. */
+  /** Results that speak for the item for every problem (see speaksForItem), oldest first. */
   candidates: Sample[];
   resolved: boolean;
   /** The resolving result: the earliest candidate that is a proven descendant of every problem commit. */
@@ -373,7 +403,7 @@ export function project(samples: Sample[], relation: Relation, recorded: Recorde
   if (!paths.includes(null) && (problems.length === 0 || recorded.runIds.some((id) => !seenIn.has(id)))) paths.push(null);
   const known = { problems, commits, paths, commitsKnown: recorded.known };
   if (commits.length === 0) return { ...known, candidates: [], resolved: false, resolver: null, qualifies: () => false };
-  const candidates = samples.filter((s) => paths.every((path) => speaksForItem(s.result, s.observation, path)));
+  const candidates = samples.filter((s) => paths.every((path) => speaksForItem(s.result, s.observation, path, s.key)));
   // Newest problem commit first: an older candidate fails on it at once.
   const shas = [...commits].reverse();
   const verdicts = new Map<string, boolean>();
@@ -418,8 +448,8 @@ export function unmentionedFiles(p: Pick<Projection, 'problems'>, by: Sample): s
 
 /**
  * Why `head` does not resolve the item: the first problem commit it is not a proven
- * descendant of (and how it relates), or, when it descends from all of them, a problem whose
- * file its result does not show was reviewed (`uncoveredPath`).
+ * descendant of (and how it relates), or, when it descends from all of them, a problem in a
+ * file (`uncoveredPath`) about which its result settles nothing (see whyUnsettled).
  */
 export function blockerFor(p: Projection, head: Sample, relation: Relation): { sha: string; relation: CommitRelation; uncoveredPath: string | null } | null {
   const headSha = head.run.commitSha;
@@ -429,11 +459,22 @@ export function blockerFor(p: Projection, head: Sample, relation: Relation): { s
     if (r !== 'ahead') return { sha, relation: r, uncoveredPath: null };
   }
   for (const path of p.paths) {
-    if (speaksForItem(head.result, head.observation, path)) continue;
+    if (speaksForItem(head.result, head.observation, path, head.key)) continue;
     const seen = p.problems.find((problem) => problem.observation!.path === path);
     return { sha: seen?.run.commitSha ?? p.commits[0]!, relation: 'ahead', uncoveredPath: path ?? '(not tied to a file)' };
   }
   return null;
+}
+
+/**
+ * Why a source review that read `path` in full and did not flag the item settles nothing about it,
+ * as a clause; null when the reason is that it did not read the file.
+ */
+export function whyUnsettled(result: CheckResultRecord, key: string, path: string | null): string | null {
+  if (result.checkId !== CHECK_MODEL_SOURCE_REVIEW.id || !lookedWithoutReporting(result, null, path)) return null;
+  return earlierAnswer(result, key)?.state === 'line_present'
+    ? 'the flagged line is still in the source, and a model that does not mention a problem has not shown that it is gone'
+    : 'its result does not say whether the flagged line is still in the source, and a model that does not mention a problem has not shown that it is gone';
 }
 
 /**

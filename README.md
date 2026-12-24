@@ -772,6 +772,15 @@ Every value in `.env.example` is a placeholder.
   findings stay open unless the pattern names one source file. Before a review closes a source
   finding because it did not flag it, the website also asks GitHub whether the archive may have
   been made without the file. While GitHub cannot say, the finding stays open.
+- A finding of the model source review also stays open when the model just does not mention it: the
+  same model leaves out on one run what it named on another. It is only shown as no longer flagged
+  when the flagged line is gone from the source, or when the model, asked about that line, points to
+  code in the source that takes care of it. That answer is the model's word and not a proof. A
+  flagged line that is only reworded or reformatted counts as gone, and so does one that was moved to
+  a file that the review does not read. One review asks the model about at most 40 findings, in
+  another order each time. A known problem that the model describes in other words without saying
+  which one it means can show up as a second finding. Findings that an earlier version closed because
+  the model did not mention them ask for a new review.
 - At most 60 questions about commits and files go to GitHub each time a review is recorded. What
   is left, or was not answered, is asked again later, so a finding can stay open for some minutes
   (up to a day after repeated failures) although a newer commit passed.

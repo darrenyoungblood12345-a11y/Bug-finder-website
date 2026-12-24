@@ -69,7 +69,7 @@ export const CHECK_CATALOG: readonly CatalogEntry[] = [
     description:
       'Sends the source at the selected commit to the local model and asks for security concerns, each tied to a file and line that is checked against the real file. Runs on local hardware only.',
     notTested:
-      'Everything it reports is a suspicion to confirm, and it can miss real problems. "Nothing flagged" is not a clean bill of health. It cannot declare a pass.',
+      'Everything it reports is a suspicion to confirm, and it can miss real problems. "Nothing flagged" is not a clean bill of health. It cannot declare a pass. A finding stays open while its line is still in the source, unless the model is asked about it and points to the code that takes care of it.',
     supportedStacks: 'Any text source that fits in the model context.',
     needsModel: true,
   },

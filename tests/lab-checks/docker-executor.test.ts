@@ -363,6 +363,8 @@ describe('docker executor', () => {
     expect(results[2]).toEqual(reviewed);
     expect(seen!.files.map((f) => f.path)).toEqual(['README.md', 'package.json', 'server.js']);
     expect(seen!.check).toEqual(CHECK_MODEL_SOURCE_REVIEW);
+    // Without it, a line would have the same fingerprint in every project.
+    expect(seen!.project).toBe(job.subject.project_ref);
   });
 
   it('a reviewer that throws -> error with a generic reason', async () => {

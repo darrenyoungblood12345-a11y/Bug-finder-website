@@ -1,5 +1,6 @@
 import { CHECK_INPUT_NOT_LOGGED, catalogTitle, findCatalogEntry } from '../../checks/catalog.ts';
 import { entryNotFoundWords } from '../../checks/input-evidence.ts';
+import { shownEvidence } from '../../reviews/shown-evidence.ts';
 import type { CheckResultWithObservations, EvidenceRecord, FindingWithEvents, ModelUsage, ObservationWithEvidence, Run, RunReport } from '../../core/types.ts';
 import { AMBIGUOUS_RESULT_NOTE, WEAK_RESULT_NOTE, dispositionOf, weakResultForEvent } from '../../reviews/disposition.ts';
 import { RESOLVED_EVENTS } from '../../reviews/history.ts';
@@ -85,7 +86,7 @@ export function evidenceBlock(e: EvidenceRecord, checkVersion: string): SafeHtml
     ${e.redactions.length
       ? html`<p class="muted">Removed before storing:</p><ul class="redactions">${e.redactions.map((r) => html`<li>${r}</li>`)}</ul>`
       : html`<p class="muted">Nothing was removed from this evidence.</p>`}
-    ${jsonBlock(e.data)}
+    ${jsonBlock(shownEvidence(e).data)}
   </div>`;
 }
 

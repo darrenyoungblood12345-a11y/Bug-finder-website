@@ -70,6 +70,30 @@ describe('JSON API', () => {
     expect(result.reliability).toEqual(version === '3' ? 'normal' : 'unreliable_legacy_pass');
   });
 
+  it('never shows what the lab recognizes a flagged line by, on a page, in an export or through the API', async () => {
+    const world = makeWorld();
+    const alex = await signIn(world.app);
+    const projectId = await addProject(alex, SHOP.id);
+    const runs = [await startReview(alex, projectId, C1), await startReview(alex, projectId, C2)];
+    const lineId = `0123abcd.${'5'.repeat(32)}`;
+    for (const run of runs) {
+      await finishRun(world, alex, run);
+      const flagged = cookieResult('fail');
+      flagged.observations[0]!.evidence = [{ type: 'source_excerpt', summary: '.env, line 1', data: { path: '.env', line: 1, text: 'DB_PASSWORD=[redacted]', line_id: lineId, copies: 7, secret: true }, redactions: [] }];
+      world.services.store.saveRunResults(run, [flagged]);
+    }
+    const stored = world.services.store.getRunReportUnscoped(runs[0]!)!.checks.flatMap((c) => c.observations.flatMap((o) => o.evidence)).find((e) => e.data.line_id === lineId)!;
+    for (const url of [
+      `/api/v1/runs/${runs[0]}`, `/api/v1/evidence/${stored.id}`, `/api/v1/projects/${projectId}/compare?base=${runs[0]}&head=${runs[1]}`,
+      `/runs/${runs[0]}`, `/runs/${runs[0]}/export`, `/projects/${projectId}/compare?base=${runs[0]}&head=${runs[1]}`,
+    ]) {
+      const { status, body } = await alex.get(url);
+      expect([url, status]).toEqual([url, 200]);
+      expect([url, body.includes('.env, line 1')]).toEqual([url, true]);
+      expect(body).not.toMatch(/line_id|0123abcd|copies|&quot;secret|"secret/);
+    }
+  });
+
   it('serves runs, comparisons and starts reviews with the CSRF header', async () => {
     const world = makeWorld();
     const alex = await signIn(world.app);

@@ -1,9 +1,9 @@
 import { NON_VERDICT_OUTCOMES, checkRefKey } from '../lab/contract.ts';
-import { CHECK_CATALOG, CHECK_INPUT_NOT_LOGGED, catalogTitle } from '../checks/catalog.ts';
+import { CHECK_CATALOG, CHECK_INPUT_NOT_LOGGED, CHECK_MODEL_SOURCE_REVIEW, catalogTitle } from '../checks/catalog.ts';
 import { inputEvidence } from '../checks/input-evidence.ts';
 import type { CheckComparison, ComparisonSideState, ObservationChange, RunComparison, Store } from '../core/ports.ts';
 import type { CheckRef, CheckResultWithObservations, CommitRelation, Finding, ObservationWithEvidence, Run, RunReport } from '../core/types.ts';
-import { commitsNotBehind, evidenceReader, isUnconfirmedSession, observationPath, projectFinding, relationLookup, speaksFor, speaksForItem, whyUnproven } from './ledger.ts';
+import { commitsNotBehind, earlierAnswer, evidenceReader, isUnconfirmedSession, lookedWithoutReporting, observationPath, projectFinding, relationLookup, speaksFor, speaksForItem, whyUnproven, whyUnsettled } from './ledger.ts';
 import type { EvidenceReader, Relation } from './ledger.ts';
 import { observationReliability, resultReliability } from './reliability.ts';
 import { clause, outcomeWords, relationWords, shortSha } from './text.ts';
@@ -104,6 +104,7 @@ function judge(
   bObs: ObservationWithEvidence | null,
   hObs: ObservationWithEvidence | null,
   relation: CommitRelation,
+  knownBefore: boolean,
 ): { change: ObservationChange; explanation: string } {
   if (!hasVerdict(base) || !hasVerdict(head)) {
     const reasons = [base, head].filter((s) => !hasVerdict(s)).map(whyNoVerdict);
@@ -123,7 +124,7 @@ function judge(
   if (isProblem(hObs)) {
     // Absent from the base run only means "new" when the base run looked at it.
     const path = hObs ? observationPath(hObs) : null;
-    if (!speaksForItem(baseResult, bObs, path)) {
+    if (!lookedWithoutReporting(baseResult, bObs, path)) {
       if (baseResult.kind !== 'assertion') {
         return { change: 'not_evaluated', explanation: `Flagged on commit ${headShort}, but the base run's result on commit ${baseShort} does not show that ${path ?? 'the flagged code'} was reviewed in full, so it cannot be called new.` };
       }
@@ -135,6 +136,9 @@ function judge(
         return { change: 'not_evaluated', explanation: `The head run reported this item. The base run on commit ${baseShort} called it satisfied, but ${unproven}, so it cannot be called new.` };
       }
       return { change: 'not_evaluated', explanation: `The head run reported this item, but the base run on commit ${baseShort} did not evaluate it, so it cannot be called new.` };
+    }
+    if (hObs && knownBefore && earlierAnswer(baseResult, hObs.key)?.state !== 'line_gone') {
+      return { change: 'not_evaluated', explanation: `Flagged on commit ${headShort}. The base run on commit ${baseShort} did not flag it, but an earlier review had and that run did not show that the line was gone, so it cannot be called new.` };
     }
     return { change: 'new', explanation: `Reported on commit ${headShort} but not in the base run on commit ${baseShort}.` };
   }
@@ -177,7 +181,7 @@ function judge(
     if (!speaksFor(headResult, bObs.key, path)) {
       return {
         change: 'not_evaluated',
-        explanation: `Not flagged on commit ${headShort}, but the head run's result does not show that ${path ?? 'the flagged code'} was reviewed in full, so this was not evaluated; it is not a pass and not a fix.`,
+        explanation: `Not flagged on commit ${headShort}, but ${whyUnsettled(headResult, bObs.key, path) ?? `the head run's result does not show that ${path ?? 'the flagged code'} was reviewed in full`}, so this was not evaluated; it is not a pass and not a fix.`,
       };
     }
     return {
@@ -273,8 +277,9 @@ export function compareReports(store: Store, baseReport: RunReport, headReport: 
     const observations = keys.map((key) => {
       const bObs = baseSide.result?.observations.find((o) => o.key === key) ?? null;
       const hObs = headSide.result?.observations.find((o) => o.key === key) ?? null;
-      const judged = judge(baseSide, headSide, bObs, hObs, relation);
       const finding = store.findFinding(base.projectId, ref.id, key);
+      const knownBefore = ref.id === CHECK_MODEL_SOURCE_REVIEW.id && finding !== null && finding.createdAt < base.createdAt;
+      const judged = judge(baseSide, headSide, bObs, hObs, relation, knownBefore);
       let { change, explanation } = judged;
       // The pairwise result never stands in for the finding's status: an open finding is not fixed.
       if (finding && (finding.status === 'open' || finding.status === 'verification_required') && (change === 'fixed' || change === 'no_longer_flagged')) {
