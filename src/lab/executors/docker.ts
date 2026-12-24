@@ -1063,14 +1063,14 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     }
   }
 
-  async function modelReview(check: CheckRef, sources: Awaited<ReturnType<typeof readSourceFiles>>, meter: ModelMeter, signal: AbortSignal): Promise<CheckResultV1> {
+  async function modelReview(check: CheckRef, { subject: { project_ref: project }, earlier_findings: earlier }: JobRequestV1, sources: Awaited<ReturnType<typeof readSourceFiles>>, meter: ModelMeter, signal: AbortSignal): Promise<CheckResultV1> {
     const started = performance.now();
     if (!sourceReviewer) {
       return noVerdictResult(check, 'source_review', 'error', 'The model source review did not run.', 'No local model is configured for the lab, so this check did not run.', 0);
     }
     try {
       // A reviewer that never settles must not keep the job (and its directory) alive after an abort.
-      const result = await untilAborted(Promise.resolve(sourceReviewer({ check: { ...check }, files: sources.files, omitted: sources.omitted, signal, meter })), signal);
+      const result = await untilAborted(Promise.resolve(sourceReviewer({ check: { ...check }, files: sources.files, omitted: sources.omitted, project, ...(earlier ? { earlier } : {}), signal, meter })), signal);
       const parsed = checkResultSchema.safeParse(result);
       if (
         parsed.success &&
@@ -1208,7 +1208,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
             // The job's signal: at the end of this check's own time, what it found by then counts.
             return cookieFlagsSourceResult(read.files, { signal, leftMs: time.leftMs, omitted: read.omitted });
           })],
-          [checkRefKey(CHECK_MODEL_SOURCE_REVIEW), guarded('source_review', async (check, time) => modelReview(check, await untilAborted(readSources(), time.signal), meter, time.signal))],
+          [checkRefKey(CHECK_MODEL_SOURCE_REVIEW), guarded('source_review', async (check, time) => modelReview(check, job, await untilAborted(readSources(), time.signal), meter, time.signal))],
         ]);
         return await runChecksInOrder(job, ctx, handlers);
       } finally {

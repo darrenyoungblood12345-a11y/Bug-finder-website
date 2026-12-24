@@ -31,7 +31,7 @@ function scenario() {
     store.updateRun(r.id, { state: 'complete', reconciled: true });
     return r;
   }
-  const base = run(C1, input('3', 'fail'));
+  const base = run(C1, input('4', 'fail'));
   const finding = () => store.findFinding(w.shop.id, CHECK_INPUT_NOT_LOGGED.id, KEY)!;
   store.addFindingEvent({ findingId: finding().id, projectId: w.shop.id, runId: base.id, observationId: null, type: 'verified_fixed', detail: 'Historical unsupported verification.' });
   store.updateFinding(finding().id, { status: 'verification_required', resolvedRunId: null });
@@ -50,30 +50,30 @@ function history(types: Array<[string, string]>) {
 }
 
 describe('withdrawn verification', () => {
-  it.each(['1', '2'])('keeps verification required after a v%s pass', (version) => {
+  it.each(['1', '2', '3'])('keeps verification required after a v%s pass', (version) => {
     const { w, run, finding } = scenario();
     run(C2, input(version, 'pass'));
     expect(finding().status).toBe('verification_required');
     expect(eventsOf(w.store, w.alex.id, finding().id).at(-1)?.type).toBe('not_evaluated');
   });
 
-  it('does not resolve from a v3 pass on the same commit', () => {
+  it('does not resolve from a v4 pass on the same commit', () => {
     const { w, run, finding } = scenario();
-    run(C1, input('3', 'pass'));
+    run(C1, input('4', 'pass'));
     expect(finding().status).toBe('verification_required');
     expect(eventsOf(w.store, w.alex.id, finding().id).at(-1)?.type).toBe('passed_same_commit');
   });
 
   it('records a skipped check without changing the withdrawn status', () => {
     const { w, run, finding } = scenario();
-    run(C2, input('3', 'skipped'));
+    run(C2, input('4', 'skipped'));
     expect(finding().status).toBe('verification_required');
     expect(eventsOf(w.store, w.alex.id, finding().id).at(-1)?.type).toBe('not_evaluated');
   });
 
-  it('resolves a withdrawn verification with an eligible v3 descendant', () => {
+  it('resolves a withdrawn verification with an eligible v4 descendant', () => {
     const { w, run, finding } = scenario();
-    const fix = run(C3, input('3', 'pass'));
+    const fix = run(C3, input('4', 'pass'));
     expect(finding().status).toBe('verified_fixed');
     expect(finding().resolvedRunId).toBe(fix.id);
     const event = eventsOf(w.store, w.alex.id, finding().id).at(-1)!;
@@ -83,7 +83,7 @@ describe('withdrawn verification', () => {
 
   it('does not call a pairwise pass a fixed finding while verification is required', () => {
     const { store, run, base } = scenario();
-    const head = run(C2, input('3', 'pass'), false);
+    const head = run(C2, input('4', 'pass'), false);
     const compared = compareReports(store, store.getRunReportUnscoped(base.id)!, store.getRunReportUnscoped(head.id)!);
     const item = compared.checks[0]!.observations.find(o => o.key === KEY)!;
     expect(item.findingStatus).toBe('verification_required');

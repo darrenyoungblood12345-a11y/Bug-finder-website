@@ -87,6 +87,39 @@ const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3}
 // Request
 // ---------------------------------------------------------------------------------------
 
+/** At most this many findings of earlier reviews are named in one request. */
+export const MAX_EARLIER_FINDINGS = 200;
+
+/** The key of a finding within its check: see observationSchema. */
+const findingKeySchema = z.string().regex(/^[A-Za-z0-9_.:\/-]{1,120}$/);
+
+/**
+ * A finding of the model source review that an earlier run stored. A model that does not mention a
+ * problem has not said that it is gone, so the website names the findings it knows and the lab
+ * answers for each of them (`earlier` in the coverage). All of it was stored from an earlier result,
+ * so the text has been through the redactor.
+ */
+export const earlierFindingSchema = z.strictObject({
+  key: findingKeySchema,
+  title: z.string().min(1).max(200),
+  severity: z.enum(SEVERITIES),
+  path: z.string().min(1).max(400),
+  line: z.number().int().min(1),
+  /** The flagged line as stored: with markers where something was removed, and "..." at the end when it was cut. */
+  excerpt: z.string().min(1).max(300),
+  /** The fingerprint that the lab gave the line. Absent for findings from before there was one. */
+  line_id: z.string().regex(/^[0-9a-f]{8}\.[0-9a-f]{32}$/).optional(),
+  /** How many lines of other files read exactly the same when it was flagged. */
+  copies: z.number().int().min(1).optional(),
+  /** Present when the line had a secret in it: with another secret it is still the line that was flagged. */
+  secret: z.literal(true).optional(),
+  /** The stored suggestion, perhaps shortened, to be repeated when the model says that the problem is still there. */
+  remediation: z.string().min(1).max(300).optional(),
+  /** Present when the finding is resolved: the model is not asked about it, but a report of the same problem is this finding again. */
+  resolved: z.literal(true).optional(),
+});
+export type EarlierFindingV1 = z.infer<typeof earlierFindingSchema>;
+
 export const jobRequestSchema = z.strictObject({
   contract_version: z.literal(CONTRACT_VERSION),
   /** Chosen by the website. Stable for one "start review" action. */
@@ -109,6 +142,11 @@ export const jobRequestSchema = z.strictObject({
     .min(1)
     .max(16)
     .refine((list) => new Set(list.map(checkRefKey)).size === list.length, 'checks must be unique'),
+  /**
+   * For the model source review: the findings it should answer for. Absent when there are none, or that
+   * check is not requested. A worker from before this field refuses a request that carries it.
+   */
+  earlier_findings: z.array(earlierFindingSchema).min(1).max(MAX_EARLIER_FINDINGS).optional(),
   submitted_at: isoDate,
 });
 export type JobRequestV1 = z.infer<typeof jobRequestSchema>;
@@ -157,7 +195,7 @@ export const observationSchema = z.strictObject({
    * Stable within one check, across commits. The website identifies "the same finding"
    * by (project, check id, key).
    */
-  key: z.string().regex(/^[A-Za-z0-9_.:\/-]{1,120}$/),
+  key: findingKeySchema,
   title: z.string().min(1).max(200),
   status: z.enum(OBSERVATION_STATUSES),
   severity: z.enum(SEVERITIES),
@@ -169,6 +207,25 @@ export const observationSchema = z.strictObject({
 });
 export type ObservationV1 = z.infer<typeof observationSchema>;
 
+/**
+ * What became of a finding that the request named (`earlier_findings`) and the review did not report:
+ *  - `line_gone`: the flagged line is not in its file any more, and was not moved to another file that was read;
+ *  - `line_present`: it is still there, and nothing says that the problem is gone;
+ *  - `resolved`: it is still there, and the model, asked about it, pointed to the code that takes care
+ *    of the problem, which was found in the source.
+ * When the model answers that the problem is still there, the review reports it.
+ */
+export const EARLIER_STATES = ['line_gone', 'line_present', 'resolved'] as const;
+export const earlierAnswerSchema = z
+  .strictObject({
+    key: findingKeySchema,
+    state: z.enum(EARLIER_STATES),
+    /** The model's words for "resolved", redacted, and the place it pointed to. Null for the other states. */
+    reason: z.string().min(1).max(300).nullable(),
+  })
+  .refine((answer) => (answer.state === 'resolved') === (answer.reason !== null), 'only "resolved" has a reason, and it needs one');
+export type EarlierAnswerV1 = z.infer<typeof earlierAnswerSchema>;
+
 export const sourceCoverageSchema = z.strictObject({
   /** True only when every in-scope file was read in full and no cap cut the review or its report. */
   complete: z.boolean(),
@@ -179,6 +236,8 @@ export const sourceCoverageSchema = z.strictObject({
    * (a report cap was reached, a model reply was cut off). Then no absence proves anything.
    */
   indeterminate: z.boolean(),
+  /** One entry for each finding of the request that the review can say something about and did not report. */
+  earlier: z.array(earlierAnswerSchema).max(MAX_EARLIER_FINDINGS).optional(),
 });
 export type SourceCoverageV1 = z.infer<typeof sourceCoverageSchema>;
 
@@ -195,8 +254,9 @@ export const checkResultSchema = z
     /**
      * How much of the source a source review's verdict covers. A key that is absent from
      * the observations only says "no longer flagged" when the file it was seen in was
-     * actually reviewed. Absent on assertions and on results written before this field
-     * existed: treat an absent value as unknown coverage, never as complete.
+     * actually reviewed, and, for the model source review, when `earlier` says so too. Absent on
+     * assertions and on results written before this field existed: treat an absent value as
+     * unknown coverage, never as complete.
      */
     coverage: sourceCoverageSchema.optional(),
   })

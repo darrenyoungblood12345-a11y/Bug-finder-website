@@ -4,8 +4,9 @@
  * records always give the same text. Nothing here is stronger than the pages: outcomes,
  * states and events use the site's own words, and what was not checked is part of the report.
  */
-import { CHECK_CATALOG, LEGACY_INPUT_PASS_WARNING, catalogTitle, findCatalogEntry, isUnreliableLegacyInputPass } from '../checks/catalog.ts';
+import { CHECK_CATALOG, catalogTitle, findCatalogEntry, isUnreliableLegacyInputPass, legacyInputPassWarning } from '../checks/catalog.ts';
 import { entryNotFoundWords } from '../checks/input-evidence.ts';
+import { shownEvidence } from './shown-evidence.ts';
 import type { Store } from '../core/ports.ts';
 import type {
   CheckRef,
@@ -289,7 +290,7 @@ function checkSection({ ref, title, result }: CheckRow, index: number, run: Run)
     fact('Outcome', result ? OUTCOME_LABELS[result.outcome] : noResultWords(run)),
   ];
   if (result) {
-    if (isUnreliableLegacyInputPass(result)) lines.push(fact('Reliability', LEGACY_INPUT_PASS_WARNING));
+    if (isUnreliableLegacyInputPass(result)) lines.push(fact('Reliability', legacyInputPassWarning(result.checkVersion)));
     if (resultReliability(result).reliability === 'unconfirmed_session_negative_evidence') lines.push(fact('Reliability', resultReliability(result).reliabilityWarning!));
     lines.push(fact('Took', formatDuration(result.durationMs)), fact('Summary', inline(result.summary)));
     if (result.reason) lines.push(fact('Reason', inline(result.reason)));
@@ -375,7 +376,8 @@ function entryWords(data: Record<string, JsonValue>, checkVersion: string): stri
   return 'Not evaluated.';
 }
 
-function evidenceText(e: EvidenceRecord, index: number, location: Location, checkVersion: string): string[] {
+function evidenceText(stored: EvidenceRecord, index: number, location: Location, checkVersion: string): string[] {
+  const e = shownEvidence(stored);
   const { text, lines, ...rest } = e.data;
   const words = entryWords(e.data, checkVersion);
   const out = [`**Evidence ${index + 1} (${e.type}):** ${sentence(inline(e.summary))}${words ? ` ${words}` : ''}`];
@@ -485,7 +487,7 @@ function limitLines(report: RunReport): string[] {
     const { ref, title, result } = row;
     const parts: string[] = [];
     if (!result) parts.push(sentence(noResultWords(run)));
-    else if (isUnreliableLegacyInputPass(result)) parts.push(LEGACY_INPUT_PASS_WARNING);
+    else if (isUnreliableLegacyInputPass(result)) parts.push(legacyInputPassWarning(result.checkVersion));
     else if (resultReliability(result).reliability === 'unconfirmed_session_negative_evidence') parts.push(resultReliability(result).reliabilityWarning!);
     else if (!hasVerdict(result)) parts.push(`${OUTCOME_LABELS[result.outcome]}: ${sentence(inline(result.reason ?? 'no reason given'))} It says nothing about this commit.`);
     parts.push(...coverageText(row));

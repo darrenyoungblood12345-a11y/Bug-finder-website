@@ -363,6 +363,8 @@ describe('docker executor', () => {
     expect(results[2]).toEqual(reviewed);
     expect(seen!.files.map((f) => f.path)).toEqual(['README.md', 'package.json', 'server.js']);
     expect(seen!.check).toEqual(CHECK_MODEL_SOURCE_REVIEW);
+    // Without it, a line would have the same fingerprint in every project.
+    expect(seen!.project).toBe(job.subject.project_ref);
   });
 
   it('a reviewer that throws -> error with a generic reason', async () => {
@@ -558,7 +560,7 @@ describe('docker executor', () => {
 describe('docker executor: generated input not in captured output', () => {
   interface Plan {
     signIn: { path: string; usernameField: string; passwordField: string } | null;
-    submissions: Array<{ path: string; fields: Record<string, string> }>;
+    submissions: Array<{ path: string; fields: Record<string, string>; accepted?: unknown }>;
   }
 
   /** A container CLI whose probe reads the plan the lab wrote, and whose app "printed" `appOutput(plan)`. */
@@ -574,7 +576,7 @@ describe('docker executor: generated input not in captured output', () => {
         if (args[0] === 'run' && args.includes('--rm')) {
           const dir = mountedAt(args, '/probe');
           plan = JSON.parse(readFileSync(path.join(dir, 'inputs.json'), 'utf8')) as Plan;
-          const line = { reachable: true, signIn: { status: 302, cookieCount: 1 }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, signedInAgain: { status: 302, page: 200 }, submissions: plan.submissions.map(() => ({ status: probeStatus })), error: null };
+          const line = { reachable: true, signIn: { status: 302, cookieCount: 1 }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, signedInAgain: { status: 302, page: 200 }, submissions: plan.submissions.map(() => ({ status: probeStatus, accepted: probeStatus < 400 })), error: null };
           return { code: 0, stdout: `${JSON.stringify(line)}\n`, stderr: '' };
         }
         if (args[0] === 'logs') return { code: 0, stdout: appOutput(plan!, password), stderr: '' };
@@ -610,6 +612,8 @@ describe('docker executor: generated input not in captured output', () => {
     const plan = fake.plan()!;
     expect(plan.signIn).toEqual({ path: '/login', usernameField: 'username', passwordField: 'password' });
     expect(plan.submissions).toHaveLength(4);
+    // The probe compares each answer with the one that bugfinder.json declares.
+    expect(plan.submissions.every((s) => JSON.stringify(s.accepted) === '{"status":303,"location":"/"}')).toBe(true);
     const probe = runCalls(fake.calls).find((c) => c.args.includes('--rm'))!;
     expect(probe.args.slice(-6)).toEqual([DOCKER.runtimeImage, 'node', '/probe/probe.mjs', 'http://app:8080', '--inputs', '/probe/inputs.json']);
     for (const call of runCalls(fake.calls)) {

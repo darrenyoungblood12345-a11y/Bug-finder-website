@@ -84,9 +84,9 @@ describe('model source review', () => {
   it('uses the matching line nearest to the claimed line and keeps keys stable', async () => {
     const repeated = ['let token = req.query.token;', 'noop();', 'noop();', 'noop();', 'let token = req.query.token;'].join('\n');
     const reply = () => JSON.stringify({ findings: [finding({ path: 'a.js', line: 4, quote: 'let token = req.query.token;' })] });
-    const first = valid(await createModelSourceReviewer({ model: fakeModel({ reply }) })(input([{ path: 'a.js', content: repeated }])));
+    const first = valid(await createModelSourceReviewer({ secret: 'the secret of the lab', model: fakeModel({ reply }) })(input([{ path: 'a.js', content: repeated }])));
     expect(first.observations[0]!.location).toMatchObject({ line_start: 5 });
-    const second = valid(await createModelSourceReviewer({ model: fakeModel({ reply }) })(input([{ path: 'a.js', content: repeated }])));
+    const second = valid(await createModelSourceReviewer({ secret: 'the secret of the lab', model: fakeModel({ reply }) })(input([{ path: 'a.js', content: repeated }])));
     expect(second.observations[0]!.key).toBe(first.observations[0]!.key);
   });
 

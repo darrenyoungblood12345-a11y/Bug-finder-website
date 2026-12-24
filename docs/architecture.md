@@ -57,7 +57,16 @@ personal agent, answers questions about all of the user's projects together.
    stored results, so it does not depend on the order runs finish in; when several runs
    qualify, the earliest one is the resolving run. A source suspicion is `no_longer_flagged`
    under the same rule, and only when that review's coverage shows that the flagged file was
-   read. A review that does not mention the file closes nothing before GitHub has said that the
+   read. The model source review needs more, because a model leaves out on one run what it named on
+   another: the website sends the findings it knows with the job (`earlier_findings`), the lab looks
+   for their lines in the source and asks the model about those that are still there, and the finding
+   closes only when its line is gone or the model pointed to code, found in the source, that takes
+   care of it (`earlier` in the coverage). A line is recognized by a fingerprint that is
+   made with `LAB_SHARED_SECRET` and the project: a plain hash would confirm a guessed secret, and for
+   the same reason no page, export or API answer shows it (`shownEvidence`). Findings from before
+   there were fingerprints, or from before that secret was changed, go by their stored excerpt, and
+   count as still there when it cannot tell. A report about a line with a known finding is that
+   finding again when the model says so, or uses the same title, or cannot mean another one. A review that does not mention the file closes nothing before GitHub has said that the
    archive it read held the file: opening a page never asks GitHub, so it never closes such a
    finding either. A comparison never calls a pair "Verified fixed" while the finding itself is open.
    This holds for every stored finding: `FINDING_RULE` in `src/reviews/ledger.ts` is the version of
@@ -73,7 +82,10 @@ personal agent, answers questions about all of the user's projects together.
 5. **The lab decides nothing from user input** beyond the commit and the list of approved
    check ids. No request carries a command, a path, a mount, a network or a URL to probe.
    The input-logging check takes its routes from `bugfinder.json` inside the snapshot, accepts
-   only same-origin paths, and posts them only to the app container on the internal network.
+   only same-origin paths, and posts them only to the app container on the internal network. The
+   file also declares what the app answers when it takes an entry; without that answer a field is
+   never called satisfied. The probe compares the answers and reports a yes or no, a status and the
+   path a redirect led to, never a text of a page or an address with a value of the session in it.
 6. **Text from repositories and from models is data.** It is never treated as instructions,
    and it is always escaped when rendered. Traffic models only write the values that are
    submitted; whether a check passes is decided by the lab from markers it adds itself.

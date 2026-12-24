@@ -477,7 +477,7 @@ describe('docker executor: host-side container logs are bounded', () => {
   it('regression: every container gets the local log driver with a size and file limit, and the app logs are still read', async () => {
     const docker = stateDocker((args) => {
       if (args[0] === 'run' && args.includes('--rm')) {
-        return ok(`${JSON.stringify({ reachable: true, signIn: { status: 302, cookieCount: 1 }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, signedInAgain: { status: 302, page: 200 }, submissions: [1, 2, 3, 4].map(() => ({ status: 303 })), error: null })}\n`);
+        return ok(`${JSON.stringify({ reachable: true, signIn: { status: 302, cookieCount: 1 }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, signedInAgain: { status: 302, page: 200 }, submissions: [1, 2, 3, 4].map(() => ({ status: 303, accepted: true })), error: null })}\n`);
       }
       if (args[0] === 'logs') return ok('listening\n');
       return undefined;

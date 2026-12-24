@@ -42,7 +42,7 @@ describe('every configured traffic model writes some of the entries', () => {
     expect(writings).toHaveLength(6);
     expect(writings.map((w) => w.model)).toEqual(models(6));
     expect(writings.map((w) => w.userType.id)).toEqual(['new-user', 'power-user', 'messy-paste', 'other-language', 'new-user', 'power-user']);
-    const submissions = submissionsFrom(writings);
+    const submissions = submissionsFrom(writings, []);
     expect(submissions).toHaveLength(6);
     expect(submissions.map((s) => s.fields.message)).toEqual(writings.map((w) => w.value));
   });

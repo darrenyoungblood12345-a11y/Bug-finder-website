@@ -193,7 +193,7 @@ async function runDocker(answer: (args: string[], body: () => string) => DockerR
       const dir = mountedAt(args, '/probe');
       const plan = JSON.parse(readFileSync(path.join(dir, 'inputs.json'), 'utf8')) as { submissions: Array<{ fields: Record<string, string> }> };
       body = JSON.stringify(plan.submissions[0]!.fields);
-      return ok(`${JSON.stringify({ reachable: true, signIn: { status: 302, cookieCount: 1 }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, signedInAgain: { status: 302, page: 200 }, submissions: plan.submissions.map(() => ({ status: 303 })), error: null })}\n`);
+      return ok(`${JSON.stringify({ reachable: true, signIn: { status: 302, cookieCount: 1 }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, signedInAgain: { status: 302, page: 200 }, submissions: plan.submissions.map(() => ({ status: 303, accepted: true })), error: null })}\n`);
     }
     return answer(args, () => body) ?? (args[0] === 'logs' ? ok('listening\n') : undefined);
   });

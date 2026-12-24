@@ -5,7 +5,7 @@ import { cookieResult } from '../reviews/helpers.ts';
 afterEach(closeWorlds);
 
 describe('comparison reliability', () => {
-  it.each(['1', '2', '3'])('shows result and observation reliability for input check version %s', async (version) => {
+  it.each(['1', '2', '3', '4'])('shows result and observation reliability for input check version %s', async (version) => {
     const world = makeWorld();
     const alex = await signIn(world.app);
     const projectId = await addProject(alex, SHOP.id);
@@ -32,9 +32,9 @@ describe('comparison reliability', () => {
     const api = await alex.get(`/api/v1/projects/${projectId}/compare${query}`);
     expect(api.status).toBe(200);
     const result = api.json().checks[0];
-    expect(result.base.reliability).toBe(version === '3' ? 'normal' : 'unreliable_legacy_pass');
-    expect(result.head.reliability).toBe(version === '3' ? 'normal' : 'unreliable_legacy_negative_evidence');
-    expect(result.observations.map((o: { head: { reliable: boolean } }) => o.head.reliable)).toEqual([true, version === '3']);
+    expect(result.base.reliability).toBe(version === '4' ? 'normal' : 'unreliable_legacy_pass');
+    expect(result.head.reliability).toBe(version === '4' ? 'normal' : 'unreliable_legacy_negative_evidence');
+    expect(result.observations.map((o: { head: { reliable: boolean } }) => o.head.reliable)).toEqual([true, version === '4']);
 
     const page = await alex.get(`/projects/${projectId}/compare${query}`);
     expect(page.status).toBe(200);
@@ -43,7 +43,7 @@ describe('comparison reliability', () => {
     expect(page.body).toContain('Reason &lt;unsafe&gt;');
     expect(page.body).toContain('Observed &lt;unsafe&gt;');
     expect(page.body).not.toContain('<unsafe>');
-    if (version === '3') {
+    if (version === '4') {
       expect(page.body).not.toContain('Historical warning:');
       expect(page.body).not.toContain('Unreliable negative evidence');
     } else {
@@ -52,7 +52,7 @@ describe('comparison reliability', () => {
       expect(page.body).toContain('Unreliable negative evidence');
     }
     expect(page.body).toMatch(/Head: violated<\/h5>\s*<p><strong>Reliability:<\/strong> Reliable<\/p>/);
-    expect(page.body).toContain(version === '3'
+    expect(page.body).toContain(version === '4'
       ? '<h5>Head: satisfied</h5>\n    <p><strong>Reliability:</strong> Reliable</p>'
       : '<h5>Head: satisfied</h5>\n    <p><strong>Reliability:</strong> Unreliable negative evidence</p>');
   });

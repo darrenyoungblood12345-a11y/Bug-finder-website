@@ -14,7 +14,7 @@ const PASSWORD = 'SyntheticPassword-0123456789abcd';
 const SESSION = 'SessionValue-never-reported-0123456789';
 const MANIFEST: InputManifest = {
   signIn: { path: '/login', usernameField: 'username', passwordField: 'password' },
-  inputs: [{ path: '/notes', label: 'New note', fields: ['body'] }],
+  inputs: [{ path: '/notes', label: 'New note', fields: ['body'], accepted: { status: 201 } }],
 };
 
 let server: Server | null = null;
@@ -52,7 +52,7 @@ async function check(atStart: string[], onSignIn: (form: URLSearchParams) => str
   const { writers } = fakeWriters();
   const written = await writeTraffic(writers, MANIFEST.inputs, new AbortController().signal);
   if (!written.ok) throw new Error(written.reason);
-  const submissions = submissionsFrom(written.writings);
+  const submissions = submissionsFrom(written.writings, MANIFEST.inputs);
   // What the fixture executor does: keep what the app had printed when the sign-in was sent.
   let startupOutput: string | null = null;
   const probe = await runInputProbe({

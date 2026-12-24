@@ -8,7 +8,7 @@ export function mixed(version: string) {
   return { ...failResult(), check: { id: 'input-not-logged', version }, observations: [passResult().observations[0]!, failResult().observations[0]!] };
 }
 
-describe.each(['1', '2'])('legacy input v%s disclosure', (version) => {
+describe.each(['1', '2', '3'])('legacy input v%s disclosure', (version) => {
   it('warns on a mixed failed result without suppressing its violation', () => {
     const w = world();
     const run = addRun(w.store, w.project, { results: [mixed(version)] });
@@ -29,7 +29,7 @@ describe.each(['1', '2'])('legacy input v%s disclosure', (version) => {
     const svc = createAssistantService({ store: w.store, model: fakeModel({ reply: () => text }), reviews: fakeReviews(w.store), mode: 'live' });
     const answer = (await svc.ask(w.alice, w.project.id, 'How did it go?'))[0]!;
     expect(answer.source).toBe('model');
-    expect(answer.content).toMatch(/could miss input in output/i);
+    expect(answer.content).toMatch(version === '3' ? /could count a test entry that the app had rejected/i : /could miss input in output/i);
     const separate = `The input check reported a pass in [${run.id}]. This result is unreliable.`;
     const separatelyQualified = createAssistantService({ store: w.store, model: fakeModel({ reply: () => separate }), reviews: fakeReviews(w.store), mode: 'live' });
     expect((await separatelyQualified.ask(w.alice, w.project.id, 'How did it go?'))[0]!.source).toBe('model');

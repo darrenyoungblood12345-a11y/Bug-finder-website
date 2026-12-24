@@ -17,6 +17,7 @@ import {
 import type { AccessRecheck, CatalogEntry, GitHubProvider, LabAdapter, NewRun, ReviewService, RunPatch, StartedReview, StartReviewInput, Store } from '../core/ports.ts';
 import type { CommitRelation, Mode, ModelUsage, Project, Run, User } from '../core/types.ts';
 import { compareReports } from './compare.ts';
+import { earlierFindings } from './earlier.ts';
 import { LOST_JOB_WAIT_HOURS } from './lab-wait.ts';
 import { FINDING_RULE } from './ledger.ts';
 import { createRelationResolver } from './relations.ts';
@@ -366,6 +367,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     let recordError: unknown = null;
     try {
       ({ snapshotId } = await github.prepareSnapshot(user.id, repo, commitSha));
+      const earlier = earlierFindings(store, project.id, checks, idempotencyKey);
       request = {
         contract_version: CONTRACT_VERSION,
         idempotency_key: idempotencyKey,
@@ -373,6 +375,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
         subject: { user_ref: user.id, project_ref: project.id },
         source: { repository: project.repoFullName, commit_sha: commitSha, snapshot_id: snapshotId },
         checks,
+        ...(earlier.length > 0 ? { earlier_findings: earlier } : {}),
         submitted_at: now(),
       };
       const newRun: NewRun = {

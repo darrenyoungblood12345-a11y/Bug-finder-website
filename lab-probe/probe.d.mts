@@ -101,9 +101,36 @@ export interface InputSignIn {
   passwordField: string;
 }
 
+/**
+ * What the app answers when it took an entry, as the repository declares it. A redirect (300 to 399)
+ * is told by `location`, the path and query it leads to, in which "*" stands for an id (see isId).
+ * A page is told by `text`, which 200 always needs, and which shows nothing when the lab sends it
+ * itself (see sendsText).
+ */
+export interface InputAccepted {
+  status: number;
+  location?: string;
+  text?: string;
+}
+
 export interface InputSubmission {
   path: string;
   fields: Record<string, string>;
+  /** Sent along as they are, also with the control posts. */
+  fixed?: Record<string, string>;
+  /** Absent when the repository declares none: then no answer shows that an entry was taken. */
+  accepted?: InputAccepted;
+}
+
+/** What the app answered to one submission. Status 0 means no response. */
+export interface InputAnswer {
+  status: number;
+  /** Answered with a redirect to the declared sign-in path. */
+  toSignIn?: boolean;
+  /** Whether it is the declared answer; absent when none is declared. */
+  accepted?: boolean;
+  /** Path and query of a redirect within the app, when it is short, of plain characters and without a value of the session. */
+  location?: string;
 }
 
 export interface InputProbeResult {
@@ -130,11 +157,8 @@ export interface InputProbeResult {
   /** After that: the controls for the sign-in itself. */
   wrongPassword?: ProbeWrongPassword;
   signedInAgain?: ProbeSignedInAgain;
-  /**
-   * One entry per submission made, in order. Status 0 means no response. `toSignIn`: answered
-   * with a redirect to the declared sign-in path. Empty when the sign-in failed or set no cookie.
-   */
-  submissions: Array<{ status: number; toSignIn?: boolean }>;
+  /** One entry per submission made, in order. Empty when the sign-in failed or set no cookie. */
+  submissions: InputAnswer[];
   error: string | null;
   outOfTime?: OutOfTime;
   /** Set when the plan itself was refused (see inputPlanProblem): nothing was sent to the app. */
@@ -172,6 +196,18 @@ export function probeTimeMs(options: { startupTimeoutMs: number; requestTimeoutM
 export function stepTimeMs(ownMs: number, leftMs: number, laterMs: number): number;
 
 export function inputPlanProblem(plan: unknown): string | null;
+
+/** What each "*" of `pattern` stands for in `target`, a path and query. Null when it is another address. */
+export function matchLocation(pattern: string, target: string): string[] | null;
+
+/** Whether `text` is an id and not a word, next to what the answers to the other entries of the same input have in its place. */
+export function isId(text: string, others: readonly string[]): boolean;
+
+/** For each address the entries of one input led to (null: none), whether it is `pattern` with an id for every "*". */
+export function matchLocations(pattern: string, targets: ReadonlyArray<string | null>): boolean[];
+
+/** Whether an entry or a fixed value of `submissions` has `text` in it, which is written as in HTML. */
+export function sendsText(submissions: readonly InputSubmission[], text: string): boolean;
 
 export function runInputProbe(options: InputProbeOptions): Promise<InputProbeResult>;
 

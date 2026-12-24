@@ -28,13 +28,13 @@ async function setup(
   const written = await writeTraffic(writers, manifest.inputs, new AbortController().signal);
   if (!written.ok) throw new Error(written.reason);
   const { writings } = written;
-  const submissions = submissionsFrom(writings);
+  const submissions = submissionsFrom(writings, manifest.inputs);
   const result = (output: string) =>
     inputLoggingResult({
       manifest,
       writings,
       submissions,
-      probe: { reachable: true, signIn: null, submissions: submissions.map(() => ({ status: 303 })), error: null },
+      probe: { reachable: true, signIn: null, submissions: submissions.map(() => ({ status: 303, accepted: true })), error: null },
       output,
       outputComplete: true,
       password: '',

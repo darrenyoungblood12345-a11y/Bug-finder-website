@@ -366,7 +366,7 @@ report as one block of Markdown to paste into a chat, an issue or a document.
 | Id | Kind | What it does |
 |---|---|---|
 | `session-cookie-httponly@1` | assertion (runs the app) | Starts the app from the snapshot, signs in with a synthetic account (`POST /login`), and checks that every cookie set by the sign-in response carries `HttpOnly`. It gives a verdict only when the sign-in is confirmed: the page the sign-in redirects to (else `/`) must accept the request with those cookies and turn it away (redirect, 401 or 403) without them, and also with the cookies of a second sign-in made with a wrong password. After that the right password must open the page once more, so that a locked account is not read as a refused password. Otherwise the result is an error, never a pass. Cookie values are never stored. |
-| `input-not-logged@3` | assertion (runs the app, needs local models) | Local models play four kinds of users (new user, power user, messy paste, other language) and write text for every form field declared in `bugfinder.json`. The lab signs in with a synthetic account, posts that text with a unique marker in each entry, and fails the check if a marker or the sign-in password appears in the app's stdout or stderr. The text of an entry found without its marker gives no verdict. A pass is evidence about these entries only, not proof about all user input. |
+| `input-not-logged@4` | assertion (runs the app, needs local models) | Local models play four kinds of users (new user, power user, messy paste, other language) and write text for every form field declared in `bugfinder.json`. The lab signs in with a synthetic account, posts that text with a unique marker in each entry, and fails the check if a marker or the sign-in password appears in the app's stdout or stderr. The text of an entry found without its marker gives no verdict, and neither does an entry that the app did not answer the way `bugfinder.json` declares for one it takes. A pass is evidence about these entries only, not proof about all user input. |
 | `cookie-flags-source@1` | source review (rule based) | Reads JavaScript and TypeScript files and flags places where a cookie appears to be set without `HttpOnly`. |
 | `model-source-review@1` | source review (local model) | Asks the local model for concerns, and keeps only those whose file and line match the real source. |
 
@@ -377,7 +377,10 @@ shows that the item was looked at. These do not, and a comparison calls them "no
 
 - a result of version 1 or 2 of `input-not-logged`, which could report a field satisfied after a
   sign-in redirect that the app had not completed (version 1 also on output that was cut off);
-- a result of version 3 that looked only for the markers of an entry and not for its text;
+- a result of version 3 for a form field: it counted every success or redirect, other than one to the
+  sign-in, as an entry the app had taken, also the form shown again with an error. What version 3
+  says of the sign-in password still counts;
+- a result that looked only for the markers of an entry and not for its text;
 - a pass of the first releases of `session-cookie-httponly@1`, which did not confirm the sign-in;
 - a source review that does not say which files it read, or that did not read the file.
 
@@ -389,9 +392,9 @@ results reported still count.
 
 Results keep the words of the lab version that ran the check. Where an older version of
 `input-not-logged` said more than it had looked for, pages and exports show a sentence written
-from the stored evidence instead. An older worker refuses version 3 jobs, so the website offers
+from the stored evidence instead. An older worker refuses version 4 jobs, so the website offers
 this check only once the worker is updated too (see "Upgrade order" under the job contract).
-Results of version 1 and 2 jobs that finish after the website was updated are still stored, under
+Results of version 1 to 3 jobs that finish after the website was updated are still stored, under
 their own version and with its limits. For disposable demo data, a fresh `DATA_DIR` and new
 reviews are simpler; that does not delete the old data.
 
@@ -408,7 +411,20 @@ unsupported.
 {
   "version": 1,
   "signIn": { "path": "/login", "usernameField": "username", "passwordField": "password" },
-  "inputs": [{ "path": "/notes", "label": "New note", "fields": ["title", "body"] }]
+  "inputs": [
+    {
+      "path": "/notes",
+      "label": "New note",
+      "fields": ["title", "body"],
+      "accepted": { "status": 303, "location": "/notes" }
+    },
+    {
+      "path": "/contact",
+      "fields": ["message"],
+      "fixed": { "email": "lab@example.com" },
+      "accepted": { "status": 200, "text": "<h1>Thank you for your message</h1>" }
+    }
+  ]
 }
 ```
 
@@ -421,12 +437,35 @@ unsupported.
   signed-in post got a success status). After the inputs the lab signs in with a wrong password,
   which must be turned away in the same way, and with the right one again, which must be accepted.
   Up to four of these posts are made, with the text `lab control request` and a number in every
-  field; a route stores those it accepts. Otherwise the check has no verdict, since the posts may
-  never have been processed.
+  field of `fields`, and the values of `fixed`; a route stores those it accepts. Otherwise the check
+  has no verdict, since the posts may never have been processed.
 - Paths are same-origin paths such as `/notes`: no host, query, `.` or `..`. At most 5 inputs
   and 8 fields in all. Field names `__proto__`, `constructor` and `prototype` are refused.
   Every input is posted as a form (`application/x-www-form-urlencoded`) with the session
   cookies from the sign-in, once per kind of user.
+- `accepted` is what the app answers when it takes an entry. A form that refuses an entry is often
+  shown again with a success status, or redirects back with an error, and what an app does with an
+  entry it refused says nothing about one it takes. So a field passes only when every entry of it was
+  answered this way. Without `accepted`, or with another answer, a run without a leak has no verdict,
+  and its reason says what the app answered and what to add to `bugfinder.json`. A leak fails the
+  check either way.
+  - `status` is a number from 200 to 399.
+  - `location` is needed for a redirect (300 to 399): the path and query it leads to, compared
+    exactly. A `*` stands for an id, without `/`, `?` or `&` in it: `/notes/*`. An id has a digit in
+    it, or is new for each entry and as long as the others (`aBcDeFgH`). So `/notes/*` does not cover
+    a page such as `/notes/new` or `/notes/error`, where an app may send an entry it refused. A
+    redirect to another host never counts.
+  - `text` is needed for status 200, and may be given for other success statuses: a text that only
+    the page after a taken entry shows, exactly as it is in the HTML, with a letter or a digit in it.
+    The lab looks for it in the first 256 KB of the page and keeps nothing of the page. Choose one
+    that nobody would type in the form, for example with its HTML tag: a form shown again repeats
+    what was typed, so a text that is also in an entry or a `fixed` value gives no verdict.
+  - An app that answers a refused entry in just the same way, or with another number where the `*`
+    is, cannot be told apart from one that took it.
+- `fixed` is for fields that need a certain form, such as an email address, a number or a choice: the
+  lab sends the value you give, as it is, and does not test that field. At most 10 for each input, each
+  a text in quotes of at most 200 characters, and none that `fields` lists too. Use made-up values:
+  they are in your repository.
 - Every declared route must answer with a success or a redirect, other than a redirect to the
   sign-in path. If one does not and nothing leaked, the check has no verdict. A model that
   fails or writes nothing also ends the check with no verdict, instead of testing with less
@@ -732,19 +771,23 @@ Every value in `.env.example` is a placeholder.
 - Evidence is redacted before it is stored, and each record says what was removed. App output
   (a startup log tail, logged lines) and source lines kept by a check go through one shared
   redactor (`src/lab/redact.ts`) that removes values after secret-like names, credentials in
-  URLs, authorization values, cookie values, tokens in known formats, long token-like strings
+  URLs, passwords given to well-known commands (`mysql -p...`, `curl -u user:...`, `docker login`),
+  authorization values, cookie values, tokens in known formats, long token-like strings
   and email addresses. A line cited by the cookie rules keeps only the shape of the call: names in
   the code, the cookie's name, its options and attributes. A line cited by the model review loses
-  every quoted text that is not a name, a route, a plain address, a version or a fixed word, and
-  the model's text about it loses the same values. Of an app that did not start, only the lines
+  every quoted text that is not a name, a route, a plain address, a version or a fixed word. In
+  files that are not code (a README, settings, shell scripts, CSV files), in comments and in the
+  text of a page it also loses words without quotes that mix letters with digits or symbols as a
+  password does; now and then that is a harmless word, such as a short commit id. The model's text
+  about the line loses the same values. Of an app that did not start, only the lines
   that read as an error are kept. A kept line of output is not searched for what looks private:
   it holds only what is on a list of what may stay, which is a fixed set of ordinary words, error
   codes, places in the app's own files and in Node, names of settings, loopback addresses, times,
   versions, the names JavaScript itself reports, and the words the lab submitted. A private value
   that is itself one of those words still stays, and results stored by an earlier version keep the
   lines they have. For lines of source this is pattern based, except for the cookie rules: a
-  secret in an unusual shape (an ordinary word after "password", an unquoted value in a comment)
-  can still get through, so checks prefer a file and line or a count to raw text.
+  secret in an unusual shape can still get through (without quotes, an ordinary word, only digits,
+  or a phrase of plain words), so checks prefer a file and line or a count to raw text.
 - A project agent or personal agent is named by the website from ids it has already
   authorized, never from anything a user sent. The agent manager can only create a home with such a name from the
   operator's template; neither the browser nor an agent can choose a path, a command, a
@@ -772,6 +815,15 @@ Every value in `.env.example` is a placeholder.
   findings stay open unless the pattern names one source file. Before a review closes a source
   finding because it did not flag it, the website also asks GitHub whether the archive may have
   been made without the file. While GitHub cannot say, the finding stays open.
+- A finding of the model source review also stays open when the model just does not mention it: the
+  same model leaves out on one run what it named on another. It is only shown as no longer flagged
+  when the flagged line is gone from the source, or when the model, asked about that line, points to
+  code in the source that takes care of it. That answer is the model's word and not a proof. A
+  flagged line that is only reworded or reformatted counts as gone, and so does one that was moved to
+  a file that the review does not read. One review asks the model about at most 40 findings, in
+  another order each time. A known problem that the model describes in other words without saying
+  which one it means can show up as a second finding. Findings that an earlier version closed because
+  the model did not mention them ask for a new review.
 - At most 60 questions about commits and files go to GitHub each time a review is recorded. What
   is left, or was not answered, is asked again later, so a finding can stay open for some minutes
   (up to a day after repeated failures) although a newer commit passed.

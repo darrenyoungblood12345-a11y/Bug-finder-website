@@ -3,7 +3,7 @@ import { catalogTitle, CHECK_INPUT_NOT_LOGGED, CHECK_SESSION_COOKIE_HTTPONLY } f
 import { entriesOf, inputEvidence } from '../checks/input-evidence.ts';
 import type { Store } from '../core/ports.ts';
 import type { CheckResultWithObservations, Finding, FindingEvent, FindingEventType, FindingKind, Project, Run, RunReport } from '../core/types.ts';
-import { FINDING_RULE, blockerFor, evidenceReader, hasVerdict, isProblemObservation, isUnconfirmedSession, observationPath, projectSamples, relationLookup, sessionCheckOf, speaksForItem, unmentionedFiles, whyUnproven } from './ledger.ts';
+import { FINDING_RULE, blockerFor, earlierAnswer, evidenceReader, hasVerdict, isProblemObservation, isUnconfirmedSession, observationPath, projectSamples, relationLookup, sessionCheckOf, speaksForItem, unmentionedFiles, whyUnproven, whyUnsettled } from './ledger.ts';
 import type { EvidenceReader, Projection, Relation, Sample } from './ledger.ts';
 import { RESOLVED_EVENTS, SEEN_EVENTS, WITHDRAWS_RESOLUTION, endsResolutions, eventInvalidated, resolutionInHistory } from './history.ts';
 import { clause, outcomeWords, shortSha } from './text.ts';
@@ -150,7 +150,16 @@ function resolvedDetail(records: Records, kind: FindingKind, title: string, by: 
     ? by.result.checkId === CHECK_INPUT_NOT_LOGGED.id
       ? `The check "${title}" reported this item satisfied on commit ${short}, a descendant of every commit where this item failed (${seenOn}), so this is verified fixed. The evidence: ${inputEvidenceOf(records, by)}`
       : `The check "${title}" passed on commit ${short}, a descendant of every commit where it failed (${seenOn}), so this is verified fixed.`
-    : `The check "${title}" did not flag this on commit ${short}, a descendant of every commit where it was flagged (${seenOn}), and ${by.observation?.status === 'satisfied' ? 'reported it satisfied' : 'its result shows the file was reviewed'}; it is no longer flagged, which does not prove the problem is gone.`;
+    : `The check "${title}" did not flag this on commit ${short}, a descendant of every commit where it was flagged (${seenOn}), and ${notFlaggedWords(by)}; it is no longer flagged, which does not prove the problem is gone.`;
+}
+
+/** What a source review that settles an item says of it. */
+function notFlaggedWords(by: Sample): string {
+  if (by.observation?.status === 'satisfied') return 'reported it satisfied';
+  const answer = earlierAnswer(by.result, by.key);
+  if (answer?.state === 'line_gone') return 'the flagged line is not in the source that was read any more';
+  if (answer?.state === 'resolved') return `though the flagged line is still in the source, the model was asked about it and answered that it is resolved ("${clause(answer.reason)}")`;
+  return 'its result shows the file was reviewed';
 }
 
 function reconcileVerdict(records: Records, run: Run, result: CheckResultWithObservations, title: string, short: string): void {
@@ -243,7 +252,7 @@ function reconcileVerdict(records: Records, run: Run, result: CheckResultWithObs
     if (finding.kind === 'source_suspicion' && result.outcome !== 'flagged' && result.outcome !== 'nothing_flagged') continue;
 
     const { samples, projection } = records.projectionOf(finding);
-    const head = samples.find((s) => s.result.id === result.id) ?? { run, result, observation: own ? { ...own, path: observationPath(own), sessionCheck: sessionCheckOf(own.evidence), testEntries: entriesOf(own.evidence) } : null };
+    const head = samples.find((s) => s.result.id === result.id) ?? { key: finding.key, run, result, observation: own ? { ...own, path: observationPath(own), sessionCheck: sessionCheckOf(own.evidence), testEntries: entriesOf(own.evidence) } : null };
     const base = { findingId: finding.id, projectId: run.projectId, runId: run.id, observationId: satisfied?.id ?? null };
     if (projection.resolver?.run.id === run.id) {
       recordResolver(records, finding, projection.resolver, projection);
@@ -280,8 +289,10 @@ function reconcileVerdict(records: Records, run: Run, result: CheckResultWithObs
   }
 }
 
-/** Why a source review that did not mention a file is no answer about it. */
+/** Why a source review that did not flag an item in a file is no answer about it. */
 function unreadWords(store: Store, by: Sample, path: string): string {
+  const unsettled = whyUnsettled(by.result, by.key, path);
+  if (unsettled !== null) return unsettled;
   const known = store.listArchiveFiles(by.result.projectId).find((f) => f.commitSha === by.run.commitSha && f.path === path)?.state;
   if (known === 'left_out') return `the archive it read may have been made without ${path} (export-ignore in .gitattributes, or a submodule)`;
   if (known === 'unknown') return `GitHub could not say yet whether the archive it read had ${path}`;

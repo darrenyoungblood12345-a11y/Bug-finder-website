@@ -10,14 +10,24 @@ import type { CatalogEntry } from '../core/ports.ts';
 export const CHECK_SESSION_COOKIE_HTTPONLY: CheckRef = { id: 'session-cookie-httponly', version: '1' };
 export const CHECK_COOKIE_FLAGS_SOURCE: CheckRef = { id: 'cookie-flags-source', version: '1' };
 export const CHECK_MODEL_SOURCE_REVIEW: CheckRef = { id: 'model-source-review', version: '1' };
-export const CHECK_INPUT_NOT_LOGGED: CheckRef = { id: 'input-not-logged', version: '3' };
+export const CHECK_INPUT_NOT_LOGGED: CheckRef = { id: 'input-not-logged', version: '4' };
+
+/** Whether the result is of a version that could pass without the app having processed the input. Every such version is retired. */
+export function isLegacyInputResult(result: { checkId: string; checkVersion: string }): boolean {
+  return result.checkId === CHECK_INPUT_NOT_LOGGED.id && ['1', '2', '3'].includes(result.checkVersion);
+}
 
 /** A stored pass is retained for history, but these versions could pass without exercising input. */
 export function isUnreliableLegacyInputPass(result: { checkId: string; checkVersion: string; outcome: string }): boolean {
-  return result.checkId === CHECK_INPUT_NOT_LOGGED.id && (result.checkVersion === '1' || result.checkVersion === '2') && result.outcome === 'pass';
+  return isLegacyInputResult(result) && result.outcome === 'pass';
 }
 
-export const LEGACY_INPUT_PASS_WARNING = 'This is an unreliable historical pass: this check version could proceed after an unprocessed sign-in redirect, so a pass is not evidence that generated input was submitted or absent from captured output.';
+/** Versions 1 and 2 share one weakness; version 3 has another, and its sign-in was confirmed. */
+export function legacyInputPassWarning(checkVersion: string): string {
+  return checkVersion === '3'
+    ? 'This is an unreliable historical pass: this check version could count an entry that the app had rejected, for example with the form shown again, so a pass is not evidence that the app processed the generated input, nor that it keeps input it processes out of the captured output.'
+    : 'This is an unreliable historical pass: this check version could proceed after an unprocessed sign-in redirect, so a pass is not evidence that generated input was submitted or absent from captured output.';
+}
 
 /** The scenario the session-cookie check runs. Shown in reports as the location of the observation. */
 export const SCENARIO_SYNTHETIC_SIGN_IN = 'synthetic-sign-in@1';
@@ -45,9 +55,9 @@ export const CHECK_CATALOG: readonly CatalogEntry[] = [
     title: 'Generated input not in captured output',
     kind: 'assertion',
     description:
-      'Local models play four kinds of users (new, power user, messy paste, other language) and write text for every form field the repository declares in bugfinder.json. The lab starts the app, signs in with a synthetic account, submits that text with a unique marker in each entry, and then reads everything the app printed. A marker or the sign-in password found in that output fails the check; the text of an entry found without its marker leaves it without a verdict.',
+      'Local models play four kinds of users (new, power user, messy paste, other language) and write text for every form field the repository declares in bugfinder.json. The lab starts the app, signs in with a synthetic account, submits that text with a unique marker in each entry, and then reads everything the app printed. A marker or the sign-in password found in that output fails the check; the text of an entry found without its marker leaves it without a verdict. So does an entry that the app did not answer the way bugfinder.json declares for one it takes.',
     notTested:
-      'Only the routes and fields listed in bugfinder.json are submitted, once per kind of user. Log files the app writes to disk, logs sent to other services, and what the app stores are not examined. A pass means that neither the markers nor the text of these generated entries were found in the captured output of this commit. A short text, or one of symbols, is searched for as it is, so an app that prints the same by itself gets no verdict. It is evidence about these entries, not proof about all user input: content the app logs shortened or changed, or keeps in memory to print once enough has come together, can be missed.',
+      'Only the routes and fields listed in bugfinder.json are submitted, once per kind of user. Fields it gives a fixed value are sent along and not looked for. Whether the app took an entry is told by the answer the repository declares for that: an app that answers a rejected entry in the same way cannot be told apart. Log files the app writes to disk, logs sent to other services, and what the app stores are not examined. A pass means that neither the markers nor the text of these generated entries were found in the captured output of this commit. A short text, or one of symbols, is searched for as it is, so an app that prints the same by itself gets no verdict. It is evidence about these entries, not proof about all user input: content the app logs shortened or changed, or keeps in memory to print once enough has come together, can be missed.',
     supportedStacks: 'Node apps with a server.js at the repository root, no install step, and a bugfinder.json at the root.',
     needsModel: true,
   },
@@ -69,7 +79,7 @@ export const CHECK_CATALOG: readonly CatalogEntry[] = [
     description:
       'Sends the source at the selected commit to the local model and asks for security concerns, each tied to a file and line that is checked against the real file. Runs on local hardware only.',
     notTested:
-      'Everything it reports is a suspicion to confirm, and it can miss real problems. "Nothing flagged" is not a clean bill of health. It cannot declare a pass.',
+      'Everything it reports is a suspicion to confirm, and it can miss real problems. "Nothing flagged" is not a clean bill of health. It cannot declare a pass. A finding stays open while its line is still in the source, unless the model is asked about it and points to the code that takes care of it.',
     supportedStacks: 'Any text source that fits in the model context.',
     needsModel: true,
   },
@@ -80,6 +90,17 @@ export const CHECK_CATALOG: readonly CatalogEntry[] = [
  * version, add the replaced one here with the kind and wording it had; never remove an entry.
  */
 const RETIRED_CHECKS: readonly CatalogEntry[] = [
+  {
+    ref: { id: CHECK_INPUT_NOT_LOGGED.id, version: '3' },
+    title: 'Generated input not in captured output',
+    kind: 'assertion',
+    description:
+      'Local models play four kinds of users (new, power user, messy paste, other language) and write text for every form field the repository declares in bugfinder.json. The lab starts the app, signs in with a synthetic account, submits that text with a unique marker in each entry, and then reads everything the app printed. A marker or the sign-in password found in that output fails the check; the text of an entry found without its marker leaves it without a verdict.',
+    notTested:
+      'Only the routes and fields listed in bugfinder.json are submitted, once per kind of user. Log files the app writes to disk, logs sent to other services, and what the app stores are not examined. A pass means that neither the markers nor the text of these generated entries were found in the captured output of this commit. A short text, or one of symbols, is searched for as it is, so an app that prints the same by itself gets no verdict. It is evidence about these entries, not proof about all user input: content the app logs shortened or changed, or keeps in memory to print once enough has come together, can be missed. Version 3 counted every success or redirect status, other than a redirect to the sign-in, as an entry the app took. An app that rejects an entry can answer like that too, so its passes and satisfied fields are not reliable evidence that input the app processes stays out of the output. What it says of the sign-in password does not depend on that.',
+    supportedStacks: 'Node apps with a server.js at the repository root, no install step, and a bugfinder.json at the root.',
+    needsModel: true,
+  },
   {
     ref: { id: CHECK_INPUT_NOT_LOGGED.id, version: '2' },
     title: 'Generated input not in captured output',

@@ -1,5 +1,6 @@
-import { CHECK_INPUT_NOT_LOGGED, catalogTitle, findCatalogEntry } from '../../checks/catalog.ts';
-import { entryNotFoundWords } from '../../checks/input-evidence.ts';
+import { CHECK_INPUT_NOT_LOGGED, catalogTitle, findCatalogEntry, isLegacyInputResult } from '../../checks/catalog.ts';
+import { entryNotFoundWords, whyVersionUnproven } from '../../checks/input-evidence.ts';
+import { shownEvidence } from '../../reviews/shown-evidence.ts';
 import type { CheckResultWithObservations, EvidenceRecord, FindingWithEvents, ModelUsage, ObservationWithEvidence, Run, RunReport } from '../../core/types.ts';
 import { AMBIGUOUS_RESULT_NOTE, WEAK_RESULT_NOTE, dispositionOf, weakResultForEvent } from '../../reviews/disposition.ts';
 import { RESOLVED_EVENTS } from '../../reviews/history.ts';
@@ -85,7 +86,7 @@ export function evidenceBlock(e: EvidenceRecord, checkVersion: string): SafeHtml
     ${e.redactions.length
       ? html`<p class="muted">Removed before storing:</p><ul class="redactions">${e.redactions.map((r) => html`<li>${r}</li>`)}</ul>`
       : html`<p class="muted">Nothing was removed from this evidence.</p>`}
-    ${jsonBlock(e.data)}
+    ${jsonBlock(shownEvidence(e).data)}
   </div>`;
 }
 
@@ -93,7 +94,7 @@ export function evidenceBlock(e: EvidenceRecord, checkVersion: string): SafeHtml
 export function observationBlock(o: ObservationWithEvidence, checkVersion: string, legacyInput = false, unconfirmedSession = false, unproven: string | null = null): SafeHtml {
   return html`<div class="observation observation--${o.status}">
     <h4>${o.title}</h4>
-    ${legacyInput && o.status === 'satisfied' ? html`<p class="notice notice--warning">Unreliable negative evidence: this historical satisfied observation cannot establish that input was absent from captured output.</p>` : ''}
+    ${legacyInput && o.status === 'satisfied' ? html`<p class="notice notice--warning">Unreliable negative evidence: this historical satisfied observation cannot establish that input ${checkVersion === '3' ? 'the app processes stays out of the captured output' : 'was absent from captured output'}.</p>` : ''}
     ${unconfirmedSession ? html`<p class="notice notice--warning">${UNCONFIRMED_SESSION_WARNING}</p>` : ''}
     <dl class="facts">
       <dt>Status</dt><dd>${o.status}${unproven === null ? '' : ` (not counted as evidence: ${unproven})`}</dd>
@@ -111,6 +112,13 @@ export function observationBlock(o: ObservationWithEvidence, checkVersion: strin
 const INPUT_MARKER_NOTE =
   'This check submits generated test entries and looks for them, and for the synthetic password, in the output the lab captured. Not finding them is evidence about those entries, not proof about all user input.';
 
+/** What of a result of a retired version cannot be relied on: everything it found absent, or only that of the form fields. */
+const LEGACY_INPUT_NOTE = {
+  all: 'Input-logging check versions 1 and 2 have unreliable negative evidence. Their passes and satisfied observations cannot establish that generated input or the synthetic password was absent from captured output.',
+  fields:
+    'Input-logging check version 3 has unreliable negative evidence for form fields: it could count a test entry that the app had rejected, for example with the form shown again. Its passes and satisfied form fields cannot establish that input the app processes stays out of the captured output. What it says of the synthetic password does not depend on that.',
+};
+
 function checkBlock(title: string, kindLabel: string, result: CheckResultWithObservations | null, finished: boolean): SafeHtml {
   if (!result) {
     return html`<article class="card check">
@@ -126,12 +134,12 @@ function checkBlock(title: string, kindLabel: string, result: CheckResultWithObs
     <p>${result.summary}</p>
     ${resultReliability(result).reliability === 'unconfirmed_session_negative_evidence' ? html`<p class="notice notice--warning">${UNCONFIRMED_SESSION_WARNING}</p>` : ''}
     ${result.checkId === CHECK_INPUT_NOT_LOGGED.id
-      ? ['1', '2'].includes(result.checkVersion)
-        ? html`<p class="notice notice--warning"><strong>Historical warning:</strong> Input-logging check versions 1 and 2 have unreliable negative evidence. Their passes and satisfied observations cannot establish that generated input or the synthetic password was absent from captured output. Observed violations remain valid. The original result is shown above unchanged; run the current check to verify.</p>`
+      ? isLegacyInputResult(result)
+        ? html`<p class="notice notice--warning"><strong>Historical warning:</strong> ${LEGACY_INPUT_NOTE[result.checkVersion === '3' ? 'fields' : 'all']} Observed violations remain valid. The original result is shown above unchanged; run the current check to verify.</p>`
         : html`<p class="muted">${INPUT_MARKER_NOTE}</p>`
       : ''}
     ${result.reason ? html`<p><strong>Reason:</strong> ${result.reason}</p>` : ''}
-    ${result.observations.map((o) => observationBlock(o, result.checkVersion, result.checkId === CHECK_INPUT_NOT_LOGGED.id && ['1', '2'].includes(result.checkVersion), result.checkId !== CHECK_INPUT_NOT_LOGGED.id && !observationReliability(result, o).reliable, whyUnproven(result, o)))}
+    ${result.observations.map((o) => observationBlock(o, result.checkVersion, isLegacyInputResult(result) && whyVersionUnproven(result.checkVersion, o.key) !== null, result.checkId !== CHECK_INPUT_NOT_LOGGED.id && !observationReliability(result, o).reliable, whyUnproven(result, o)))}
   </article>`;
 }
 

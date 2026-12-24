@@ -28,10 +28,10 @@ const run = (baseUrl: string) => runInputProbe({ baseUrl, username: 'u', passwor
 
 describe('submission redirects use the actual post URL', () => {
   it.each([
-    ['login?next=1', true], ['/auth/login///?next=1', true],
-    ['ABSOLUTE', true], ['https://example.org/auth/login', false],
-    ['/login', false], ['login-extra', false],
-  ])('classifies %s for control, submission and wrong-password control', async (location, expected) => {
+    ['login?next=1', true, '/auth/login?next=1'], ['/auth/login///?next=1', true, '/auth/login///?next=1'],
+    ['ABSOLUTE', true, '/auth/login/?x=1'], ['https://example.org/auth/login', false, undefined],
+    ['/login', false, '/login'], ['login-extra', false, '/auth/login-extra'],
+  ])('classifies %s for control, submission and wrong-password control', async (location, expected, target) => {
     let baseUrl = '';
     baseUrl = await serve((req, res, body) => {
       if (req.method === 'POST' && req.url === '/auth/login') {
@@ -43,7 +43,8 @@ describe('submission redirects use the actual post URL', () => {
     });
     const result = await run(baseUrl);
     expect(result.control).toEqual({ status: 302, toSignIn: expected });
-    expect(result.submissions).toEqual([{ status: 302, toSignIn: expected }]);
+    // Where it led is reported for a submission only, and never another host.
+    expect(result.submissions).toEqual([{ status: 302, toSignIn: expected, location: target }]);
     expect(result.wrongPassword?.post).toEqual({ status: 302, toSignIn: expected });
   });
 });
