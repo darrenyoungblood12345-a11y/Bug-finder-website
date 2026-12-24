@@ -12,10 +12,10 @@ import { expectValidResult } from './helpers.ts';
 
 const SECRET = 'S3cretPass9';
 
-async function review(path: string, line: string, about: string) {
-  const finding = { path, line: 2, category: 'hard-coded-secret', title: `Uses ${about}`, explanation: `Found in the file: ${about}`, quote: line, severity: 'high', remediation: `Take out ${about}` };
+async function review(path: string, line: string, about: string, content = `first line\n${line}\n`) {
+  const finding = { path, line: content.split('\n').indexOf(line) + 1, category: 'hard-coded-secret', title: `Uses ${about}`, explanation: `Found in the file: ${about}`, quote: line, severity: 'high', remediation: `Take out ${about}` };
   const model = fakeModel({ reply: () => JSON.stringify({ findings: [finding] }) });
-  const result = await createModelSourceReviewer({ model })({ check: CHECK_MODEL_SOURCE_REVIEW, files: [{ path, content: `first line\n${line}\n` }], omitted: [], signal: new AbortController().signal });
+  const result = await createModelSourceReviewer({ model })({ check: CHECK_MODEL_SOURCE_REVIEW, files: [{ path, content }], omitted: [], signal: new AbortController().signal });
   expectValidResult(result);
   const observation = result.observations[0]!;
   const evidence = observation.evidence[0]!;
@@ -74,8 +74,47 @@ describe('model source review hides a password that has no quotes', () => {
   });
 });
 
+describe('model source review hides a password on a later line of a command', () => {
+  it.each([
+    ['docker login \\\n  -u bob \\\n', '  -p hunter2 \\', '\n  registry.example.com', 'hunter2', '  -p [redacted] \\'],
+    ['mysql -h db1 \\\n', '  -u root -pletmein shop', '', 'letmein', '  -u root -p[redacted] shop'],
+    ['RUN curl \\\n', '  -u ci:tiger1 \\', '\n  https://x.example.com', 'tiger1', '  -u ci:[redacted] \\'],
+  ])('%s%s', async (before, line, after, secret, shown) => {
+    const { result, evidence } = await review('deploy.sh', line, secret, `${before}${line}${after}`);
+    expect(evidence.data.text).toBe(shown);
+    expect(JSON.stringify(result)).not.toContain(secret);
+    expect(evidence.redactions[0]).toBe('1 password in a command or a setting');
+  });
+
+  it.each([
+    ['docker run -d \\\n  --name mongo \\\n', '  -p 27017:27017 \\'],
+    ['docker login registry.example.com\n', 'mkdir -p letmein'],
+  ])('%s%s stays', async (before, line) => {
+    const { evidence } = await review('deploy.sh', line, 'x', `${before}${line}\n`);
+    expect(evidence.data.text).toBe(line);
+    expect(evidence.redactions).toEqual([]);
+  });
+});
+
+describe('model source review says what it took out of the text of the model alone', () => {
+  it.each([
+    ['anyone can run mysql -uroot -proot against this port', 'anyone can run mysql -uroot -p[redacted] against this port'],
+    ['curl -u admin:admin http://localhost:6379 works', 'curl -u admin:[redacted] http://localhost:6379 works'],
+  ])('%s', async (about, shown) => {
+    const { observation, evidence, page } = await review('compose.yml', '      - "6379:6379"', about);
+    expect(observation.observed).toBe(`Found in the file: ${shown}`);
+    expect(evidence.redactions).toEqual(["secret-like values in the model's text about this line"]);
+    expect(page).not.toContain('Nothing was removed');
+  });
+});
+
 describe('model source review keeps what a finding is about', () => {
   it.each([
+    // Settings and options that a sentence is about.
+    ['redis.conf', '# requirepass is not set, so any client can connect'],
+    ['redis.conf', '# The requirepass directive is not compatible with the aclfile option'],
+    ['README.md', 'The flag docker login -p is deprecated, and sshpass -p shows the password to other users.'],
+    ['deploy.sh', 'docker run -d --network mongo -p 27017-27019:27017-27019 mongo:4'],
     // The same options, where they are no password.
     ['deploy.sh', 'mkdir -p /var/lib/app2/data1 && cp -a build2 /srv/www'],
     ['deploy.sh', 'docker run -d -p 8080:80 --name web2 registry.example.com/shop:v1.2'],

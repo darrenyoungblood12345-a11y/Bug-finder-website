@@ -240,11 +240,21 @@ function hideInLine(text: string, file: ReviewedFile, line: number): { text: str
 /** One line (1-based) of the file as kept in a result. */
 function safeLine(text: string, file: ReviewedFile, line: number): { text: string; redactions: string[] } {
   const scrub = prepareScrubbers(file).line;
+/** A longer line above another is taken for no part of its command. */
+const LINE_BEFORE_MAX = 1000;
+
+/** The lines above a line (1-based) that end in a backslash: the start of a command that goes on in it. */
+function commandBefore(lines: readonly string[], line: number): string {
+  let first = line - 1;
+  while (first > 0 && line - first <= NEARBY_LINES && lines[first - 1]!.length <= LINE_BEFORE_MAX && lines[first - 1]!.endsWith('\\')) first--;
+  return lines.slice(first, line - 1).map((text) => `${text}\n`).join('');
+}
+
   const mode = modeForFile(file.path);
   let scrubbed = 0;
   let hidden = 0;
   const result = redactWindow(text, EXCERPT_MAX, (window) => {
-    const redacted = redactText(window, mode);
+    const redacted = redactText(window, mode, commandBefore(file.lines, line));
     const clean = scrub(redacted.text);
     scrubbed = clean.count;
     // The line was cited as a problem: a literal still in it may be a secret in a shape the redactor does not know.
@@ -301,7 +311,7 @@ function safeProse(text: string, file: ReviewedFile, cited: Scrubber, max: numbe
     scrubbed = known.count + clean.count;
     return redactText(clean.text, 'prose');
   });
-  return { text: result.text, changed: scrubbed > 0 || result.removed.length > 0 };
+  return { text: result.text, changed: scrubbed > 0 || result.redactions.length > 0 };
 }
 
 function normalizedFile(file: ReviewedFile): { text: string; starts: number[] } {

@@ -19,7 +19,7 @@
  *    are removed, because an unquoted value there is an expression such as
  *    `process.env.SECRET` or `req.body.password`, not the secret itself.
  * In each of them the password of an address (`postgres://user:abc@db`) and one given to a command
- * (`mysql -pabc`) are removed.
+ * (`mysql -pabc`) are removed. In prose a plain word after an option (`docker login -p exposes`) stays.
  */
 
 export type RedactionMode = 'output' | 'source' | 'prose';
@@ -165,9 +165,11 @@ const COMMAND_PASSWORDS: RegExp[] = [
   `ldap(?:search|modify|add|delete|whoami|passwd)${wordsBetween(30)}-w${GAP})(${COMMAND_VALUE})`,
   `(?:sqlcmd|bcp|zip|unzip)${wordsBetween(30)}-P(?:${GAP})?)(${COMMAND_VALUE})`,
   // Options and settings that say it themselves, in a way SECRET_WORD does not know.
-  `(?:-(?:src|dest)?(?:store|key)pass|(?:--)?requirepass|masterauth|insecure-password)${GAP})(${COMMAND_VALUE})`,
+  `(?:-(?:src|dest)?(?:store|key)pass|--(?:requirepass|masterauth)|insecure-password)${GAP})(${COMMAND_VALUE})`,
   `machine${GAP}\\S{1,200}${GAP}login${GAP}\\S{1,100}${GAP}password${GAP})(${COMMAND_VALUE})`,
-].map((pattern) => new RegExp(`((?<![\\w.-])(?<!--name[ =])${pattern}`, 'g'));
+].map((pattern) => new RegExp(`((?<![\\w.-])(?<!--(?:name|hostname|net|network|network-alias|link)[ =])${pattern}`, 'g'));
+/** A line of redis.conf, perhaps commented out or written by `echo`: nothing but the setting and its value. In a sentence other words stand around them. */
+const REDIS_SETTING = new RegExp(`((?:^[ \\t]{0,20}(?:#{1,3}[ \\t]{0,4})?|["'] {0,4}|\\b(?:echo|set)[ \\t]{1,4})(?:requirepass|masterauth)[ \\t]{1,20})(${COMMAND_VALUE})(?=[ \\t]{0,20}(?:$|["'#>|;&\\\\]))`, 'gim');
 /** `echo abc | docker login --password-stdin`, `echo user:abc | chpasswd`: a password handed on to the next command. */
 const PIPED_PASSWORD = new RegExp(
   `((?<![\\w.-])(?:echo|printf)${GAP}(?:-[neE]{1,3}${GAP})?)(${COMMAND_VALUE})(?=[ \\t]{0,20}\\|[^\\n;&]{0,200}?(?:--password-stdin|\\bchpasswd\\b|\\bpasswd${GAP}--stdin|\\bsudo${GAP}(?:-[A-Za-z]{1,5}${GAP})?-S\\b))`,
@@ -318,9 +320,23 @@ function isSpokenValue(word: string): boolean {
   return !TECHNICAL_COMPOUND.test(bare) && !FILE_LINE_NAME.test(bare.replace(/(?::\d+){1,2}$/, ''));
 }
 
-/** Whether what a command is given is no password: a sign for one (`$DB_PASS`, `%PASS%`, `<password>`, `{{ pass }}`, `***`), or two ports (`8080:80`). */
+/** Whether what a command is given is no password: a sign for one (`$DB_PASS`, `%PASS%`, `<password>`, `{{ pass }}`, `***`), or ports (`8080:80`, `7000-7005:7000-7005`). */
 function isNoPassword(inner: string): boolean {
-  return isMarker(inner) || KEPT_WORDS.has(inner.toLowerCase()) || /^(?:\$(?!\$)|\{|\[|<|%\w+%$|(?:\*+|x{3,}|\.{3})$|[\d.:]{0,20}\d:\d{1,5}(?:\/\w{3})?$)/i.test(inner);
+  return isMarker(inner) || KEPT_WORDS.has(inner.toLowerCase()) || /^(?:\$(?!\$)|\{|\[|<|%\w+%$|(?:\*+|x{3,}|\.{3})$|[\d.:-]{0,30}\d:\d{1,5}(?:-\d{1,5})?(?:\/\w{3})?$)/i.test(inner);
+}
+
+/** Words that follow the name of an option in a sentence about it: `-p is`, `-p with`, `the -p option`. */
+const WORDS_ABOUT_OPTIONS = new Set(
+  ('is are was were and or so with without to in on for as at by not if when which that then but because instead only can will may must should has does uses asks prompts ' +
+    'option options flag flags argument arguments parameter switch directive setting').split(' '),
+);
+/** `-p puts the password`: before `the` stands what the option does, and no value. */
+const BEFORE_OBJECT = /^[ \t]{1,4}(?:the|a|an|its|your|their|every|any|all)[ \t]/i;
+
+/** Whether the plain word after an option is one of the sentence that names the command, as in `sshpass -p puts the password in the process list`. */
+function isWordOfSentence(word: string, after: string, mode: RedactionMode): boolean {
+  if (!/^[A-Za-z]+[.,:]?$/.test(word)) return false;
+  return mode === 'prose' ? !looksLikeValue(word) : WORDS_ABOUT_OPTIONS.has(word.replace(/[.,:]$/, '').toLowerCase()) || BEFORE_OBJECT.test(after);
 }
 
 /** A value that is a marker put there by the redactor or by a check (`[redacted]`, `[password]`): nothing left to remove. */
@@ -356,7 +372,8 @@ function removeKeyEnds(text: string, found: (value: string) => void): string {
   return out + text.slice(from);
 }
 
-export function redactText(input: string, mode: RedactionMode = 'output'): Redacted {
+/** `before`: what stands before the text in its file when a command goes on in it (`docker login \\`). It is only read. */
+export function redactText(input: string, mode: RedactionMode = 'output', before = ''): Redacted {
   const counts = new Map<Kind, number>();
   const removed: string[] = [];
   /** `alone`: the part of the value that text about it may repeat without the rest. */
@@ -383,19 +400,21 @@ export function redactText(input: string, mode: RedactionMode = 'output'): Redac
       return `${scheme}${MARK}@`;
     });
   }
-  const commandPassword = (whole: string, head: string, value: string): string => {
+  const commandPassword = (whole: string, head: string, value: string, at: number, all: string): string => {
     const [open = ''] = /^\\?["']/.exec(value) ?? [];
     const close = open === '' ? '' : (/\\?["']$/.exec(value)?.[0] ?? '');
     const inner = value.slice(open.length, value.length - close.length);
-    if (isNoPassword(inner)) return whole;
+    const end = at + whole.length;
+    if (end <= before.length || isNoPassword(inner)) return whole;
+    if (open === '' && /\s$/.test(head) && isWordOfSentence(inner, all.slice(end, end + 20), mode)) return whole;
     // In `mysql -uroot -proot` it is the name of the user too, which other text may repeat.
     // `echo root:abc | chpasswd` has the name in one piece with the password.
     const [, user = '', rest = ''] = /^([^\s:]{1,100}):(.+)$/.exec(inner) ?? [];
-    note('command_password', head.includes(inner) ? '' : inner, rest === user ? '' : rest);
+    const isUser = head.split(/[\s"'=:\\]+/).some((word) => word === inner || word.replace(/^-[A-Za-z]/, '') === inner);
+    note('command_password', isUser ? '' : inner, rest === user ? '' : rest);
     return `${head}${open}${MARK}${close}`;
   };
-  for (const pattern of COMMAND_PASSWORDS) text = text.replace(pattern, commandPassword);
-  text = text.replace(PIPED_PASSWORD, commandPassword);
+  for (const pattern of [...COMMAND_PASSWORDS, REDIS_SETTING, PIPED_PASSWORD]) text = `${before}${text}`.replace(pattern, commandPassword).slice(before.length);
   text = text.replace(COOKIE_HEADER, (whole, name: string, sep: string, rest: string) => {
     let changed = false;
     const list = redactCookieList(rest, (value) => {
