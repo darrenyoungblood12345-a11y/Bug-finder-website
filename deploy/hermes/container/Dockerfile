@@ -19,6 +19,9 @@ RUN groupadd --gid 10001 agent \
 
 COPY container/common.py container/entrypoint.py container/ensure_agent.py container/import_memory.py container/read_stats.py /opt/bugfinder/bin/
 COPY SOUL.md SOUL.personal.md /opt/bugfinder/template/
+# The modes are set here and not taken from the checkout: one made with a strict umask has files
+# that only their owner may read, and the user below is not that owner.
+RUN chmod -R a+rX /opt/bugfinder
 
 # Nothing that runs here is loaded from the user's storage: Python does not look for packages
 # in a home directory, and the home and working directory are the scratch space in memory,
