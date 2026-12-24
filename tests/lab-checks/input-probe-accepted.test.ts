@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
-import { inputPlanProblem, matchesLocation, runInputProbe, type InputAccepted } from '../../lab-probe/probe.mjs';
+import { inputPlanProblem, isId, matchLocation, matchLocations, runInputProbe, sendsText, type InputAccepted, type InputSubmission } from '../../lab-probe/probe.mjs';
 import { withinMs } from './time-limit.ts';
 
 let server: Server | null = null;
@@ -16,7 +16,7 @@ afterEach(stop);
 const LOGIN = { path: '/login', usernameField: 'user', passwordField: 'pass' };
 
 /** Posts one entry to an app; `answer` answers it. Gives what the probe reports and the bodies the form got. */
-async function post(answer: (res: ServerResponse) => void, submission: { accepted?: InputAccepted; fixed?: Record<string, string> }, { requestTimeoutMs = 2000, signIn = null as typeof LOGIN | null } = {}) {
+async function post(answer: (res: ServerResponse) => void, submission: { accepted?: InputAccepted; fixed?: Record<string, string>; fields?: Record<string, string> }, { requestTimeoutMs = 2000, signIn = null as typeof LOGIN | null, password = 'p', later = [] as InputSubmission[] } = {}) {
   await stop();
   const bodies: string[] = [];
   server = createServer((req: IncomingMessage, res: ServerResponse) => {
@@ -24,14 +24,14 @@ async function post(answer: (res: ServerResponse) => void, submission: { accepte
     req.on('data', (chunk) => (body += chunk));
     req.on('end', () => {
       if (req.method !== 'POST') return void res.end('ok');
-      if (req.url === LOGIN.path) return void res.writeHead(302, { location: '/', 'set-cookie': 'sid=synthetic' }).end();
+      if (req.url === LOGIN.path) return void res.writeHead(302, { location: '/', 'set-cookie': 'sid=synthetic-session-1' }).end();
       bodies.push(body);
       answer(res);
     });
   });
   await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
   const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  const probe = await runInputProbe({ baseUrl, username: 'u', password: 'p', signIn, submissions: [{ path: '/forms/contact', fields: { body: 'hello' }, ...submission }], startupTimeoutMs: 2000, requestTimeoutMs });
+  const probe = await runInputProbe({ baseUrl, username: 'u', password, signIn, submissions: [{ path: '/forms/contact', fields: { body: 'hello' }, ...submission }, ...later], startupTimeoutMs: 2000, requestTimeoutMs });
   return { probe, answered: probe.submissions[0]!, bodies };
 }
 
@@ -68,8 +68,49 @@ describe('the probe compares an answer with the declared one', () => {
     ['a long address', `/notes?next=${'a'.repeat(300)}`],
     ['an address with other characters than plain ones', "/it's"],
     ['another host', 'https://example.org/notes'],
-  ])('does not report where a redirect leads when it is %s', async (_name, location) => {
-    expect((await post(leadsTo(location), {})).answered).toEqual({ status: 303, toSignIn: false });
+    ['one with the session cookie it set in it', '/account?s=abcdef-0123456789', 'sid=abcdef-0123456789; Path=/'],
+    ['one with the id of a signed session cookie in it', '/account?s=abcdef-0123456789', 'sid=s%3Aabcdef-0123456789.c2lnbmF0dXJl; Path=/'],
+    ['one with the password in it', '/account?p=synthetic%2Bpassword'],
+  ])('does not report where a redirect leads when it is %s', async (_name, location, cookie?: string) => {
+    const answer = (res: ServerResponse) => void res.writeHead(303, { location, ...(cookie ? { 'set-cookie': cookie } : {}) }).end();
+    const { probe, answered } = await post(answer, {}, { password: 'synthetic+password' });
+    expect(answered).toEqual({ status: 303, toSignIn: false });
+    expect(JSON.stringify(probe)).not.toContain('0123456789');
+  });
+
+  it('does not report the cookie of the sign-in in an address, and still compares the address', async () => {
+    const accepted = { status: 303, location: '/account?s=*' };
+    const { answered } = await post(leadsTo('/account?s=synthetic-session-1'), { accepted }, { signIn: LOGIN });
+    expect(answered).toEqual({ status: 303, toSignIn: false, accepted: true });
+  });
+
+  it('nor when the answer replaces that cookie', async () => {
+    const answer = (res: ServerResponse) => void res.writeHead(303, { location: '/account?was=synthetic-session-1', 'set-cookie': 'sid=synthetic-session-2' }).end();
+    expect((await post(answer, {}, { signIn: LOGIN })).answered).toEqual({ status: 303, toSignIn: false });
+  });
+
+  it('still reports an address that has a short cookie value in it by chance', async () => {
+    const answer = (res: ServerResponse) => void res.writeHead(303, { location: '/notes/12', 'set-cookie': 'seen=12' }).end();
+    expect((await post(answer, {})).answered.location).toBe('/notes/12');
+  });
+
+  it.each([
+    ['in the entry', { fields: { body: 'Thank you for the quick help' } }],
+    ['in a fixed value', { fixed: { subject: 'Thank you' } }],
+  ])('regression: the declared text does not count when it is %s, which a form shown again repeats', async (_name, submission) => {
+    const page = shows('<form>Enter a valid email<textarea>Thank you for the quick help</textarea></form>');
+    expect((await post(page, { ...submission, accepted: { status: 200, text: 'Thank you' } })).answered.accepted).toBe(false);
+  });
+
+  it('the declared text does not count when it is in another entry, which a list of entries repeats', async () => {
+    const later = [{ path: '/forms/contact', fields: { body: 'Thank you' } }];
+    const page = shows('<form>Enter a valid email</form><li>Thank you</li>');
+    expect((await post(page, { accepted: { status: 200, text: 'Thank you' } }, { later })).answered.accepted).toBe(false);
+  });
+
+  it('regression: a star does not take the page of the form for a note', async () => {
+    const accepted = { status: 303, location: '/notes/*' };
+    expect((await post(leadsTo('/notes/new'), { accepted })).answered).toEqual({ status: 303, toSignIn: false, accepted: false, location: '/notes/new' });
   });
 
   it('looks for the declared text on the page, also where two parts of it meet, and never reports the page', async () => {
@@ -150,7 +191,7 @@ describe('a star in a declared location', () => {
     ['/notes', '/notes', true],
     ['/notes', '/notes/17', false],
   ])('%s and %s: %s', (pattern, target, expected) => {
-    expect(matchesLocation(pattern, target)).toBe(expected);
+    expect(matchLocation(pattern, target) !== null).toBe(expected);
   });
 
   it('agrees with a plain pattern on every short address', () => {
@@ -158,7 +199,7 @@ describe('a star in a declared location', () => {
     const targets = [...new Set(wordsOf(['a', 'b', '/', '&'], 5))];
     for (const pattern of new Set(wordsOf(['a', 'b', '*', '/'], 4))) {
       const plain = new RegExp(`^${pattern.replaceAll('*', '[^/?&]+')}$`);
-      const wrong = targets.filter((target) => matchesLocation(pattern, target) !== plain.test(target));
+      const wrong = targets.filter((target) => (matchLocation(pattern, target) !== null) !== plain.test(target));
       expect(wrong, pattern).toEqual([]);
     }
   });
@@ -167,9 +208,57 @@ describe('a star in a declared location', () => {
     const target = `/${'a'.repeat(2046)}b`;
     for (const pattern of [`/${'*a'.repeat(99)}`, `/${'*'.repeat(199)}`, `/${'a*'.repeat(99)}`, `/*${'a'.repeat(197)}c`]) {
       const started = performance.now();
-      matchesLocation(pattern, target);
+      matchLocation(pattern, target);
       expect(performance.now() - started).toBeLessThan(withinMs(50));
     }
+  });
+});
+
+describe('what a star stands for is an id', () => {
+  const REFUSED = '/notes/new';
+
+  it.each([
+    ['numbers', ['/notes/1', '/notes/2', '/notes/10', '/notes/11'], [true, true, true, true]],
+    ['the same number for all, such as that of a user', ['/notes/7', '/notes/7', '/notes/7', '/notes/7'], [true, true, true, true]],
+    ['random letters, some without a digit', ['/notes/aBcDeFgH', '/notes/x7Kd92Lm', '/notes/QwErTyUi', '/notes/pLm4kJhg'], [true, true, true, true]],
+    ['a word for all', [REFUSED, REFUSED, REFUSED, REFUSED], [false, false, false, false]],
+    ['a word for one', ['/notes/1', REFUSED, '/notes/2', '/notes/3'], [true, false, true, true]],
+    ['a word as long as the numbers', ['/notes/101', REFUSED, '/notes/102', '/notes/103'], [true, false, true, true]],
+    ['a word as the only match', [REFUSED, null, '/contact', '/contact'], [false, false, false, false]],
+    ['words of different lengths', ['/notes/error', '/notes/invalid', '/notes/new', '/notes/failed'], [false, false, false, false]],
+    ['a word in letters that are percent-encoded', ['/notes/cr%C3%A9er', '/notes/cr%C3%A9er'], [false, false]],
+  ])('%s', (_name, targets, expected) => {
+    expect(matchLocations('/notes/*', targets)).toEqual(expected);
+  });
+
+  it('for every star of the address', () => {
+    expect(matchLocations('/notes/*?by=*', ['/notes/1?by=7', '/notes/2?by=nobody'])).toEqual([true, false]);
+  });
+
+  it('is told in milliseconds for a hostile text', () => {
+    for (const text of ['%'.repeat(100_000), '%e'.repeat(50_000), 'a'.repeat(100_000)]) {
+      const started = performance.now();
+      isId(text, [text.slice(1), text]);
+      expect(performance.now() - started).toBeLessThan(withinMs(50));
+    }
+  });
+});
+
+describe('a text the lab sends itself', () => {
+  const sent = [{ path: '/n', fields: { body: "We'll meet & talk" }, fixed: { plan: 'free' } }, { path: '/n', fields: { body: 'Thank you' } }];
+
+  it.each([
+    ['is in an entry', 'Thank', true],
+    ['is in a fixed value', 'free', true],
+    ['is in an entry once its HTML escapes are read', 'We&#39;ll meet &amp; talk', true],
+    ['is in no entry with its tag', '<h1>Thank you</h1>', false],
+    ['is in no entry', 'Message sent', false],
+  ])('%s', (_name, text, expected) => {
+    expect(sendsText(sent, text)).toBe(expected);
+  });
+
+  it('reads any escape without failing', () => {
+    expect(sendsText(sent, '&#999999;&#xfffff;&#0;&#xd800;&nothing;')).toBe(false);
   });
 });
 

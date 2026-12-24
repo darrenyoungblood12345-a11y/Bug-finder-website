@@ -103,8 +103,9 @@ export interface InputSignIn {
 
 /**
  * What the app answers when it took an entry, as the repository declares it. A redirect (300 to 399)
- * is told by `location`, the path and query it leads to, in which "*" stands for one or more
- * characters other than "/", "?" and "&". A page is told by `text`, which 200 always needs.
+ * is told by `location`, the path and query it leads to, in which "*" stands for an id (see isId).
+ * A page is told by `text`, which 200 always needs, and which shows nothing when the lab sends it
+ * itself (see sendsText).
  */
 export interface InputAccepted {
   status: number;
@@ -128,7 +129,7 @@ export interface InputAnswer {
   toSignIn?: boolean;
   /** Whether it is the declared answer; absent when none is declared. */
   accepted?: boolean;
-  /** Path and query of a redirect within the app, when it is short and of plain characters. */
+  /** Path and query of a redirect within the app, when it is short, of plain characters and without a value of the session. */
   location?: string;
 }
 
@@ -196,8 +197,17 @@ export function stepTimeMs(ownMs: number, leftMs: number, laterMs: number): numb
 
 export function inputPlanProblem(plan: unknown): string | null;
 
-/** Whether the path and query `target` is `pattern`, with "*" as in InputAccepted. */
-export function matchesLocation(pattern: string, target: string): boolean;
+/** What each "*" of `pattern` stands for in `target`, a path and query. Null when it is another address. */
+export function matchLocation(pattern: string, target: string): string[] | null;
+
+/** Whether `text` is an id and not a word, next to what the answers to the other entries of the same input have in its place. */
+export function isId(text: string, others: readonly string[]): boolean;
+
+/** For each address the entries of one input led to (null: none), whether it is `pattern` with an id for every "*". */
+export function matchLocations(pattern: string, targets: ReadonlyArray<string | null>): boolean[];
+
+/** Whether an entry or a fixed value of `submissions` has `text` in it, which is written as in HTML. */
+export function sendsText(submissions: readonly InputSubmission[], text: string): boolean;
 
 export function runInputProbe(options: InputProbeOptions): Promise<InputProbeResult>;
 

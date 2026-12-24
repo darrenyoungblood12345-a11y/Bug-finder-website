@@ -502,6 +502,24 @@ function cookieHeader(jar) {
   return Array.from(jar, ([name, value]) => `${name}=${value}`).join('; ');
 }
 
+/** Of a text as it is in HTML, the text a reader sees: `We&#39;ll reply` is "We'll reply". */
+function withoutHtmlEscapes(text) {
+  const named = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+  return text.replace(/&(?:#(\d{1,6})|#x([0-9a-f]{1,5})|(amp|lt|gt|quot|apos));/gi, (_escape, decimal, hex, name) =>
+    name ? named[name.toLowerCase()] : String.fromCodePoint(decimal ? Number(decimal) : Number.parseInt(hex, 16)),
+  );
+}
+
+/**
+ * Whether the lab itself sends `text`, in an entry or a fixed value. A form that refuses an entry is
+ * often shown again with what was typed in it, or above a list of earlier entries: such a text is
+ * then on the page whether the app took the entry or not.
+ */
+export function sendsText(submissions, text) {
+  const wanted = [text, withoutHtmlEscapes(text)];
+  return submissions.some(({ fixed, fields }) => [fixed ?? {}, fields].flatMap(Object.values).some((value) => wanted.some((part) => value.includes(part))));
+}
+
 /** The most of a page that is read to look for the declared text. */
 const MAX_PAGE_BYTES = 256 * 1024;
 
@@ -574,39 +592,94 @@ function redirectTarget(base, requestPath, status, location) {
 }
 
 /**
- * Whether `target` is `pattern`, in which each "*" stands for one or more characters other than
- * "/", "?" and "&". Every part between two stars is taken at the first place it fits, which leaves
- * the most room for the rest, so no place is tried twice: at most pattern times target steps, both
- * of bounded length.
+ * What each "*" of `pattern` stands for in `target`: one or more characters other than "/", "?" and
+ * "&". Null when `target` is not `pattern`. Every part between two stars is taken at the first place
+ * it fits, which leaves the most room for the rest, so no place is tried twice: at most pattern
+ * times target steps, both of bounded length.
  */
-export function matchesLocation(pattern, target) {
+export function matchLocation(pattern, target) {
   const [start, ...parts] = pattern.split('*');
-  if (parts.length === 0) return target === pattern;
-  if (!target.startsWith(start)) return false;
+  if (parts.length === 0) return target === pattern ? [] : null;
+  if (!target.startsWith(start)) return null;
+  const stars = [];
   let at = start.length;
   for (const [i, part] of parts.entries()) {
     const last = i === parts.length - 1;
+    const from = at;
     do {
-      if (at >= target.length || '/?&'.includes(target[at])) return false;
+      if (at >= target.length || '/?&'.includes(target[at])) return null;
       at++;
       // What follows the last star has to reach the end.
     } while (!target.startsWith(part, at) || (last && at + part.length < target.length));
+    stars.push(target.slice(from, at));
     at += part.length;
   }
-  return at === target.length;
+  return at === target.length ? stars : null;
+}
+
+/**
+ * Whether `text`, a part of the address one entry led to, is an id. Many apps send an entry they
+ * refused to a page such as "/notes/new", which "/notes/*" must not take for a note. So it needs a
+ * digit, other than those of a percent-encoded character, or it is new for this entry and as long as
+ * what the other entries got there (`others`), as random letters are. Numbers alone say nothing of
+ * a word that happens to be as long.
+ */
+export function isId(text, others) {
+  if (/\d/.test(text.replace(/%[0-9a-f]{2}/gi, ''))) return true;
+  return !others.includes(text) && others.every((other) => other.length === text.length) && others.some((other) => /[a-z]/i.test(other));
+}
+
+/**
+ * For each of `targets`, where the answers to the entries of one input led, whether it is `pattern`
+ * with an id for every "*". Null stands for an answer that led nowhere.
+ */
+export function matchLocations(pattern, targets) {
+  const matches = targets.map((target) => (target === null ? null : matchLocation(pattern, target)));
+  return matches.map((stars, own) => stars !== null && stars.every((text, i) => isId(text, matches.flatMap((other, at) => (at === own || other === null ? [] : [other[i]])))));
 }
 
 /** What is reported of a redirect target: only the plain characters of an address, and only a short one. */
 const PLAIN_TARGET = /^\/[A-Za-z0-9/?&=._~%+:,@-]*$/;
 
-/** What the lab learns of the answer to a submission: never a text of the page. */
-function submissionReport(base, signInPath, submission, { status, location, shown }) {
-  const target = redirectTarget(base, submission.path, status, location);
-  const declared = submission.accepted;
-  const report = { status, toSignIn: redirectsTo(base, submission.path, signInPath, status, location) };
-  if (declared) report.accepted = status === declared.status && (status >= 300 ? target !== null && matchesLocation(declared.location, target) : declared.text === undefined || shown);
-  if (target !== null && target.length <= MAX_LOCATION && PLAIN_TARGET.test(target)) report.location = target;
-  return report;
+/** A shorter part of a cookie's value can be in an address by chance. */
+const MIN_SECRET = 8;
+
+function percentDecoded(text) {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
+}
+
+/** Whether an address has one of `secrets` in it, or a part of one: a signed cookie is an id and its signature. */
+function holdsSecret(target, secrets) {
+  const address = percentDecoded(target);
+  return secrets
+    .map(percentDecoded)
+    .flatMap((secret) => [secret, ...secret.split(/[^A-Za-z0-9_-]+/)])
+    .some((part) => part.length >= MIN_SECRET && address.includes(part));
+}
+
+/**
+ * What the lab learns of the answers to the submissions: never a text of a page, nor an address with
+ * a value of the session in it. They are judged together, since what is an id shows only next to
+ * the answers to the other entries of the same input.
+ */
+function submissionReports(base, signInPath, answers) {
+  return answers.map((answer) => {
+    const { submission, status, location, shown, target, secret } = answer;
+    if (status === 0) return { status, toSignIn: false };
+    const report = { status, toSignIn: redirectsTo(base, submission.path, signInPath, status, location) };
+    const declared = submission.accepted;
+    if (declared?.location !== undefined) {
+      const same = answers.filter((other) => other.submission.path === submission.path && other.submission.accepted?.location === declared.location);
+      const matched = matchLocations(declared.location, same.map((other) => (other.status === declared.status ? other.target : null)));
+      report.accepted = matched[same.indexOf(answer)];
+    } else if (declared) report.accepted = status === declared.status && (declared.text === undefined || shown);
+    if (target !== null && !secret && target.length <= MAX_LOCATION && PLAIN_TARGET.test(target)) report.location = target;
+    return report;
+  });
 }
 
 /**
@@ -723,19 +796,25 @@ export async function runInputProbe({ baseUrl, username, password, signIn, submi
     control = await controlPost(base, signIn.path, submissions[0], 1, null, pace);
   }
 
-  const results = [];
+  const answers = [];
   let error = null;
   for (const submission of submissions) {
     if (signal?.aborted) break;
     let sent = false;
+    const cookies = [...jar.values()];
     try {
       const { accepted: declared, fixed, fields } = submission;
-      const answered = await postForm(base, submission.path, { ...fixed, ...fields }, jar, pace, { onSend: () => (sent = true), accepted: declared });
-      results.push(submissionReport(base, signIn?.path, submission, answered));
+      // A text the lab sends itself shows nothing, so it is not looked for.
+      const wanted = declared?.text !== undefined && sendsText(submissions, declared.text) ? undefined : declared;
+      const answered = await postForm(base, submission.path, { ...fixed, ...fields }, jar, pace, { onSend: () => (sent = true), accepted: wanted });
+      const target = redirectTarget(base, submission.path, answered.status, answered.location);
+      // The cookies it was sent with, and those it set.
+      const secret = target !== null && holdsSecret(target, [...cookies, ...jar.values(), String(password ?? '')]);
+      answers.push({ ...answered, submission, target, secret });
     } catch (err) {
       // One entry per submission made: from here on there is no time for any.
       if (!sent) break;
-      results.push({ status: 0, toSignIn: false });
+      answers.push({ submission, status: 0, target: null });
       error ??= `a submission to ${submission.path} failed: ${describeError(err)}`;
     }
   }
@@ -764,7 +843,7 @@ export async function runInputProbe({ baseUrl, username, password, signIn, submi
   if (controlSignedIn) result.controlSignedIn = controlSignedIn;
   if (wrongPassword) result.wrongPassword = wrongPassword;
   if (signedInAgain) result.signedInAgain = signedInAgain;
-  return report({ ...result, submissions: results, error: error && clip(error, MAX_ERROR) });
+  return report({ ...result, submissions: submissionReports(base, signIn?.path, answers), error: error && clip(error, MAX_ERROR) });
 }
 
 function positiveInt(raw, fallback, digits = 7) {
