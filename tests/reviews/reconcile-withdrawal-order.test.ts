@@ -37,7 +37,7 @@ describe('withdrawal reconciliation ordering', () => {
   it('keeps verification required when an older in-flight violation arrives', () => {
     const h = setup();
     const old = h.create(C1, [result('2', 'fail')]);
-    const recent = h.create(C2, [result('3', 'fail')]);
+    const recent = h.create(C2, [result('4', 'fail')]);
     h.finish(recent);
     const legacy = h.s.addFindingEvent({ findingId: h.finding().id, projectId: h.w.shop.id, runId: recent.id, observationId: null, type: 'verified_fixed', detail: 'Legacy verification.' });
     h.s.updateFinding(h.finding().id, { status: 'verification_required', resolvedRunId: null });
@@ -54,22 +54,22 @@ describe('withdrawal reconciliation ordering', () => {
     const base = h.create(C1, [result('2', 'fail')]);
     h.finish(base);
     const legacy = h.s.addFindingEvent({ findingId: h.finding().id, projectId: h.w.shop.id, runId: base.id, observationId: null, type: 'verified_fixed', detail: 'Legacy verification.' });
-    const middle = h.create(C2, [result('3', 'fail')]);
+    const middle = h.create(C2, [result('4', 'fail')]);
     h.finish(middle);
-    const fix = h.create(C3, [result('3', 'pass')]);
+    const fix = h.create(C3, [result('4', 'pass')]);
     h.finish(fix);
     h.s.addFindingEvent({ findingId: h.finding().id, projectId: h.w.shop.id, runId: base.id, observationId: null, type: 'verification_withdrawn', detail: `Audit withdrawal of verification event ${legacy.id}: historical correction.` });
     expect(observedCommitsSinceResolved(h.s, h.w.alex.id, h.finding())).toEqual([C2]);
   });
 
-  it('does not duplicate a current v3 resolver when a withdrawal targets an older legacy event in the same run', () => {
+  it('does not duplicate a current v4 resolver when a withdrawal targets an older legacy event in the same run', () => {
     const h = setup();
     const base = h.create(C1, [result('2', 'fail')]);
     h.finish(base);
-    const fix = h.create(C2, [result('2', 'pass'), result('3', 'pass')]);
+    const fix = h.create(C2, [result('2', 'pass'), result('4', 'pass')]);
     h.finish(fix);
     const valid = h.events().find(e => e.type === 'verified_fixed')!;
-    // Simulate historical ordering: an older legacy event, then the current v3 event,
+    // Simulate historical ordering: an older legacy event, then the current v4 event,
     // followed by the audit's targeted correction of the legacy event.
     const legacy = h.s.addFindingEvent({ findingId: h.finding().id, projectId: h.w.shop.id, runId: fix.id, observationId: null, type: 'verified_fixed', detail: 'Legacy verification.' });
     const current = h.s.addFindingEvent({ findingId: h.finding().id, projectId: h.w.shop.id, runId: fix.id, observationId: valid.observationId, type: 'verified_fixed', detail: valid.detail });

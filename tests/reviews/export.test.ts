@@ -173,7 +173,7 @@ describe('withdrawn historical verification', () => {
 });
 
 describe('the export of a run', () => {
-  it.each(['1', '2', '3'])('discloses input pass reliability for version %s without a finding', async (version) => {
+  it.each(['1', '2', '3', '4'])('discloses input pass reliability for version %s without a finding', async (version) => {
     const ctx = setup();
     const data = dataOf(ctx, await review(ctx, C1, [cookieResult('pass')]));
     data.report.run.checksRequested = [{ id: CHECK_INPUT_NOT_LOGGED.id, version }];
@@ -183,13 +183,15 @@ describe('the export of a run', () => {
     const project = collectProjectExport(ctx.w.store, ctx.w.alex.id, ctx.w.shop.id, NOW)!;
     project.latestFinished = data.report;
     const projectMarkdown = projectExportMarkdown(project, SITE);
-    if (version !== '3') {
+    if (version !== '4') {
       expect(text).toContain('**Checks without a reliable verdict:** 1 of 1');
       expect(text).toContain('**Outcome:** Pass');
       expect(text).toContain('unreliable historical pass');
       expect(text).toContain('no check gave a reliable verdict');
       expect(text).not.toContain('A pass means that the markers');
       expect(projectMarkdown).toContain('unreliable historical pass');
+      expect(text).toContain(version === '3' ? 'could count an entry that the app had rejected' : 'could proceed after an unprocessed sign-in redirect');
+      if (version === '3') expect(text).not.toContain('unprocessed sign-in redirect');
     } else {
       expect(text).toContain('**Checks that gave no verdict:** 0 of 1');
       expect(text).not.toContain('unreliable historical pass');

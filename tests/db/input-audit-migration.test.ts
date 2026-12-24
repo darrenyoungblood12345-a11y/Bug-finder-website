@@ -41,6 +41,7 @@ function legacy(setup: (db: Database.Database) => void, check: (store: Store) =>
     upgraded.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
+// The item is the sign-in password: the one thing that version 3 of the check still shows.
 function run(db: Database.Database, id: string, sha: string, versions: string[]) {
   db.prepare(`INSERT INTO runs (id, project_id, user_id, mode, commit_sha, commit_summary, checks_requested, idempotency_key, snapshot_id, state, attempt, commit_relations, reconciled, created_at)
     VALUES (?, 'p', 'u', 'fixture', ?, 'x', ?, ?, 's', 'complete', 1, '{}', 1, ?)`).run(id, sha, JSON.stringify(versions.map(version => ({ id: 'input-not-logged', version }))), id, id);
@@ -48,14 +49,14 @@ function run(db: Database.Database, id: string, sha: string, versions: string[])
 function sample(db: Database.Database, runId: string, id: string, version: string, status: 'violated' | 'satisfied') {
   db.prepare(`INSERT INTO check_results (id, run_id, project_id, check_id, check_version, kind, outcome, summary, duration_ms, position)
     VALUES (?, ?, 'p', 'input-not-logged', ?, 'assertion', ?, 'x', 1, 0)`).run(id, runId, version, status === 'violated' ? 'fail' : 'pass');
-  db.prepare(`INSERT INTO observations VALUES (?, ?, ?, 'p', 'field', 'Field', ?, 'high', 'x', 'x', ?, NULL, 0)`)
+  db.prepare(`INSERT INTO observations VALUES (?, ?, ?, 'p', 'sign-in-password', 'Field', ?, 'high', 'x', 'x', ?, NULL, 0)`)
     .run('o' + id, id, runId, status, JSON.stringify({ type: 'scenario', step: 'x' }));
   // What the lab stores with an item: what it looked for, one note for each test entry.
   db.prepare(`INSERT INTO evidence (id, observation_id, check_result_id, run_id, project_id, type, summary, data, redactions, position)
     VALUES (?, ?, ?, ?, 'p', 'note', 'x', ?, '[]', 0)`).run('e' + id, 'o' + id, id, runId, JSON.stringify({ text: 'a test entry', text_searched: true, in_logs: status === 'violated' }));
 }
 function finding(db: Database.Database, status = 'verified_fixed', resolved: string | null = 'fix') {
-  db.prepare(`INSERT INTO findings VALUES ('f', 'p', 'input-not-logged', 'field', 'failed_assertion', 'Field', 'high', ?, 'base', 'base', ?, ?, '2026', '2026')`)
+  db.prepare(`INSERT INTO findings VALUES ('f', 'p', 'input-not-logged', 'sign-in-password', 'failed_assertion', 'Field', 'high', ?, 'base', 'base', ?, ?, '2026', '2026')`)
     .run(status, 'a'.repeat(40), resolved);
 }
 function event(db: Database.Database, id: string, runId: string, observation: string | null) {
@@ -74,6 +75,15 @@ it('retains a proven v3 resolver across migration and restart', () => legacy(db 
   expect(item.finding.status).toBe('verified_fixed');
   expect(item.finding.resolvedRunId).toBe('fix');
   expect(item.events.map(e => e.type)).toEqual(['verified_fixed']);
+}));
+
+it('withdraws a v3 resolver of a form field: version 3 could count an entry that the app had rejected', () => legacy(db => {
+  base(db); sample(db, 'fix', 'old', '3', 'satisfied'); finding(db); event(db, 'old-event', 'fix', 'oold');
+  for (const table of ['observations', 'findings']) db.exec(`UPDATE ${table} SET key = 'input:/notes:body'`);
+}, store => {
+  const item = store.getFinding('u', 'f')!;
+  expect(item.finding).toMatchObject({ status: 'verification_required', resolvedRunId: null });
+  expect(item.events.map(e => e.type)).toEqual(['verified_fixed', 'verification_withdrawn']);
 }));
 
 it.each(['1', '2'])('withdraws a v%s resolver with stored evidence', version => legacy(db => {
@@ -259,7 +269,7 @@ it('does not call a pairwise pass fixed when a persisted status lacks anchored s
 }, store => {
   store.updateFinding('f', { status: 'verified_fixed', resolvedRunId: 'fix' });
   const cmp = compareReports(store, store.getRunReportUnscoped('middle')!, store.getRunReportUnscoped('fix')!);
-  expect(cmp.checks.flatMap(c => c.observations).find(o => o.key === 'field')?.change).not.toBe('fixed');
+  expect(cmp.checks.flatMap(c => c.observations).find(o => o.key === 'sign-in-password')?.change).not.toBe('fixed');
   store.updateFinding('f', { status: 'verification_required', resolvedRunId: null });
 }));
 
@@ -276,7 +286,7 @@ it('keeps all anchors across later violations and resolves only when ancestry ar
     if (!first) { expect(store.getFinding('u', 'f')!.finding.status).toBe('verified_fixed'); return; }
     first = false;
     const cmp = compareReports(store, store.getRunReportUnscoped('middle')!, store.getRunReportUnscoped('fix')!);
-    expect(cmp.checks.flatMap(c => c.observations).find(o => o.key === 'field')?.change).toBe('passed_finding_open');
+    expect(cmp.checks.flatMap(c => c.observations).find(o => o.key === 'sign-in-password')?.change).toBe('passed_finding_open');
     store.transaction(() => reconcileCompletedRun(store, store.getRunUnscoped('zlate')!));
     expect(store.getFinding('u', 'f')!.finding.status).toBe('open');
     store.putCommitRelation('p', 'd'.repeat(40), 'b'.repeat(40), 'ahead');

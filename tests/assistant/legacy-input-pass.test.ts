@@ -10,7 +10,7 @@ function result(version: string): CheckResultV1 {
   return { check: { id: 'input-not-logged', version }, kind: 'assertion', outcome: 'pass', summary: 'Input was not logged.', reason: null, duration_ms: 1, observations: [] };
 }
 
-describe.each(['1', '2'])('legacy input pass v%s', (version) => {
+describe.each(['1', '2', '3'])('legacy input pass v%s', (version) => {
   it('warns in raw records and record-based summaries even without a finding', () => {
     const w = world();
     const run = addRun(w.store, w.project, { results: [result(version)] });
@@ -38,9 +38,9 @@ describe.each(['1', '2'])('legacy input pass v%s', (version) => {
   });
 });
 
-it('continues to verify a v3 input pass', () => {
+it('continues to verify a v4 input pass', () => {
   const w = world();
-  const run = addRun(w.store, w.project, { results: [result('3')] });
+  const run = addRun(w.store, w.project, { results: [result('4')] });
   const report = w.store.getRunReport(w.alice.id, run.id)!;
   expect(checkOutcomeClaims(`Generated input not in captured output passed in [${run.id}].`, { reports: [report], findings: [] })).toEqual({ contradicted: 0, unverified: 0 });
   expect(JSON.stringify(runRecord(report).checks[0])).not.toMatch(/unreliable/i);

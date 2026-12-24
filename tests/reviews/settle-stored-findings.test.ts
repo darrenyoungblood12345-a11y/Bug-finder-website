@@ -127,8 +127,8 @@ describe('a resolving run and the event that names it', () => {
   it('an event that said more of an input check than its evidence shows is followed by one that does not', () => {
     const w = world();
     const r = records(w);
-    const problem = inputResult('3', 'fail', FIELD);
-    const passed = inputResult('3', 'pass', FIELD, [testEntry({ text: 'my card pin is 4711, please do not tell anybody about it' })]);
+    const problem = inputResult('4', 'fail', FIELD);
+    const passed = inputResult('4', 'pass', FIELD, [testEntry({ text: 'my card pin is 4711, please do not tell anybody about it' })]);
     const finding = r.finding(r.run(C1, problem), problem, r.run(C2, passed));
     r.settle();
     r.settle();
@@ -161,35 +161,36 @@ describe('a finding resolved on less than the rule asks for requires verificatio
     ['a page that also opened after a wrong password', cookie, cookiePass({ target: 'root', with_cookies: 200, without_cookies: 302, after_wrong_password: 200 }), 'does not show that the sign-in was confirmed'],
     ['a page that opened without cookies', cookie, cookiePass({ target: 'root', with_cookies: 200, without_cookies: 200, after_wrong_password: 302 }), 'does not show that the sign-in was confirmed'],
     ['a page that did not open again after another right sign-in', cookie, cookiePass({ target: 'root', with_cookies: 200, without_cookies: 302, after_wrong_password: 302, after_right_password_again: 302 }), 'does not show that the sign-in was confirmed'],
-    ['a pass that does not report the field', inputResult('3', 'fail', FIELD), inputResult('3', 'pass', OTHER_FIELD), 'its result says nothing about this item'],
+    ['a pass that does not report the field', inputResult('4', 'fail', FIELD), inputResult('4', 'pass', OTHER_FIELD), 'its result says nothing about this item'],
     ['version 1 of the input check, in a mixed result', inputResult('1', 'fail', FIELD), mixed, 'without having read all of the output'],
     ['version 1 of the input check, in a pass', inputResult('1', 'fail', FIELD), inputResult('1', 'pass', FIELD), 'without having read all of the output'],
     ['version 2 of the input check', inputResult('2', 'fail', FIELD), inputResult('2', 'pass', FIELD), 'after a sign-in that the app had not completed'],
+    ['a field that version 3 of the input check called satisfied', inputResult('3', 'fail', FIELD), inputResult('3', 'pass', FIELD), 'version 3 of this check could report that for test entries that the app had rejected'],
     [
       'an input check that looked for the markers alone of one entry',
-      inputResult('3', 'fail', FIELD),
-      inputResult('3', 'pass', FIELD, [testEntry(), testEntry({ text: 'hi there', text_searched: false })]),
+      inputResult('4', 'fail', FIELD),
+      inputResult('4', 'pass', FIELD, [testEntry(), testEntry({ text: 'hi there', text_searched: false })]),
       'the text of 1 of the 2 test entries was not looked for, only its markers',
     ],
     [
       'an input check that did not record what it looked for, of a short text',
-      inputResult('3', 'fail', FIELD),
-      inputResult('3', 'pass', FIELD, [testEntry({ text_searched: null })]),
+      inputResult('4', 'fail', FIELD),
+      inputResult('4', 'pass', FIELD, [testEntry({ text_searched: null })]),
       'the text of the test entries was not looked for, only its markers',
     ],
     [
       'an input check that did not record what it looked for, of a long text',
-      inputResult('3', 'fail', FIELD),
-      inputResult('3', 'pass', FIELD, [testEntry({ text: 'Buy milk and bread on the way home, then call the plumber.', text_searched: null })]),
+      inputResult('4', 'fail', FIELD),
+      inputResult('4', 'pass', FIELD, [testEntry({ text: 'Buy milk and bread on the way home, then call the plumber.', text_searched: null })]),
       'its result does not say what was looked for of the text of its test entries',
     ],
     [
       'an input check that looked for a short text with words of the lab after it',
-      inputResult('3', 'fail', FIELD),
-      inputResult('3', 'pass', FIELD, [testEntry(), testEntry({ text: 'hi there test entry written as a new user', text_searched_chars: 41, text_chars: 41, text_added_by_lab: 'test entry written as a new user' })]),
+      inputResult('4', 'fail', FIELD),
+      inputResult('4', 'pass', FIELD, [testEntry(), testEntry({ text: 'hi there test entry written as a new user', text_searched_chars: 41, text_chars: 41, text_added_by_lab: 'test entry written as a new user' })]),
       'the text of 1 of the 2 test entries was only looked for together with words that the lab had added to it',
     ],
-    ['an input check without a record of its entries', inputResult('3', 'fail', FIELD), inputResult('3', 'pass', FIELD, []), 'its result does not say what was looked for'],
+    ['an input check without a record of its entries', inputResult('4', 'fail', FIELD), inputResult('4', 'pass', FIELD, []), 'its result does not say what was looked for'],
     ['a source review that does not say what it read', sourceResult('flagged'), clean(), 'does not show that server.js was reviewed in full'],
     ['a source review that did not read the file', sourceResult('flagged'), clean(covered), 'does not show that server.js was reviewed in full'],
     ['a check without a verdict', cookie, cookieResult('error'), 'ended in an error in that run'],
@@ -210,14 +211,27 @@ describe('a finding resolved on less than the rule asks for requires verificatio
     expect(last.detail).toContain('The problem was not seen again; run the check');
   });
 
+  it('also in a project that the site settled when version 3 of the input check still counted for form fields', () => {
+    const w = world();
+    const r = records(w);
+    const field = r.finding(r.run(C1, inputResult('3', 'fail', FIELD)), inputResult('3', 'fail', FIELD), r.run(C2, inputResult('3', 'pass', FIELD)));
+    w.store.markFindingsSettled(w.shop.id, 2);
+    r.settle();
+    expect(r.now(field)).toMatchObject({ status: 'verification_required', resolvedRunId: null });
+    const confirmed = r.run(C3, inputResult('4', 'pass', FIELD));
+    r.settle();
+    expect(r.now(field)).toMatchObject({ status: 'verified_fixed', resolvedRunId: confirmed.id });
+  });
+
   it('not one whose evidence is enough, by the words of any lab version', () => {
     const long = 'Buy milk and bread on the way home, then call the plumber.';
     const enough: Array<[CheckResultV1, CheckResultV1]> = [
       [cookie, cookiePass({ target: 'root', with_cookies: 200, without_cookies: 302, after_wrong_password: 401 })],
       [cookie, cookiePass({ target: 'root', with_cookies: 200, without_cookies: 302, after_wrong_password: 401, after_right_password_again: 200 })],
-      [inputResult('3', 'fail', FIELD), inputResult('3', 'pass', FIELD, [testEntry(), testEntry({ text: long })])],
-      [inputResult('3', 'fail', FIELD), inputResult('3', 'pass', FIELD, [testEntry({ text: long, text_searched_chars: 50, text_chars: 58 })])],
+      [inputResult('4', 'fail', FIELD), inputResult('4', 'pass', FIELD, [testEntry(), testEntry({ text: long })])],
+      [inputResult('4', 'fail', FIELD), inputResult('4', 'pass', FIELD, [testEntry({ text: long, text_searched_chars: 50, text_chars: 58 })])],
       [inputResult('3', 'fail', 'sign-in-password'), inputResult('3', 'pass', 'sign-in-password', [])],
+      [inputResult('4', 'fail', 'sign-in-password'), inputResult('4', 'pass', 'sign-in-password', [])],
     ];
     for (const [problem, closedBy] of enough) {
       const w = world();
@@ -285,8 +299,8 @@ describe('a finding whose own evidence is gone', () => {
     const w = world();
     const r = records(w);
     const kept = r.finding(r.run(C1, null), cookieResult('fail'), r.run(C2, cookieResult('pass')));
-    const doubtful = inputResult('3', 'fail', FIELD);
-    const other = r.finding(r.run(C2, null), doubtful, r.run(C2, inputResult('3', 'pass', FIELD)));
+    const doubtful = inputResult('4', 'fail', FIELD);
+    const other = r.finding(r.run(C2, null), doubtful, r.run(C2, inputResult('4', 'pass', FIELD)));
     r.settle();
     expect(r.now(kept).status).toBe('verified_fixed');
     expect(r.events(kept)).toHaveLength(2);

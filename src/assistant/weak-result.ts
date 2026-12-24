@@ -4,7 +4,7 @@ import { RESOLVED_EVENTS } from '../reviews/reconcile.ts';
 import { isUnconfirmedSession } from '../reviews/ledger.ts';
 
 export const SESSION_WARNING = 'The session was not confirmed, so this satisfied observation does not establish a fix. Run the check again on the newest commit.';
-export const WEAK_INPUT_WARNING = 'This historical input observation is unreliable: the check could miss input in output, so it does not establish a fix. Run the check again on the newest commit.';
+export const WEAK_INPUT_WARNING = 'This historical input observation is unreliable: that version of the check could miss input in output, or count a test entry that the app had rejected, so it does not establish a fix. Run the check again on the newest commit.';
 
 /** Check current and historical resolver runs against their stored observations. */
 export function weakResolution(record: FindingWithEvents, report: RunReport | null, runId = report?.run.id): string | null {

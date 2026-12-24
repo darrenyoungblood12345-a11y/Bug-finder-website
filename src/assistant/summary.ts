@@ -4,7 +4,7 @@ import type { ChangeSummary, CheckComparison, ReviewService, Store } from '../co
 import type { Citation, Finding, Run } from '../core/types.ts';
 import { shownOutcome } from './shown.ts';
 import { checkTitle, cite, describeOutcome, describeRunState, isNonVerdict, isSourceReviewCheck, relationPhrase, shortSha } from './wording.ts';
-import { hasLegacyInputSatisfaction, isLegacyInputPass, LEGACY_INPUT_SATISFIED_WARNING, LEGACY_INPUT_WARNING } from './legacy-input.ts';
+import { hasLegacyInputSatisfaction, isLegacyInputPass, legacyInputSatisfiedWarning, legacyInputWarning, legacyInputWarnings } from './legacy-input.ts';
 import { hasUnconfirmedSession, SESSION_WARNING } from './weak-result.ts';
 import { isUnconfirmedSession, speaksForItem } from '../reviews/ledger.ts';
 
@@ -34,7 +34,7 @@ export function openFindingLine(finding: Finding): SummaryLine {
 
 export function runOutcomeLine(store: Store, userId: string, run: Run, lead: string): SummaryLine {
   const report = store.getRunReport(userId, run.id);
-  const outcomes = (report?.checks ?? []).map((c) => `${catalogTitle(c.checkId)}: ${describeOutcome(shownOutcome(c), c.reason)}${isLegacyInputPass(c) ? ` (${LEGACY_INPUT_WARNING})` : ''}${hasLegacyInputSatisfaction(c) ? ` (${LEGACY_INPUT_SATISFIED_WARNING})` : ''}`);
+  const outcomes = (report?.checks ?? []).map((c) => `${catalogTitle(c.checkId)}: ${describeOutcome(shownOutcome(c), c.reason)}${legacyInputWarnings([c]).map((warning) => ` (${warning})`).join('')}`);
   const results = (outcomes.length > 0 ? ` Results: ${outcomes.join('; ')}.` : ' It has no stored check results.') + (report && hasUnconfirmedSession(report) ? ` ${SESSION_WARNING}` : '');
   return {
     text: `${lead} run ${cite(run.id)} on commit ${shortSha(run.commitSha)} ("${run.commitSummary}").${results}`,
@@ -181,12 +181,12 @@ export function buildChangeSummary(
   };
   const legacyWarnings: SummaryLine[] = [baseRun, headRun].flatMap((run) =>
     (store.getRunReport(userId, run.id)?.checks ?? []).filter(isLegacyInputPass).map((check) => ({
-      text: `${catalogTitle(check.checkId)} historically reported pass in ${cite(run.id)}. ${LEGACY_INPUT_WARNING}`,
+      text: `${catalogTitle(check.checkId)} historically reported pass in ${cite(run.id)}. ${legacyInputWarning(check.checkVersion)}`,
       citations: [runCitation(run.id)],
     })),
   );
   for (const run of [baseRun, headRun]) for (const check of store.getRunReport(userId, run.id)?.checks ?? []) {
-    if (hasLegacyInputSatisfaction(check)) legacyWarnings.push({ text: `${catalogTitle(check.checkId)} in ${cite(run.id)}: ${LEGACY_INPUT_SATISFIED_WARNING}`, citations: [runCitation(run.id)] });
+    if (hasLegacyInputSatisfaction(check)) legacyWarnings.push({ text: `${catalogTitle(check.checkId)} in ${cite(run.id)}: ${legacyInputSatisfiedWarning(check.checkVersion)}`, citations: [runCitation(run.id)] });
   }
   if (!comparison) {
     return {
@@ -205,7 +205,7 @@ export function buildChangeSummary(
         const result = headReport?.checks.find((c) => c.checkId === cc.check.id);
         const own = result?.observations.find((item) => item.key === o.key);
         if (o.change === 'fixed' && result && own?.status === 'satisfied' && !speaksForItem(result, own, null)) {
-          line.text = `The result in ${cite(headRun.id)} reported "${o.title}" satisfied, but does not establish a fix. ${isUnconfirmedSession(result, own) ? SESSION_WARNING : LEGACY_INPUT_SATISFIED_WARNING}`;
+          line.text = `The result in ${cite(headRun.id)} reported "${o.title}" satisfied, but does not establish a fix. ${isUnconfirmedSession(result, own) ? SESSION_WARNING : legacyInputSatisfiedWarning(result.checkVersion)}`;
         }
         changes.push(line);
       }

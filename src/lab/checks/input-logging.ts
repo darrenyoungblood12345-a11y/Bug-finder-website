@@ -1,11 +1,11 @@
 import { z } from 'zod';
 import { CHECK_INPUT_NOT_LOGGED, SCENARIO_DECLARED_INPUT } from '../../checks/catalog.ts';
 import type { CheckResultV1, EvidenceV1, ObservationV1 } from '../contract.ts';
-import { wrongPasswordFor, type InputProbeResult } from '../../../lab-probe/probe.mjs';
+import { wrongPasswordFor, type InputAccepted, type InputAnswer, type InputProbeResult } from '../../../lab-probe/probe.mjs';
 import { DEFAULT_TRAFFIC_DEADLINE_MS, submissionsFrom, writeTraffic, type Submission, type TrafficWriter, type Writing } from '../traffic.ts';
 import { redactClipped, redactText } from '../redact.ts';
 import { clipText, elapsedMs, noVerdictResult, plainText } from './common.ts';
-import { readInputManifest, type DeclaredSignIn, type InputManifest } from './input-manifest.ts';
+import { readInputManifest, type DeclaredInput, type DeclaredSignIn, type InputManifest } from './input-manifest.ts';
 import { outputLine, startupDiagnostics, withoutTerminalCodes } from './output-lines.ts';
 import { outOfTimeSchema, sessionEstablished, signedInAgainSchema, wrongPasswordAnswered, wrongPasswordSchema } from './session-cookie.ts';
 import { detectStack } from './stack.ts';
@@ -223,12 +223,72 @@ function markersOf(writing: Pick<Writing, 'marker' | 'headMarker'>): string[] {
   return [writing.marker.toLowerCase(), writing.headMarker.toLowerCase()];
 }
 
-type ProbeAnswer = { status: number; toSignIn?: boolean } | undefined;
+type ProbeAnswer = InputAnswer | undefined;
 
-/** A post the app processed: a success or redirect status, but not a redirect to the sign-in page. */
+/**
+ * A post the app did not turn away: a success or redirect status, but not a redirect to the sign-in
+ * page. That tells one sender from another; it does not show that the app took what was sent.
+ */
 function processed(answer: ProbeAnswer): boolean {
   return answer !== undefined && accepted(answer.status) && answer.toSignIn !== true;
 }
+
+/**
+ * An entry the app took: answered the way the repository declares. The status alone does not show
+ * it, since a form that refuses an entry is often shown again with a 200 or a redirect.
+ */
+function taken(answer: ProbeAnswer): boolean {
+  return processed(answer) && answer?.accepted === true;
+}
+
+/**
+ * One "location" for redirects that differ only in ids: "/notes/1" and "/notes/2" give "/notes/*".
+ * Null when they differ in more: "/notes" and "/error" must not both be read as accepted.
+ */
+function commonLocation(targets: readonly string[]): string | null {
+  const [first = [], ...others] = targets.map((target) => target.split(/([/?&])/));
+  if (others.some((parts) => parts.length !== first.length)) return null;
+  const common = first.map((part, i) => {
+    const all = [part, ...others.map((parts) => parts[i]!)];
+    if (all.every((other) => other === part)) return part;
+    const name = part.slice(0, part.indexOf('=') + 1);
+    return all.every((other) => other.startsWith(name) && /\d/.test(other.slice(name.length))) ? `${name}*` : null;
+  });
+  return common.includes(null) ? null : common.join('');
+}
+
+/** The answers as "accepted" would declare them, each kind once, in the order they came. */
+function declarationsOf(answers: readonly InputAnswer[]): string[] {
+  const targets = answers.flatMap(({ status, location }) => (status >= 300 && location !== undefined ? [location] : []));
+  const common = commonLocation(targets);
+  const all = answers.flatMap(({ status, location }): InputAccepted[] => {
+    if (status >= 300) return location === undefined ? [] : [{ status, location: common ?? location }];
+    return [status === 200 ? { status, text: '...' } : { status }];
+  });
+  return [...new Set(all.map((answer) => `"accepted": ${JSON.stringify(answer)}`))];
+}
+
+/** Why the answers to one declared input do not show that the app took its entries, and what to change in bugfinder.json. */
+function describeUnproven(declared: DeclaredInput, answers: readonly InputAnswer[]): string {
+  const { status, location } = answers[0]!;
+  const redirected = status >= 300;
+  const where = location === undefined ? 'that names no page of the app, or one with an address too long or unusual to show here' : `to ${location}`;
+  const answered = `POST ${declared.path} answered HTTP ${status}${redirected ? ` with a redirect ${where}` : ''}`;
+  if (declared.accepted) {
+    const textMissing = !redirected && status === declared.accepted.status;
+    return `${answered}${textMissing ? ', without the declared text in what the lab read of the page' : ''}, but bugfinder.json declares "accepted": ${JSON.stringify(declared.accepted)}. If the app did take the entry, correct that.`;
+  }
+  if (redirected && location === undefined) return `${answered}: only a redirect to a path of the app itself can be declared as "accepted".`;
+  // These two ask for the same post at another address, so nobody has read this one yet.
+  if (status === 307 || status === 308) return `${answered}, which asks for the same post there: declare that path instead.`;
+  const [one, other] = declarationsOf(answers);
+  const add = other === undefined ? `add ${one}` : `add ${one} or ${other}`;
+  const text = add.includes('"text"') ? ' (as "text", one that only the page after a taken entry shows)' : '';
+  return `${answered}: ${add}${text}${other === undefined ? ' if that is' : ', whichever is'} what the app answers when it takes an entry.`;
+}
+
+const REFUSED_TEXT_HINT =
+  'If the app refused the text because a field needs a certain form, such as an email address or a number, move that field from "fields" to "fixed" with a valid value, for example "fixed": {"email":"lab@example.com"}.';
 
 /**
  * Whether the sign-in's cookies carry a session. Either the page it led to shows it (as the
@@ -515,6 +575,16 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     .map((submission, index) => ({ path: submission.path, answer: probe.submissions[index] }))
     .filter((s) => !processed(s.answer));
 
+  /** The declared inputs with answers that neither turn an entry away nor show that the app took it. */
+  const unproven = manifest.inputs.flatMap((declared) => {
+    const answers = submissions.flatMap((submission, index) => {
+      const answer = probe.submissions[index];
+      const own = submission.path === declared.path && declared.fields.some((field) => Object.hasOwn(submission.fields, field));
+      return own && answer !== undefined && processed(answer) && !taken(answer) ? [answer] : [];
+    });
+    return answers.length > 0 ? [{ declared, answers }] : [];
+  });
+
   if (found.size === 0 && !passwordFound) {
     if (rejected.length > 0) {
       const listed = rejected
@@ -540,9 +610,26 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
         'The app did not accept every declared input, so the check has no verdict.',
         clipText(
           `${plural(rejected.length, 'submission')} of ${submissions.length} were not accepted: ${listed}${detail}. ` +
-            'Every route in bugfinder.json must accept a form post (application/x-www-form-urlencoded) with a success or redirect status, other than a redirect to the sign-in.',
+            'Every route in bugfinder.json must accept a form post (application/x-www-form-urlencoded) with a success or redirect status, other than a redirect to the sign-in. ' +
+            REFUSED_TEXT_HINT,
           1000,
         ),
+        durationMs,
+      );
+    }
+    if (unproven.length > 0) {
+      const undeclared = unproven.some(({ declared }) => !declared.accepted);
+      const answered = unproven.map(({ declared, answers }) => describeUnproven(declared, answers)).join(' ');
+      const advice = ` An app can answer an entry it refused with a success or redirect status too, so nothing shows that it processed these. ${REFUSED_TEXT_HINT}`;
+      return noVerdictResult(
+        check,
+        KIND,
+        'error',
+        undeclared
+          ? 'bugfinder.json does not say what the app answers when it takes an entry, so the check has no verdict.'
+          : 'The app did not answer every entry the way bugfinder.json declares for one it takes, so the check has no verdict.',
+        // Only what the app and the repository wrote: masking would take the example out of the advice.
+        mask(answered, 1000 - advice.length) + advice,
         durationMs,
       );
     }
@@ -560,7 +647,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
 
   /** Words of what the lab itself posted, and where: in a line of output they say nothing private. The user it signs in as is called `synthetic-…`. */
   const ownWords = new Set(
-    ['synthetic', ...writings.map((w) => w.text), ...manifest.inputs.flatMap((declared) => [declared.path, declared.label, ...declared.fields]), manifest.signIn?.path ?? '']
+    ['synthetic', ...writings.map((w) => w.text), ...manifest.inputs.flatMap((declared) => [declared.path, declared.label, ...declared.fields, ...Object.keys(declared.fixed ?? {})]), manifest.signIn?.path ?? '']
       .flatMap((text) => text.toLowerCase().split(/[^\p{L}\p{M}\p{N}]+/u))
       .filter(Boolean),
   );
@@ -600,10 +687,10 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
       if (own.length === 0) continue;
       const leaked = own.filter((w) => found.has(w.marker));
       const violated = leaked.length > 0;
-      const acceptedCount = own.filter((w) => processed(answerTo(w))).length;
-      // Not evaluated: no session, words that may or may not be the entry, a refused post, or output cut off.
+      const takenCount = own.filter((w) => taken(answerTo(w))).length;
+      // Not evaluated: no session, words that may or may not be the entry, a post that nothing shows was taken, or output cut off.
       if (!violated && (problem || own.some((w) => textOnly.has(w.marker)))) continue;
-      if (!violated && acceptedCount < own.length) {
+      if (!violated && takenCount < own.length) {
         unconfirmed++;
         continue;
       }
@@ -621,7 +708,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
           field,
           text: w.text,
           // Null: not evaluated.
-          in_logs: found.has(w.marker) ? true : input.outputComplete && !problem && !textOnly.has(w.marker) && processed(answerTo(w)) ? false : null,
+          in_logs: found.has(w.marker) ? true : input.outputComplete && !problem && !textOnly.has(w.marker) && taken(answerTo(w)) ? false : null,
           text_searched: true,
           // How much of the text was looked for: runs of symbols among its words are not.
           text_searched_chars: searched.get(w)?.chars ?? 0,
@@ -639,7 +726,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
         observed: clipText(
           violated
             ? `The markers of ${leaked.length} of ${own.length} test entries ${input.probe === null || probe.outOfTime ? 'written for' : 'submitted in'} this field were found in the captured app output.`
-            : `${own.length} generated test entries were submitted in this field. ${notFoundSentence('', `the ${input.output.length} characters of captured output`)} ${ABSENCE_NOTE}`,
+            : `${own.length} generated test entries were submitted in this field, and the app answered each the way bugfinder.json declares for an entry it takes. ${notFoundSentence('', `the ${input.output.length} characters of captured output`)} ${ABSENCE_NOTE}`,
           1000,
         ),
         location: { type: 'scenario', scenario: SCENARIO_DECLARED_INPUT, step: clipText(`POST ${declared.path} field ${field}`, 100) },
@@ -693,7 +780,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     if (passwordFound) parts.push(fromEnvironment ? 'a secret from its environment (the sign-in password) at start-up' : originUnknown ? 'the synthetic password' : 'the sign-in password');
     summary = `The app printed ${parts.join(' and ')} to its logs.`;
     if (problem) summary += ` No other result is given for the declared inputs: ${problem.reason}`;
-    if (unconfirmed > 0) summary += ` ${plural(unconfirmed, 'field')} could not be confirmed because the app did not accept the submission${probe.outOfTime ? ', or the time for the check ran out first' : ''}.`;
+    if (unconfirmed > 0) summary += ` ${plural(unconfirmed, 'field')} could not be confirmed because ${unproven.length > 0 ? 'nothing showed that the app took' : 'the app did not accept'} the submission${probe.outOfTime ? ', or the time for the check ran out first' : ''}${unproven.some(({ declared }) => !declared.accepted) ? ': bugfinder.json does not declare the answer that shows it, "accepted"' : ''}.`;
     if (textOnly.size > 0) summary += ` Words of ${plural(textOnly.size, 'other test entry', 'other test entries')} were there without a marker, so nothing ties them to a submission and they were not evaluated.`;
     if (!input.outputComplete) summary += ' The output was incomplete, so entries not found in it were not evaluated and other leaks may have been missed.';
   } else {

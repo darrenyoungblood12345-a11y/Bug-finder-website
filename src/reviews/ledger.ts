@@ -33,7 +33,7 @@ import { SEEN_EVENTS } from './history.ts';
  * The version of this rule. Raise it whenever a change here can give a stored finding another
  * status, resolving run or resolving event: every project is then settled again when the site starts.
  */
-export const FINDING_RULE = 2;
+export const FINDING_RULE = 3;
 
 /** One stored result of a requested check, with its observation of one item (if any). */
 export interface Sample {

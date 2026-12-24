@@ -7,6 +7,12 @@ import { C1, C2, C3, cookieResult, eventsOf, scriptedLab, service, testEntry, to
 
 const BODY = 'input:/notes:body';
 const TITLE = 'input:/notes:title';
+/** Why a satisfied field of an earlier version is no evidence: each had a weakness of its own. */
+const UNPROVEN: Record<string, string> = {
+  1: 'version 1 of this check could report that without having read all of the output',
+  2: 'version 2 of this check could report that after a sign-in that the app had not completed',
+  3: 'version 3 of this check could report that for test entries that the app had rejected',
+};
 const ref = (version: string) => ({ ...CHECK_INPUT_NOT_LOGGED, version });
 function input(version: string, outcome: 'pass' | 'fail', key: string): CheckResultV1 {
   const result = cookieResult(outcome);
@@ -37,7 +43,7 @@ function setup() {
 }
 
 describe('legacy input evidence', () => {
-  it.each(['1', '2', '3'])('labels both comparison sides for a v%s pass without observations', (version) => {
+  it.each(['1', '2', '3', '4'])('labels both comparison sides for a v%s pass without observations', (version) => {
     const { w, reviews, run } = setup();
     const result = input(version, 'pass', BODY);
     result.observations = [];
@@ -45,16 +51,16 @@ describe('legacy input evidence', () => {
     const head = run(C2, result);
     const comparison = reviews.compareRuns(w.alex.id, base.id, head.id)!.checks[0]!;
     expect(comparison.observations).toEqual([]);
-    expect(comparison.base!.reliability).toBe(version === '3' ? 'normal' : 'unreliable_legacy_pass');
-    expect(comparison.head!.reliabilityWarning).toEqual(version === '3' ? null : expect.stringContaining('satisfied'));
+    expect(comparison.base!.reliability).toBe(version === '4' ? 'normal' : 'unreliable_legacy_pass');
+    expect(comparison.head!.reliabilityWarning).toEqual(version === '4' ? null : expect.stringContaining('satisfied'));
   });
 
-  it.each(['1', '2', '3'])('labels comparison evidence reliability for v%s mixed results', (version) => {
+  it.each(['1', '2', '3', '4'])('labels comparison evidence reliability for v%s mixed results', (version) => {
     const { w, reviews, run } = setup();
     const base = run(C1, mixed(version));
     const head = run(C2, mixed(version));
     const comparison = reviews.compareRuns(w.alex.id, base.id, head.id)!.checks[0]!;
-    const legacy = version !== '3';
+    const legacy = version !== '4';
     expect(comparison.base!.reliability).toBe(legacy ? 'unreliable_legacy_negative_evidence' : 'normal');
     expect(comparison.head!.reliabilityWarning).toEqual(legacy ? expect.stringMatching(/satisfied|negative/i) : null);
     expect(comparison.observations.find(o => o.key === BODY)!.base!.reliable).toBe(!legacy);
@@ -84,7 +90,7 @@ describe('legacy input evidence', () => {
     expect(reviews.compareRuns(base.userId, base.id, head.id)!.checks[0]!.observations.find(o => o.key === BODY)!.change).toBe('not_evaluated');
   });
 
-  it.each(['1', '2'])('does not use v%s satisfied observations in passing or mixed results', (version) => {
+  it.each(['1', '2', '3'])('does not use v%s satisfied observations in passing or mixed results', (version) => {
     const { w, reviews, run } = setup();
     const base = run(C1, input(version, 'fail', BODY));
     const head = run(C2, input(version, 'pass', BODY));
@@ -92,10 +98,31 @@ describe('legacy input evidence', () => {
     const finding = w.store.findFinding(w.shop.id, CHECK_INPUT_NOT_LOGGED.id, BODY)!;
     expect(finding).toMatchObject({ status: 'open', resolvedRunId: null });
     expect(eventsOf(w.store, w.alex.id, finding.id).filter((e) => e.runId !== base.id)).toEqual([head, mixedHead].map((r) =>
-      expect.objectContaining({ type: 'not_evaluated', runId: r.id, detail: expect.stringContaining(version === '1' ? 'without having read all of the output' : 'after a sign-in that the app had not completed') })));
+      expect.objectContaining({ type: 'not_evaluated', runId: r.id, detail: expect.stringContaining(UNPROVEN[version]!) })));
     expect(reviews.compareRuns(w.alex.id, base.id, head.id)!.checks[0]!.observations.find(o => o.key === BODY)!.change).toBe('not_evaluated');
     expect(reviews.compareRuns(w.alex.id, base.id, mixedHead.id)!.checks[0]!.observations.find(o => o.key === BODY)!.change).toBe('not_evaluated');
     expect(w.store.findFinding(w.shop.id, CHECK_INPUT_NOT_LOGGED.id, TITLE)!.status).toBe('open');
+  });
+
+  it('regression: a v3 satisfied field resolves nothing, and a v3 sign-in password still does', () => {
+    const { w, reviews, run } = setup();
+    const both = (outcome: 'pass' | 'fail') => {
+      const result = input('3', outcome, BODY);
+      result.observations.push({ ...input('3', outcome, 'sign-in-password').observations[0]!, evidence: [] });
+      return result;
+    };
+    const base = run(C1, both('fail'));
+    const head = run(C2, both('pass'));
+    const now = (key: string) => w.store.findFinding(w.shop.id, CHECK_INPUT_NOT_LOGGED.id, key)!;
+    expect(now(BODY)).toMatchObject({ status: 'open', resolvedRunId: null });
+    expect(now('sign-in-password')).toMatchObject({ status: 'verified_fixed', resolvedRunId: head.id });
+    const compared = reviews.compareRuns(w.alex.id, base.id, head.id)!.checks[0]!;
+    const item = (key: string) => compared.observations.find((o) => o.key === key)!;
+    expect(item(BODY)).toMatchObject({ change: 'not_evaluated', head: { reliable: false } });
+    expect(item('sign-in-password')).toMatchObject({ change: 'fixed', head: { reliable: true } });
+    // Version 3 confirmed the sign-in: what was wrong with versions 1 and 2 is not said of it.
+    expect(compared.head!.reliabilityWarning).toContain('could count an entry that the app had rejected');
+    expect(compared.head!.reliabilityWarning).not.toContain('sign-in redirect');
   });
 
   it('does not let an earlier-imported v1 mixed result resolve a later-imported failure', () => {
@@ -105,7 +132,7 @@ describe('legacy input evidence', () => {
     const finding = w.store.findFinding(w.shop.id, CHECK_INPUT_NOT_LOGGED.id, BODY)!;
     expect(finding.status).toBe('open');
     expect(finding.resolvedRunId).toBeNull();
-    const fix = run(C3, input('3', 'pass', BODY));
+    const fix = run(C3, input('4', 'pass', BODY));
     expect(w.store.findFinding(w.shop.id, CHECK_INPUT_NOT_LOGGED.id, BODY)!.resolvedRunId).toBe(fix.id);
   });
 

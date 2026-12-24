@@ -107,6 +107,7 @@ describe('a run stored before an upgrade that replaced a check version', () => {
       ['input-not-logged', '1', 'assertion'],
       ['input-not-logged', '2', 'assertion'],
       ['input-not-logged', '3', 'assertion'],
+      ['input-not-logged', '4', 'assertion'],
     ];
     for (const [id, version, kind] of released) expect(findCatalogEntry({ id, version })?.kind, `${id}@${version}`).toBe(kind);
     for (const { ref } of CHECK_CATALOG) expect(released.map(([id, version]) => ({ id, version })), 'list a new version above').toContainEqual(ref);

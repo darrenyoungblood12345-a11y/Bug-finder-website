@@ -31,7 +31,7 @@ import {
 import { eitherWay, shownOutcome } from './shown.ts';
 import { createVerifier, everResolved } from './verified.ts';
 import type { VerifiableFinding, Verified } from './verified.ts';
-import { hasLegacyInputSatisfaction, isLegacyInputPass, LEGACY_INPUT_SATISFIED_WARNING, LEGACY_INPUT_WARNING } from './legacy-input.ts';
+import { isLegacyInputPass, legacyInputSatisfiedWarning, legacyInputWarning, legacyInputWarnings } from './legacy-input.ts';
 import { hasUnconfirmedSession, SESSION_WARNING } from './weak-result.ts';
 
 /** A run or finding id standing on its own: not glued to other word characters on either side. */
@@ -1042,9 +1042,8 @@ export function markUnverified(checked: { content: string; citations: Citation[]
 export function markLegacyInputLimitations(checked: { content: string; citations: Citation[] }, supplied: SuppliedRecords): { content: string; citations: Citation[] } {
   const cited = new Set(checked.citations.filter((c) => c.type === 'run').map((c) => c.id));
   const warnings = supplied.reports.filter((r) => cited.has(r.run.id)).flatMap((r) => {
-    const pass = r.checks.some(isLegacyInputPass);
-    const satisfied = r.checks.some(hasLegacyInputSatisfaction);
-    return pass || satisfied ? [`Input-not-logged [${r.run.id}]: ${pass ? LEGACY_INPUT_WARNING : ''}${pass && satisfied ? ' ' : ''}${satisfied ? LEGACY_INPUT_SATISFIED_WARNING : ''}`] : [];
+    const own = legacyInputWarnings(r.checks);
+    return own.length > 0 ? [`Input-not-logged [${r.run.id}]: ${own.join(' ')}`] : [];
   });
   for (const report of supplied.reports) if (cited.has(report.run.id) && hasUnconfirmedSession(report)) warnings.push(`Session-cookie [${report.run.id}]: ${SESSION_WARNING}`);
   const citedFindings = new Set(checked.citations.filter((c) => c.type === 'finding').map((c) => c.id));
@@ -1052,7 +1051,7 @@ export function markLegacyInputLimitations(checked: { content: string; citations
   if (!warnings.length) return checked;
   const note = warnings.join('\n');
   // With many cited runs, a common warning covers all of them without losing any limitation.
-  const suffix = note.length <= MAX_REPLY_CHARS / 2 ? note : `Cited historical results: ${LEGACY_INPUT_WARNING} ${LEGACY_INPUT_SATISFIED_WARNING} ${SESSION_WARNING}`;
+  const suffix = note.length <= MAX_REPLY_CHARS / 2 ? note : `Cited historical results: ${['2', '3'].flatMap((version) => [legacyInputWarning(version), legacyInputSatisfiedWarning(version)]).join(' ')} ${SESSION_WARNING}`;
   const body = clip(checked.content, MAX_REPLY_CHARS - suffix.length - 2);
   const content = body ? `${body}\n\n${suffix}` : suffix;
   const ids = new Set(idsIn(content));
