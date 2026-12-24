@@ -422,7 +422,7 @@ unsupported.
       "path": "/contact",
       "fields": ["message"],
       "fixed": { "email": "lab@example.com" },
-      "accepted": { "status": 200, "text": "Thank you for your message" }
+      "accepted": { "status": 200, "text": "<h1>Thank you for your message</h1>" }
     }
   ]
 }
@@ -451,16 +451,21 @@ unsupported.
   check either way.
   - `status` is a number from 200 to 399.
   - `location` is needed for a redirect (300 to 399): the path and query it leads to, compared
-    exactly. A `*` stands for one or more characters other than `/`, `?` and `&`, such as an id:
-    `/notes/*`. A redirect to another host never counts.
+    exactly. A `*` stands for an id, without `/`, `?` or `&` in it: `/notes/*`. An id has a digit in
+    it, or is new for each entry and as long as the others (`aBcDeFgH`). So `/notes/*` does not cover
+    a page such as `/notes/new` or `/notes/error`, where an app may send an entry it refused. A
+    redirect to another host never counts.
   - `text` is needed for status 200, and may be given for other success statuses: a text that only
-    the page after a taken entry shows, exactly as it is in the HTML. The lab looks for it in the
-    first 256 KB of the page and keeps nothing of the page.
-  - An app that answers a refused entry in just the same way cannot be told apart from one that
-    took it.
+    the page after a taken entry shows, exactly as it is in the HTML, with a letter or a digit in it.
+    The lab looks for it in the first 256 KB of the page and keeps nothing of the page. Choose one
+    that nobody would type in the form, for example with its HTML tag: a form shown again repeats
+    what was typed, so a text that is also in an entry or a `fixed` value gives no verdict.
+  - An app that answers a refused entry in just the same way, or with another number where the `*`
+    is, cannot be told apart from one that took it.
 - `fixed` is for fields that need a certain form, such as an email address, a number or a choice: the
-  lab sends the value you give, as it is, and does not test that field. At most 10 for each input, and
-  none that `fields` lists too. Use made-up values: they are in your repository.
+  lab sends the value you give, as it is, and does not test that field. At most 10 for each input, each
+  a text in quotes of at most 200 characters, and none that `fields` lists too. Use made-up values:
+  they are in your repository.
 - Every declared route must answer with a success or a redirect, other than a redirect to the
   sign-in path. If one does not and nothing leaked, the check has no verdict. A model that
   fails or writes nothing also ends the check with no verdict, instead of testing with less
