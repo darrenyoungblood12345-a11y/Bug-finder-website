@@ -170,20 +170,37 @@ export interface HermesAgentClient extends ModelClient {
   /**
    * Stops a run that is recorded but that nobody follows any more, and removes its session. The
    * question is not asked again. Resolves, and never rejects, to whether the run is known to be
-   * over; only then is its record removed.
+   * over; only then is its record removed. What did not get done in time is done by another call.
    */
   cleanUp(run: AgentRun, how: CleanUp): Promise<boolean>;
 }
 
 export interface CleanUp {
-  /** Longest to watch for the run's end, in milliseconds. */
+  /**
+   * Longest that all of it may take, in milliseconds: watching for the run's end, and every request
+   * made for that. Whatever is under way then is cut off.
+   */
   within: number;
+  /** Looks once, and does not wait for a run to end or to show up: for one that is too old to be still going. */
+  once?: boolean;
+  /**
+   * Sessions of this agent that are no run's: somebody used it by hand. Added to, so that the next
+   * call does not ask after them again; there can be more of them than one call has the time for.
+   */
+  byHand?: Set<string>;
   /**
    * The ids of this agent's other recorded runs, which are not to be taken for a run whose id is
    * not known. Null while somebody else may be starting one, whose id is not recorded yet.
    */
   others(): ReadonlySet<string> | null;
-  /** Ends the watch early. */
+  /** Ends it early. */
+  signal?: AbortSignal;
+}
+
+/** The time that a piece of work has, all of its requests together. */
+interface Limit {
+  /** In milliseconds; 0 when it is up or the work was called off. */
+  left(): number;
   signal?: AbortSignal;
 }
 
@@ -195,15 +212,23 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
   const url = (path: string) => `${endpoint.baseUrl}${agentPath(endpoint.agentName, path)}`;
   const headers = { ...endpoint.headers, accept: 'application/json', authorization: `Bearer ${endpoint.apiKey}` };
 
-  /** One short request about a run. The prompt is never in it. Redirects are never followed. */
-  function control(method: 'GET' | 'POST' | 'DELETE', path: string): Promise<Response> {
-    return doFetch(url(path), { method, headers, signal: AbortSignal.timeout(CONTROL_TIMEOUT_MS), redirect: 'error' });
+  function limitOf(ms: number, signal: AbortSignal | undefined): Limit {
+    const until = now() + ms;
+    return { left: () => (signal?.aborted ? 0 : Math.max(0, until - now())), signal };
+  }
+
+  /** One short request about a run. The prompt is never in it. Redirects are never followed. With a limit it does not go on past that, nor its answer. */
+  async function control(method: 'GET' | 'POST' | 'DELETE', path: string, limit?: Limit): Promise<Response> {
+    const ms = Math.min(CONTROL_TIMEOUT_MS, limit?.left() ?? CONTROL_TIMEOUT_MS);
+    if (ms <= 0) throw new Error('no time left');
+    const timeout = AbortSignal.timeout(Math.ceil(ms));
+    return doFetch(url(path), { method, headers, signal: limit?.signal ? AbortSignal.any([timeout, limit.signal]) : timeout, redirect: 'error' });
   }
 
   /** The run's status; null when it could not be read this time. */
-  async function readStatus(runId: string): Promise<RunStatus | 'gone' | null> {
+  async function readStatus(runId: string, limit?: Limit): Promise<RunStatus | 'gone' | null> {
     try {
-      const response = await control('GET', `/v1/runs/${runId}`);
+      const response = await control('GET', `/v1/runs/${runId}`, limit);
       if (response.status === 404) {
         await discard(response);
         return 'gone';
@@ -224,25 +249,28 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
    * Deleted is confirmed by a 2xx, or by a 404 (there is no such session). Anything else is
    * tried again a few times; if it is still not confirmed, the operator's log says which
    * agent and session to remove by hand. The log line names ids only, never the content.
+   * Resolves to false when `limit` was up before that: then somebody has to go on with it.
    */
-  async function forget(runId: string): Promise<void> {
+  async function forget(runId: string, limit?: Limit): Promise<boolean> {
     let last = 'no answer';
     for (let attempt = 1; attempt <= DELETE_ATTEMPTS; attempt++) {
       try {
-        const response = await control('DELETE', `/api/sessions/${runId}`);
+        const response = await control('DELETE', `/api/sessions/${runId}`, limit);
         await discard(response);
-        if (response.ok || response.status === 404) return;
+        if (response.ok || response.status === 404) return true;
         last = `status ${response.status}`;
         // A refusal that will not change on its own (bad key, bad route) is not tried again.
         if (response.status < 500 && response.status !== 408 && response.status !== 429) break;
       } catch {
         last = 'no answer';
       }
-      if (attempt < DELETE_ATTEMPTS) await sleep(DELETE_WAIT_MS * attempt);
+      if (limit?.left() === 0) return false;
+      if (attempt < DELETE_ATTEMPTS) await pause(DELETE_WAIT_MS * attempt, limit);
     }
     deps.logger?.warn(
       `hermes: agent ${endpoint.agentName}: session ${runId} could not be confirmed deleted (${last}). It may still hold a question and the records sent with it; remove it by hand (see deploy/hermes/README.md).`,
     );
+    return true;
   }
 
   /** Changes the record of a run that has started. Failing to must not keep the run from being followed and stopped. */
@@ -266,48 +294,52 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
     void cleanup.then(() => cleanups.delete(cleanup));
   }
 
-  /** Sleeps, but not on after the signal. */
-  const pause = (ms: number, signal: AbortSignal | undefined) => (signal ? orAborted(sleep(ms), signal, () => new Error('stopped')).catch(() => undefined) : sleep(ms));
+  /** Sleeps, but not on after the limit. */
+  function pause(ms: number, limit: Limit | undefined): Promise<void> {
+    if (!limit) return sleep(ms);
+    const slept = sleep(Math.min(ms, limit.left()));
+    return limit.signal ? orAborted(slept, limit.signal, () => new Error('stopped')).catch(() => undefined) : slept;
+  }
 
   /**
    * Asks Hermes to stop the run, then watches until it has ended, and removes its session.
    * `over` is false when the watch gave up first: the run may still be going. `usage` is what the
-   * run used, if that was reported.
+   * run used, if that was reported. `limit` is for all of it; without one, only the watch ends after
+   * `settleMs`. `once`: does not wait for the end.
    */
-  async function settle(runId: string, within = settleMs, signal?: AbortSignal): Promise<{ over: boolean; usage: ModelChatResponse['usage'] }> {
+  async function settle(runId: string, limit?: Limit, once = false): Promise<{ over: boolean; usage: ModelChatResponse['usage'] }> {
     try {
-      await discard(await control('POST', `/v1/runs/${runId}/stop`));
+      await discard(await control('POST', `/v1/runs/${runId}/stop`, limit));
     } catch {
       // The status below still tells whether the run ended.
     }
-    const giveUpAt = now() + within;
+    const watch = limit ?? limitOf(settleMs, undefined);
     let usage: ModelChatResponse['usage'] = null;
     let wait = POLL_FIRST_MS;
     for (;;) {
-      const status = await readStatus(runId);
+      const status = await readStatus(runId, limit);
       if (status === 'gone') break; // the host restarted or forgot the run: nothing is running, but its session may remain
       if (status && ENDED.has(status.status)) {
         usage = usageOf(status);
         break;
       }
-      if (signal?.aborted) return { over: false, usage: null };
-      if (now() >= giveUpAt) {
+      if (watch.signal?.aborted) return { over: false, usage: null };
+      if (once || watch.left() === 0) {
         deps.logger?.warn(`hermes: agent ${endpoint.agentName} did not confirm that a stopped run ended`);
         return { over: false, usage: null };
       }
-      await pause(wait, signal);
+      await pause(wait, watch);
       wait = Math.min(wait * 2, POLL_MAX_MS);
     }
-    await forget(runId);
-    return { over: true, usage };
+    return { over: await forget(runId, limit), usage };
   }
 
   /** The ids of the sessions Hermes has stored for this agent; null when they could not all be read this time. */
-  async function storedSessions(): Promise<string[] | null> {
+  async function storedSessions(limit: Limit): Promise<string[] | null> {
     const ids: string[] = [];
     try {
       for (let page = 0; page < SESSION_PAGES; page++) {
-        const response = await control('GET', `/api/sessions?limit=${SESSIONS_PER_PAGE}&offset=${ids.length}`);
+        const response = await control('GET', `/api/sessions?limit=${SESSIONS_PER_PAGE}&offset=${ids.length}`, limit);
         if (!response.ok) {
           await discard(response);
           return null;
@@ -330,13 +362,12 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
    * had the time to show up: the request that starts a run may be worked on after the site is gone.
    */
   async function settleUnnamed(run: AgentRun, how: CleanUp): Promise<boolean> {
-    const begun = now();
-    const wouldShowBy = Math.min(Date.parse(run.startedAt), begun) + settleMs;
-    /** Sessions of no run: somebody used the agent by hand. Asked after once, there may be many. */
-    const byHand = new Set<string>();
+    const limit = limitOf(how.within, how.signal);
+    const wouldShowBy = Math.min(Date.parse(run.startedAt), now()) + settleMs;
+    const byHand = how.byHand ?? new Set<string>();
     let wait = POLL_FIRST_MS;
     for (;;) {
-      const stored = await storedSessions();
+      const stored = await storedSessions(limit);
       // Read after the sessions: whatever is among them was recorded before.
       const others = how.others();
       let sure = stored !== null && others !== null;
@@ -344,23 +375,28 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
       if (stored !== null && others !== null) {
         for (const id of stored) {
           if (others.has(id) || byHand.has(id) || !RUN_ID.test(id)) continue;
-          const status = await readStatus(id);
+          if (limit.left() === 0) {
+            // The others are for the next try, which has fewer to ask after.
+            sure = false;
+            break;
+          }
+          const status = await readStatus(id, limit);
           if (status === null) sure = false;
           else if (status === 'gone') {
             // Hermes has restarted since: nothing runs, but what was sent is still stored.
-            if (id.startsWith(RUN_ID_PREFIX)) await forget(id);
-            else byHand.add(id);
+            if (!id.startsWith(RUN_ID_PREFIX)) byHand.add(id);
+            else if (!(await forget(id, limit))) sure = false;
           } else {
             // One that had already ended may be from before, so the search goes on after it.
             const going = !ENDED.has(status.status);
-            if (!(await settle(id, Math.max(0, begun + how.within - now()), how.signal)).over) sure = false;
+            if (!(await settle(id, limit, how.once)).over) sure = false;
             else if (going) found = true;
           }
         }
       }
       if (sure && (found || now() >= wouldShowBy)) return true;
-      if (how.signal?.aborted || now() >= begun + how.within) return false;
-      await pause(wait, how.signal);
+      if (how.once || limit.left() === 0) return false;
+      await pause(wait, limit);
       wait = Math.min(wait * 2, POLL_MAX_MS);
     }
   }
@@ -368,7 +404,7 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
   async function cleanUp(run: AgentRun, how: CleanUp): Promise<boolean> {
     let over = false;
     try {
-      over = run.runId !== null ? (await settle(run.runId, how.within, how.signal)).over : await settleUnnamed(run, how);
+      over = run.runId !== null ? (await settle(run.runId, limitOf(how.within, how.signal), how.once)).over : await settleUnnamed(run, how);
     } catch {
       // Only a logger or a journal that throws gets here. The run stays recorded.
     }
