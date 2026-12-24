@@ -53,14 +53,14 @@ export class NotInvitedError extends AppError {
     super('not_invited', message);
   }
 }
+/** The record was corrected while this process still works with the wrong instance, whose account numbers would be matched to people of the right one. */
+export const INSTANCE_CORRECTED_MESSAGE = 'This site is being moved to the right GitHub address and has to be restarted first. Please try again later.';
+
 /**
  * An account of this GitHub id is on record from before the site recorded which GitHub instance its
  * accounts are from, under another login. It can be this person, renamed, or someone else's account
  * on another instance, so nobody gets in on it until the operator has said that it is this instance.
  */
-/** The record was corrected while this process still works with the wrong instance, whose account numbers would be matched to people of the right one. */
-export const INSTANCE_CORRECTED_MESSAGE = 'This site is being moved to the right GitHub address and has to be restarted first. Please try again later.';
-
 export class AccountNotConfirmedError extends AppError {
   constructor(
     message = 'This site has an account with your GitHub account number on record, under another login and from before it recorded which GitHub instance its accounts are from. It cannot tell whether that account is yours. The operator can confirm it with src/github/confirm-instance.ts (see the README).',
