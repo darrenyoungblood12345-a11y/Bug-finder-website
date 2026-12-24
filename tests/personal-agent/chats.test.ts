@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { CHAT_BUSY_TEXT, NEW_CHAT } from '../../src/chats/index.ts';
 import { NotFoundError, ValidationError } from '../../src/core/errors.ts';
 import type { ModelChatRequest } from '../../src/core/ports.ts';
@@ -50,6 +50,28 @@ describe('chats with the personal agent', () => {
       ['beta-one', 4],
       ['alpha-one', 4],
     ]);
+  });
+
+  it('regression: reads the texts only of what is shown or sent, however long the chat is', async () => {
+    const w = liveWorld();
+    // Without a project of the other mode, whose records would have to be looked for in the texts.
+    vi.spyOn(w.store, 'listProjects').mockImplementation((_userId, mode) => (mode === 'live' ? [w.project] : []));
+    const { agent, personal } = answering(w, () => 'An answer.');
+    const chat = w.store.createChat({ userId: w.alice.id, projectId: null, title: 'Long' });
+    for (let i = 0; i < 180; i++) {
+      const message = { userId: w.alice.id, chatId: chat.id, citations: [], turnId: `t${i}` };
+      w.store.addPersonalAgentMessage({ ...message, role: 'user', content: `q${i}`, source: 'user' });
+      w.store.addPersonalAgentMessage({ ...message, role: 'assistant', content: `a${i}`, source: 'agent' });
+    }
+    const whole = vi.spyOn(w.store, 'listPersonalAgentMessages');
+    const texts = vi.spyOn(w.store, 'getPersonalAgentMessages');
+    const page = personal.page(w.alice.id, chat.id);
+    expect([page.messages[0]!.content, page.messages.at(-1)!.content, page.messages.length, page.stored]).toEqual(['q130', 'a179', 100, 360]);
+    expect(personal.page(w.alice.id, chat.id, page.earlier!).messages[0]!.content).toBe('q80');
+    await personal.ask(w.alice, 'the next question', chat.id);
+    expect(earlier(agent.requests[0])).toEqual(['q177', 'a177', 'q178', 'a178', 'q179', 'a179']);
+    expect(texts.mock.calls.map(([, ids]) => ids.length)).toEqual([100, 100, 6]);
+    expect(whole).not.toHaveBeenCalled();
   });
 
   it('still asks the same one agent of the user, whatever the chat', async () => {

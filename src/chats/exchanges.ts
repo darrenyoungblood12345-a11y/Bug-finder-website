@@ -2,9 +2,9 @@ import type { AssistantMessage } from '../core/types.ts';
 
 /**
  * A chat as exchanges: a question together with its own answers. What is shown at a time, and
- * what is sent along with a question, is cut between exchanges and never inside one, and always
- * from all of a chat's messages: a window of the newest messages can begin between a question and
- * its answer, and then nothing in it tells whose answer that is.
+ * what is sent along with a question, is cut between exchanges and never inside one: a window of
+ * the newest messages can begin between a question and its answer. How they are read from a chat
+ * of any length, a part at a time, is in src/chats/reader.ts.
  */
 
 /** What telling exchanges apart needs to know of a message, in either kind of chat. */
@@ -45,7 +45,8 @@ function certainAnswers<T extends TurnMessage>(messages: T[]): Map<T, T[]> {
 }
 
 /**
- * All messages of a chat, oldest first, as exchanges in the order the questions were asked. A
+ * Messages of a chat, oldest first, as exchanges in the order the questions were asked. They must
+ * be all of the chat's, or all of the turns they are from: then they hold whole exchanges. A
  * question and its answers share a turn id, so an answer that came late, after newer exchanges,
  * still stands with its question. An answer whose question is not stored is an exchange of its
  * own, and so is each message without a turn id of which it is not certain whose it is. With
@@ -80,22 +81,6 @@ export interface ChatPage<T> {
   earlier: string | null;
   /** The same for the page after this one; null when this one ends at the chat's newest message. */
   later: string | null;
-  /** How many messages the chat holds in all. */
+  /** How many messages the chat holds in all, also those that are not shown: deleting it deletes them. */
   stored: number;
-}
-
-/**
- * The page that starts with the exchange of the message `at`; the newest one without `at`, or
- * when the chat has no such message. Every page but that of a short chat is full.
- */
-export function pageOf<T extends { id: string }>(exchanges: T[][], at?: string): Omit<ChatPage<T>, 'stored'> {
-  const newest = Math.max(0, exchanges.length - EXCHANGES_PER_PAGE);
-  const found = at === undefined ? -1 : exchanges.findIndex((exchange) => exchange.some((m) => m.id === at));
-  const start = found === -1 ? newest : Math.min(found, newest);
-  const firstOf = (index: number) => exchanges[index]?.[0]?.id ?? null;
-  return {
-    messages: exchanges.slice(start, start + EXCHANGES_PER_PAGE).flat(),
-    earlier: start === 0 ? null : firstOf(Math.max(0, start - EXCHANGES_PER_PAGE)),
-    later: start === newest ? null : firstOf(start + EXCHANGES_PER_PAGE),
-  };
 }

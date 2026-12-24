@@ -1,11 +1,12 @@
 import { CHAT_BUSY_TEXT, chatForQuestion, createAskingCount, latestChat, ownedChat, requireTitle } from '../chats/index.ts';
 import type { ChatChoice } from '../chats/index.ts';
-import { exchangesOf, pageOf } from '../chats/exchanges.ts';
 import type { ChatPage, TurnMessage } from '../chats/exchanges.ts';
+import { EMPTY_PAGE, first, readChat } from '../chats/reader.ts';
+import type { ChatReader } from '../chats/reader.ts';
 import type { Clock } from '../core/clock.ts';
 import { newId } from '../core/ids.ts';
 import { AgentBusyError, InferenceUnavailableError, NotFoundError, ValidationError } from '../core/errors.ts';
-import type { AgentDirectory, AssistantService, ModelChatResponse, ModelClient, ReviewService, Store } from '../core/ports.ts';
+import type { AgentDirectory, AssistantService, MessageOutline, ModelChatResponse, ModelClient, ReviewService, Store } from '../core/ports.ts';
 import type { AssistantMessage, Chat, Citation, Mode, Project, RunReport, User } from '../core/types.ts';
 import { recordTokenUse, recordUnansweredUse } from '../stats/record.ts';
 import { checkModelCitations, checkOutcomeClaims, markLegacyInputLimitations, markUnverified, withoutCopiedNotes, withoutUnverifiedNote } from './citations.ts';
@@ -41,21 +42,25 @@ export function requireText(value: unknown, what: string): string {
   return text;
 }
 
+/** How many exchanges are looked at for those that are sent along. An answer from before that many questions without one is of no use to the next. */
+const HISTORY_LOOKED_AT = 200;
+
 /**
  * The exchanges of a chat that are sent along with a question: a question and the model or agent
  * answer to that same question, oldest first. Questions that got only outage or records answers
  * are left out, so the chat strictly alternates user/assistant, and so is every message of which
  * it is not certain what it belongs to: an exchange left out misleads the model less than a wrong
- * one. Keeps the last MAX_HISTORY_PAIRS.
+ * one. Keeps the last MAX_HISTORY_PAIRS. `newestFirst` is read only as far as those need, and
+ * `asked` is the turn of the question itself.
  */
-export function completePairs<T extends TurnMessage>(exchanges: T[][]): T[] {
-  return exchanges
-    .flatMap(([question, ...answers]) => {
-      const answer = answers.find((m) => m.source === 'model' || m.source === 'agent');
-      return question?.role === 'user' && answer ? [[question, answer]] : [];
-    })
-    .slice(-MAX_HISTORY_PAIRS)
-    .flat();
+export function completePairs<T extends TurnMessage>(newestFirst: Iterable<T[]>, asked?: string): T[] {
+  const pairs: T[][] = [];
+  for (const [question, ...answers] of first(HISTORY_LOOKED_AT, newestFirst)) {
+    const answer = answers.find((m) => m.source === 'model' || m.source === 'agent');
+    if (question?.role !== 'user' || !answer || (asked !== undefined && question.turnId === asked)) continue;
+    if (pairs.unshift([question, answer]) === MAX_HISTORY_PAIRS) break;
+  }
+  return pairs.flat();
 }
 
 export function mergeCitations(lines: SummaryLine[]): Citation[] {
@@ -134,8 +139,19 @@ export function createAssistantService(deps: {
     return { text: lines.map((l) => l.text).join('\n'), citations: mergeCitations(lines) };
   }
 
-  const exchanges = (userId: string, projectId: string, chatId: string): AssistantMessage[][] =>
-    exchangesOf(store.listAssistantMessages(userId, projectId, { chatId }), !store.keepsLateMessages(userId, chatId));
+  /** One of this user's chats about this project, to be read a part at a time. Null for anything else. */
+  function reader(userId: string, projectId: string, chatId: string): ChatReader | null {
+    const outline = store.chatOutline(userId, projectId, chatId);
+    return outline && readChat(outline, !store.keepsLateMessages(userId, chatId));
+  }
+
+  /** The same messages with their texts. */
+  const withTexts = (userId: string, projectId: string, messages: MessageOutline[]) => store.getAssistantMessages(userId, projectId, messages.map((m) => m.id));
+
+  function pageOf(userId: string, projectId: string, chatId: string, at?: string): ChatPage<AssistantMessage> {
+    const page = reader(userId, projectId, chatId)?.page(at) ?? EMPTY_PAGE;
+    return { ...page, messages: withTexts(userId, projectId, page.messages) };
+  }
 
   /** Chats with a question that is being answered: the answer is stored in the chat, so it is not deleted meanwhile. */
   const asking = createAskingCount();
@@ -161,7 +177,7 @@ export function createAssistantService(deps: {
     const turnId = newId('msg');
     const addAssistant = (content: string, citations: Citation[], source: AssistantMessage['source']) =>
       store.addAssistantMessage({ userId: user.id, projectId, chatId, role: 'assistant', content, citations, source, turnId });
-    const asked = store.addAssistantMessage({ userId: user.id, projectId, chatId, role: 'user', content: text, citations: [], source: 'user', turnId });
+    store.addAssistantMessage({ userId: user.id, projectId, chatId, role: 'user', content: text, citations: [], source: 'user', turnId });
 
     if (mode === 'fixture') {
       const answer = recordsAnswer(user.id, projectId, text);
@@ -202,7 +218,7 @@ export function createAssistantService(deps: {
     const reports = runIds.map((id) => store.getRunReport(user.id, id)).filter((r): r is RunReport => r !== null && r.run.projectId === projectId);
     // Only this chat's earlier exchanges go along: a new chat starts clean.
     // The "not checked" note is for the reader; the model sees its earlier answers as written.
-    const history = completePairs(exchanges(user.id, projectId, chatId).filter(([first]) => first?.id !== asked.id)).map((m) =>
+    const history = withTexts(user.id, projectId, completePairs(reader(user.id, projectId, chatId)?.newestFirst() ?? [], turnId)).map((m) =>
       m.role === 'assistant' ? { ...m, content: withoutUnverifiedNote(m.content) } : m,
     );
     const prompt = buildAssistantPrompt(
@@ -275,12 +291,9 @@ export function createAssistantService(deps: {
     ask,
     history(userId, projectId, chatId) {
       const chat = chatId === undefined ? latestChat(store, userId, projectId) : ownedChat(store, userId, projectId, chatId);
-      return chat ? pageOf(exchanges(userId, projectId, chat.id)).messages : [];
+      return chat ? pageOf(userId, projectId, chat.id).messages : [];
     },
-    page(userId, projectId, chatId, at): ChatPage<AssistantMessage> {
-      const all = ownedChat(store, userId, projectId, chatId) ? exchanges(userId, projectId, chatId) : [];
-      return { ...pageOf(all, at), stored: all.flat().length };
-    },
+    page: pageOf,
     chats(userId, projectId, options) {
       ownedProject(userId, projectId);
       return store.listChats(userId, projectId, options);

@@ -60,7 +60,7 @@ describe('overlapping questions', () => {
     const base = { userId: 'u', projectId: 'p', citations: [], createdAt: '2026-01-01T00:00:00.000Z' };
     const m = (id: string, role: 'user' | 'assistant', source: 'user' | 'model' | 'outage' | 'records', turnId: string | null) => ({ ...base, id, role, source, content: id, turnId });
     const rows = [m('q1', 'user', 'user', 't1'), m('q2', 'user', 'user', 't2'), m('a2', 'assistant', 'model', 't2'), m('o1', 'assistant', 'outage', 't1'), m('r1', 'assistant', 'records', 't1')];
-    expect(completePairs(exchangesOf(rows)).map((r) => r.id)).toEqual(['q2', 'a2']);
+    expect(completePairs(exchangesOf(rows).reverse()).map((r) => r.id)).toEqual(['q2', 'a2']);
     expect(exchangesOf(rows).flat().map((r) => r.id)).toEqual(['q1', 'o1', 'r1', 'q2', 'a2']);
   });
 });
@@ -72,7 +72,7 @@ describe('turns that are not complete', () => {
   it('shows a question whose answer never arrived on its own, and keeps it out of the history', () => {
     const rows = [row('q1', 't1'), row('q2', 't2'), row('a2', 't2'), row('q3', 't3')];
     expect(ids(exchangesOf(rows).flat())).toEqual(['q1', 'q2', 'a2', 'q3']);
-    expect(ids(completePairs(exchangesOf(rows)))).toEqual(['q2', 'a2']);
+    expect(ids(completePairs(exchangesOf(rows).reverse()))).toEqual(['q2', 'a2']);
   });
 
   it('keeps a failed turn from taking the answer of an overlapping one', async () => {
@@ -105,7 +105,7 @@ describe('turns that are not complete', () => {
   it('never puts an answer under another question when its own is not stored, and keeps it out of the history', () => {
     const rows = [row('q2', 't2'), row('a1', 't1'), row('a2', 't2')];
     expect(exchangesOf(rows).map(ids)).toEqual([['q2', 'a2'], ['a1']]);
-    expect(ids(completePairs(exchangesOf(rows)))).toEqual(['q2', 'a2']);
+    expect(ids(completePairs(exchangesOf(rows).reverse()))).toEqual(['q2', 'a2']);
   });
 });
 
@@ -119,7 +119,7 @@ describe('messages stored before turn ids', () => {
     ['an outage between two exchanges', ['q1', 'a1', 'q2', 'o2', 'r2', 'q3', 'a3'], ['q1', 'a1', 'q3', 'a3']],
     ['a list that starts inside an overlap', ['q2', 'a1', 'a2', 'q3', 'a3'], ['q3', 'a3']],
   ])('pairs only what is certain: %s', (_name, stored, expected) => {
-    expect(completePairs(exchangesOf(old(...stored))).map((m) => m.id)).toEqual(expected);
+    expect(completePairs(exchangesOf(old(...stored)).reverse()).map((m) => m.id)).toEqual(expected);
   });
 
   it('sends no pair that only looks like one because older messages were not read', async () => {

@@ -110,10 +110,12 @@ sits beside the per-project assistant (`/projects/:projectId/assistant`) and doe
   messages. A question names its chat or asks for a new one (`src/chats/index.ts`); a chat is
   created with its first question, never before.
   Only the exchanges of that chat go into the prompt. A chat with a question that has no answer
-  yet cannot be deleted. `src/chats/exchanges.ts` groups all messages of a chat into exchanges, a
-  question with its own answers by turn id, before anything is cut: the page shows 50 exchanges at
-  a time with links to the ones before and after (`?at=<message>`), and a pair of which it is not
-  certain that it is one never goes into the prompt.
+  yet cannot be deleted. `src/chats/exchanges.ts` groups messages into exchanges, a question with
+  its own answers by turn id, before anything is cut: the page shows 50 exchanges at a time with
+  links to the ones before and after (`?at=<message>`), and a pair of which it is not certain that
+  it is one never goes into the prompt. `src/chats/reader.ts` reads a chat for that a part at a
+  time, from the message that is asked for, and the texts only of what is shown or sent. So a page
+  and a question take as long in a chat of thousands of questions as in a short one.
   The migration that added the table put each existing conversation into one chat titled "Earlier
   conversation". Table `earlier_chats` says which chat that is, since a title can be edited:
   `POST /agent/ask` and `POST /projects/:projectId/assistant/ask`, which only pages from before
