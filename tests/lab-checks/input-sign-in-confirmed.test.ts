@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
-import { runInputProbe } from '../../lab-probe/probe.mjs';
+import { runInputProbe, type InputAccepted } from '../../lab-probe/probe.mjs';
 import { inputLoggingResult, parseInputProbeOutput } from '../../src/lab/checks/input-logging.ts';
 import type { InputManifest } from '../../src/lab/checks/input-manifest.ts';
 import { submissionsFrom, writeTraffic } from '../../src/lab/traffic.ts';
@@ -55,13 +55,13 @@ function redirect(res: ServerResponse, location: string, cookie?: string): void 
   if (cookie) res.setHeader('Set-Cookie', cookie);
 }
 
-/** Runs the real probe against the app, then judges what it printed. */
-async function check(app: Parameters<typeof serve>[0]) {
+/** Runs the real probe against the app, which answers an entry it takes with `accepted`, then judges what it printed. */
+async function check(app: Parameters<typeof serve>[0], accepted: InputAccepted = { status: 201 }) {
   const { baseUrl, output } = await serve(app);
   const { writers } = fakeWriters();
   const written = await writeTraffic(writers, MANIFEST.inputs, new AbortController().signal);
   if (!written.ok) throw new Error(written.reason);
-  const submissions = submissionsFrom(written.writings);
+  const submissions = submissionsFrom(written.writings, MANIFEST.inputs.map((input) => ({ ...input, accepted })));
   const probe = await runInputProbe({ baseUrl, username: USER, password: PASSWORD, signIn: MANIFEST.signIn, submissions, startupTimeoutMs: 2000, requestTimeoutMs: 2000 });
   // What the Docker executor would read back from the probe container.
   expect(parseInputProbeOutput(JSON.stringify(probe))).toEqual(probe);
@@ -126,7 +126,7 @@ describe('input-logging: a sign-in the lab cannot confirm gives no verdict', () 
       if (req.method === 'POST' && req.path === '/notes') return redirect(res, '/login/?error=1');
     });
     expect(result.outcome).toBe('error');
-    expect(probe.submissions[0]).toEqual({ status: 302, toSignIn: true });
+    expect(probe.submissions[0]).toEqual({ status: 302, toSignIn: true, accepted: false, location: '/login/?error=1' });
   });
 
   it('a working sign-in whose posts are still sent back to the sign-in page', async () => {
@@ -151,7 +151,7 @@ describe('input-logging: a sign-in the lab cannot confirm gives no verdict', () 
         log(`saved note { length: ${req.form.get('body')?.length} }`);
         return redirect(res, '/');
       }
-    });
+    }, { status: 302, location: '/' });
     expect(probe.session).toEqual({ target: 'redirect', withCookies: 200, withoutCookies: 200 });
     expect(probe.control).toEqual({ status: 302, toSignIn: true });
     expect(result.outcome).toBe('pass');
@@ -170,7 +170,7 @@ describe('input-logging: a sign-in the lab cannot confirm gives no verdict', () 
     });
     expect(probe.control).toEqual({ status: 302, toSignIn: true });
     expect(probe.submissions.length).toBeGreaterThan(0);
-    for (const submission of probe.submissions) expect(submission).toEqual({ status: 201, toSignIn: false });
+    for (const submission of probe.submissions) expect(submission).toEqual({ status: 201, toSignIn: false, accepted: true });
     expect(result.outcome).toBe('pass');
   });
 

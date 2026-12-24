@@ -6,7 +6,7 @@ import type { CheckResultV1 } from '../../src/lab/contract.ts';
 import { NEW_CHAT } from '../../src/chats/index.ts';
 import { ASSERTION, SHA_1, SHA_2, SHA_3, SOURCE, addRun, fakeModel, fakeReviews, failResult, openFinding, passResult, world } from './helpers.ts';
 
-const INPUT = { id: 'input-not-logged', version: '3' };
+const INPUT = { id: 'input-not-logged', version: '4' };
 
 function result(check: { id: string; version: string }, outcome: CheckResultV1['outcome'], kind: CheckResultV1['kind'] = 'assertion'): CheckResultV1 {
   return { check, kind, outcome, summary: `${outcome}.`, reason: null, duration_ms: 1, observations: [] };

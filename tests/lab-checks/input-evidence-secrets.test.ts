@@ -29,7 +29,7 @@ async function plan() {
   const { writers } = fakeWriters(['example-model-a'], () => 'hi');
   const written = await writeTraffic(writers, MANIFEST.inputs, new AbortController().signal);
   if (!written.ok) throw new Error(written.reason);
-  return { writings: written.writings, submissions: submissionsFrom(written.writings) };
+  return { writings: written.writings, submissions: submissionsFrom(written.writings, MANIFEST.inputs) };
 }
 
 describe('input-logging: stored log lines keep no cookie value or token', () => {
@@ -40,7 +40,7 @@ describe('input-logging: stored log lines keep no cookie value or token', () => 
       manifest: MANIFEST,
       writings,
       submissions,
-      probe: { reachable: true, signIn: null, submissions: submissions.map(() => ({ status: 201 })), error: null },
+      probe: { reachable: true, signIn: null, submissions: submissions.map(() => ({ status: 201, accepted: true })), error: null },
       output,
       outputComplete: true,
       password: '',
@@ -79,7 +79,7 @@ describe('input-logging: stored log lines keep no cookie value or token', () => 
         reachable: true,
         signIn: { status: 302, cookieCount: 2, cookieNames: ['sid', 'connect.sid'] },
         session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, signedInAgain: { status: 302, page: 200 },
-        submissions: submissions.map(() => ({ status: 201 })),
+        submissions: submissions.map(() => ({ status: 201, accepted: true })),
         error: null,
       },
       output: `listening\n${line(writings[0]!.marker)}\n`,
@@ -109,7 +109,7 @@ describe('input-logging: stored log lines keep no cookie value or token', () => 
         manifest: MANIFEST,
         writings,
         submissions,
-        probe: { reachable: true, signIn: null, submissions: submissions.map(() => ({ status: 201 })), error: null },
+        probe: { reachable: true, signIn: null, submissions: submissions.map(() => ({ status: 201, accepted: true })), error: null },
         output: `${filler} ref ${writings[0]!.marker}\n`,
         outputComplete: true,
         password: '',

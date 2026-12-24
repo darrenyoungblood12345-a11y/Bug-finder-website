@@ -71,7 +71,8 @@ describe('an input-logging result on the run page', () => {
     const observation = { title: 'field', status: 'satisfied', severity: 'low', expected: '', observed: '', location: { type: 'scenario', scenario: 'input', step: 'submit' }, remediation: null, evidence: [] } as unknown as ObservationWithEvidence;
     expect(observationBlock(observation, '2', true).toString()).toContain('Unreliable negative evidence');
     expect(observationBlock({ ...observation, status: 'violated' }, '2', true).toString()).not.toContain('Unreliable negative evidence');
-    expect(observationBlock(observation, '3').toString()).not.toContain('Unreliable negative evidence');
+    expect(observationBlock(observation, '3', true).toString()).toContain('cannot establish that input the app processes stays out of the captured output');
+    expect(observationBlock(observation, '4').toString()).not.toContain('Unreliable negative evidence');
   });
   function page(checkId: string, version: string): string {
     const report = {
@@ -84,13 +85,14 @@ describe('an input-logging result on the run page', () => {
   const NOTE = 'Not finding them is evidence about those entries, not proof about all user input.';
 
   it('warns about unreliable historical passes even when no finding exists, while preserving the stored result', () => {
-    for (const version of ['1', '2']) {
+    for (const version of ['1', '2', '3']) {
       const result = page(CHECK_INPUT_NOT_LOGGED.id, version);
       expect(result).toContain('Historical warning');
       expect(result).toContain('unreliable');
       expect(result).toContain('Observed violations remain valid.');
       expect(result).not.toContain(NOTE);
       expect(result).toContain('Stored words.');
+      expect(result.includes('could count a test entry that the app had rejected')).toBe(version === '3');
       expect(result).toContain('Pass');
       expect(result).toContain('<h3>Generated input not in captured output</h3>');
     }

@@ -366,7 +366,7 @@ report as one block of Markdown to paste into a chat, an issue or a document.
 | Id | Kind | What it does |
 |---|---|---|
 | `session-cookie-httponly@1` | assertion (runs the app) | Starts the app from the snapshot, signs in with a synthetic account (`POST /login`), and checks that every cookie set by the sign-in response carries `HttpOnly`. It gives a verdict only when the sign-in is confirmed: the page the sign-in redirects to (else `/`) must accept the request with those cookies and turn it away (redirect, 401 or 403) without them, and also with the cookies of a second sign-in made with a wrong password. After that the right password must open the page once more, so that a locked account is not read as a refused password. Otherwise the result is an error, never a pass. Cookie values are never stored. |
-| `input-not-logged@3` | assertion (runs the app, needs local models) | Local models play four kinds of users (new user, power user, messy paste, other language) and write text for every form field declared in `bugfinder.json`. The lab signs in with a synthetic account, posts that text with a unique marker in each entry, and fails the check if a marker or the sign-in password appears in the app's stdout or stderr. The text of an entry found without its marker gives no verdict. A pass is evidence about these entries only, not proof about all user input. |
+| `input-not-logged@4` | assertion (runs the app, needs local models) | Local models play four kinds of users (new user, power user, messy paste, other language) and write text for every form field declared in `bugfinder.json`. The lab signs in with a synthetic account, posts that text with a unique marker in each entry, and fails the check if a marker or the sign-in password appears in the app's stdout or stderr. The text of an entry found without its marker gives no verdict, and neither does an entry that the app did not answer the way `bugfinder.json` declares for one it takes. A pass is evidence about these entries only, not proof about all user input. |
 | `cookie-flags-source@1` | source review (rule based) | Reads JavaScript and TypeScript files and flags places where a cookie appears to be set without `HttpOnly`. |
 | `model-source-review@1` | source review (local model) | Asks the local model for concerns, and keeps only those whose file and line match the real source. |
 
@@ -377,7 +377,10 @@ shows that the item was looked at. These do not, and a comparison calls them "no
 
 - a result of version 1 or 2 of `input-not-logged`, which could report a field satisfied after a
   sign-in redirect that the app had not completed (version 1 also on output that was cut off);
-- a result of version 3 that looked only for the markers of an entry and not for its text;
+- a result of version 3 for a form field: it counted every success or redirect, other than one to the
+  sign-in, as an entry the app had taken, also the form shown again with an error. What version 3
+  says of the sign-in password still counts;
+- a result that looked only for the markers of an entry and not for its text;
 - a pass of the first releases of `session-cookie-httponly@1`, which did not confirm the sign-in;
 - a source review that does not say which files it read, or that did not read the file.
 
@@ -389,9 +392,9 @@ results reported still count.
 
 Results keep the words of the lab version that ran the check. Where an older version of
 `input-not-logged` said more than it had looked for, pages and exports show a sentence written
-from the stored evidence instead. An older worker refuses version 3 jobs, so the website offers
+from the stored evidence instead. An older worker refuses version 4 jobs, so the website offers
 this check only once the worker is updated too (see "Upgrade order" under the job contract).
-Results of version 1 and 2 jobs that finish after the website was updated are still stored, under
+Results of version 1 to 3 jobs that finish after the website was updated are still stored, under
 their own version and with its limits. For disposable demo data, a fresh `DATA_DIR` and new
 reviews are simpler; that does not delete the old data.
 
@@ -408,7 +411,20 @@ unsupported.
 {
   "version": 1,
   "signIn": { "path": "/login", "usernameField": "username", "passwordField": "password" },
-  "inputs": [{ "path": "/notes", "label": "New note", "fields": ["title", "body"] }]
+  "inputs": [
+    {
+      "path": "/notes",
+      "label": "New note",
+      "fields": ["title", "body"],
+      "accepted": { "status": 303, "location": "/notes" }
+    },
+    {
+      "path": "/contact",
+      "fields": ["message"],
+      "fixed": { "email": "lab@example.com" },
+      "accepted": { "status": 200, "text": "<h1>Thank you for your message</h1>" }
+    }
+  ]
 }
 ```
 
@@ -421,12 +437,35 @@ unsupported.
   signed-in post got a success status). After the inputs the lab signs in with a wrong password,
   which must be turned away in the same way, and with the right one again, which must be accepted.
   Up to four of these posts are made, with the text `lab control request` and a number in every
-  field; a route stores those it accepts. Otherwise the check has no verdict, since the posts may
-  never have been processed.
+  field of `fields`, and the values of `fixed`; a route stores those it accepts. Otherwise the check
+  has no verdict, since the posts may never have been processed.
 - Paths are same-origin paths such as `/notes`: no host, query, `.` or `..`. At most 5 inputs
   and 8 fields in all. Field names `__proto__`, `constructor` and `prototype` are refused.
   Every input is posted as a form (`application/x-www-form-urlencoded`) with the session
   cookies from the sign-in, once per kind of user.
+- `accepted` is what the app answers when it takes an entry. A form that refuses an entry is often
+  shown again with a success status, or redirects back with an error, and what an app does with an
+  entry it refused says nothing about one it takes. So a field passes only when every entry of it was
+  answered this way. Without `accepted`, or with another answer, a run without a leak has no verdict,
+  and its reason says what the app answered and what to add to `bugfinder.json`. A leak fails the
+  check either way.
+  - `status` is a number from 200 to 399.
+  - `location` is needed for a redirect (300 to 399): the path and query it leads to, compared
+    exactly. A `*` stands for an id, without `/`, `?` or `&` in it: `/notes/*`. An id has a digit in
+    it, or is new for each entry and as long as the others (`aBcDeFgH`). So `/notes/*` does not cover
+    a page such as `/notes/new` or `/notes/error`, where an app may send an entry it refused. A
+    redirect to another host never counts.
+  - `text` is needed for status 200, and may be given for other success statuses: a text that only
+    the page after a taken entry shows, exactly as it is in the HTML, with a letter or a digit in it.
+    The lab looks for it in the first 256 KB of the page and keeps nothing of the page. Choose one
+    that nobody would type in the form, for example with its HTML tag: a form shown again repeats
+    what was typed, so a text that is also in an entry or a `fixed` value gives no verdict.
+  - An app that answers a refused entry in just the same way, or with another number where the `*`
+    is, cannot be told apart from one that took it.
+- `fixed` is for fields that need a certain form, such as an email address, a number or a choice: the
+  lab sends the value you give, as it is, and does not test that field. At most 10 for each input, each
+  a text in quotes of at most 200 characters, and none that `fields` lists too. Use made-up values:
+  they are in your repository.
 - Every declared route must answer with a success or a redirect, other than a redirect to the
   sign-in path. If one does not and nothing leaked, the check has no verdict. A model that
   fails or writes nothing also ends the check with no verdict, instead of testing with less

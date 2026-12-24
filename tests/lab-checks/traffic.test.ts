@@ -46,10 +46,22 @@ describe('writing traffic with local models', () => {
     const { writers } = fakeWriters(['example-model-a']);
     const outcome = await writeTraffic(writers, INPUTS, signal());
     if (!outcome.ok) throw new Error(outcome.reason);
-    const submissions = submissionsFrom(outcome.writings);
+    const submissions = submissionsFrom(outcome.writings, INPUTS);
     expect(submissions).toHaveLength(USER_TYPES.length * INPUTS.length);
     expect(submissions[0]).toEqual({ path: '/notes', fields: { title: outcome.writings[0]!.value, body: outcome.writings[1]!.value } });
     expect(submissions[1]).toEqual({ path: '/feedback', fields: { message: outcome.writings[2]!.value } });
+  });
+
+  it('gives each post the fixed fields and the accepted answer that its input declares, and writes no text for a fixed field', async () => {
+    const own = { fixed: { email: 'lab@example.com' }, accepted: { status: 303, location: '/notes' } };
+    const inputs = [{ ...INPUTS[0]!, ...own }, INPUTS[1]!];
+    const { writers, calls } = fakeWriters(['example-model-a']);
+    const outcome = await writeTraffic(writers, inputs, signal());
+    if (!outcome.ok) throw new Error(outcome.reason);
+    const submissions = submissionsFrom(outcome.writings, inputs);
+    expect(submissions.filter((s) => s.path === '/notes').map(({ fixed, accepted }) => ({ fixed, accepted }))).toEqual(USER_TYPES.map(() => own));
+    expect(submissions.filter((s) => s.path === '/feedback').every((s) => !('fixed' in s) && !('accepted' in s))).toBe(true);
+    expect(calls.map((c) => c.field)).not.toContain('email');
   });
 
   it('stops with a reason naming the model when one fails, instead of testing with less traffic', async () => {

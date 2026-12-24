@@ -10,7 +10,7 @@ function skippedResult(): CheckResultV1 {
 }
 
 function inputPass(): CheckResultV1 {
-  return { check: { id: 'input-not-logged', version: '3' }, kind: 'assertion', outcome: 'pass', summary: 'Nothing was logged.', reason: null, duration_ms: 1, observations: [] };
+  return { check: { id: 'input-not-logged', version: '4' }, kind: 'assertion', outcome: 'pass', summary: 'Nothing was logged.', reason: null, duration_ms: 1, observations: [] };
 }
 
 async function answer(w: World, reply: string) {

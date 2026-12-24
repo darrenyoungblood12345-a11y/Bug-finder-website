@@ -114,7 +114,7 @@ describe('checks keep no secret from app output or source', () => {
     const { writers } = fakeWriters(['example-model-a'], (r) => `A ${r.field}`);
     const outcome = await writeTraffic(writers, manifest.inputs, new AbortController().signal);
     if (!outcome.ok) throw new Error(outcome.reason);
-    return { manifest, writings: outcome.writings, submissions: submissionsFrom(outcome.writings) };
+    return { manifest, writings: outcome.writings, submissions: submissionsFrom(outcome.writings, manifest.inputs) };
   }
 
   it('input-logging: a startup tail is redacted', async () => {
@@ -139,7 +139,7 @@ describe('checks keep no secret from app output or source', () => {
     const leaked = p.writings.map((w) => `POST /notes title=${w.value} session=hunter2-db-pass`).join('\n');
     const result = inputLoggingResult({
       ...p,
-      probe: { reachable: true, signIn: { status: 302, cookieCount: 1 }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, signedInAgain: { status: 302, page: 200 }, submissions: p.submissions.map(() => ({ status: 303 })), error: null },
+      probe: { reachable: true, signIn: { status: 302, cookieCount: 1 }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, signedInAgain: { status: 302, page: 200 }, submissions: p.submissions.map(() => ({ status: 303, accepted: true })), error: null },
       output: `listening\n${leaked}\n`,
       outputComplete: true,
       password: 'SyntheticPassword-0123456789abcd',

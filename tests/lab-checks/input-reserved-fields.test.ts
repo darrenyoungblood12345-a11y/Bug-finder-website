@@ -38,7 +38,7 @@ describe('input-logging: reserved form field names', () => {
     const { writers } = fakeWriters(['example-model-a']);
     const written = await writeTraffic(writers, manifest.inputs, new AbortController().signal);
     if (!written.ok) throw new Error(written.reason);
-    const [first] = submissionsFrom(written.writings);
+    const [first] = submissionsFrom(written.writings, manifest.inputs);
     expect(Object.keys(first!.fields)).toEqual(['__proto__', 'body']);
     expect(JSON.stringify(first)).toContain('"__proto__":');
   });
@@ -58,7 +58,7 @@ describe('input-logging: reserved form field names', () => {
     const result = inputLoggingResult({
       manifest,
       writings: written.writings,
-      submissions: submissionsFrom(written.writings),
+      submissions: submissionsFrom(written.writings, manifest.inputs),
       probe,
       output: '',
       outputComplete: true,

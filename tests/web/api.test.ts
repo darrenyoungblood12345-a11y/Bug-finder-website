@@ -31,7 +31,7 @@ describe('JSON API', () => {
     expect((await blake.get(url)).status).toBe(404);
   });
 
-  it.each(['1', '2', '3'])('labels mixed input observations for v%s without changing stored data', async (version) => {
+  it.each(['1', '2', '3', '4'])('labels mixed input observations for v%s without changing stored data', async (version) => {
     const world = makeWorld();
     const alex = await signIn(world.app);
     const projectId = await addProject(alex, SHOP.id);
@@ -45,14 +45,14 @@ describe('JSON API', () => {
     const result = response.json().checks.find((c: { checkId: string }) => c.checkId === 'input-not-logged');
     expect(result.outcome).toBe('fail');
     expect(result.summary).toBe(mixed.summary);
-    expect(result.reliability).toBe(version === '3' ? 'normal' : 'unreliable_legacy_negative_evidence');
-    expect(result.reliabilityWarning).toEqual(version === '3' ? null : expect.stringContaining('satisfied'));
-    expect(result.observations.map((o: { reliable: boolean }) => o.reliable)).toEqual([true, version === '3']);
+    expect(result.reliability).toBe(version === '4' ? 'normal' : 'unreliable_legacy_negative_evidence');
+    expect(result.reliabilityWarning).toEqual(version === '4' ? null : expect.stringContaining('satisfied'));
+    expect(result.observations.map((o: { reliable: boolean }) => o.reliable)).toEqual([true, version === '4']);
     const blake = await signIn(world.app, 'fixture-blake');
     expect((await blake.get(`/api/v1/runs/${run}`)).status).toBe(404);
   });
 
-  it.each(['1', '2', '3'])('adds reliability to stored input pass version %s without altering the report', async (version) => {
+  it.each(['1', '2', '3', '4'])('adds reliability to stored input pass version %s without altering the report', async (version) => {
     const world = makeWorld();
     const alex = await signIn(world.app);
     const projectId = await addProject(alex, SHOP.id);
@@ -67,7 +67,7 @@ describe('JSON API', () => {
     const result = report.checks.find((c: { checkId: string }) => c.checkId === 'input-not-logged');
     expect(result.outcome).toBe('pass');
     expect(result.observations).toEqual([]);
-    expect(result.reliability).toEqual(version === '3' ? 'normal' : 'unreliable_legacy_pass');
+    expect(result.reliability).toEqual(version === '4' ? 'normal' : 'unreliable_legacy_pass');
   });
 
   it('never shows what the lab recognizes a flagged line by, on a page, in an export or through the API', async () => {

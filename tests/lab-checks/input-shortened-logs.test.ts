@@ -12,7 +12,7 @@ import { submissionsFrom, writeTraffic } from '../../src/lab/traffic.ts';
 import { expectValidResult } from './helpers.ts';
 import { fakeWriters } from './traffic-helpers.ts';
 
-const MANIFEST: InputManifest = { signIn: null, inputs: [{ path: '/notes', label: 'New note', fields: ['title', 'body'] }] };
+const MANIFEST: InputManifest = { signIn: null, inputs: [{ path: '/notes', label: 'New note', fields: ['title', 'body'], accepted: { status: 303, location: '/' } }] };
 /** Long enough that the full marker at the end falls well past the first 60 characters. */
 const TEXT = (field: string, model: string, userType: string) => `${field} ${userType} reminder: bring the projector and the long cable for the meeting on Thursday, says ${model}`;
 
@@ -46,7 +46,7 @@ async function run(logLine: (body: string) => string | null) {
   const { writers } = fakeWriters(['example-model-a'], (r, model) => TEXT(r.field, model, r.userType.id));
   const written = await writeTraffic(writers, MANIFEST.inputs, new AbortController().signal);
   if (!written.ok) throw new Error(written.reason);
-  const submissions = submissionsFrom(written.writings);
+  const submissions = submissionsFrom(written.writings, MANIFEST.inputs);
   const probe = await runInputProbe({ baseUrl, username: 'u', password: '', signIn: null, submissions, startupTimeoutMs: 2000, requestTimeoutMs: 2000 });
   const output = `listening\n${lines.join('\n')}\n`;
   const result = inputLoggingResult({ manifest: MANIFEST, writings: written.writings, submissions, probe, output, outputComplete: true, password: '', startupTimeoutMs: 2000, durationMs: 5 });
@@ -127,8 +127,8 @@ describe('input-logging: an app that shortens or changes what it logs', () => {
   ])('regression: gives no pass when an app logs only %s', async (_, part) => {
     const written = await writeTraffic(fakeWriters(['m'], (r) => `${r.userType.id} asks for a "table" at the café by the river + 4 chairs, 50% off`).writers, MANIFEST.inputs, new AbortController().signal);
     if (!written.ok) throw new Error(written.reason);
-    const submissions = submissionsFrom(written.writings);
-    const probe = { reachable: true, signIn: null, submissions: submissions.map(() => ({ status: 303 })), error: null };
+    const submissions = submissionsFrom(written.writings, MANIFEST.inputs);
+    const probe = { reachable: true, signIn: null, submissions: submissions.map(() => ({ status: 303, accepted: true })), error: null };
     const judge = (output: string) => inputLoggingResult({ manifest: MANIFEST, writings: written.writings, submissions, probe, output, outputComplete: true, password: '', startupTimeoutMs: 1, durationMs: 1 });
     const result = judge(`listening\nsaved ${part(written.writings[0]!.text)}\n`);
     expect(result).toMatchObject({ outcome: 'error', observations: [] });
@@ -151,8 +151,8 @@ describe('regression: a text of a word or two', () => {
     return written.writings;
   };
   const judge = (entries: Awaited<ReturnType<typeof writings>>, output: string) => {
-    const submissions = submissionsFrom(entries);
-    const probe = { reachable: true, signIn: null, submissions: submissions.map(() => ({ status: 303 })), error: null };
+    const submissions = submissionsFrom(entries, MANIFEST.inputs);
+    const probe = { reachable: true, signIn: null, submissions: submissions.map(() => ({ status: 303, accepted: true })), error: null };
     const result = inputLoggingResult({ manifest: MANIFEST, writings: entries, submissions, probe, output, outputComplete: true, password: '', startupTimeoutMs: 1, durationMs: 1 });
     expectValidResult(result);
     return result;

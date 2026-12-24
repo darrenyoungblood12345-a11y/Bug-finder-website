@@ -2,8 +2,9 @@
 // container as `node probe.mjs <baseUrl>` with the credentials in the environment.
 // It reports facts about the sign-in response. Cookie values never leave this module.
 // With `--inputs <plan.json>` it signs in as the repository declared and posts the lab's
-// submissions instead, reporting status codes only. Either way it is done, with whatever it has,
-// by LAB_PROBE_ENDS_AT (milliseconds since the epoch) when that is set.
+// submissions instead, reporting status codes, whether each answer was the one the repository declared
+// for an accepted entry, and where a redirect led. Either way it is done, with whatever it has, by
+// LAB_PROBE_ENDS_AT (milliseconds since the epoch) when that is set.
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
@@ -106,8 +107,12 @@ function createPace({ endsAt, requests, requestTimeoutMs, signal }) {
         ranOut = true;
         throw new Error('no time was left for this request');
       }
+      const ends = requestSignal(limitMs, signal);
       try {
-        return await send(requestSignal(limitMs, signal));
+        const answer = await send(ends);
+        // Answered, but the page was not read to its end (see pageShows).
+        if (cut && ends.reason?.name === 'TimeoutError') ranOut = true;
+        return answer;
       } catch (err) {
         if (cut && err?.name === 'TimeoutError') ranOut = true;
         throw err;
@@ -409,7 +414,11 @@ const ROUTE_SEGMENT = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/;
 const FIELD_NAME = /^[A-Za-z_][A-Za-z0-9_.-]{0,39}$/;
 const MAX_SUBMISSIONS = 40;
 const MAX_FIELDS = 5;
+const MAX_FIXED_FIELDS = 10;
 const MAX_VALUE = 1000;
+/** Of a declared "location" and "text", and of a redirect target that is reported. */
+const MAX_LOCATION = 200;
+const MAX_ACCEPTED_TEXT = 200;
 
 /**
  * A same-origin path such as "/notes" or "/a/b/": length first, then each segment on its own, so
@@ -427,6 +436,19 @@ const RESERVED_FIELDS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function isField(value) {
   return typeof value === 'string' && FIELD_NAME.test(value) && !RESERVED_FIELDS.has(value);
+}
+
+function isTextUpTo(max, value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= max;
+}
+
+/** The answer that shows an entry was taken: a redirect by where it leads, a page by a text on it. */
+function isAcceptedAnswer(value) {
+  if (!value || typeof value !== 'object') return false;
+  const { status, location, text } = value;
+  if (!Number.isInteger(status) || status < 200 || status > 399) return false;
+  if (status >= 300) return isTextUpTo(MAX_LOCATION, location) && location.startsWith('/') && text === undefined;
+  return location === undefined && (text === undefined ? status !== 200 : isTextUpTo(MAX_ACCEPTED_TEXT, text));
 }
 
 /** Checks the plan the lab wrote. Returns a description of the first problem, or null. */
@@ -447,6 +469,12 @@ export function inputPlanProblem(plan) {
     for (const [name, value] of entries) {
       if (!isField(name) || typeof value !== 'string' || value.length > MAX_VALUE) return 'a submission has an invalid field';
     }
+    const { fixed = {}, accepted } = submission;
+    if (!fixed || typeof fixed !== 'object' || Array.isArray(fixed) || Object.keys(fixed).length > MAX_FIXED_FIELDS) return 'a submission has invalid fixed fields';
+    for (const [name, value] of Object.entries(fixed)) {
+      if (!isField(name) || Object.hasOwn(fields, name) || typeof value !== 'string' || value.length > MAX_VALUE) return 'a submission has an invalid fixed field';
+    }
+    if (accepted !== undefined && !isAcceptedAnswer(accepted)) return 'a submission has an invalid accepted answer';
   }
   return null;
 }
@@ -474,27 +502,184 @@ function cookieHeader(jar) {
   return Array.from(jar, ([name, value]) => `${name}=${value}`).join('; ');
 }
 
+/** Of a text as it is in HTML, the text a reader sees: `We&#39;ll reply` is "We'll reply". */
+function withoutHtmlEscapes(text) {
+  const named = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+  return text.replace(/&(?:#(\d{1,6})|#x([0-9a-f]{1,5})|(amp|lt|gt|quot|apos));/gi, (_escape, decimal, hex, name) =>
+    name ? named[name.toLowerCase()] : String.fromCodePoint(decimal ? Number(decimal) : Number.parseInt(hex, 16)),
+  );
+}
+
+/**
+ * Whether the lab itself sends `text`, in an entry or a fixed value. A form that refuses an entry is
+ * often shown again with what was typed in it, or above a list of earlier entries: such a text is
+ * then on the page whether the app took the entry or not.
+ */
+export function sendsText(submissions, text) {
+  const wanted = [text, withoutHtmlEscapes(text)];
+  return submissions.some(({ fixed, fields }) => [fixed ?? {}, fields].flatMap(Object.values).some((value) => wanted.some((part) => value.includes(part))));
+}
+
+/** The most of a page that is read to look for the declared text. */
+const MAX_PAGE_BYTES = 256 * 1024;
+
+/**
+ * Whether the start of a page has `text` in it, as the app sent it. Reading stops there, at
+ * MAX_PAGE_BYTES or when the request's time is over, and nothing of the page is kept or reported.
+ */
+async function pageShows(response, text) {
+  const decoder = new TextDecoder();
+  let left = MAX_PAGE_BYTES;
+  let end = '';
+  try {
+    for await (const chunk of response.body ?? []) {
+      const read = end + decoder.decode(chunk.subarray(0, left), { stream: true });
+      if (read.includes(text)) return true;
+      left -= chunk.length;
+      if (left <= 0) return false;
+      // The text can begin in one chunk and end in the next.
+      end = read.slice(Math.max(0, read.length - text.length + 1));
+    }
+  } catch {
+    // Cut off: the text was not seen.
+  }
+  return false;
+}
+
 /**
  * Posts a form with the cookies in `jar` (none when it is null), keeping what the app sets.
  * `onSend` is called right before the request is made, and not when there was no time for it.
+ * `shown`: whether the page has the text of `accepted`, looked for within the time of the request.
  */
-async function postForm(base, routePath, fields, jar, pace, onSend) {
+async function postForm(base, routePath, fields, jar, pace, { onSend, accepted: declared } = {}) {
   const headers = { 'Content-Type': 'application/x-www-form-urlencoded' };
   if (jar && jar.size > 0) headers.Cookie = cookieHeader(jar);
-  const response = await pace.request((requestEnds) => {
+  let shown = false;
+  const response = await pace.request(async (requestEnds) => {
     onSend?.();
-    return fetch(new URL(routePath, base), {
+    const answer = await fetch(new URL(routePath, base), {
       method: 'POST',
       redirect: 'manual',
       headers,
       body: new URLSearchParams(fields).toString(),
       signal: requestEnds,
     });
+    if (declared?.text !== undefined && answer.status === declared.status) shown = await pageShows(answer, declared.text);
+    return answer;
   });
   if (jar) keepCookies(jar, response);
   const location = response.headers.get('location');
   await discardBody(response);
-  return { status: response.status, location };
+  return { status: response.status, location, shown };
+}
+
+/** Longer than any address a form leads to: a longer one matches nothing. */
+const MAX_TARGET = 2048;
+
+/**
+ * Path and query of the page a redirect leads to. Null for anything that is not a redirect within
+ * the app: another host, or the same one under https, has not shown that the app took the post.
+ */
+function redirectTarget(base, requestPath, status, location) {
+  if (status < 300 || status > 399 || !location) return null;
+  try {
+    const url = new URL(location, new URL(requestPath, base));
+    const target = url.pathname + url.search;
+    return url.origin === base.origin && url.protocol === base.protocol && target.length <= MAX_TARGET ? target : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * What each "*" of `pattern` stands for in `target`: one or more characters other than "/", "?" and
+ * "&". Null when `target` is not `pattern`. Every part between two stars is taken at the first place
+ * it fits, which leaves the most room for the rest, so no place is tried twice: at most pattern
+ * times target steps, both of bounded length.
+ */
+export function matchLocation(pattern, target) {
+  const [start, ...parts] = pattern.split('*');
+  if (parts.length === 0) return target === pattern ? [] : null;
+  if (!target.startsWith(start)) return null;
+  const stars = [];
+  let at = start.length;
+  for (const [i, part] of parts.entries()) {
+    const last = i === parts.length - 1;
+    const from = at;
+    do {
+      if (at >= target.length || '/?&'.includes(target[at])) return null;
+      at++;
+      // What follows the last star has to reach the end.
+    } while (!target.startsWith(part, at) || (last && at + part.length < target.length));
+    stars.push(target.slice(from, at));
+    at += part.length;
+  }
+  return at === target.length ? stars : null;
+}
+
+/**
+ * Whether `text`, a part of the address one entry led to, is an id. Many apps send an entry they
+ * refused to a page such as "/notes/new", which "/notes/*" must not take for a note. So it needs a
+ * digit, other than those of a percent-encoded character, or it is new for this entry and as long as
+ * what the other entries got there (`others`), as random letters are. Numbers alone say nothing of
+ * a word that happens to be as long.
+ */
+export function isId(text, others) {
+  if (/\d/.test(text.replace(/%[0-9a-f]{2}/gi, ''))) return true;
+  return !others.includes(text) && others.every((other) => other.length === text.length) && others.some((other) => /[a-z]/i.test(other));
+}
+
+/**
+ * For each of `targets`, where the answers to the entries of one input led, whether it is `pattern`
+ * with an id for every "*". Null stands for an answer that led nowhere.
+ */
+export function matchLocations(pattern, targets) {
+  const matches = targets.map((target) => (target === null ? null : matchLocation(pattern, target)));
+  return matches.map((stars, own) => stars !== null && stars.every((text, i) => isId(text, matches.flatMap((other, at) => (at === own || other === null ? [] : [other[i]])))));
+}
+
+/** What is reported of a redirect target: only the plain characters of an address, and only a short one. */
+const PLAIN_TARGET = /^\/[A-Za-z0-9/?&=._~%+:,@-]*$/;
+
+/** A shorter part of a cookie's value can be in an address by chance. */
+const MIN_SECRET = 8;
+
+function percentDecoded(text) {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
+}
+
+/** Whether an address has one of `secrets` in it, or a part of one: a signed cookie is an id and its signature. */
+function holdsSecret(target, secrets) {
+  const address = percentDecoded(target);
+  return secrets
+    .map(percentDecoded)
+    .flatMap((secret) => [secret, ...secret.split(/[^A-Za-z0-9_-]+/)])
+    .some((part) => part.length >= MIN_SECRET && address.includes(part));
+}
+
+/**
+ * What the lab learns of the answers to the submissions: never a text of a page, nor an address with
+ * a value of the session in it. They are judged together, since what is an id shows only next to
+ * the answers to the other entries of the same input.
+ */
+function submissionReports(base, signInPath, answers) {
+  return answers.map((answer) => {
+    const { submission, status, location, shown, target, secret } = answer;
+    if (status === 0) return { status, toSignIn: false };
+    const report = { status, toSignIn: redirectsTo(base, submission.path, signInPath, status, location) };
+    const declared = submission.accepted;
+    if (declared?.location !== undefined) {
+      const same = answers.filter((other) => other.submission.path === submission.path && other.submission.accepted?.location === declared.location);
+      const matched = matchLocations(declared.location, same.map((other) => (other.status === declared.status ? other.target : null)));
+      report.accepted = matched[same.indexOf(answer)];
+    } else if (declared) report.accepted = status === declared.status && (declared.text === undefined || shown);
+    if (target !== null && !secret && target.length <= MAX_LOCATION && PLAIN_TARGET.test(target)) report.location = target;
+    return report;
+  });
 }
 
 /**
@@ -518,7 +703,8 @@ const CONTROL_VALUE = 'lab control request';
  * `number` is part of the value: an app may refuse the same entry twice.
  */
 async function controlPost(base, signInPath, submission, number, jar, pace) {
-  const fields = Object.fromEntries(Object.keys(submission.fields).map((name) => [name, `${CONTROL_VALUE} ${number}`]));
+  // With the fixed values a real entry gets, so that an app that needs them does not refuse the control for lacking them.
+  const fields = { ...submission.fixed, ...Object.fromEntries(Object.keys(submission.fields).map((name) => [name, `${CONTROL_VALUE} ${number}`])) };
   try {
     const answered = await postForm(base, submission.path, fields, jar, pace);
     return { status: answered.status, toSignIn: redirectsTo(base, submission.path, signInPath, answered.status, answered.location) };
@@ -538,12 +724,14 @@ function accepted(status) {
 /**
  * Signs in as declared (when the app has a sign-in), confirms the session, then posts every
  * submission as a form with the session cookies the app set, and last signs in with a wrong
- * password and with the right one again as controls. Reports status codes and whether a response redirected to the sign-in
- * only: no cookie, body or value text.
+ * password and with the right one again as controls. Reports status codes, whether a response redirected to the
+ * sign-in, and for a submission whether its answer was the declared one and the path a redirect led to: no
+ * cookie, body or value text.
  *
  * @param {{ baseUrl: string, username: string, password: string,
  *   signIn: { path: string, usernameField: string, passwordField: string } | null,
- *   submissions: Array<{ path: string, fields: Record<string, string> }>,
+ *   submissions: Array<{ path: string, fields: Record<string, string>, fixed?: Record<string, string>,
+ *     accepted?: { status: number, location?: string, text?: string } }>,
  *   startupTimeoutMs?: number, requestTimeoutMs?: number, endsAt?: number, signal?: AbortSignal,
  *   onSignIn?: () => void }} options
  */
@@ -588,7 +776,7 @@ export async function runInputProbe({ baseUrl, username, password, signIn, submi
       onSignIn?.();
     };
     try {
-      answer = await postForm(base, signIn.path, fieldsWith(String(password ?? '')), jar, pace, onSend);
+      answer = await postForm(base, signIn.path, fieldsWith(String(password ?? '')), jar, pace, { onSend });
       // Names only, never values: the lab uses them to remove `name=value` from stored log lines.
       const cookieNames = [...jar.keys()].filter((name) => COOKIE_NAME.test(name)).slice(0, MAX_COOKIE_NAMES);
       signedIn = { status: answer.status, cookieCount: jar.size, cookieNames };
@@ -608,18 +796,25 @@ export async function runInputProbe({ baseUrl, username, password, signIn, submi
     control = await controlPost(base, signIn.path, submissions[0], 1, null, pace);
   }
 
-  const results = [];
+  const answers = [];
   let error = null;
   for (const submission of submissions) {
     if (signal?.aborted) break;
     let sent = false;
+    const cookies = [...jar.values()];
     try {
-      const answered = await postForm(base, submission.path, submission.fields, jar, pace, () => (sent = true));
-      results.push({ status: answered.status, toSignIn: redirectsTo(base, submission.path, signIn?.path, answered.status, answered.location) });
+      const { accepted: declared, fixed, fields } = submission;
+      // A text the lab sends itself shows nothing, so it is not looked for.
+      const wanted = declared?.text !== undefined && sendsText(submissions, declared.text) ? undefined : declared;
+      const answered = await postForm(base, submission.path, { ...fixed, ...fields }, jar, pace, { onSend: () => (sent = true), accepted: wanted });
+      const target = redirectTarget(base, submission.path, answered.status, answered.location);
+      // The cookies it was sent with, and those it set.
+      const secret = target !== null && holdsSecret(target, [...cookies, ...jar.values(), String(password ?? '')]);
+      answers.push({ ...answered, submission, target, secret });
     } catch (err) {
       // One entry per submission made: from here on there is no time for any.
       if (!sent) break;
-      results.push({ status: 0, toSignIn: false });
+      answers.push({ submission, status: 0, target: null });
       error ??= `a submission to ${submission.path} failed: ${describeError(err)}`;
     }
   }
@@ -648,7 +843,7 @@ export async function runInputProbe({ baseUrl, username, password, signIn, submi
   if (controlSignedIn) result.controlSignedIn = controlSignedIn;
   if (wrongPassword) result.wrongPassword = wrongPassword;
   if (signedInAgain) result.signedInAgain = signedInAgain;
-  return report({ ...result, submissions: results, error: error && clip(error, MAX_ERROR) });
+  return report({ ...result, submissions: submissionReports(base, signIn?.path, answers), error: error && clip(error, MAX_ERROR) });
 }
 
 function positiveInt(raw, fallback, digits = 7) {

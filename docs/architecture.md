@@ -82,7 +82,10 @@ personal agent, answers questions about all of the user's projects together.
 5. **The lab decides nothing from user input** beyond the commit and the list of approved
    check ids. No request carries a command, a path, a mount, a network or a URL to probe.
    The input-logging check takes its routes from `bugfinder.json` inside the snapshot, accepts
-   only same-origin paths, and posts them only to the app container on the internal network.
+   only same-origin paths, and posts them only to the app container on the internal network. The
+   file also declares what the app answers when it takes an entry; without that answer a field is
+   never called satisfied. The probe compares the answers and reports a yes or no, a status and the
+   path a redirect led to, never a text of a page or an address with a value of the session in it.
 6. **Text from repositories and from models is data.** It is never treated as instructions,
    and it is always escaped when rendered. Traffic models only write the values that are
    submitted; whether a check passes is decided by the lab from markers it adds itself.

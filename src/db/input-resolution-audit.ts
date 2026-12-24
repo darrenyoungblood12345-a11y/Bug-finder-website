@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 import type { Store } from '../core/ports.ts';
 import { CHECK_INPUT_NOT_LOGGED } from '../checks/catalog.ts';
+import { whyVersionUnproven } from '../checks/input-evidence.ts';
 import { evidenceReader, project, projectFinding, relationLookup } from '../reviews/ledger.ts';
 
 /** The detail identifies the exact historical event, not just its run (runs may contain mixed results). */
@@ -19,6 +20,8 @@ export function auditInputResolutions(db: Database.Database, store: Store): void
       const item = store.getFinding(row.userId, row.id);
       if (!item) throw new Error('Audit finding disappeared');
       const { finding, events } = item;
+      /** Whether a result of this version can be evidence for this item. */
+      const reliable = (version: string) => whyVersionUnproven(version, finding.key) === null;
       const reader = evidenceReader(store, row.projectId);
       const samples = reader.samples(finding.checkId, finding.key);
       const relation = relationLookup(store, row.projectId);
@@ -27,7 +30,7 @@ export function auditInputResolutions(db: Database.Database, store: Store): void
       // problem runs. Never allow the remaining observations to erase those anchors.
       const isProblemEvent = (e: typeof events[number]) => e.type === 'opened' || e.type === 'observed_again' || e.type === 'reopened';
       const problemRunIds = new Set([finding.firstRunId, finding.lastSeenRunId, ...events.filter(isProblemEvent).map(e => e.runId)]);
-      const validResolver = projection.candidates.find(s => s.result.checkVersion === '3' &&
+      const validResolver = projection.candidates.find(s => reliable(s.result.checkVersion) &&
         projection.commitsKnown && projection.commits.every(sha => relation(sha, s.run.commitSha) === 'ahead'));
       const corrected = new Set<string>();
       for (const event of events.filter(e => e.type === 'verified_fixed')) {
@@ -45,13 +48,13 @@ export function auditInputResolutions(db: Database.Database, store: Store): void
           // which no longer qualifies as evidence or has lost its item observation.
           const runVersions = db.prepare('SELECT DISTINCT check_version AS version FROM check_results WHERE project_id = ? AND run_id = ? AND check_id = ?')
             .all(row.projectId, event.runId, finding.checkId) as Array<{ version: string }>;
-          if (runVersions.some(v => v.version === '3') && runVersions.some(v => v.version !== '3')) {
+          if (runVersions.some(v => reliable(v.version)) && runVersions.some(v => !reliable(v.version))) {
             throw new Error(`Cannot identify mixed-version resolution event ${event.id}`);
           }
         }
         const versions = new Set(candidates.map(s => s.result.checkVersion));
-        if (versions.has('3') && [...versions].some(v => v !== '3')) throw new Error(`Cannot identify mixed-version resolution event ${event.id}`);
-        const legacyOrMissing = versions.size === 0 || [...versions].some(v => v !== '3');
+        if ([...versions].some(reliable) && ![...versions].every(reliable)) throw new Error(`Cannot identify mixed-version resolution event ${event.id}`);
+        const legacyOrMissing = versions.size === 0 || ![...versions].every(reliable);
         // Later, explicitly recorded regressions do not retroactively invalidate a
         // historically sound claim. Unrecorded problem evidence remains a blocker.
         const eventIndex = events.indexOf(event);
@@ -66,7 +69,7 @@ export function auditInputResolutions(db: Database.Database, store: Store): void
         if (!laterOnly.has(finding.lastSeenRunId)) historicShas.add(finding.lastSeenCommitSha);
         const eventProjection = project([...historicProblems, ...candidates], relation,
           { runIds: historicRunIds, commits: [...historicShas], known: historicAnchorsKnown });
-        const supported = eventProjection.resolver?.result.checkVersion === '3';
+        const supported = eventProjection.resolver !== null && reliable(eventProjection.resolver.result.checkVersion);
         if (!legacyOrMissing && supported) continue;
         corrected.add(event.id);
         store.addFindingEvent({ findingId: finding.id, projectId: finding.projectId, runId: event.runId, observationId: null,
