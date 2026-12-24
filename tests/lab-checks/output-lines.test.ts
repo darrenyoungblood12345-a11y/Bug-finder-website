@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { hideOutputValues, startupDiagnostics } from '../../src/lab/checks/output-lines.ts';
+import { hideOutputValues, outputLine, startupDiagnostics } from '../../src/lab/checks/output-lines.ts';
 import { sessionCookieResult } from '../../src/lab/checks/session-cookie.ts';
 import { expectValidResult } from './helpers.ts';
 import { withinMs } from './time-limit.ts';
@@ -57,7 +57,60 @@ describe('regression: the output of an app that did not start', () => {
   });
 });
 
-describe('a stored line of output', () => {
+// Regression: a value that is one ordinary word, with no quotes around it and no digit in it, looks
+// like any other word of the line and was stored with it.
+describe('regression: a line an app printed keeps only what is known to be no value', () => {
+  it.each([
+    ['Error: invalid signer swordfish for tenant acmecorp', 'Error: invalid signer [redacted] for tenant [redacted]'],
+    ["Error: invalid setting 'acmecorp'", "Error: invalid setting '[redacted]'"],
+    ['Error: unknown customer Ada Lovelace', 'Error: unknown customer [redacted]'],
+    ['Error: getaddrinfo ENOTFOUND db.acme.example', 'Error: getaddrinfo ENOTFOUND [redacted]'],
+    ['error: permission denied for user ada', 'error: permission denied for user [redacted]'],
+    ['error signer=swordfish', 'error signer=[redacted]'],
+    ['error {"signer":"swordfish"}', 'error {"signer":"[redacted]"}'],
+    ['Error: SWORDFISH is not allowed', 'Error: [redacted] is not allowed'],
+    ['Error: no such file or directory, open /home/ada/acmecorp/notes', 'Error: no such file or directory, open [redacted]'],
+    ['Error: swordfish_acmecorp is missing', 'Error: [redacted] is missing'],
+    ['ValidationError: swordfish must be a string', 'ValidationError: [redacted] must be a string'],
+    ['Error: port 3000 refused customer 4711', 'Error: port 3000 refused customer [redacted]'],
+  ])('%s', (line, expected) => {
+    expect(outputLine(line)).toBe(expected);
+    expect(startupDiagnostics(`${line}\n`)).toContain(expected);
+  });
+
+  it.each([
+    'Error: listen EADDRINUSE: address already in use :::3000',
+    'Error: connect ECONNREFUSED 127.0.0.1:5432',
+    "Error: ENOENT: no such file or directory, open '/app/config/settings.json'",
+    "TypeError: Cannot read properties of undefined (reading 'headers')",
+    'ReferenceError: noteStore is not defined',
+    "Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'express' imported from /app/server.mjs",
+    "Can't start: DATABASE_URL is not set",
+    '2026-12-22T23:44:01.123Z error: this app needs Node.js 22.6.0',
+    'at Object.<anonymous> (/app/server.js:3:15)',
+    'at async loadNotes (file:///app/src/notes.js:12:9)',
+    'POST /notes body=[marker] password=[password] key [redacted private key]',
+  ])('says what went wrong and where: %s', (line) => {
+    expect(outputLine(line)).toBe(line);
+  });
+
+  it('keeps the words the lab knows itself', () => {
+    expect(outputLine('saved greeting swordfish', new Set(['greeting']))).toBe('saved greeting [redacted]');
+  });
+
+  it.each(['"', "'", 'a=', '1 ', '[marker]', '[redacted] ', '"a":', "don't ", 'a.', 'a/', 'a:', 'aA', 'A_', "Cannot find module '", 'at a (', '-', '1-'])(
+    'takes time in proportion to its length: %s',
+    (piece) => {
+      const line = piece.repeat(50_000);
+      const started = performance.now();
+      outputLine(line);
+      outputLine(`TypeError: ${line}`);
+      expect(performance.now() - started).toBeLessThan(withinMs(1500));
+    },
+  );
+});
+
+describe('a line of source in a longer text', () => {
   it.each([
     'Error: connect ECONNREFUSED 127.0.0.1:5432',
     "Error: ENOENT: no such file or directory, open '/app/config/settings.json'",

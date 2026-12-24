@@ -69,20 +69,21 @@ describe('content still logged, marker stripped', () => {
     expect(finding().status).toBe('open');
   });
 
-  it('gives no pass when every text of a field is too short to look for', async () => {
+  it('looks for a text of a word or two as well: in the output it gives no pass, and out of it the finding is fixed', async () => {
     const { writings, result, run, finding } = await setup('pin 4711');
     await run(C1, result(writings.map((x) => `saved ${x.value}`).join('\n')));
-    const second = result('listening');
+    const second = result('listening\nsaved pin 4711\n');
     await run(C2, second);
     expect(second.outcome).toBe('error');
-    expect(second.summary).toBe('The text written for a field was too short to look for, so the check has no verdict.');
+    expect(second.summary).toBe('The captured output contained words of a test entry but no test marker, so the check has no verdict.');
     expect(finding().status).toBe('open');
+    await run(C2, result('listening'));
+    expect(finding().status).toBe('verified_fixed');
   });
 
-  it('gives no pass when only some texts of a field were too short', async () => {
+  it('gives no pass when only the short text of a field is printed', async () => {
     const { writings, result, run, finding } = await setup((userType) => (userType === 'new-user' ? 'hi there' : 'my card pin is 4711'));
     await run(C1, result(writings.map((x) => `saved ${x.value}`).join('\n')));
-    // The short one is printed, and nothing but its markers was looked for.
     const second = result('listening\nnote saved: hi there\n');
     await run(C2, second);
     expect(second.outcome).toBe('error');
@@ -138,7 +139,7 @@ describe('a real pass says what was done and no more', () => {
     const entry = CHECK_CATALOG.find((e) => e.ref.id === CHECK_INPUT_NOT_LOGGED.id)!;
     expect(`${entry.title} ${entry.description} ${entry.notTested}`).not.toMatch(NEVER);
     expect(entry.notTested).toContain('It is evidence about these entries, not proof about all user input');
-    expect(entry.notTested).toContain('To a text that is too short to search for, or mostly symbols, the lab adds a few words before it is submitted.');
+    expect(entry.notTested).toContain('A short text, or one of symbols, is searched for as it is, so an app that prints the same by itself gets no verdict.');
   });
 });
 
@@ -195,6 +196,7 @@ describe('a result of an older lab version says how much of each text was looked
   it.each([
     ['one short text among others', (u: string) => (u === 'new-user' ? 'hi there' : SHORT), (text: string) => text !== 'hi there', 'the text of 1 of the 4 test entries was not looked for, only its markers'],
     ['short texts, not recorded as looked for', () => SHORT, null, 'the text of the test entries was not looked for, only their markers'],
+    ['long texts, not recorded as looked for', () => LONG, null, 'its result does not say what was looked for of the text of its test entries'],
   ])('%s: not a fix, since an app can log a text without its marker', async (_name, text, searched, why) => {
     const ctx = await setup(text);
     const { event, row, summary, status } = await after(ctx, olderPass(ctx, 'listening\nnote saved: hi there\n', searched));
@@ -211,10 +213,26 @@ describe('a result of an older lab version says how much of each text was looked
     expect(event.detail).toContain('the text of 1 of the 6 test entries was not looked for, only its markers');
   });
 
-  it.each([
-    ['recorded', () => true],
-    ['not recorded', null],
-  ])('long texts, of which only the start was looked for (%s)', async (_name, searched) => {
+  // Regression: the lab put words of its own after a text of a word or two and looked for the two
+  // together, so a pass closed the finding of an app that logged the model's words alone.
+  it('a short text that was looked for with words of the lab after it: not a fix', async () => {
+    const ADDED = 'test entry written as a new user';
+    const ctx = await setup((u) => (u === 'new-user' ? 'hi there' : SHORT));
+    const pass = olderPass(ctx, 'listening\nnote saved: hi there\n', () => true);
+    for (const e of pass.observations[0]!.evidence) {
+      const padded = e.data.text === 'hi there';
+      const text = padded ? `hi there ${ADDED}` : String(e.data.text);
+      Object.assign(e.data, { text, text_searched_chars: text.length, text_chars: text.length, ...(padded ? { text_added_by_lab: ADDED } : {}) });
+    }
+    const { event, row, status } = await after(ctx, pass);
+    const why = 'the text of 1 of the 4 test entries was only looked for together with words that the lab had added to it, and an app can log a text without them';
+    expect(status).toBe('open');
+    expect(event).toMatchObject({ type: 'not_evaluated', detail: expect.stringContaining(why) });
+    expect(row).toMatchObject({ change: 'not_evaluated', explanation: expect.stringContaining(why) });
+  });
+
+  it('long texts, of which only the start was looked for', async () => {
+    const searched = () => true;
     const ctx = await setup(LONG);
     const evidence = (sha: string) =>
       `the markers of the test entries for this field were not found in the complete captured output on commit ${sha.slice(0, 7)}, and neither were the first 24 characters of their texts; the rest of each text was not looked for. ${LIMIT}`;

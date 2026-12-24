@@ -4,12 +4,14 @@ import { DEFAULT_PROMPT_RUNS } from '../assistant/prompt.ts';
 import { buildChangeSummary } from '../assistant/summary.ts';
 import { CHAT_BUSY_TEXT, chatForQuestion, latestChat, ownedChat, requireTitle } from '../chats/index.ts';
 import type { ChatChoice } from '../chats/index.ts';
-import { exchangesOf, pageOf } from '../chats/exchanges.ts';
+import type { ChatPage } from '../chats/exchanges.ts';
+import { EMPTY_PAGE, readChat } from '../chats/reader.ts';
+import type { ChatReader } from '../chats/reader.ts';
 import { orAborted } from '../core/abort.ts';
 import type { Clock } from '../core/clock.ts';
 import { AgentBusyError, InferenceUnavailableError, NotFoundError, ValidationError } from '../core/errors.ts';
 import { newId } from '../core/ids.ts';
-import type { AgentClient, AgentDirectory, ModelChatResponse, ModelClient, PersonalAgentService, PersonalAgentStatus, PersonalAgentWaiting, ReviewService, Store } from '../core/ports.ts';
+import type { AgentClient, AgentDirectory, MessageOutline, ModelChatResponse, ModelClient, PersonalAgentService, PersonalAgentStatus, PersonalAgentWaiting, ReviewService, Store } from '../core/ports.ts';
 import type { AssistantSource, Chat, Citation, Mode, PersonalAgentMessage, Project, Run, RunReport, User } from '../core/types.ts';
 import { recordTokenUse, recordUnansweredUse } from '../stats/record.ts';
 import { checkPersonalClaims } from './claims.ts';
@@ -69,14 +71,20 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
   /** The agent host, when there is one that can be asked in this mode. */
   const host = (): AgentDirectory | null => (mode === 'live' && deps.agents?.describe().configured ? deps.agents : null);
 
+  /** Messages of the user with their texts. */
+  const withTexts = (userId: string, messages: MessageOutline[]) => store.getPersonalAgentMessages(userId, messages.map((m) => m.id));
+
   /**
-   * A chat without the exchanges that cite a project of the other mode. A database normally holds
-   * one mode only; should it hold both, neither shows the other's records.
+   * One of this user's chats, to be read a part at a time, without the exchanges that cite a
+   * project of the other mode. A database normally holds one mode only; should it hold both,
+   * neither shows the other's records. Null for anything else than a chat of this user's.
    */
-  function exchanges(userId: string, chatId: string): PersonalAgentMessage[][] {
-    const all = exchangesOf(store.listPersonalAgentMessages(userId, { chatId }), !store.keepsLateMessages(userId, chatId));
+  function reader(userId: string, chatId: string): ChatReader | null {
+    const outline = store.chatOutline(userId, null, chatId);
+    if (!outline) return null;
+    const whole = !store.keepsLateMessages(userId, chatId);
     const others = new Set(store.listProjects(userId, mode === 'live' ? 'fixture' : 'live').map((p) => p.id));
-    if (others.size === 0) return all;
+    if (others.size === 0) return readChat(outline, whole);
     const foreign = new Map<string, boolean>();
     const isForeign = ({ id }: Citation) => {
       if (!foreign.has(id)) {
@@ -86,7 +94,15 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
       }
       return foreign.get(id)!;
     };
-    return all.filter((exchange) => !exchange.some((m) => m.citations.some(isForeign)));
+    return readChat(outline, whole, (exchanges) => {
+      const citing = new Set(withTexts(userId, exchanges.flat()).filter((m) => m.citations.some(isForeign)).map((m) => m.id));
+      return exchanges.filter((exchange) => !exchange.some((m) => citing.has(m.id)));
+    });
+  }
+
+  function pageOf(userId: string, chatId: string, at?: string): ChatPage<PersonalAgentMessage> {
+    const page = reader(userId, chatId)?.page(at) ?? EMPTY_PAGE;
+    return { ...page, messages: withTexts(userId, page.messages) };
   }
 
   /** Every run of a project. The store lists at most one page at a time, so they are counted page by page. */
@@ -122,7 +138,7 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
   function promptFor(userId: string, chatId: string, projects: Project[], question: string, turnId: string, client: ModelClient): PersonalPrompt {
     // Only this chat's earlier exchanges go along: a new chat starts clean.
     // The "not checked" note is for the reader; the agent sees its earlier answers as written.
-    const history = completePairs(exchanges(userId, chatId).filter(([first]) => first?.turnId !== turnId)).map((m) =>
+    const history = withTexts(userId, completePairs(reader(userId, chatId)?.newestFirst() ?? [], turnId)).map((m) =>
       m.role === 'assistant' ? { ...m, content: withoutUnverifiedNote(m.content) } : m,
     );
     return buildPersonalPrompt(
@@ -310,12 +326,9 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
     stop,
     history(userId, chatId) {
       const chat = chatId === undefined ? latestChat(store, userId, null) : ownedChat(store, userId, null, chatId);
-      return chat ? pageOf(exchanges(userId, chat.id)).messages : [];
+      return chat ? pageOf(userId, chat.id).messages : [];
     },
-    page(userId, chatId, at) {
-      const all = ownedChat(store, userId, null, chatId) ? exchanges(userId, chatId) : [];
-      return { ...pageOf(all, at), stored: all.flat().length };
-    },
+    page: pageOf,
     chats: (userId, options) => store.listChats(userId, null, options),
     chat: (userId, chatId) => ownedChat(store, userId, null, chatId),
     renameChat(userId, chatId, title) {

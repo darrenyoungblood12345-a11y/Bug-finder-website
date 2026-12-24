@@ -194,7 +194,8 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
   const relations = createRelationResolver({ store, github, logger, now: () => clock.now().getTime() });
   const warn = (message: string): void => logger.warn(`reviews: ${message}`);
   /** Brings the findings of one project in line with what is stored, all of them or, if that fails, none. */
-  const settle = (project: Pick<Project, 'id' | 'userId'>): void => store.transaction(() => settleProject(store, project, warn), { immediate: true });
+  const settle = (project: Pick<Project, 'id' | 'userId' | 'mode'>): { waiting: boolean } =>
+    store.transaction(() => settleProject(store, project, warn, { awaitArchive: project.mode === mode ? github.filesInArchive !== undefined : project.mode === 'live' }), { immediate: true });
   /** Whether every project was given a turn to ask what its findings wait for, since this process started. */
   let everyProjectWaits = false;
 
@@ -858,7 +859,8 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       try {
         const until = performance.now() + (options.budgetMs ?? Infinity);
         for (const project of store.listProjectsWithFindings({ userId: options.userId, notSettledUnder: FINDING_RULE })) {
-          settle(project);
+          // Read, polled or started: none of these asks GitHub, so what needs an answer waits for catchUp.
+          if (settle(project).waiting && project.mode === mode) relations.catchUpSoon(project);
           if (performance.now() >= until) break;
         }
       } catch (err) {
@@ -872,7 +874,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
           for (const project of store.listProjectsWithFindings()) if (project.mode === mode) relations.catchUpLater(project, 0);
           everyProjectWaits = true;
         }
-        await relations.catchUp(settle);
+        await relations.catchUp((project) => void settle({ ...project, mode }));
       } catch (err) {
         logger.error(`reviews: the questions stored findings wait for could not be asked: ${errorLabel(err)}`);
       }

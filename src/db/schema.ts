@@ -648,6 +648,13 @@ export const MIGRATIONS: readonly string[] = [
     DELETE FROM settled_findings WHERE project_id = NEW.project_id;
   END;
   `,
+
+  // A page of a chat, and what is sent along with a question, is read by turns and not by going
+  // through the whole chat (see src/chats/reader.ts).
+  `
+  CREATE INDEX personal_agent_messages_turn ON personal_agent_messages (chat_id, turn_id);
+  CREATE INDEX assistant_messages_turn ON assistant_messages (chat_id, turn_id);
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

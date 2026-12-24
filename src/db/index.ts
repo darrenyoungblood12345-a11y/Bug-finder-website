@@ -7,9 +7,9 @@ import { ENTRY_START, wordedByEvidence } from '../checks/input-evidence.ts';
 import { githubIssuer } from '../config.ts';
 import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
-import { AccountNotConfirmedError, NotFoundError, ValidationError } from '../core/errors.ts';
+import { AccountNotConfirmedError, INSTANCE_CORRECTED_MESSAGE, NotFoundError, ValidationError } from '../core/errors.ts';
 import { newId } from '../core/ids.ts';
-import type { AgentRun, ArchiveFileRecord, ArchiveFileState, FindingPatch, ItemObservation, NewFinding, NewFindingEvent, NewProject, NewRun, ReviewModelUse, RunPatch, Store, StoredCommitRelation } from '../core/ports.ts';
+import type { AgentRun, ArchiveFileRecord, ArchiveFileState, ChatOutline, FindingPatch, ItemObservation, MessageOutline, NewFinding, NewFindingEvent, NewProject, NewRun, ReviewModelUse, RunPatch, Store, StoredCommitRelation } from '../core/ports.ts';
 import type {
   CheckResultRecord,
   CheckResultWithObservations,
@@ -71,8 +71,15 @@ const DEFAULT_RUN_LIMIT = 50;
 const INVERSE_RELATION: Record<CommitRelation, CommitRelation> = { ahead: 'behind', behind: 'ahead', identical: 'identical', diverged: 'diverged', unknown: 'unknown' };
 const MAX_RUN_LIMIT = 200;
 
-/** Of the user `u`: a demo user, or signed in with the GitHub instance on record (both NULL while there is none). */
-const OF_THIS_INSTANCE = `(u.is_fixture = 1 OR u.github_issuer IS (SELECT value FROM instance_settings WHERE key = 'github_issuer'))`;
+/**
+ * Of the user `u`: a demo user, or signed in with the GitHub instance on record (both NULL while there
+ * is none), which must be the one this process works with as well: the operator can correct the
+ * record while an old process still talks to the wrong address (see `bindGitHubIssuer`).
+ */
+const OF_THIS_INSTANCE = `(u.is_fixture = 1 OR (
+  u.github_issuer IS (SELECT value FROM instance_settings WHERE key = 'github_issuer')
+  AND ifnull(served_github_issuer(), u.github_issuer) IS u.github_issuer
+))`;
 
 const RUN_PATCH_KEYS = [
   'labJobId',
@@ -113,6 +120,33 @@ function isDuplicateIdempotencyKey(err: unknown): boolean {
 /** How long apart the database is tried to be put back into WAL mode, when it was in use. */
 const WAL_AGAIN_MS = 1000;
 
+/** Reads one kind of chat without its texts (see ChatOutline in src/core/ports.ts). Whose chat it is was checked before. */
+function outlineReader(db: Database.Database, table: 'assistant_messages' | 'personal_agent_messages'): (chatId: string) => ChatOutline {
+  const outline = `SELECT m.id, m.role, m.source, m.turn_id AS turnId FROM ${table} m`;
+  // Messages of the same moment stand in the order they were stored.
+  const beside = (than: '<' | '>', order: 'ASC' | 'DESC') => ({
+    end: db.prepare(`${outline} WHERE m.chat_id = ? ORDER BY m.created_at ${order}, m.rowid ${order} LIMIT ?`),
+    from: db.prepare(
+      `${outline} JOIN ${table} at ON at.id = ? AND at.chat_id = m.chat_id
+       WHERE m.chat_id = ? AND m.created_at ${than}= at.created_at AND (m.created_at ${than} at.created_at OR m.rowid ${than} at.rowid)
+       ORDER BY m.created_at ${order}, m.rowid ${order} LIMIT ?`,
+    ),
+  });
+  const sides = { older: beside('<', 'DESC'), newer: beside('>', 'ASC') };
+  // The plus keeps SQLite from going through the whole chat in order of time to save sorting these few.
+  const ofTurns = db.prepare(`${outline} WHERE m.chat_id = ? AND m.turn_id IN (SELECT value FROM json_each(?)) ORDER BY +m.created_at, m.rowid`);
+  const withoutTurn = db.prepare(`${outline} WHERE m.chat_id = ? AND m.turn_id IS NULL ORDER BY +m.created_at, m.rowid`);
+  const message = db.prepare(`${outline} WHERE m.id = ? AND m.chat_id = ?`);
+  const count = db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE chat_id = ?`);
+  return (chatId) => ({
+    beside: (side, id, limit) => (id === null ? sides[side].end.all(chatId, limit) : sides[side].from.all(id, chatId, limit)) as MessageOutline[],
+    ofTurns: (turnIds) => ofTurns.all(chatId, JSON.stringify(turnIds)) as MessageOutline[],
+    withoutTurn: () => withoutTurn.all(chatId) as MessageOutline[],
+    message: (id) => (message.get(id, chatId) as MessageOutline | undefined) ?? null,
+    count: () => (count.get(chatId) as { n: number }).n,
+  });
+}
+
 /** `owner` names this process in the runs it records (see AgentRun). */
 export function openStore(options: { path: string; clock?: Clock; owner?: string }): Store {
   const clock = options.clock ?? systemClock;
@@ -129,6 +163,10 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
     db.close();
     throw err;
   }
+
+  /** The GitHub instance this process works with; null as long as it did not say (see `bindGitHubIssuer`). */
+  let servedIssuer: string | null = null;
+  db.function('served_github_issuer', () => servedIssuer);
 
   const now = (): string => clock.now().toISOString();
   const tx = <T>(fn: () => T, options?: { immediate: boolean }): T => (options?.immediate ? db.transaction(fn).immediate() : db.transaction(fn)());
@@ -152,6 +190,8 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
     if (!back) walAgain = setTimeout(takeUpWal, WAL_AGAIN_MS).unref();
   }
 
+  const projectOutline = outlineReader(db, 'assistant_messages');
+  const personalOutline = outlineReader(db, 'personal_agent_messages');
   const q = {
     userById: db.prepare('SELECT * FROM users WHERE id = ?'),
     userByGitHubId: db.prepare('SELECT * FROM users WHERE github_user_id = ?'),
@@ -322,7 +362,8 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
               CASE WHEN c.check_id = '${CHECK_INPUT_NOT_LOGGED.id}' AND o.status = 'satisfied' THEN (
                 SELECT json_group_array(json_object(
                   'text', substr(e.data ->> '$.text', 1, ${ENTRY_START}), 'text_searched', e.data -> '$.text_searched',
-                  'text_searched_chars', e.data -> '$.text_searched_chars', 'text_chars', e.data -> '$.text_chars'
+                  'text_searched_chars', e.data -> '$.text_searched_chars', 'text_chars', e.data -> '$.text_chars',
+                  'text_added_by_lab', e.data -> '$.text_added_by_lab'
                 )) FROM evidence e
                 WHERE e.observation_id = o.id AND e.type = 'note'
               ) END AS test_entries
@@ -404,6 +445,16 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
          WHERE m.user_id = ? AND m.project_id = ?
          ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?
        ) ORDER BY created_at, seq`,
+    ),
+    // By their ids alone, whatever else there is an index for: a chat can hold many more than these.
+    messagesOwned: db.prepare(
+      `SELECT m.* FROM json_each(@ids) wanted CROSS JOIN assistant_messages m ON m.id = wanted.value
+       JOIN projects p ON p.id = m.project_id AND p.user_id = m.user_id
+       WHERE m.user_id = @userId AND m.project_id = @projectId ORDER BY wanted.key`,
+    ),
+    personalMessagesOwned: db.prepare(
+      `SELECT m.* FROM json_each(@ids) wanted CROSS JOIN personal_agent_messages m ON m.id = wanted.value
+       WHERE m.user_id = @userId ORDER BY wanted.key`,
     ),
     insertPersonalMessage: db.prepare(
       `INSERT INTO personal_agent_messages (id, user_id, role, content, citations, source, created_at, turn_id, chat_id)
@@ -509,6 +560,11 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
   };
 
   const recordedGitHubIssuer = (): string | null => (q.settingByKey.get('github_issuer') as { value: string } | undefined)?.value ?? null;
+
+  /** Before anything of a GitHub account is stored: refuses when the record names another instance than the one this process works with. */
+  function requireServedIssuer(): void {
+    if (servedIssuer !== null && recordedGitHubIssuer() !== servedIssuer) throw new AccountNotConfirmedError(INSTANCE_CORRECTED_MESSAGE);
+  }
 
   /** The chat a message is stored in: this user's, and of this project (null: a personal agent chat). */
   function requireChat(userId: string, chatId: string, projectId: string | null): void {
@@ -626,6 +682,7 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
     // ---- users ------------------------------------------------------------------------
     upsertGitHubUser(input) {
       return tx(() => {
+        requireServedIssuer();
         const existing = q.userByGitHubId.get(input.githubUserId) as UserRow | undefined;
         const issuer = recordedGitHubIssuer();
         if (existing) {
@@ -653,7 +710,9 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
     bindGitHubIssuer(issuer) {
       return tx(() => {
         q.insertSettingIfMissing.run('github_issuer', issuer);
-        return recordedGitHubIssuer() as string;
+        const recorded = recordedGitHubIssuer() as string;
+        if (recorded === issuer) servedIssuer = issuer;
+        return recorded;
       });
     },
 
@@ -714,13 +773,16 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
 
     // ---- GitHub tokens ----------------------------------------------------------------
     putGitHubToken(token) {
-      q.putToken.run({
-        userId: token.userId,
-        accessTokenEnc: token.accessTokenEnc,
-        refreshTokenEnc: token.refreshTokenEnc,
-        accessExpiresAt: token.accessExpiresAt,
-        refreshExpiresAt: token.refreshExpiresAt,
-        updatedAt: token.updatedAt,
+      tx(() => {
+        requireServedIssuer();
+        q.putToken.run({
+          userId: token.userId,
+          accessTokenEnc: token.accessTokenEnc,
+          refreshTokenEnc: token.refreshTokenEnc,
+          accessExpiresAt: token.accessExpiresAt,
+          refreshExpiresAt: token.refreshExpiresAt,
+          updatedAt: token.updatedAt,
+        });
       });
     },
 
@@ -1203,6 +1265,9 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
       return (rows as AssistantMessageRow[]).map(toAssistantMessage);
     },
 
+    getAssistantMessages: (userId, projectId, ids) =>
+      (q.messagesOwned.all({ userId, projectId, ids: JSON.stringify(ids) }) as AssistantMessageRow[]).map(toAssistantMessage),
+
     addProjectNote(input) {
       return tx(() => {
         requireOwnedProject(input.userId, input.projectId);
@@ -1257,6 +1322,8 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
       return (rows as PersonalAgentMessageRow[]).map(toPersonalAgentMessage);
     },
 
+    getPersonalAgentMessages: (userId, ids) => (q.personalMessagesOwned.all({ userId, ids: JSON.stringify(ids) }) as PersonalAgentMessageRow[]).map(toPersonalAgentMessage),
+
     // ---- chats --------------------------------------------------------------------------
     createChat(input) {
       return tx(() => {
@@ -1274,6 +1341,12 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
     getChat(userId, chatId) {
       const row = q.chatOwned.get(chatId, userId) as ChatRow | undefined;
       return row ? toChat(row) : null;
+    },
+
+    chatOutline(userId, projectId, chatId) {
+      const row = q.chatOwned.get(chatId, userId) as ChatRow | undefined;
+      if (!row || (row.project_id ?? null) !== projectId) return null;
+      return (projectId === null ? personalOutline : projectOutline)(chatId);
     },
 
     getEarlierChat(userId, projectId) {

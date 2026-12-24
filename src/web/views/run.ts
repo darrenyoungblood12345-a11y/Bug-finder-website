@@ -40,14 +40,14 @@ function textField(e: EvidenceRecord, key: string): string | null {
 }
 
 /** Text a local model wrote for the input-logging check, shown as the text itself. */
-function writingBlock(e: EvidenceRecord): SafeHtml | null {
+function writingBlock(e: EvidenceRecord, checkVersion: string): SafeHtml | null {
   const model = textField(e, 'model');
   const userType = textField(e, 'user_type');
   const field = textField(e, 'field');
   const text = textField(e, 'text');
   if (e.type !== 'note' || model === null || userType === null || field === null || text === null) return null;
   const input = textField(e, 'input');
-  // Words the lab put after a text that was too short to look for: not the model's.
+  // Words an earlier lab put after a text that was too short to look for: not the model's.
   const added = textField(e, 'text_added_by_lab');
   const inLogs = e.data.in_logs;
   return html`<div class="evidence evidence--writing">
@@ -57,11 +57,11 @@ function writingBlock(e: EvidenceRecord): SafeHtml | null {
       ${inLogs === true
         ? html`<span class="badge badge--fail">Found in the captured output</span>`
         : inLogs === false
-          ? html`<span class="badge badge--neutral">${entryNotFoundWords(e.data)}</span>`
+          ? html`<span class="badge badge--neutral">${entryNotFoundWords(e.data, checkVersion)}</span>`
           : html`<span class="badge badge--noverdict">Not evaluated</span>`}
     </p>
     <blockquote class="writing" dir="auto">${text}</blockquote>
-    ${added === null ? '' : html`<p class="muted">The lab added the words at its end, "${added}", so that the text could be looked for.</p>`}
+    ${added === null ? '' : html`<p class="muted">The lab added the words at its end, "${added}", and looked for the text only together with them.</p>`}
   </div>`;
 }
 
@@ -76,8 +76,9 @@ function logLinesBlock(e: EvidenceRecord): SafeHtml | null {
   </div>`;
 }
 
-export function evidenceBlock(e: EvidenceRecord): SafeHtml {
-  const special = writingBlock(e) ?? logLinesBlock(e);
+/** `checkVersion`: of the check that stored it, which can say what the evidence itself does not. */
+export function evidenceBlock(e: EvidenceRecord, checkVersion: string): SafeHtml {
+  const special = writingBlock(e, checkVersion) ?? logLinesBlock(e);
   if (special) return special;
   return html`<div class="evidence">
     <p><strong>Evidence (${e.type}):</strong> ${e.summary}</p>
@@ -89,7 +90,7 @@ export function evidenceBlock(e: EvidenceRecord): SafeHtml {
 }
 
 /** `unproven`: why a satisfied item is not counted as evidence (see whyUnproven); null when it is. */
-export function observationBlock(o: ObservationWithEvidence, legacyInput = false, unconfirmedSession = false, unproven: string | null = null): SafeHtml {
+export function observationBlock(o: ObservationWithEvidence, checkVersion: string, legacyInput = false, unconfirmedSession = false, unproven: string | null = null): SafeHtml {
   return html`<div class="observation observation--${o.status}">
     <h4>${o.title}</h4>
     ${legacyInput && o.status === 'satisfied' ? html`<p class="notice notice--warning">Unreliable negative evidence: this historical satisfied observation cannot establish that input was absent from captured output.</p>` : ''}
@@ -102,7 +103,7 @@ export function observationBlock(o: ObservationWithEvidence, legacyInput = false
       <dt>Where</dt><dd>${describeLocation(o.location)}</dd>
       ${o.remediation ? html`<dt>Suggested fix</dt><dd>${o.remediation}</dd>` : ''}
     </dl>
-    ${o.evidence.map(evidenceBlock)}
+    ${o.evidence.map((e) => evidenceBlock(e, checkVersion))}
   </div>`;
 }
 
@@ -130,7 +131,7 @@ function checkBlock(title: string, kindLabel: string, result: CheckResultWithObs
         : html`<p class="muted">${INPUT_MARKER_NOTE}</p>`
       : ''}
     ${result.reason ? html`<p><strong>Reason:</strong> ${result.reason}</p>` : ''}
-    ${result.observations.map((o) => observationBlock(o, result.checkId === CHECK_INPUT_NOT_LOGGED.id && ['1', '2'].includes(result.checkVersion), result.checkId !== CHECK_INPUT_NOT_LOGGED.id && !observationReliability(result, o).reliable, whyUnproven(result, o)))}
+    ${result.observations.map((o) => observationBlock(o, result.checkVersion, result.checkId === CHECK_INPUT_NOT_LOGGED.id && ['1', '2'].includes(result.checkVersion), result.checkId !== CHECK_INPUT_NOT_LOGGED.id && !observationReliability(result, o).reliable, whyUnproven(result, o)))}
   </article>`;
 }
 

@@ -129,6 +129,22 @@ export interface NewFindingEvent {
   detail: string;
 }
 
+/** What a message of a chat is, without its text and what it cites. */
+export type MessageOutline = Pick<AssistantMessage, 'id' | 'role' | 'source'> & { turnId: string | null };
+
+/** The messages of one chat without their texts, read a part at a time (see src/chats/reader.ts). */
+export interface ChatOutline {
+  /** The `limit` messages nearest to `message` on one side of it, nearest first. Without a message, from that end of the chat: the newest ones for `older`. */
+  beside(side: 'older' | 'newer', message: string | null, limit: number): MessageOutline[];
+  /** All messages of these turns, oldest first. */
+  ofTurns(turnIds: readonly string[]): MessageOutline[];
+  /** All messages that have no turn id, oldest first: only those from before turn ids existed. */
+  withoutTurn(): MessageOutline[];
+  message(id: string): MessageOutline | null;
+  /** How many messages the chat holds. */
+  count(): number;
+}
+
 export interface Store {
   /**
    * Runs `fn` in one SQLite transaction. Nested calls join the outer transaction. `immediate` takes
@@ -142,7 +158,8 @@ export interface Store {
    * Creates the user on first sign-in, otherwise updates login and display name. The user of a
    * GitHub id is that of the instance on record (see `bindGitHubIssuer`). One from before an
    * instance was recorded is taken to be the same account when its login is the same as well, and
-   * its open sessions end; otherwise throws AccountNotConfirmedError and changes nothing.
+   * its open sessions end; otherwise throws AccountNotConfirmedError and changes nothing. So it does,
+   * like `putGitHubToken`, when the instance on record is not the one this process works with.
    */
   upsertGitHubUser(input: { githubUserId: number; login: string; displayName: string }): User;
   /** Creates the fixture user if missing. Keyed by login among fixture users. */
@@ -150,7 +167,9 @@ export interface Store {
   getUser(userId: string): User | null;
   /**
    * Ties the database to one GitHub instance: records `issuer` if none is recorded yet, and
-   * returns the recorded one (equal to `issuer` the first time).
+   * returns the recorded one (equal to `issuer` the first time). When that is `issuer`, this store
+   * works for it from then on: should the record be corrected to another instance later, it gives
+   * out no session and no token any more, and stores no account, until the process is started again.
    */
   bindGitHubIssuer(issuer: string): string;
   /**
@@ -334,8 +353,10 @@ export interface Store {
     /** The chat the message is part of: one of this user's chats of this project, or NotFoundError is thrown. Without one it joins the earlier conversation, or the chat of its turn's question. */
     chatId?: string | null;
   }): AssistantMessage;
-  /** Oldest first. Scoped by BOTH user and project; with `chatId`, the messages of that chat only. */
+  /** Oldest first. Scoped by BOTH user and project; with `chatId`, the messages of that chat only. All of them, with their texts: a page reads a chat by its outline (see chatOutline). */
   listAssistantMessages(userId: string, projectId: string, options?: { limit?: number; chatId?: string }): AssistantMessage[];
+  /** These messages, in the order of `ids`. One that is not of this user and project is left out. */
+  getAssistantMessages(userId: string, projectId: string, ids: readonly string[]): AssistantMessage[];
   addProjectNote(input: { userId: string; projectId: string; body: string; author: 'user' | 'assistant' }): ProjectNote;
   /** Oldest first. Scoped by BOTH user and project. */
   listProjectNotes(userId: string, projectId: string): ProjectNote[];
@@ -356,12 +377,16 @@ export interface Store {
   }): PersonalAgentMessage;
   /** Oldest first; with a limit, the newest `limit` messages, still oldest first. Scoped by user; with `chatId`, the messages of that chat only. */
   listPersonalAgentMessages(userId: string, options?: { limit?: number; chatId?: string }): PersonalAgentMessage[];
+  /** These messages, in the order of `ids`. One that is not this user's is left out. */
+  getPersonalAgentMessages(userId: string, ids: readonly string[]): PersonalAgentMessage[];
 
   // ---- chats (personal agent and assistant) -------------------------------------------
   /** `projectId` null makes a chat with the personal agent. Throws NotFoundError when the user, or the project as this user's, does not exist. */
   createChat(input: { userId: string; projectId: string | null; title: string }): Chat;
   /** Null when there is no such chat or it is someone else's. */
   getChat(userId: string, chatId: string): Chat | null;
+  /** Reads what a chat consists of without its texts. Null when it is not one of this user's chats with the personal agent (`projectId` null) or with that project's assistant. */
+  chatOutline(userId: string, projectId: string | null, chatId: string): ChatOutline | null;
   /**
    * The chat that holds what this user said here before chats existed. Null when nothing was
    * said then; with `chatId` null when that chat was deleted, or may have been.

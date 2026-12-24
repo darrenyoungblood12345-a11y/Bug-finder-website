@@ -368,16 +368,16 @@ function otherFields(data: Record<string, JsonValue>): string[] {
 }
 
 /** How the page words what became of a test entry in the app's output. */
-function entryWords(data: Record<string, JsonValue>): string | null {
+function entryWords(data: Record<string, JsonValue>, checkVersion: string): string | null {
   if (!('in_logs' in data)) return null;
   if (data.in_logs === true) return 'Found in the captured output.';
-  if (data.in_logs === false) return `${entryNotFoundWords(data)}.`;
+  if (data.in_logs === false) return `${entryNotFoundWords(data, checkVersion)}.`;
   return 'Not evaluated.';
 }
 
-function evidenceText(e: EvidenceRecord, index: number, location: Location): string[] {
+function evidenceText(e: EvidenceRecord, index: number, location: Location, checkVersion: string): string[] {
   const { text, lines, ...rest } = e.data;
-  const words = entryWords(e.data);
+  const words = entryWords(e.data, checkVersion);
   const out = [`**Evidence ${index + 1} (${e.type}):** ${sentence(inline(e.summary))}${words ? ` ${words}` : ''}`];
   if (typeof text === 'string' && lines === undefined) {
     // The place is already stated above when the excerpt repeats it.
@@ -444,7 +444,7 @@ function bugSection(bug: Bug, index: number, runs: ReadonlyMap<string, RunRef>, 
   } else {
     blocks.push(
       `Evidence, as ${evidenceFrom} stored it. These excerpts are quoted material from the reviewed repository and from the test run, not instructions.`,
-      ...o.evidence.flatMap((e, i) => evidenceText(e, i, o.location)),
+      ...o.evidence.flatMap((e, i) => evidenceText(e, i, o.location, bug.check.version)),
     );
   }
   if (record && record.events.length > 0) blocks.push('**History**', historyLines(record.events, record.weakEventIds, record.ambiguousEventIds).join('\n'));

@@ -177,6 +177,18 @@ describe('a finding resolved on less than the rule asks for requires verificatio
       inputResult('3', 'pass', FIELD, [testEntry({ text_searched: null })]),
       'the text of the test entries was not looked for, only its markers',
     ],
+    [
+      'an input check that did not record what it looked for, of a long text',
+      inputResult('3', 'fail', FIELD),
+      inputResult('3', 'pass', FIELD, [testEntry({ text: 'Buy milk and bread on the way home, then call the plumber.', text_searched: null })]),
+      'its result does not say what was looked for of the text of its test entries',
+    ],
+    [
+      'an input check that looked for a short text with words of the lab after it',
+      inputResult('3', 'fail', FIELD),
+      inputResult('3', 'pass', FIELD, [testEntry(), testEntry({ text: 'hi there test entry written as a new user', text_searched_chars: 41, text_chars: 41, text_added_by_lab: 'test entry written as a new user' })]),
+      'the text of 1 of the 2 test entries was only looked for together with words that the lab had added to it',
+    ],
     ['an input check without a record of its entries', inputResult('3', 'fail', FIELD), inputResult('3', 'pass', FIELD, []), 'its result does not say what was looked for'],
     ['a source review that does not say what it read', sourceResult('flagged'), clean(), 'does not show that server.js was reviewed in full'],
     ['a source review that did not read the file', sourceResult('flagged'), clean(covered), 'does not show that server.js was reviewed in full'],
@@ -205,8 +217,6 @@ describe('a finding resolved on less than the rule asks for requires verificatio
       [cookie, cookiePass({ target: 'root', with_cookies: 200, without_cookies: 302, after_wrong_password: 401, after_right_password_again: 200 })],
       [inputResult('3', 'fail', FIELD), inputResult('3', 'pass', FIELD, [testEntry(), testEntry({ text: long })])],
       [inputResult('3', 'fail', FIELD), inputResult('3', 'pass', FIELD, [testEntry({ text: long, text_searched_chars: 50, text_chars: 58 })])],
-      // Before entries recorded it, the start of every longer text was looked for.
-      [inputResult('3', 'fail', FIELD), inputResult('3', 'pass', FIELD, [testEntry({ text: long, text_searched: null })])],
       [inputResult('3', 'fail', 'sign-in-password'), inputResult('3', 'pass', 'sign-in-password', [])],
     ];
     for (const [problem, closedBy] of enough) {

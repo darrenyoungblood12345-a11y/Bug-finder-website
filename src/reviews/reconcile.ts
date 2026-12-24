@@ -3,7 +3,7 @@ import { catalogTitle, CHECK_INPUT_NOT_LOGGED, CHECK_SESSION_COOKIE_HTTPONLY } f
 import { entriesOf, inputEvidence } from '../checks/input-evidence.ts';
 import type { Store } from '../core/ports.ts';
 import type { CheckResultWithObservations, Finding, FindingEvent, FindingEventType, FindingKind, Project, Run, RunReport } from '../core/types.ts';
-import { FINDING_RULE, blockerFor, evidenceReader, hasVerdict, isProblemObservation, isUnconfirmedSession, observationPath, projectSamples, relationLookup, sessionCheckOf, speaksForItem, whyUnproven } from './ledger.ts';
+import { FINDING_RULE, blockerFor, evidenceReader, hasVerdict, isProblemObservation, isUnconfirmedSession, observationPath, projectSamples, relationLookup, sessionCheckOf, speaksForItem, unmentionedFiles, whyUnproven } from './ledger.ts';
 import type { EvidenceReader, Projection, Relation, Sample } from './ledger.ts';
 import { RESOLVED_EVENTS, SEEN_EVENTS, WITHDRAWS_RESOLUTION, endsResolutions, eventInvalidated, resolutionInHistory } from './history.ts';
 import { clause, outcomeWords, shortSha } from './text.ts';
@@ -394,13 +394,20 @@ function isStorageFailure(err: unknown): boolean {
  * It writes nothing where all that holds already, so it can be repeated at any time. Must run
  * inside a transaction. A finding whose records cannot be used is left as it is and reported:
  * it must not keep the site from starting, or a run from being recorded.
+ *
+ * `awaitArchive`: whether GitHub can be asked if the archive that a review read held a file. Then
+ * a review that did not mention the file closes nothing before the answer is on record: such a
+ * finding keeps the status it has, and `waiting` says that there is one. One that was closed by that
+ * same review already stays closed until the answer is there.
  */
-export function settleProject(store: Store, project: Pick<Project, 'id' | 'userId'>, warn: Warn = () => undefined): void {
-  settleRecords(recordsOf(store, project), warn);
+export function settleProject(store: Store, project: Pick<Project, 'id' | 'userId'>, warn: Warn = () => undefined, options: { awaitArchive?: boolean } = {}): { waiting: boolean } {
+  return settleRecords(recordsOf(store, project), warn, options.awaitArchive ?? false);
 }
 
-function settleRecords(records: Records, warn: Warn): void {
+function settleRecords(records: Records, warn: Warn, awaitArchive = false): { waiting: boolean } {
   const { store, project } = records;
+  const answered = awaitArchive ? new Set(store.listArchiveFiles(project.id).map((f) => archiveKey(f.commitSha, f.path))) : null;
+  let waiting = false;
   const unreadable = new Set<string>();
   for (const finding of store.listFindingsForProject(project.id)) {
     if (unreadable.has(finding.checkId)) continue;
@@ -414,28 +421,55 @@ function settleRecords(records: Records, warn: Warn): void {
       continue;
     }
     try {
-      store.transaction(() => settleFinding(records, finding));
+      if (store.transaction(() => settleFinding(records, finding, answered)) === 'waits') waiting = true;
     } catch (err) {
       if (isStorageFailure(err)) throw err;
       warn(`finding ${finding.id} could not be brought in line with its evidence and was left as it is (${errorName(err)})`);
     }
   }
   store.markFindingsSettled(project.id, FINDING_RULE);
+  return { waiting };
+}
+
+function archiveKey(commitSha: string, path: string): string {
+  return `${commitSha} ${path}`;
 }
 
 function errorName(err: unknown): string {
   return err instanceof Error ? err.name : 'unknown error';
 }
 
-function settleFinding(records: Records, finding: Finding): void {
+/**
+ * The result that resolves a finding now. `answered` has the files whose place in an archive is on
+ * record (those that were left out make no candidate); null when that is not to be waited for. The
+ * earliest result that qualifies is taken, unless it still needs such an answer: then the one that
+ * resolved the finding so far, if it still qualifies, or else the earliest that needs none.
+ */
+function resolverNow({ samples, projection }: { samples: Sample[]; projection: Projection }, finding: Finding, answered: ReadonlySet<string> | null): Sample | 'waits' | null {
+  const earliest = projection.resolver;
+  const confirmed = (by: Sample): boolean => answered === null || unmentionedFiles(projection, by).every((path) => answered.has(archiveKey(by.run.commitSha, path)));
+  if (earliest === null || confirmed(earliest)) return earliest;
+  const closed = finding.status !== 'open' && finding.status !== 'verification_required';
+  const current = closed ? samples.find((s) => s.run.id === finding.resolvedRunId && projection.qualifies(s)) : undefined;
+  return current ?? projection.candidates.find((c) => projection.qualifies(c) && confirmed(c)) ?? (closed ? null : 'waits');
+}
+
+function settleFinding(records: Records, finding: Finding, answered: ReadonlySet<string> | null): 'waits' | 'settled' {
   const { samples, projection } = records.projectionOf(finding);
   const latest = projection.problems.at(-1);
   if (latest && latest.run.id !== finding.lastSeenRunId) {
     const seen = storedObservation(records, latest);
     records.store.updateFinding(finding.id, { lastSeenRunId: latest.run.id, lastSeenCommitSha: latest.run.commitSha, ...(seen ? { title: seen.title, severity: seen.severity } : {}) });
   }
-  if (projection.resolver) recordResolver(records, finding, projection.resolver, projection);
+  const resolver = resolverNow({ samples, projection }, finding, answered);
+  if (resolver === 'waits') {
+    if (finding.resolvedRunId !== null) records.store.updateFinding(finding.id, { resolvedRunId: null });
+    return 'waits';
+  }
+  if (resolver) recordResolver(records, finding, resolver, projection);
   else withdrawResolution(records, finding, samples, projection);
+  // A resolution that was taken back can wait for the answer about a later review.
+  return resolver === null && projection.resolver !== null ? 'waits' : 'settled';
 }
 
 /** A run that did not finish: every open finding of each requested check is marked not evaluated. */

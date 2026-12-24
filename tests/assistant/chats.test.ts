@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createAssistantService } from '../../src/assistant/index.ts';
 import { CHAT_BUSY_TEXT, NEW_CHAT } from '../../src/chats/index.ts';
 import { NotFoundError, ValidationError } from '../../src/core/errors.ts';
@@ -53,6 +53,26 @@ describe("chats with a project's assistant", () => {
       ['beta-one', 4],
       ['alpha-one', 4],
     ]);
+  });
+
+  it('regression: reads the texts only of what is shown or sent, however long the chat is', async () => {
+    const w = world();
+    const { model, assistant } = assistantOf(w, () => 'An answer.');
+    const chat = w.store.createChat({ userId: w.alice.id, projectId: w.project.id, title: 'Long' });
+    for (let i = 0; i < 180; i++) {
+      const message = { userId: w.alice.id, projectId: w.project.id, chatId: chat.id, citations: [], turnId: `t${i}` };
+      w.store.addAssistantMessage({ ...message, role: 'user', content: `q${i}`, source: 'user' });
+      w.store.addAssistantMessage({ ...message, role: 'assistant', content: `a${i}`, source: 'model' });
+    }
+    const whole = vi.spyOn(w.store, 'listAssistantMessages');
+    const texts = vi.spyOn(w.store, 'getAssistantMessages');
+    const page = assistant.page(w.alice.id, w.project.id, chat.id);
+    expect([page.messages[0]!.content, page.messages.at(-1)!.content, page.messages.length, page.stored]).toEqual(['q130', 'a179', 100, 360]);
+    expect(assistant.page(w.alice.id, w.project.id, chat.id, page.earlier!).messages[0]!.content).toBe('q80');
+    await assistant.ask(w.alice, w.project.id, 'the next question', chat.id);
+    expect(earlier(model.requests[0])).toEqual(['q177', 'a177', 'q178', 'a178', 'q179', 'a179']);
+    expect(texts.mock.calls.map(([, , ids]) => ids.length)).toEqual([100, 100, 6]);
+    expect(whole).not.toHaveBeenCalled();
   });
 
   it("keeps each project's chats, and each user's, to themselves", async () => {

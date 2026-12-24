@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { EXCHANGES_PER_PAGE, exchangesOf, pageOf } from '../../src/chats/exchanges.ts';
+import { exchangesOf } from '../../src/chats/exchanges.ts';
 import type { AssistantSource } from '../../src/core/types.ts';
 
 const SOURCES: Record<string, AssistantSource> = { q: 'user', a: 'agent', o: 'outage', r: 'records' };
@@ -30,31 +30,5 @@ describe('exchanges', () => {
   it('hold every message once', () => {
     const all = rows('a7:gone q1 q2:x a1 q3 q4 a2:x a3 r8:gone a4 q5 o5 r5');
     expect(exchangesOf(all).flat().map((m) => m.id).sort()).toEqual(all.map((m) => m.id).sort());
-  });
-});
-
-describe('the pages of a chat', () => {
-  const long = (n: number) => exchangesOf(rows(Array.from({ length: n }, (_, i) => `q${i}:t${i} a${i}:t${i}`).join(' ')));
-
-  it('are one page while they fit', () => {
-    expect(pageOf(exchangesOf([]))).toEqual({ messages: [], earlier: null, later: null });
-    expect(pageOf(long(EXCHANGES_PER_PAGE), 'a3')).toMatchObject({ earlier: null, later: null });
-    expect(pageOf(long(EXCHANGES_PER_PAGE)).messages).toHaveLength(2 * EXCHANGES_PER_PAGE);
-  });
-
-  it('are always full, start at the message asked for, and lead to each other', () => {
-    const chat = long(2 * EXCHANGES_PER_PAGE + 10);
-    const newest = pageOf(chat);
-    expect(newest.messages[0]!.id).toBe(`q${EXCHANGES_PER_PAGE + 10}`);
-    expect(newest.later).toBeNull();
-    const middle = pageOf(chat, newest.earlier!);
-    expect(middle.messages[0]!.id).toBe('q10');
-    expect(pageOf(chat, middle.later!)).toEqual(newest);
-    const first = pageOf(chat, middle.earlier!);
-    expect(first).toMatchObject({ earlier: null, later: `q${EXCHANGES_PER_PAGE}` });
-    expect(first.messages).toHaveLength(2 * EXCHANGES_PER_PAGE);
-    expect(pageOf(chat, 'a5').messages[0]!.id).toBe('q5');
-    expect(pageOf(chat, 'a100')).toEqual(newest);
-    expect(pageOf(chat, 'nothing')).toEqual(newest);
   });
 });

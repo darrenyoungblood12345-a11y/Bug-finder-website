@@ -439,11 +439,11 @@ users come round again. Each entry is `bfm-<8 hex digits>`, the model's text, th
 `ref bfm-<16 hex digits>`: the short marker at the start survives an app that logs only the
 beginning of a value. Both markers are searched for in any case, as is the password. So is
 every run of 24 characters of the text, or all of a shorter text (as typed, form-encoded,
-percent-encoded or JSON-escaped). Runs that are mostly symbols are left out, and the result
-records how much of each text was looked for. To a text that is too short to search for the lab
-adds a few words before it submits it. Words found without a marker prove nothing by themselves,
-because the app may print the same words on its own: they never count as a leak, and the entry is
-not evaluated.
+percent-encoded or JSON-escaped). Runs that are mostly symbols are left out unless a text has
+nothing else, and the result records how much of each text was looked for. Words found without a
+marker prove nothing by themselves, because the app may print the same words on its own: they
+never count as a leak, and the entry is not evaluated. That happens more often with a text of a
+word or two, so the models are asked for at least four words.
 What the app printed counts even when the sign-in was refused: a password or marker found then
 is still reported, and nothing else is evaluated.
 A password found in what the app printed before the lab sent the sign-in is reported as a
@@ -651,7 +651,9 @@ Notes from a first install on a small Linux machine:
   an account is only given to someone with the same id and the same login. Whoever has changed
   their login since is refused until the operator, who knows that the site never used another
   instance, confirms all accounts with `node --env-file=.env src/github/confirm-instance.ts`. The
-  same command corrects a wrong address on record while nobody has signed in with it.
+  same command corrects a wrong address on record while nobody has signed in with it. Stop the
+  website first and start it again afterwards: the command does nothing while one is running, and
+  a website that finds the record corrected under it uses no session and no token any more.
 
 ### Environment variables
 
@@ -735,10 +737,14 @@ Every value in `.env.example` is a placeholder.
   the code, the cookie's name, its options and attributes. A line cited by the model review loses
   every quoted text that is not a name, a route, a plain address, a version or a fixed word, and
   the model's text about it loses the same values. Of an app that did not start, only the lines
-  that read as an error are kept, and every kept line of output loses its quoted texts and the
-  words with digits in them. Except for the cookie rules this is pattern based: a secret in an
-  unusual shape (an ordinary word after "password", an unquoted value in a comment) can still get
-  through, so checks prefer a file and line or a count to raw text.
+  that read as an error are kept. A kept line of output is not searched for what looks private:
+  it holds only what is on a list of what may stay, which is a fixed set of ordinary words, error
+  codes, places in the app's own files and in Node, names of settings, loopback addresses, times,
+  versions, the names JavaScript itself reports, and the words the lab submitted. A private value
+  that is itself one of those words still stays, and results stored by an earlier version keep the
+  lines they have. For lines of source this is pattern based, except for the cookie rules: a
+  secret in an unusual shape (an ordinary word after "password", an unquoted value in a comment)
+  can still get through, so checks prefer a file and line or a count to raw text.
 - A project agent or personal agent is named by the website from ids it has already
   authorized, never from anything a user sent. The agent manager can only create a home with such a name from the
   operator's template; neither the browser nor an agent can choose a path, a command, a

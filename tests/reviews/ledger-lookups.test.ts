@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { ArchiveFileState, Store } from '../../src/core/ports.ts';
 import type { Finding, Run } from '../../src/core/types.ts';
 import type { CheckResultV1 } from '../../src/lab/contract.ts';
+import { collectRunExport, runExportMarkdown } from '../../src/reviews/export.ts';
 import { C1, C2, C3, COOKIE, COOKIE_KEY, SOURCE, SOURCE_KEY, cookieResult, eventsOf, scriptedLab, service, sourceResult, token, world } from './helpers.ts';
 
 /*
@@ -239,8 +240,8 @@ describe('a source review that does not mention a file its archive may not have 
     expect(events(source()).map((e) => e.type)).toEqual(['opened', 'no_longer_flagged', 'reopened']);
   });
 
-  it('is asked about although the finding was closed by a poll while the review was being recorded', async () => {
-    const { w, lab, reviews, review, source, asked } = withArchive('left_out');
+  it('is asked about although a poll found the finding resolved while the review was being recorded', async () => {
+    const { w, lab, reviews, review, source, events, asked } = withArchive('left_out');
     await review(C1, sourceResult('flagged'));
     w.github.failCompare = true;
     await review(C2, complete);
@@ -254,7 +255,96 @@ describe('a source review that does not mention a file its archive may not have 
     };
     await reviews.syncRun(w.alex.id, run.id);
     expect(asked.map((a) => a.sha)).toEqual([C2]);
-    expect(source()).toMatchObject({ status: 'verification_required', resolvedRunId: null });
+    expect(source()).toMatchObject({ status: 'open', resolvedRunId: null });
+    expect(events(source()).map((e) => e.type)).not.toContain('no_longer_flagged');
+  });
+
+  // Regression: whoever opened the report while GitHub was being asked had the finding closed, and
+  // the page, the export and the list said "no longer flagged" until the answer took it back.
+  describe('regression: a page that is opened before GitHub answered', () => {
+    /** A flagged file, a later review that does not mention it, and the relation that makes this one count, stored after both. */
+    async function late(answer: ArchiveFileState | (() => Promise<never>)) {
+      const ctx = withArchive(answer);
+      const flagged = await ctx.review(C1, sourceResult('flagged'));
+      ctx.w.github.failCompare = true;
+      const silent = await ctx.review(C2, complete);
+      ctx.w.github.failCompare = false;
+      ctx.w.store.putCommitRelation(ctx.w.shop.id, C1, C2, 'ahead');
+      return { ...ctx, flagged, silent };
+    }
+
+    it.each([['the user opens a page', { userId: 'alex' }], ['the site polls', {}]])('closes nothing when %s', async (_name, options) => {
+      const { w, reviews, source, events, asked, flagged, silent } = await late('left_out');
+      reviews.settleFindings!('userId' in options ? { userId: w.alex.id } : {});
+      expect(asked).toEqual([]);
+      expect(source()).toMatchObject({ status: 'open', resolvedRunId: null });
+      expect(events(source()).map((e) => e.type)).toEqual(['opened', 'passed_unrelated_commit']);
+      expect(reviews.compareRuns(w.alex.id, flagged.id, silent.id)!.checks[0]!.observations[0]!.change).toBe('not_flagged_finding_open');
+      expect(runExportMarkdown(collectRunExport(w.store, w.alex.id, flagged.id, '2026-01-01T00:00:00Z')!, { baseUrl: 'https://bugs.example', syncFailed: false })).not.toMatch(/State now:\S* No longer flagged/i);
+
+      // The answer: the archive never had the file, so the review closes nothing.
+      await reviews.catchUp!();
+      expect(asked).toEqual([{ sha: C2, paths: ['server.js'] }]);
+      expect(source()).toMatchObject({ status: 'open', resolvedRunId: null });
+      expect(events(source()).map((e) => e.type)).toEqual(['opened', 'passed_unrelated_commit']);
+    });
+
+    it('has the question asked at the next turn, however long the project was to wait, and closes with the answer', async () => {
+      const { w, reviews, review, source, silent, asked } = await late('in_archive');
+      reviews.settleFindings!();
+      await reviews.catchUp!();
+      expect(source()).toMatchObject({ status: 'no_longer_flagged', resolvedRunId: silent.id });
+      asked.length = 0;
+      const path = 'late.js';
+      const other = sourceResult('flagged');
+      other.observations = [{ ...other.observations[0]!, key: `${path}:1:cookie`, location: { type: 'source', path, line_start: 1, line_end: null } }];
+      const D1 = 'd'.repeat(40);
+      const D2 = 'e'.repeat(40);
+      w.github.getCommit = async (_userId, _repo, sha) => ({ sha, summary: 'x', authorName: 'x', committedAt: w.clock.now().toISOString() });
+      w.github.failCompare = true;
+      await review(D1, other);
+      const later = await review(D2, complete);
+      // GitHub does not answer, so the project waits for hours by now.
+      for (let i = 0; i < 6; i++) {
+        w.clock.advance(3 * 60 * MINUTE);
+        await reviews.catchUp!();
+      }
+      w.store.putCommitRelation(w.shop.id, D1, D2, 'ahead');
+      const finding = () => w.store.findFinding(w.shop.id, SOURCE.id, `${path}:1:cookie`)!;
+      reviews.settleFindings!();
+      expect(finding().status).toBe('open');
+      expect(asked).toEqual([]);
+      await reviews.catchUp!();
+      expect(asked).toEqual([{ sha: D2, paths: [path] }]);
+      expect(finding()).toMatchObject({ status: 'no_longer_flagged', resolvedRunId: later.id });
+    });
+
+    it('keeps a finding closed whose review was asked about, when an earlier one turns out to qualify too', async () => {
+      const { w, reviews, review, source, events } = withArchive('in_archive');
+      await review(C1, sourceResult('flagged'));
+      const failing = w.github.compareCommits;
+      w.github.compareCommits = async (userId, repo, base, head) => {
+        if (base === C2 || head === C2) throw new Error('unavailable');
+        return failing.call(w.github, userId, repo, base, head);
+      };
+      const early = await review(C2, complete);
+      const late = await review(C3, complete);
+      expect(source()).toMatchObject({ status: 'no_longer_flagged', resolvedRunId: late.id });
+      w.store.putCommitRelation(w.shop.id, C1, C2, 'ahead');
+      reviews.settleFindings!();
+      expect(source()).toMatchObject({ status: 'no_longer_flagged', resolvedRunId: late.id });
+      w.clock.advance(6 * MINUTE);
+      await reviews.catchUp!();
+      expect(source()).toMatchObject({ status: 'no_longer_flagged', resolvedRunId: early.id });
+      expect(events(source()).filter((e) => e.type === 'verification_withdrawn')).toEqual([]);
+    });
+
+    it('does not wait where no archive can be asked about', async () => {
+      const { w, reviews, source, silent } = await late('in_archive');
+      delete w.github.filesInArchive;
+      reviews.settleFindings!();
+      expect(source()).toMatchObject({ status: 'no_longer_flagged', resolvedRunId: silent.id });
+    });
   });
 
   it('is asked about in turn when there are many, without longer waits as long as GitHub answers', async () => {

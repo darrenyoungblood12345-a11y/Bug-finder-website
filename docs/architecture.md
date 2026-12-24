@@ -57,16 +57,19 @@ personal agent, answers questions about all of the user's projects together.
    stored results, so it does not depend on the order runs finish in; when several runs
    qualify, the earliest one is the resolving run. A source suspicion is `no_longer_flagged`
    under the same rule, and only when that review's coverage shows that the flagged file was
-   read. A comparison never calls a pair "Verified fixed" while the finding itself is open.
+   read. A review that does not mention the file closes nothing before GitHub has said that the
+   archive it read held the file: opening a page never asks GitHub, so it never closes such a
+   finding either. A comparison never calls a pair "Verified fixed" while the finding itself is open.
    This holds for every stored finding: `FINDING_RULE` in `src/reviews/ledger.ts` is the version of
    the rule, and `settled_findings` in the database says under which one a project's findings were
    last brought in line. The site does that at its start for every project that is not up to date,
    and withdraws a resolution that nothing on record supports. Raise the version with the rule.
 4. **Secrets stay on the trusted server.** GitHub tokens are encrypted at rest and never
    reach the browser, the lab, a model prompt or a log line. What the lab itself puts in
-   evidence never holds the values of cookies it received or its synthetic password. App output
-   and source lines kept as evidence are redacted before they are stored, by patterns: a secret
-   in a shape no pattern knows can still get through (see "Security" in the README).
+   evidence never holds the values of cookies it received or its synthetic password. Of a line
+   of app output only words of a fixed list, error codes and places in the app's files are kept.
+   Source lines kept as evidence are redacted before they are stored, by patterns: a secret in a
+   shape no pattern knows can still get through (see "Security" in the README).
 5. **The lab decides nothing from user input** beyond the commit and the list of approved
    check ids. No request carries a command, a path, a mount, a network or a URL to probe.
    The input-logging check takes its routes from `bugfinder.json` inside the snapshot, accepts
@@ -107,10 +110,12 @@ sits beside the per-project assistant (`/projects/:projectId/assistant`) and doe
   messages. A question names its chat or asks for a new one (`src/chats/index.ts`); a chat is
   created with its first question, never before.
   Only the exchanges of that chat go into the prompt. A chat with a question that has no answer
-  yet cannot be deleted. `src/chats/exchanges.ts` groups all messages of a chat into exchanges, a
-  question with its own answers by turn id, before anything is cut: the page shows 50 exchanges at
-  a time with links to the ones before and after (`?at=<message>`), and a pair of which it is not
-  certain that it is one never goes into the prompt.
+  yet cannot be deleted. `src/chats/exchanges.ts` groups messages into exchanges, a question with
+  its own answers by turn id, before anything is cut: the page shows 50 exchanges at a time with
+  links to the ones before and after (`?at=<message>`), and a pair of which it is not certain that
+  it is one never goes into the prompt. `src/chats/reader.ts` reads a chat for that a part at a
+  time, from the message that is asked for, and the texts only of what is shown or sent. So a page
+  and a question take as long in a chat of thousands of questions as in a short one.
   The migration that added the table put each existing conversation into one chat titled "Earlier
   conversation". Table `earlier_chats` says which chat that is, since a title can be edited:
   `POST /agent/ask` and `POST /projects/:projectId/assistant/ask`, which only pages from before

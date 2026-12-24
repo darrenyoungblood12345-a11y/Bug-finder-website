@@ -129,7 +129,7 @@ describe('chat history', () => {
       m('q4', 'user', 'user'),
       m('a4', 'assistant', 'model'),
       m('stray', 'assistant', 'model'),
-    ]));
+    ]).reverse());
     expect(pairs.map((p) => p.id)).toEqual(['q1', 'a1', 'q4', 'a4']);
   });
 });

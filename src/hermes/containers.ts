@@ -498,6 +498,16 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
 
   const homeOf = (container: string) => path.join(homesDir, container);
 
+  /** Whether the storage folder has anything of any user in it. */
+  function usersKept(): boolean {
+    try {
+      return fs.readdirSync(homesDir).some((name) => isUserContainerName(name) && holdsData(homeOf(name)));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw error;
+    }
+  }
+
   /** What Docker has under this install's name. */
   interface Found {
     door: Awaited<ReturnType<typeof doorSeen>>;
@@ -551,20 +561,21 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
       containers: door !== null || agents.length > 0,
       sameDoor,
       volumes: [...places.values()].map((one) => one.place),
-      madeForHere,
+      madeFor: madeFor === null ? null : madeForHere ? 'here' : 'elsewhere',
       bare: door === null && agents.length + networks.length + volumes.length + doorNetworks.length === 0,
       usedBefore,
+      keptHere: usersKept(),
     });
     const strays = [...places.values()].filter((one) => one.place === 'elsewhere');
     if (!verdict.ours) {
       const idFile = path.join(settings.dataDir, INSTALL_ID_FILE);
       const [only] = ids;
       if (ownId === null && usedBefore && places.size === 0 && ids.size === 1) {
-        // Nothing here tells a folder that was put back from a backup from another install's. The
+        // Not enough here tells a folder that was put back from a backup from another install's. The
         // operator knows. What can be checked for them is said.
         const doorSays = sameDoor ? "Its agent door was started with exactly this install's settings and secret." : door === null ? 'It has no agent door.' : "Its agent door was started with other settings than this install's.";
         throw otherInstall(
-          `the storage folder ${settings.dataDir} has agents in it but no ${INSTALL_ID_FILE}, and what Docker has under the name "${settings.instance}" carries the id ${only}. ${doorSays}${madeFor === null ? '' : ` It was made for the storage folder ${madeFor}.`} Nothing was changed. If you put this folder back from a backup without that file, and no other install uses the name, give it its id again and start once more: echo ${only} > '${idFile}'. If another install uses the name, give this one a name of its own (AGENT_INSTANCE). See "Backups" in deploy/hermes/README.md.`,
+          `the storage folder ${settings.dataDir} was used before but has no ${INSTALL_ID_FILE}${usersKept() ? '' : ' and no files of any user'}, and what Docker has under the name "${settings.instance}" carries the id ${only}. ${doorSays}${madeFor === null ? '' : ` It was made for the storage folder ${madeFor}.`} Nothing was changed. If you put this folder back from a backup without that file, and no other install uses the name, give it its id again and start once more: echo ${only} > '${idFile}'. If another install uses the name, give this one a name of its own (AGENT_INSTANCE). See "Backups" in deploy/hermes/README.md.`,
         );
       }
       const where = strays[0] !== undefined ? `its storage is in other folders, such as ${strays[0].device}` : madeFor !== null && !madeForHere ? `it was made for the storage folder ${madeFor}` : `it does not carry the id in ${idFile}`;
@@ -581,6 +592,9 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
         `the storage was copied here from ${other}, where another agent manager still runs. Nothing was changed. Stop that one first, or give this install a name of its own (AGENT_INSTANCE).`,
         'The storage this one was copied from is still in use.',
       );
+    }
+    if (counted && ownId === null && verdict.id !== null && madeFor === null && places.size === 0) {
+      log?.info(`the storage folder ${settings.dataDir} had no ${INSTALL_ID_FILE}. The agent door was started with exactly this install's settings and secret, so its id ${verdict.id} is this install's and is written there again.`);
     }
     if (counted && strays.length > 0) log?.warn(`${strays.length} user(s) have their storage in another folder, such as ${strays[0]?.device}, and nothing in this one. They get no agent until it is copied to ${homesDir}, or their old volume is removed by hand to start afresh.`);
     return { door, agents: agents.map((one) => one.name).filter(isUserContainerName), networks: networks.map((one) => one.name), volumes: places, claimed, claimedForHere: claimed !== null && madeForHere, id: verdict.id };

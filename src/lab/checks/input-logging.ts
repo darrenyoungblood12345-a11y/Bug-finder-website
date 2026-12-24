@@ -2,11 +2,11 @@ import { z } from 'zod';
 import { CHECK_INPUT_NOT_LOGGED, SCENARIO_DECLARED_INPUT } from '../../checks/catalog.ts';
 import type { CheckResultV1, EvidenceV1, ObservationV1 } from '../contract.ts';
 import { wrongPasswordFor, type InputProbeResult } from '../../../lab-probe/probe.mjs';
-import { DEFAULT_TRAFFIC_DEADLINE_MS, submissionsFrom, submittedValue, writeTraffic, type Submission, type TrafficWriter, type Writing } from '../traffic.ts';
+import { DEFAULT_TRAFFIC_DEADLINE_MS, submissionsFrom, writeTraffic, type Submission, type TrafficWriter, type Writing } from '../traffic.ts';
 import { redactClipped, redactText } from '../redact.ts';
 import { clipText, elapsedMs, noVerdictResult, plainText } from './common.ts';
 import { readInputManifest, type DeclaredSignIn, type InputManifest } from './input-manifest.ts';
-import { hideOutputValues, startupDiagnostics, withoutTerminalCodes } from './output-lines.ts';
+import { outputLine, startupDiagnostics, withoutTerminalCodes } from './output-lines.ts';
 import { outOfTimeSchema, sessionEstablished, signedInAgainSchema, wrongPasswordAnswered, wrongPasswordSchema } from './session-cookie.ts';
 import { detectStack } from './stack.ts';
 
@@ -102,13 +102,6 @@ function accepted(status: number | undefined): boolean {
 
 /** Every run of this many characters of an entry's text is looked for. Shorter text is looked for whole. */
 export const MIN_TEXT_PIECE = 24;
-/**
- * The least text that is looked for whole, in bytes of UTF-8. An app prints many short words of
- * its own ("New note", "listening", "sign-in ok"), so text of one or two words would match them
- * by accident; three short words, or one long name, seldom do. Bytes rather than characters,
- * because four Korean or Chinese characters say as much as a dozen Latin ones.
- */
-export const MIN_WHOLE_TEXT = 12;
 const ANY_MARKER = /bfm-[0-9a-f]+/gi;
 
 /**
@@ -148,27 +141,33 @@ function distinctive(text: string): boolean {
   return (text.match(/[\p{L}\p{N}]/gu)?.length ?? 0) >= Array.from(text).length / 2;
 }
 
+/** Three short words or one long name, which an app seldom prints by accident. In bytes of UTF-8: four Korean characters say as much as a dozen Latin ones. */
+function isSeveralWords(text: string): boolean {
+  return Buffer.byteLength(text) >= 12 && distinctive(text);
+}
+
 /**
  * What to look for of an entry's text, in lowercase: every run of MIN_TEXT_PIECE characters of a long
- * one, since an app may log any part of it, and all of a short one. Runs that are mostly symbols
- * are left out, and so is a text of a word or two. `chars` says how many of the text's characters
- * that covers, of `of`.
+ * one, since an app may log any part of it, and all of a short one, also when that is one word.
+ * Runs that are mostly symbols are left out, unless the text has no others. An app may well print
+ * "ok" or a rule of dashes by itself; the entry then has no verdict (see `textOnly`), and only
+ * output without them says that the text was not logged. So nothing is ever said of a text that
+ * was not looked for. `chars` says how many of the text's characters this covers, of `of`.
  */
 export function textPieces(text: string): { pieces: string[]; chars: number; of: number } {
   const lower = text.toLowerCase();
   const of = lower.length;
-  if (of < MIN_TEXT_PIECE) return Buffer.byteLength(text) >= MIN_WHOLE_TEXT && distinctive(text) ? { pieces: [lower], chars: of, of } : { pieces: [], chars: 0, of };
-  const pieces = new Set<string>();
+  if (of < MIN_TEXT_PIECE) return { pieces: [lower], chars: of, of };
+  const runs = Array.from({ length: of - MIN_TEXT_PIECE + 1 }, (_, at) => ({ at, piece: lower.slice(at, at + MIN_TEXT_PIECE) }));
+  const telling = runs.filter(({ piece }) => distinctive(piece));
   let chars = 0;
   let coveredTo = 0;
-  for (let at = 0; at + MIN_TEXT_PIECE <= of; at++) {
-    const piece = lower.slice(at, at + MIN_TEXT_PIECE);
-    if (!distinctive(piece)) continue;
-    pieces.add(piece);
+  const wanted = telling.length > 0 ? telling : runs;
+  for (const { at } of wanted) {
     chars += at + MIN_TEXT_PIECE - Math.max(at, coveredTo);
     coveredTo = at + MIN_TEXT_PIECE;
   }
-  return { pieces: [...pieces], chars, of };
+  return { pieces: [...new Set(wanted.map(({ piece }) => piece))], chars, of };
 }
 
 const JSON_ESCAPES: Record<string, string> = { b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
@@ -245,7 +244,7 @@ function sessionConfirmed(probe: InputProbeResult): boolean {
   return turnedAway(probe.control) && wrongPasswordAnswered(probe.wrongPassword) && turnedAway(probe.wrongPassword.post);
 }
 
-/** `nor`: something else that was not found either; `where`: the output. Only for entries whose text was looked for. */
+/** `nor`: something else that was not found either; `where`: the output. */
 function notFoundSentence(nor: string, where: string): string {
   return `Neither their markers nor their text${nor ? `, nor ${nor},` : ''} were found in ${where}.`;
 }
@@ -302,21 +301,7 @@ export async function planInputLogging(
       : 'A local model did not write its input, so the check did not run.';
     return { result: noVerdictResult(check, KIND, 'error', summary, clipText(written.reason, 1000), elapsedMs(startedAt)) };
   }
-  const writings = searchableWritings(written.writings);
-  return { plan: { manifest: reading.manifest, writings, submissions: submissionsFrom(writings) } };
-}
-
-/**
- * The writings with words added to a text of which nothing could be looked for (a word or two, or
- * mostly symbols), so that an app that logs it without its marker is still noticed.
- */
-export function searchableWritings(writings: readonly Writing[]): Writing[] {
-  return writings.map((w) => {
-    if (textPieces(w.text).pieces.length > 0) return w;
-    const addedText = `test entry written as a ${w.userType.title.toLowerCase()}`;
-    const text = `${w.text} ${addedText}`;
-    return { ...w, text, addedText, value: submittedValue(w.headMarker, text, w.marker) };
-  });
+  return { plan: { manifest: reading.manifest, writings: written.writings, submissions: submissionsFrom(written.writings) } };
 }
 
 function describeAnswer(answer: ProbeAnswer, probe: InputProbeResult, manifest: InputManifest): string {
@@ -494,8 +479,10 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
   for (const w of writings) {
     if (found.has(w.marker)) continue;
     // The words may be all of a short text of one entry and stand inside the longer text of another.
+    // That "ok" was printed says something of the entry "ok" only, and nothing of one with "book" in it.
     const lower = w.text.toLowerCase();
-    for (const piece of seen) if (lower.includes(piece)) textOnly.add(w.marker);
+    const own = searched.get(w)?.pieces.some((piece) => seen.has(piece)) ?? false;
+    if (own || [...seen].some((piece) => isSeveralWords(piece) && lower.includes(piece))) textOnly.add(w.marker);
   }
   const passwordFound = checkPassword && lowerOutput.includes(password.toLowerCase());
 
@@ -510,7 +497,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
       'error',
       'The captured output contained words of a test entry but no test marker, so the check has no verdict.',
       `Words from ${plural(textOnly.size, 'test entry', 'test entries')} are in what the app printed, without the marker submitted with them. ` +
-        'Nothing ties those words to a submission: the app may have printed submitted input, or the same words by itself.',
+        'Nothing ties those words to a submission: the app may have printed submitted input, or the same words by itself. Another run writes new text.',
       durationMs,
     );
   }
@@ -562,6 +549,13 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     }
   }
 
+  /** Words of what the lab itself posted, and where: in a line of output they say nothing private. The user it signs in as is called `synthetic-…`. */
+  const ownWords = new Set(
+    ['synthetic', ...writings.map((w) => w.text), ...manifest.inputs.flatMap((declared) => [declared.path, declared.label, ...declared.fields]), manifest.signIn?.path ?? '']
+      .flatMap((text) => text.toLowerCase().split(/[^\p{L}\p{M}\p{N}]+/u))
+      .filter(Boolean),
+  );
+
   /** Lines of output holding any of `needles` (lowercase), masked and clipped. */
   const linesWith = (needles: string[]): string[] => {
     const lines = input.output.split('\n').filter((line) => {
@@ -571,7 +565,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     // The lab signs in with the same password twice, so an app that prints it may do so in two equal lines.
     return [...new Set(lines)].slice(0, MAX_LOG_LINES).map((line) => {
       const masked = mask(withoutTerminalCodes(line), MAX_LOG_LINE).trim();
-      const shown = hideOutputValues(masked);
+      const shown = outputLine(masked, ownWords);
       if (shown !== masked) removedKinds.add('other texts and numbers in these lines');
       return clipText(shown, MAX_LOG_LINE);
     });
@@ -589,34 +583,6 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     };
   };
 
-  /** Whether the entry's text was looked for, and not only its markers. */
-  const isSearched = (w: Writing) => (searched.get(w)?.pieces.length ?? 0) > 0;
-  // An app can log the text without its marker, so an entry of which only the markers were looked
-  // for shows nothing, and the others in its field do not speak for it. The lab adds words to such a
-  // text before it submits it (see searchableWritings), so this is for writings that skipped that.
-  const tooShort = manifest.inputs.flatMap((declared) =>
-    declared.fields
-      .filter((field) => {
-        const own = writings.filter((w) => w.path === declared.path && w.field === field);
-        return !own.every(isSearched) && !own.some((w) => found.has(w.marker));
-      })
-      .map((field) => `${declared.label} \u203a ${field}`),
-  );
-  if (tooShort.length > 0 && found.size === 0 && !passwordFound) {
-    return noVerdictResult(
-      check,
-      KIND,
-      'error',
-      'The text written for a field was too short to look for, so the check has no verdict.',
-      clipText(
-        `At least one test entry for ${plural(tooShort.length, 'field')} (${tooShort.slice(0, 3).join(', ')}) was a word or two, which the app may print by itself, so only its markers could be looked for. ` +
-          'None was found, but an app can log the text without its marker. Another run writes new text.',
-        1000,
-      ),
-      durationMs,
-    );
-  }
-
   const observations: ObservationV1[] = [];
   let unconfirmed = 0;
   for (const declared of manifest.inputs) {
@@ -632,7 +598,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
         unconfirmed++;
         continue;
       }
-      if (!violated && (!input.outputComplete || !own.every(isSearched))) continue;
+      if (!violated && !input.outputComplete) continue;
       const name = clipText(`${declared.label} \u203a ${field}`, 120);
       // Every entry (at most six, one per model), so that what is said of the stored result can go by
       // how much of each text was looked for. The contract takes ten, one of them for the log lines.
@@ -647,12 +613,10 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
           text: w.text,
           // Null: not evaluated.
           in_logs: found.has(w.marker) ? true : input.outputComplete && !problem && !textOnly.has(w.marker) && processed(answerTo(w)) ? false : null,
-          // False: the text was too short, or mostly symbols, so only the markers were looked for.
-          text_searched: isSearched(w),
-          // How much of the text was looked for: runs of symbols in it are not.
+          text_searched: true,
+          // How much of the text was looked for: runs of symbols among its words are not.
           text_searched_chars: searched.get(w)?.chars ?? 0,
           text_chars: searched.get(w)?.of ?? w.text.length,
-          ...(w.addedText ? { text_added_by_lab: w.addedText } : {}),
         },
         redactions: [],
       }));
@@ -722,7 +686,6 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     if (problem) summary += ` No other result is given for the declared inputs: ${problem.reason}`;
     if (unconfirmed > 0) summary += ` ${plural(unconfirmed, 'field')} could not be confirmed because the app did not accept the submission${probe.outOfTime ? ', or the time for the check ran out first' : ''}.`;
     if (textOnly.size > 0) summary += ` Words of ${plural(textOnly.size, 'other test entry', 'other test entries')} were there without a marker, so nothing ties them to a submission and they were not evaluated.`;
-    if (tooShort.length > 0) summary += ` The text written for ${plural(tooShort.length, 'other field')} was too short to look for, so nothing is said about ${tooShort.length === 1 ? 'it' : 'them'}.`;
     if (!input.outputComplete) summary += ' The output was incomplete, so entries not found in it were not evaluated and other leaks may have been missed.';
   } else {
     summary =

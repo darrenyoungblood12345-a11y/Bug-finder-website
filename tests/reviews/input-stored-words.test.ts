@@ -96,8 +96,41 @@ describe('the words stored with a result that found nothing', () => {
 
   it('say that version 1 may not have read all of the output', () => {
     const out = stored(pass(oldest(1), [unrecorded(LONG)], '1'));
-    expect(out.observed).toContain('were found in the 900 characters of output that was read, which could be cut off; the rest of that text was not looked for.');
-    expect(out.summary).toContain('were found in the output that was read, which could be cut off; the rest of that text was not looked for.');
+    expect(out.observed).toContain('were not found in the 900 characters of output that was read, which could be cut off;');
+    expect(out.summary).toContain('were found in the output that was read, which could be cut off;');
+  });
+
+  // Regression: the first lab versions looked for the markers alone, and a result of version 1 does
+  // not say whether its lab was one of them. It was shown as if the start of the text was not found.
+  it('do not say of version 1 that a text was looked for', () => {
+    const { w, base, head, report, title, observed, summary } = stored(pass(oldest(3), [unrecorded(LONG), unrecorded(LONG), unrecorded(SHORT)], '1'));
+    expect(title).toBe('Input "Note \u203a body": test markers not found in the app output');
+    const rest = 'the text of the other 1 was not looked for (too short, or mostly symbols); what was looked for of the text of the other 2 is not on record.';
+    expect(observed).toBe(`3 generated test entries were submitted in this field. Their markers were not found in the 900 characters of output that was read, which could be cut off; ${rest} ${NOTE}`);
+    expect(summary).toBe(`The lab submitted 3 test entries written by 1 local model for 1 declared field. Neither their markers, nor the sign-in password, were found in the output that was read, which could be cut off; ${rest} ${NOTE} ${REWORDED}`);
+    const page = { mode: 'fixture', user: null, csrfToken: null } as const;
+    const texts = [
+      renderRun(page, { report, syncFailed: false, events: [], previousRunId: null }).toString(),
+      runExportMarkdown(collectRunExport(w.store, w.alex.id, head.id, '2026-01-01T00:00:00Z')!, { baseUrl: 'https://bugs.example', syncFailed: false }),
+      renderCompare(page, w.shop.id, w.shop.repoFullName, service(w, scriptedLab()).compareRuns(w.alex.id, base.id, head.id)!).toString(),
+      JSON.stringify(runRecord(report)),
+    ];
+    for (const text of texts) expect(text).not.toMatch(/24 characters|start of the text/);
+    expect(texts[0]).toContain('Marker not found in the captured output (whether the text was looked for is not on record)');
+  });
+
+  // Regression: a text of a word or two was looked for with words of the lab after it, and an app
+  // that logged the model's own words alone was reported as if they had been looked for.
+  it('do not say that a text was looked for that the lab had added words to', () => {
+    const entries: Array<Record<string, JsonValue>> = [
+      { text: 'hi there test entry written as a new user', text_searched: true, text_searched_chars: 41, text_chars: 41, text_added_by_lab: 'test entry written as a new user' },
+      { text: LONG, text_searched: true, text_searched_chars: 56, text_chars: 56 },
+    ];
+    const { title, observed, summary } = stored(pass(older(2), entries, '3'));
+    expect(title).toBe('Input "Note \u203a body": test markers not found in the app output');
+    expect(observed).toContain('Neither their markers nor the text of 1 of them were found in the 900 characters of captured output; the text of the other 1 was not looked for (too short, or mostly symbols).');
+    expect(summary).toContain('Neither their markers nor the text of 1 of them, nor the sign-in password, were found');
+    expect(summary).toContain(REWORDED);
   });
 
   it('are the same on the page, in the export, in a comparison and for the assistant', () => {
@@ -141,6 +174,14 @@ describe('what is said of one entry that was not found', () => {
     ['every part of its text', { text: LONG, text_searched: true, text_searched_chars: 56, text_chars: 56 }, 'Marker and text not found in the captured output'],
     ['every part but symbols', { text: LONG, text_searched: true, text_searched_chars: 50, text_chars: 56 }, 'Marker and text not found in the captured output (runs of symbols in the text were not looked for)'],
   ])('%s', (_name, data, words) => {
-    expect(entryNotFoundWords(data)).toBe(words);
+    expect(entryNotFoundWords(data, '2')).toBe(words);
+  });
+
+  it.each([
+    ['a long text of version 1, not recorded', { text: LONG }, 'Marker not found in the captured output (whether the text was looked for is not on record)'],
+    ['a short text of version 1, not recorded', { text: SHORT }, 'Marker not found in the captured output (the text was not looked for)'],
+    ['a text with words of the lab in it', { text: `${SHORT} test entry`, text_searched: true, text_searched_chars: 30, text_chars: 30, text_added_by_lab: 'test entry' }, 'Marker not found in the captured output (what the model wrote was not looked for by itself)'],
+  ])('%s', (_name, data, words) => {
+    expect(entryNotFoundWords(data, '1')).toBe(words);
   });
 });

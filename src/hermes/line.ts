@@ -14,8 +14,12 @@ export interface AgentLine {
    * Takes a turn for this agent and resolves when it has come up. Rejects with AgentBusyError at
    * once when the site, this user or this agent has too many turns already, and after `waitMs` when the turn
    * has not come up by then.
+   *
+   * `first` is asked when nothing but the site's line is ahead of the turn any more: what still has
+   * to be done with this agent's home, or null when that is nothing. The turn joins the site's line
+   * once it is done, so other agents are answered meanwhile. When it rejects, so does the turn.
    */
-  enter(agent: string, user: string, waitMs: number): Promise<Place>;
+  enter(agent: string, user: string, waitMs: number, first?: () => Promise<void> | null): Promise<Place>;
   /** Lets no turn of this agent come up until `until` settles. */
   hold(agent: string, until: Promise<unknown>): void;
   /** Turns away everyone who waits, and everyone who comes later, with this error. */
@@ -27,6 +31,8 @@ export interface AgentLine {
 interface Turn {
   agent: string;
   user: string;
+  /** See `enter`. Null once it was asked. */
+  first: (() => Promise<void> | null) | null;
   over: Promise<void>;
   /** Marks the turn as over, and lets the next one in. */
   end(): void;
@@ -40,8 +46,8 @@ interface Turn {
  *  - One question at a time on the whole site, whichever agent it is for: every agent is served
  *    by the same model, so a second question beside the first only slows both.
  *  - One turn at a time per agent, so an agent's home has a single writer. This lasts longer
- *    than the first rule: the clean-up after an answer still writes to the home, which is no
- *    reason to keep other agents waiting.
+ *    than the first rule: the clean-up after an answer still writes to the home, and so does what
+ *    has to be made up for before the next one. Neither is a reason to keep other agents waiting.
  *
  * Each agent's questions come up in the order they were asked, and each agent has at most one
  * question at a time in the site's line, so many questions to one agent do not hold up the
@@ -69,12 +75,28 @@ export function createAgentLine(limits: { agent: number; user: number; site: num
     until.then(release, release);
   }
 
-  /** Puts this agent's next question in the site's line, when the agent is free and has none there. */
+  /** Puts this agent's next question in the site's line, when the agent is free and has none there, and what has to come first is done. */
   function advance(agent: string): void {
     if (held.has(agent) || ready.some((t) => t.agent === agent)) return;
-    const index = waiting.findIndex((t) => t.agent === agent);
-    if (index < 0) return;
-    ready.push(...waiting.splice(index, 1));
+    const turn = waiting.find((t) => t.agent === agent);
+    if (!turn) return;
+    const { first } = turn;
+    turn.first = null;
+    const work = first?.() ?? null;
+    if (work !== null) {
+      hold(
+        agent,
+        work.catch((error: Error) => {
+          // It may have been turned away meanwhile: waited too long, or the site is stopping.
+          if (!waiting.includes(turn)) return;
+          waiting.splice(waiting.indexOf(turn), 1);
+          turn.refuse(error);
+        }),
+      );
+      return;
+    }
+    waiting.splice(waiting.indexOf(turn), 1);
+    ready.push(turn);
     next();
   }
 
@@ -96,7 +118,7 @@ export function createAgentLine(limits: { agent: number; user: number; site: num
     });
   }
 
-  function enter(agent: string, user: string, waitMs: number): Promise<Place> {
+  function enter(agent: string, user: string, waitMs: number, first: (() => Promise<void> | null) | null = null): Promise<Place> {
     if (closed) return Promise.reject(closed());
     if (turns.size >= limits.site) return Promise.reject(new AgentBusyError('Too many questions are waiting on this site'));
     if ([...turns].filter((t) => t.user === user).length >= limits.user) return Promise.reject(new AgentBusyError('This user has too many questions waiting'));
@@ -112,6 +134,7 @@ export function createAgentLine(limits: { agent: number; user: number; site: num
       const turn: Turn = {
         agent,
         user,
+        first,
         over,
         end() {
           turns.delete(turn);

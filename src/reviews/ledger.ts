@@ -33,7 +33,7 @@ import { SEEN_EVENTS } from './history.ts';
  * The version of this rule. Raise it whenever a change here can give a stored finding another
  * status, resolving run or resolving event: every project is then settled again when the site starts.
  */
-export const FINDING_RULE = 1;
+export const FINDING_RULE = 2;
 
 /** One stored result of a requested check, with its observation of one item (if any). */
 export interface Sample {
@@ -349,6 +349,8 @@ export interface Projection {
   resolved: boolean;
   /** The resolving result: the earliest candidate that is a proven descendant of every problem commit. */
   resolver: Sample | null;
+  /** Whether a result is one that could resolve the item: a candidate on such a commit. The resolver is the earliest of them. */
+  qualifies(sample: Sample): boolean;
 }
 
 /** The runs a finding's own history says the problem was seen in, and their commits. */
@@ -370,7 +372,7 @@ export function project(samples: Sample[], relation: Relation, recorded: Recorde
   const paths = [...new Set(problems.map((p) => p.observation!.path))];
   if (!paths.includes(null) && (problems.length === 0 || recorded.runIds.some((id) => !seenIn.has(id)))) paths.push(null);
   const known = { problems, commits, paths, commitsKnown: recorded.known };
-  if (commits.length === 0) return { ...known, candidates: [], resolved: false, resolver: null };
+  if (commits.length === 0) return { ...known, candidates: [], resolved: false, resolver: null, qualifies: () => false };
   const candidates = samples.filter((s) => paths.every((path) => speaksForItem(s.result, s.observation, path)));
   // Newest problem commit first: an older candidate fails on it at once.
   const shas = [...commits].reverse();
@@ -384,7 +386,8 @@ export function project(samples: Sample[], relation: Relation, recorded: Recorde
     return ok;
   };
   const resolver = recorded.known ? (candidates.find((c) => aheadOfAll(c.run.commitSha)) ?? null) : null;
-  return { ...known, candidates, resolved: resolver !== null, resolver };
+  const qualifies = (sample: Sample): boolean => recorded.known && candidates.some((c) => c.result.id === sample.result.id) && aheadOfAll(sample.run.commitSha);
+  return { ...known, candidates, resolved: resolver !== null, resolver, qualifies };
 }
 
 /**
@@ -401,6 +404,16 @@ export function problemFrontier(p: Pick<Projection, 'commits'>, relation: Relati
 /** Distinct problem commits that `headSha` is not a proven descendant of, oldest first. */
 export function commitsNotBehind(p: Projection, headSha: string, relation: Relation): string[] {
   return p.commits.filter((sha) => relation(sha, headSha) !== 'ahead');
+}
+
+/**
+ * The files whose absence from the report of `by` makes it speak for the item, one per file a
+ * problem was seen in; none when it mentions the item itself. A review cannot report on a file that
+ * its archive was made without, so it counts only once GitHub said that the archive had them.
+ */
+export function unmentionedFiles(p: Pick<Projection, 'problems'>, by: Sample): string[] {
+  if (by.observation !== null) return [];
+  return [...new Set(p.problems.map((problem) => problem.observation?.path).filter((path) => typeof path === 'string'))];
 }
 
 /**
