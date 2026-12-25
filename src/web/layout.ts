@@ -28,6 +28,11 @@ export function csrfField(ctx: PageContext): SafeHtml {
   return html`<input type="hidden" name="_csrf" value="${ctx.csrfToken ?? ''}">`;
 }
 
+/** `what` names the review where a page lists several, for people who hear the button and do not see its row. */
+export function cancelReviewForm(ctx: PageContext, runId: string, what?: string): SafeHtml {
+  return html`<form method="post" action="/runs/${runId}/cancel" class="inline-form" data-waiting="Cancelling">${csrfField(ctx)}<button type="submit" class="button"${what === undefined ? '' : html` aria-label="Cancel the review of ${what}"`}>Cancel review</button></form>`;
+}
+
 export function notice(kind: 'info' | 'warning' | 'error', message: HtmlValue): SafeHtml {
   return html`<div class="notice notice--${kind}" role="${kind === 'info' ? 'status' : 'alert'}">${message}</div>`;
 }

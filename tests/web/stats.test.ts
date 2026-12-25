@@ -169,7 +169,7 @@ const github: GitHubProvider = {
   },
   discardSnapshot: async () => undefined,
 };
-const lab: LabAdapter = { health: async () => ({ online: false, detail: 'not reachable in tests' }), submit: async () => Promise.reject(new Error('not used')), status: async () => null };
+const lab: LabAdapter = { health: async () => ({ online: false, detail: 'not reachable in tests' }), submit: async () => Promise.reject(new Error('not used')), status: async () => null, cancel: async () => null };
 const model: ModelClient = {
   describe: () => ({ configured: false, model: null, contextTokens: 1_048_576, maxOutputTokens: 4096, replyReserveTokens: 4096 }),
   available: async () => false,

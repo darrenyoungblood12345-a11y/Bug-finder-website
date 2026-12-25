@@ -4,8 +4,9 @@ import { catalogTitle } from '../../checks/catalog.ts';
 import { html } from '../html.ts';
 import type { SafeHtml } from '../html.ts';
 import { checkRefKey } from '../../lab/contract.ts';
-import { FINDING_KIND_LABELS, findingStatusBadge, formatTime, runStateBadge, shortSha } from '../labels.ts';
-import { csrfField, layout, notice } from '../layout.ts';
+import { isCancelling } from '../../reviews/cancelled.ts';
+import { FINDING_KIND_LABELS, findingStatusBadge, formatTime, placeInLine, runStateBadge, shortSha } from '../labels.ts';
+import { cancelReviewForm, csrfField, layout, notice } from '../layout.ts';
 import type { PageContext } from '../layout.ts';
 
 export type CommitListState =
@@ -32,6 +33,8 @@ export interface ProjectView {
   /** The run chosen as comparison base on this or another page of runs, or null. */
   compareBase: Run | null;
   latestRun: Run | null;
+  /** The user's reviews that wait or run, over all of their projects, oldest first, and how many they may have. */
+  active: { reviews: Array<{ run: Run; repoFullName: string }>; limit: number };
   findings: Finding[];
   commits: CommitListState;
   checks: CatalogEntry[];
@@ -65,6 +68,24 @@ function findingRows(findings: Finding[]): SafeHtml {
       )}
     </tbody>
   </table>`;
+}
+
+/** Reviews of every project count towards the limit, so they are listed here whatever project they are of. */
+function activeReviews(ctx: PageContext, { active: { reviews, limit } }: ProjectView): SafeHtml {
+  if (reviews.length === 0) return html``;
+  return html`<section class="card">
+        <h2>Your reviews in progress (${reviews.length} of at most ${limit})</h2>
+        <div class="table-scroll" role="region" aria-label="Your reviews in progress" tabindex="0"><table class="table">
+          <thead><tr><th>Review</th><th>State</th><th></th></tr></thead>
+          <tbody>${reviews.map(({ run, repoFullName }) => {
+            const place = placeInLine(run);
+            return html`<tr><td><a href="/runs/${run.id}">${shortSha(run.commitSha)}</a> ${run.commitSummary} <span class="muted">(${repoFullName})</span></td>
+              <td>${runStateBadge(run)}${place === null ? '' : html` <span class="muted">${place}</span>`}</td>
+              <td>${isCancelling(run) ? '' : cancelReviewForm(ctx, run.id, `${shortSha(run.commitSha)} in ${repoFullName}`)}</td></tr>`;
+          })}</tbody>
+        </table></div>
+        <p class="muted">The lab runs one review at a time, for everyone on this site.</p>
+      </section>`;
 }
 
 function runOption(run: Run, selected: boolean): SafeHtml {
@@ -178,6 +199,9 @@ function reviewForm(ctx: PageContext, view: ProjectView): SafeHtml {
       <legend>Checks</legend>
       ${view.checks.map((check) => checkOption(view, check))}
     </fieldset>
+    ${view.active.reviews.length >= view.active.limit
+      ? html`<p class="notice notice--warning">You have as many reviews in progress as you can have at a time (${view.active.limit}). Wait until one is finished, or cancel one above, before you start another.</p>`
+      : ''}
     <button type="submit" class="button button--primary"${canSubmit ? '' : html` disabled`}>Start review</button>
   </form>`;
 }
@@ -201,11 +225,12 @@ export function renderProject(ctx: PageContext, view: ProjectView): string {
           <dt>Default branch</dt><dd>${project.defaultBranch}</dd>
           <dt>Access</dt><dd>${access}${project.accessCheckedAt ? html` <span class="muted">(checked ${formatTime(project.accessCheckedAt)})</span>` : ''}</dd>
           <dt>Lab</dt><dd>${view.lab.online ? 'Online' : 'Offline'}</dd>
-          <dt>Last run</dt><dd>${last ? html`<a href="/runs/${last.id}">${shortSha(last.commitSha)} ${last.commitSummary}</a> ${runStateBadge(last.state)}` : 'No runs yet'}</dd>
+          <dt>Last run</dt><dd>${last ? html`<a href="/runs/${last.id}">${shortSha(last.commitSha)} ${last.commitSummary}</a> ${runStateBadge(last)}` : 'No runs yet'}</dd>
         </dl>
         ${project.accessState === 'revoked' ? '' : recheckForm(ctx, project)}
         <p><a href="/projects/${project.id}/assistant">Ask the assistant about this project</a></p>
       </section>
+      ${activeReviews(ctx, view)}
       <section class="card">
         <h2>Start a review</h2>
         ${reviewForm(ctx, view)}
@@ -232,7 +257,7 @@ export function renderProject(ctx: PageContext, view: ProjectView): string {
           : html`<table class="table">
               <thead><tr><th>Commit</th><th>State</th><th>Started</th><th></th></tr></thead>
               <tbody>${runs.map(
-                (r) => html`<tr><td><a href="/runs/${r.id}">${shortSha(r.commitSha)}</a> ${r.commitSummary}</td><td>${runStateBadge(r.state)}</td><td>${formatTime(r.createdAt)}</td>
+                (r) => html`<tr><td><a href="/runs/${r.id}">${shortSha(r.commitSha)}</a> ${r.commitSummary}</td><td>${runStateBadge(r)}</td><td>${formatTime(r.createdAt)}</td>
                   <td>${last && r.id !== last.id ? html`<a href="/projects/${project.id}/compare?base=${r.id}&head=${last.id}">Compare with latest</a>` : ''}${hasOtherPages(view) ? html` ${r.id === view.compareBase?.id ? html`<span class="muted">Chosen as base</span>` : html`<a href="${historyUrl(view, view.runsBefore, r)}">Use as base</a>`}` : ''}</td></tr>`,
               )}</tbody>
             </table>`}

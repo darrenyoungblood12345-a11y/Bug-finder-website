@@ -142,7 +142,7 @@ export function composeServices(config: AppConfig, overrides: ServiceOverrides =
     lab = createHttpLabAdapter({ baseUrl: config.lab.url, sharedSecret: config.lab.sharedSecret, timeoutMs: config.lab.requestTimeoutMs, fetch: overrides.fetch });
   }
 
-  const reviews = createReviewService({ store, github, lab, mode: config.mode, clock, logger });
+  const reviews = createReviewService({ store, github, lab, mode: config.mode, maxActivePerUser: config.reviews.maxActivePerUser, clock, logger });
   // Live mode with an agent host: every user gets one Hermes agent per project. Otherwise the
   // assistant talks to the model directly (or, in fixture mode, answers from the records).
   const agents =

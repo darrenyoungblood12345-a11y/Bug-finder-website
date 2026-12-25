@@ -8,6 +8,7 @@ import { newId } from '../core/ids.ts';
 import { AgentBusyError, InferenceUnavailableError, NotFoundError, ValidationError } from '../core/errors.ts';
 import type { AgentDirectory, AssistantService, MessageOutline, ModelChatResponse, ModelClient, ReviewService, Store } from '../core/ports.ts';
 import type { AssistantMessage, Chat, Citation, Mode, Project, RunReport, User } from '../core/types.ts';
+import { wasCancelled } from '../reviews/cancelled.ts';
 import { recordTokenUse, recordUnansweredUse } from '../stats/record.ts';
 import { checkModelCitations, checkOutcomeClaims, markLegacyInputLimitations, markUnverified, withoutCopiedNotes, withoutUnverifiedNote } from './citations.ts';
 import { buildAssistantPrompt, DEFAULT_PROMPT_RUNS, MAX_HISTORY_PAIRS } from './prompt.ts';
@@ -92,7 +93,7 @@ function overviewLines(store: Store, userId: string, projectId: string, changes:
       latest.state === 'complete'
         ? runOutcomeLine(store, userId, latest, 'The latest review is')
         : {
-            text: `The latest review is run [${latest.id}] on commit ${shortSha(latest.commitSha)}, which is ${latest.state}${latest.failure ? ` (${latest.failure.code}: ${latest.failure.message})` : ''}.`,
+            text: `The latest review is run [${latest.id}] on commit ${shortSha(latest.commitSha)}, which ${wasCancelled(latest) ? 'was cancelled before it finished' : `is ${latest.state}${latest.failure ? ` (${latest.failure.code}: ${latest.failure.message})` : ''}`}.`,
             citations: [{ type: 'run', id: latest.id }],
           },
     );

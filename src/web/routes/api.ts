@@ -54,6 +54,15 @@ export function registerApiRoutes(app: FastifyInstance, services: Services): voi
     return { ...report, checks: report.checks.map((result) => ({ ...result, ...resultReliability(result), observations: result.observations.map((observation) => withShownEvidence(observationReliability(result, observation))) })) };
   });
 
+  app.post('/api/v1/runs/:runId/cancel', async (request) => {
+    const auth = requireAuth(services, request);
+    if (!services.auth.verifyCsrf(auth.session, request.headers['x-csrf-token'])) throw new CsrfError();
+    const run = await services.reviews.cancelReview(auth.user.id, idParam(params(request)['runId'], 'run'));
+    if (!run) throw new NotFoundError();
+    // `state` says whether it is over: the lab may still be stopping it.
+    return { run };
+  });
+
   app.get('/api/v1/findings/:findingId', async (request) => {
     const { user } = requireAuth(services, request);
     const finding = store.getFinding(user.id, idParam(params(request)['findingId'], 'fnd'));

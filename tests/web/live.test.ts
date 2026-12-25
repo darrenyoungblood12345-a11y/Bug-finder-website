@@ -44,6 +44,9 @@ const offlineLab: LabAdapter = {
   async status() {
     return null;
   },
+  async cancel() {
+    return null;
+  },
 };
 
 const noModel: ModelClient = {

@@ -98,6 +98,8 @@ export interface RunRow {
   lab_worker_id: string | null;
   lab_unreachable_since: string | null;
   lab_job_missing_since: string | null;
+  cancel_requested_at: string | null;
+  jobs_ahead: number | null;
   reconciled: number;
   created_at: string;
   started_at: string | null;
@@ -336,6 +338,8 @@ export function toRun(row: RunRow): Run {
     labWorkerId: row.lab_worker_id,
     labUnreachableSince: row.lab_unreachable_since,
     labJobMissingSince: row.lab_job_missing_since,
+    cancelRequestedAt: row.cancel_requested_at,
+    jobsAhead: row.jobs_ahead,
     reconciled: row.reconciled === 1,
     createdAt: row.created_at,
     startedAt: row.started_at,

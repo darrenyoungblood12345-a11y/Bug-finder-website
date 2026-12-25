@@ -655,6 +655,13 @@ export const MIGRATIONS: readonly string[] = [
   CREATE INDEX personal_agent_messages_turn ON personal_agent_messages (chat_id, turn_id);
   CREATE INDEX assistant_messages_turn ON assistant_messages (chat_id, turn_id);
   `,
+
+  // cancel_requested_at: when the user cancelled the review. jobs_ahead: how many jobs the lab does
+  // before this one, as it last said. Both NULL for most runs.
+  `
+  ALTER TABLE runs ADD COLUMN cancel_requested_at TEXT;
+  ALTER TABLE runs ADD COLUMN jobs_ahead INTEGER;
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

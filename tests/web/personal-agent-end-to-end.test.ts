@@ -87,6 +87,7 @@ const offlineLab: LabAdapter = {
     throw new Error('not used');
   },
   status: async () => null,
+  cancel: async () => null,
 };
 
 const noModel: ModelClient = {

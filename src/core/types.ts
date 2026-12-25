@@ -115,6 +115,10 @@ export interface Run {
    * src/reviews/lab-wait.ts. Null or absent while the lab knows the job.
    */
   labJobMissingSince?: string | null;
+  /** Set once the user has cancelled the review. It is over only when `state` says so: the lab has to stop its job first. */
+  cancelRequestedAt?: string | null;
+  /** While the run is queued: how many jobs the lab does before it, as the lab last said. Null or absent when that is not known. */
+  jobsAhead?: number | null;
   /** True once findings have been updated from this run's results (exactly once per run). */
   reconciled: boolean;
   createdAt: string;

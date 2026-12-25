@@ -1,4 +1,4 @@
-import { CONTRACT_VERSION, FAILURE_CODES, checkRefKey, checkResultSchema, jobProgressSchema, jobRequestSchema, jobStatusSchema, modelUsageListSchema } from './contract.ts';
+import { CANCELLED_MESSAGE, CONTRACT_VERSION, FAILURE_CODES, checkRefKey, checkResultSchema, jobProgressSchema, jobRequestSchema, jobStatusSchema, modelUsageListSchema } from './contract.ts';
 import type { CheckResultV1, FailureCode, JobAcceptedV1, JobRequestV1, JobStatusV1, LabHealthV1 } from './contract.ts';
 import { JobFailure, LabContractError } from './ports.ts';
 import type { JobExecutor, LabEngine } from './ports.ts';
@@ -33,7 +33,7 @@ export interface LabEngineOptions {
 const silentLogger: EngineLogger = { info() {}, warn() {}, error() {} };
 
 /**
- * After a timeout aborts the signal, how long the job may take to settle before it is reported
+ * After a timeout or a cancellation aborts the signal, how long the job may take to settle before it is reported
  * failed anyway. Past it the executor is overdue: the worker reports itself not ready, so a
  * supervisor can restart it, and starts nothing on top of the unfinished job.
  */
@@ -50,7 +50,10 @@ const SAVE_RETRY_DELAYS_MS = [25, 100, 250];
 
 const UNRECORDED_MESSAGE = 'The lab could not record the result';
 
-const OVERDUE_DETAIL = 'A timed-out job has not stopped; the lab worker needs a restart.';
+const OVERDUE_DETAIL = {
+  timeout: 'A timed-out job has not stopped; the lab worker needs a restart.',
+  cancelled: 'A cancelled job has not stopped; the lab worker needs a restart.',
+};
 const UNSAVED_DETAIL = 'The lab could not save a job result; it starts no new job until the result is saved or the worker restarts.';
 
 const FAILURE_MESSAGE_MAX = 1000;
@@ -94,13 +97,16 @@ interface RunningJob {
   settled: Promise<void>;
   /** Set when stop() aborted the job: nothing more is recorded for it. */
   abandoned: boolean;
-  timedOut: boolean;
+  /** Why the job was told to stop before it was done, or null. The first reason stays. */
+  stopped: 'timeout' | 'cancelled' | null;
   /** Set once the outcome is being recorded: from then on status comes from the job store. */
   recorded: boolean;
-  /** Set when the grace after a timeout ran out and the executor still had not settled. */
+  /** Set when the grace after the job was told to stop ran out and the executor still had not settled. */
   overdue: boolean;
   /** The results the executor handed over so far, by their place in the request. */
   finished: Map<number, CheckResultV1>;
+  /** Tells the job to stop. Does nothing once it was told so, or its outcome is being recorded. */
+  stopEarly(why: 'timeout' | 'cancelled'): void;
 }
 
 function short(text: string, max: number): string {
@@ -203,7 +209,7 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
 
   /** Why no new job may start now, or null when one may. */
   function blockedReason(): string | null {
-    if (running?.overdue) return OVERDUE_DETAIL;
+    if (running?.overdue) return OVERDUE_DETAIL[running.stopped ?? 'timeout'];
     if (stuck.size > 0) return UNSAVED_DETAIL;
     const readiness = executorReadiness();
     return readiness.ok ? null : readiness.detail;
@@ -241,6 +247,7 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
       finished_at: job.finished_at,
       lab: { worker_id: workerId, runner: executor.runner },
       ...(job.model_usage ? { model_usage: job.model_usage } : {}),
+      ...(job.state === 'queued' ? { jobs_ahead: jobs.countQueuedBefore(job.seq) + (running && running.record.job_id !== job.job_id ? 1 : 0) } : {}),
     };
   }
 
@@ -273,6 +280,12 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
     if (finished.size === 0) return markFailed(record, 'timeout', `The job did not finish within ${jobTimeoutMs} ms.`);
     const why = `The whole job has a time limit of ${jobTimeoutMs} ms, and it passed before this check was done.`;
     markComplete(record, record.request.checks.map((check, i) => finished.get(i) ?? outOfTimeResult(check, why, 0)));
+  }
+
+  /** The end of a job that was told to stop before it was done. */
+  function markStopped(record: StoredJob, job: RunningJob): void {
+    if (job.stopped === 'cancelled') markFailed(record, 'cancelled', CANCELLED_MESSAGE);
+    else markTimedOut(record, job.finished);
   }
 
   function fail(record: StoredJob, code: FailureCode, message: string): void {
@@ -398,27 +411,31 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
     }
 
     const controller = new AbortController();
-    const job: RunningJob = { record, controller, settled: Promise.resolve(), abandoned: false, timedOut: false, recorded: false, overdue: false, finished: new Map() };
+    const job: RunningJob = { record, controller, settled: Promise.resolve(), abandoned: false, stopped: null, recorded: false, overdue: false, finished: new Map(), stopEarly };
     running = job;
     log.info(`job ${record.job_id} started (attempt ${record.attempt})`);
 
     let graceTimer: NodeJS.Timeout | undefined;
     const endsAt = performance.now() + jobTimeoutMs;
-    const timeoutTimer = setTimeout(() => {
-      job.timedOut = true;
-      controller.abort(new Error('job timed out'));
+    const timeoutTimer = setTimeout(() => stopEarly('timeout'), jobTimeoutMs);
+
+    function stopEarly(why: 'timeout' | 'cancelled'): void {
+      if (job.stopped !== null || job.recorded || job.abandoned) return;
+      job.stopped = why;
+      clearTimeout(timeoutTimer);
+      controller.abort(new Error(why === 'cancelled' ? 'job cancelled' : 'job timed out'));
       graceTimer = setTimeout(() => {
         if (job.abandoned) return;
         // The slot stays taken: nothing may start on top of work that is still going.
         job.overdue = true;
-        log.error(`job ${record.job_id} did not stop after its timeout; the worker reports not ready until it does`);
+        log.error(`job ${record.job_id} did not stop after its ${why === 'cancelled' ? 'cancellation' : 'timeout'}; the worker reports not ready until it does`);
         if (job.recorded) return;
         job.recorded = true;
         const final = structuredClone(record);
-        markTimedOut(final, job.finished);
+        markStopped(final, job);
         void persistFinal(final);
       }, Math.min(jobTimeoutMs, MAX_TIMEOUT_GRACE_MS));
-    }, jobTimeoutMs);
+    }
 
     const ctx = {
       signal: controller.signal,
@@ -465,14 +482,14 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
         log.info(`job ${record.job_id} aborted by shutdown; left as running`);
         return;
       }
-      if (job.overdue) log.warn(`job ${record.job_id} stopped long after its timeout; the worker is ready again`);
+      if (job.overdue) log.warn(`job ${record.job_id} stopped long after its ${job.stopped === 'cancelled' ? 'cancellation' : 'timeout'}; the worker is ready again`);
       try {
         if (!job.recorded) {
           job.recorded = true;
           // The running record stays as it is: status shows it until the final state is durable.
           const final = structuredClone(record);
-          if (job.timedOut) {
-            markTimedOut(final, job.finished);
+          if (job.stopped !== null) {
+            markStopped(final, job);
           } else if (outcome.ok) {
             const checked = readResults(record.request, outcome.output);
             if ('results' in checked) {
@@ -612,20 +629,29 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
       return { contract_version: CONTRACT_VERSION, job_id: record.job_id, state: 'queued', duplicate: false };
     },
 
-    status(jobId: string): JobStatusV1 | null {
+    status: statusOf,
+
+    cancel(jobId: string): JobStatusV1 | null {
+      if (stopped || !started) throw new LabContractError('internal', 'The lab worker is not running, so it cannot cancel a job.');
       if (!isId(jobId, 'job')) return null;
-      // The live record (for its progress) only while no final state is being recorded;
-      // otherwise the store's durable copy, never an unsaved final state.
-      const live = running && running.record.job_id === jobId && !running.recorded ? running.record : null;
-      const job = live ?? jobs.get(jobId);
-      if (!job) return null;
-      const status = toStatus(structuredClone(job));
-      const check = jobStatusSchema.safeParse(status);
-      if (!check.success) {
-        log.error(`job ${jobId}: stored status is not valid: ${describeFirstIssue(check.error.issues)}`);
-        return null;
+      if (running?.record.job_id === jobId) {
+        running.stopEarly('cancelled');
+        return statusOf(jobId);
       }
-      return check.data;
+      const job = jobs.get(jobId);
+      // One with an unsaved end is over already: only the record of that is still missing.
+      if (job?.state === 'queued' && !unsaved.has(jobId)) {
+        markFailed(job, 'cancelled', CANCELLED_MESSAGE);
+        try {
+          jobs.save(job);
+        } catch (err) {
+          log.error(`job ${jobId}: could not record that it was cancelled: ${short(errorText(err), 500)}`);
+          throw new LabContractError('internal', 'The lab could not record that the job was cancelled.');
+        }
+        log.info(`job ${jobId} cancelled before it started`);
+        notifyIdleIfIdle();
+      }
+      return statusOf(jobId);
     },
 
     idle(): Promise<void> {
@@ -633,6 +659,22 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
       return new Promise((resolve) => idleWaiters.push(resolve));
     },
   };
+
+  function statusOf(jobId: string): JobStatusV1 | null {
+    if (!isId(jobId, 'job')) return null;
+    // The live record (for its progress) only while no final state is being recorded;
+    // otherwise the store's durable copy, never an unsaved final state.
+    const live = running && running.record.job_id === jobId && !running.recorded ? running.record : null;
+    const job = live ?? jobs.get(jobId);
+    if (!job) return null;
+    const status = toStatus(structuredClone(job));
+    const check = jobStatusSchema.safeParse(status);
+    if (!check.success) {
+      log.error(`job ${jobId}: stored status is not valid: ${describeFirstIssue(check.error.issues)}`);
+      return null;
+    }
+    return check.data;
+  }
 
   /** Waits for the job to settle, but no longer than stopTimeoutMs. */
   async function settledOrTimeout(job: RunningJob): Promise<void> {

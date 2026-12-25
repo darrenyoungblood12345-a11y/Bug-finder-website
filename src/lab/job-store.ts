@@ -36,6 +36,8 @@ export interface JobStore {
   list(): StoredJob[];
   get(jobId: string): StoredJob | null;
   getByIdempotencyKey(key: string): StoredJob | null;
+  /** How many queued jobs were accepted before the job with this sequence number. */
+  countQueuedBefore(seq: number): number;
   /** Inserts or replaces the job. Durable before it returns (file store). */
   save(job: StoredJob): void;
   /** A sequence number greater than any stored job's. */
@@ -166,6 +168,11 @@ export function createMemoryJobStore(): JobStore {
     getByIdempotencyKey: (key) => {
       for (const job of jobs.values()) if (job.request.idempotency_key === key) return clone(job);
       return null;
+    },
+    countQueuedBefore: (seq) => {
+      let count = 0;
+      for (const job of jobs.values()) if (job.state === 'queued' && job.seq < seq) count += 1;
+      return count;
     },
     save: (job) => {
       assertJobId(job.job_id);
@@ -380,6 +387,7 @@ export function createFileJobStore(dir: string, options: { logger?: JobStoreLogg
     list: memory.list,
     get: memory.get,
     getByIdempotencyKey: memory.getByIdempotencyKey,
+    countQueuedBefore: memory.countQueuedBefore,
     nextSeq: () => Math.max(memory.nextSeq(), seqFloor + 1),
     save: (job) => {
       assertJobId(job.job_id);

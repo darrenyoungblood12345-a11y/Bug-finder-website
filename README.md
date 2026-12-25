@@ -193,6 +193,22 @@ browser ── website (src/server.ts) ──────────── GitH
 More detail, including the rules the code is held to, is in
 [docs/architecture.md](docs/architecture.md).
 
+## Waiting, cancelling and the limit
+
+The lab runs one review at a time, for everyone on the site.
+
+- **Place in line**: the page of a waiting review says how many reviews are ahead of it, the running
+  one included. It never says whose they are. `run.jobsAhead` in `GET /api/v1/runs/:runId` is the
+  same number.
+- **Cancel**: the page of a waiting or running review has a **Cancel review** button
+  (`POST /api/v1/runs/:runId/cancel` with the `x-csrf-token` header). A waiting review ends at once.
+  A running one ends when the lab has stopped it. A cancelled review keeps no results, not even of
+  the checks that were done, and changes no finding.
+- **Limit**: one user can have 3 reviews waiting or running at a time, over all of their projects
+  (`MAX_ACTIVE_REVIEWS_PER_USER`). One more is refused before anything is downloaded or recorded, with
+  the status 429 and the code `review_limit` on the API. The project page lists the user's reviews in
+  progress, of every project, each with its place and a cancel button.
+
 ## Model and token use of a review
 
 While a review runs, and afterwards, its page has a **Model** block with one entry per local model
@@ -501,6 +517,7 @@ Defined, with validation, in [`src/lab/contract.ts`](src/lab/contract.ts).
 | `GET /v1/health` | `200` health: contract version, worker id, runner, offered checks, queue sizes |
 | `POST /v1/jobs` | `202` accepted (new job) or `200` accepted (same `idempotency_key` seen before) |
 | `GET /v1/jobs/:job_id` | `200` status, or `404` |
+| `POST /v1/jobs/:job_id/cancel` | `200` status, or `404`. No body; safe to repeat |
 
 Every request carries `Authorization: Bearer <shared secret>`.
 
@@ -512,7 +529,8 @@ Every request carries `Authorization: Bearer <shared secret>`.
   only), and `skipped`, `unsupported` or `error` for either kind, always with a reason and no
   observations.
 - **Different releases**: fields added after the first release (so far `coverage`, how much of
-  the source a source review read, and `model_usage`, what the job asked of each model) are only sent to a website that lists them in the
+  the source a source review read, `model_usage`, what the job asked of each model, and `jobs_ahead`,
+  how many jobs come before a waiting one) are only sent to a website that lists them in the
   `x-lab-result-fields` header of its status request. A website from before a field existed can
   still read the result, a result without `coverage` counts as unknown coverage, and a status
   without `model_usage` is shown as not reported.
@@ -540,6 +558,14 @@ Every request carries `Authorization: Bearer <shared secret>`.
   website has not fetched yet, or never linked to its run, is still there after such a rollback.
   Files of the one release that kept the usage inside the job file are rewritten this way when
   this release starts.
+  A job that was cancelled is the exception: a worker from before cancelling skips its file with a
+  warning. Nothing is lost by that, because the job has no results.
+- **Cancelling**: a waiting job ends at once. A running one is told to stop, stays `running` until it
+  has, and only then does the next job start. Both end as `failed` with the code `cancelled` and no
+  results. The website records the cancellation before it tells the lab, and repeats it with every
+  sync until the job is over, so it also holds while the lab cannot be reached and through a restart
+  of either side. A job that was finished first keeps its results. With a worker from before
+  cancelling, the review goes on and the page keeps saying that it is being cancelled.
 - **Duplicate submission**: the same `idempotency_key` returns the existing job. The same key
   with a different body is refused as `idempotency_conflict`.
 - **Worker interruption**: jobs are kept on disk. A job that was running when the worker
@@ -717,6 +743,7 @@ Every value in `.env.example` is a placeholder.
 | `LAB_URL` | website | Base URL of the lab worker. Required in live mode |
 | `LAB_SHARED_SECRET` | both | At least 32 characters. Both the live website and the worker refuse to start with a shorter one. Not needed in fixture mode |
 | `LAB_REQUEST_TIMEOUT_MS`, `LAB_POLL_INTERVAL_MS` | website | Talking to the lab |
+| `MAX_ACTIVE_REVIEWS_PER_USER` | website | How many reviews one user may have waiting or running at a time, over all of their projects, from 1 to 100. Default 3. The lab runs one review at a time for the whole site, so this is also what one user can put before everybody else |
 | `LAB_HOST`, `LAB_PORT`, `LAB_WORKER_ID` | worker | Listen address and name |
 | `LAB_JOBS_DIR`, `LAB_WORK_DIR` | worker | Job records and scratch space |
 | `LAB_MAX_ATTEMPTS` | worker | How often a job may be started in all, when the worker keeps being stopped in the middle of it. Default 2 |

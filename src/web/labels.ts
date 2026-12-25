@@ -1,5 +1,6 @@
-import type { CheckKind, CheckOutcome, CommitRelation, FindingEvent, FindingEventType, FindingKind, FindingStatus, Location, RunState } from '../core/types.ts';
+import type { CheckKind, CheckOutcome, CommitRelation, FindingEvent, FindingEventType, FindingKind, FindingStatus, Location, Run, RunState } from '../core/types.ts';
 import type { ComparisonSideState, ObservationChange } from '../core/ports.ts';
+import { isCancelling, wasCancelled } from '../reviews/cancelled.ts';
 import { eventInvalidated } from '../reviews/history.ts';
 import { html } from './html.ts';
 import type { SafeHtml } from './html.ts';
@@ -30,6 +31,7 @@ export function outcomeBadge(outcome: CheckOutcome): SafeHtml {
 }
 
 export const INCOMPLETE_LABEL = 'Incomplete: the lab did not finish this run';
+export const CANCELLED_LABEL = 'Cancelled before it finished';
 export const NO_RESULT_LABEL = 'No result (the run did not finish)';
 
 export function noResultBadge(): SafeHtml {
@@ -43,9 +45,24 @@ export const RUN_STATE_LABELS: Record<RunState, string> = {
   failed: 'Incomplete',
 };
 
-export function runStateBadge(state: RunState): SafeHtml {
-  const cls = state === 'failed' ? 'badge--error' : state === 'complete' ? 'badge--neutral' : 'badge--active';
-  return html`<span class="badge ${cls}">${RUN_STATE_LABELS[state]}</span>`;
+type RunWithState = Pick<Run, 'state' | 'failure' | 'cancelRequestedAt'>;
+
+export function runStateLabel(run: RunWithState): string {
+  if (wasCancelled(run)) return 'Cancelled';
+  return isCancelling(run) ? 'Cancelling' : RUN_STATE_LABELS[run.state];
+}
+
+export function runStateBadge(run: RunWithState): SafeHtml {
+  const cls = wasCancelled(run) || run.state === 'complete' ? 'badge--neutral' : run.state === 'failed' ? 'badge--error' : 'badge--active';
+  return html`<span class="badge ${cls}">${runStateLabel(run)}</span>`;
+}
+
+/** Where a waiting review stands in the lab's line, or null when it is not waiting or the lab has not said. */
+export function placeInLine(run: Pick<Run, 'state' | 'jobsAhead' | 'cancelRequestedAt'>): string | null {
+  const ahead = run.jobsAhead ?? null;
+  if (run.state !== 'queued' || isCancelling(run) || ahead === null) return null;
+  if (ahead === 0) return 'Next to start';
+  return ahead === 1 ? '1 review is ahead of this one' : `${formatCount(ahead)} reviews are ahead of this one`;
 }
 
 export const CHECK_KIND_LABELS: Record<CheckKind, string> = {

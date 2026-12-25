@@ -51,6 +51,10 @@ function switchableLab(engine: LabEngine): LabAdapter & { offline: boolean } {
       if (lab.offline) throw new LabUnavailableError();
       return inner.status(jobId);
     },
+    async cancel(jobId: string) {
+      if (lab.offline) throw new LabUnavailableError();
+      return inner.cancel(jobId);
+    },
   };
   return lab;
 }
@@ -91,6 +95,7 @@ function interruptedLab(): LabAdapter {
         lab: { worker_id: 'fake', runner: 'fixture' },
       };
     },
+    cancel: async () => null,
   };
 }
 
@@ -161,7 +166,7 @@ describe('run pages', () => {
     expect(second.location).toBe(first.location);
     await world.services.labEngine!.idle();
     const page = await alex.get(`/projects/${projectId}`);
-    expect(page.body.match(/<td><a href="\/runs\//g)?.length).toBe(1);
+    expect(new Set(page.body.match(/\/runs\/run_[0-9a-z]+/g)).size).toBe(1);
   });
 
   it('shows the lab offline state, refuses new reviews and keeps reports readable', async () => {

@@ -10,6 +10,7 @@ import type { ModelChatResponse } from './ports.ts';
  *   NotInvitedError          -> 403 "this account is not on the invite list"
  *   AccountNotConfirmedError -> 403 "this account cannot be matched to the one on record"
  *   RepoNotApprovedError     -> 403 "this repository is not on the operator's approved list"
+ *   ReviewLimitError         -> 429, the user has as many reviews waiting or running as one user may have
  *   LabUnavailableError      -> 503 "lab offline", nothing is recorded as run
  *   LabRejectedError         -> 502, the lab refused the job (contract problem)
  *   InferenceUnavailableError-> chat reports the outage; never a silent fallback
@@ -71,6 +72,14 @@ export class AccountNotConfirmedError extends AppError {
 export class RepoNotApprovedError extends AppError {
   constructor(message = 'This repository is not on the approved list') {
     super('repo_not_approved', message);
+  }
+}
+export class ReviewLimitError extends AppError {
+  constructor(limit: number) {
+    super(
+      'review_limit',
+      `You can have ${limit === 1 ? 'one review' : `${limit} reviews`} waiting or running at a time, over all of your projects, and that is what you have now. The review was not started and nothing was recorded. Wait until one is finished, or cancel one.`,
+    );
   }
 }
 export class LabUnavailableError extends AppError {

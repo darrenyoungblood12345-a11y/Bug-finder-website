@@ -33,7 +33,7 @@ function projectTable(projects: ProjectSummary[]): SafeHtml {
       ${projects.map(
         ({ project, lastRun, openFindings, verificationRequired }) => html`<tr>
           <td><a href="/projects/${project.id}">${project.repoFullName}</a>${project.accessState === 'revoked' ? html` <span class="badge badge--error">Access revoked</span>` : ''}</td>
-          <td>${lastRun ? html`<a href="/runs/${lastRun.id}">${shortSha(lastRun.commitSha)}</a> ${runStateBadge(lastRun.state)} <span class="muted">${formatTime(lastRun.createdAt)}</span>` : html`<span class="muted">No runs yet</span>`}</td>
+          <td>${lastRun ? html`<a href="/runs/${lastRun.id}">${shortSha(lastRun.commitSha)}</a> ${runStateBadge(lastRun)} <span class="muted">${formatTime(lastRun.createdAt)}</span>` : html`<span class="muted">No runs yet</span>`}</td>
           <td>${openFindings}</td>
           <td>${verificationRequired}</td>
         </tr>`,
