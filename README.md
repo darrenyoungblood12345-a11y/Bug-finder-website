@@ -372,6 +372,18 @@ report as one block of Markdown to paste into a chat, an issue or a document.
 
 Only an assertion can pass or fail. A source review can only flag or not flag.
 
+**After a fix:** there are two ways to review the newest commit without choosing it by hand.
+
+- An unresolved finding's page has a **Check the fix** button. It runs only the check that found the
+  problem, on the newest commit of the default branch, and opens that review. The finding closes under
+  the same rule as with any other review. The button starts nothing while the newest commit is one the
+  problem was seen on, and opens the review that is already under way when there is one.
+- The project page says how many commits came **since your last review** and offers to repeat that
+  review, with the same checks, on the newest one. A review that did not finish does not count, and a
+  review with fewer checks does not hide that the other checks have not seen the newest commit. GitHub
+  counts the commits; when it cannot, or when the reviewed commit is not on the branch any more, the
+  page says so instead.
+
 **Findings closed by an older version:** a pass closes a finding only when its stored evidence
 shows that the item was looked at. These do not, and a comparison calls them "not evaluated":
 

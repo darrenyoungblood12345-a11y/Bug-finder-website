@@ -5,9 +5,14 @@ import { html } from '../html.ts';
 import { findingEventLabel, FINDING_KIND_LABELS, findingStatusBadge, formatTime, shortSha } from '../labels.ts';
 import { layout } from '../layout.ts';
 import type { PageContext } from '../layout.ts';
+import { checkFixSection } from './check-fix.ts';
+import type { CheckFixView } from './check-fix.ts';
 
-/** `weak`: it is resolved by a result that is not evidence any more (see restsOnWeakResult). */
-export function renderFinding(ctx: PageContext, data: FindingWithEvents, weak: boolean | string = false, eventWarnings: ReadonlyMap<string, string> = new Map()): string {
+/**
+ * `weak`: it is resolved by a result that is not evidence any more (see restsOnWeakResult).
+ * `checkFix`: left out, the page only shows.
+ */
+export function renderFinding(ctx: PageContext, data: FindingWithEvents, weak: boolean | string = false, eventWarnings: ReadonlyMap<string, string> = new Map(), checkFix: CheckFixView | null = null): string {
   const { finding, events } = data;
   return layout(ctx, {
     section: 'projects',
@@ -26,6 +31,7 @@ export function renderFinding(ctx: PageContext, data: FindingWithEvents, weak: b
         ${weak ? html`<p>${typeof weak === 'string' ? weak : WEAK_RESULT_NOTE}</p>` : ''}
         <p><a href="/projects/${finding.projectId}">Back to the project</a></p>
       </section>
+      ${checkFix ? checkFixSection(ctx, finding, checkFix) : ''}
       <section class="card">
         <h2>History</h2>
         <ol class="events">
