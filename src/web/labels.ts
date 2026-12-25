@@ -1,6 +1,7 @@
 import type { CheckKind, CheckOutcome, CommitRelation, FindingEvent, FindingEventType, FindingKind, FindingStatus, Location, RunState } from '../core/types.ts';
 import type { ComparisonSideState, ObservationChange } from '../core/ports.ts';
 import { eventInvalidated } from '../reviews/history.ts';
+import { DISMISSED_LABEL } from '../reviews/dismissal.ts';
 import { html } from './html.ts';
 import type { SafeHtml } from './html.ts';
 
@@ -68,6 +69,11 @@ export const FINDING_STATUS_LABELS: Record<FindingStatus, string> = {
 export function findingStatusBadge(status: FindingStatus): SafeHtml {
   const cls = status === 'open' ? 'badge--fail' : status === 'verification_required' ? 'badge--noverdict' : status === 'verified_fixed' ? 'badge--pass' : 'badge--neutral';
   return html`<span class="badge ${cls}">${FINDING_STATUS_LABELS[status]}</span>`;
+}
+
+/** The owner's own mark on a finding. Never styled as a success: it is no result. */
+export function dismissedBadge(): SafeHtml {
+  return html`<span class="badge badge--neutral">${DISMISSED_LABEL}</span>`;
 }
 
 export const FINDING_EVENT_LABELS: Record<FindingEventType, string> = {

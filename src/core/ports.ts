@@ -21,6 +21,7 @@ import type {
   EvidenceRecord,
   Finding,
   FindingEvent,
+  FindingDismissal,
   FindingEventType,
   FindingKind,
   FindingStatus,
@@ -292,7 +293,11 @@ export interface Store {
   getEvidence(userId: string, evidenceId: string): EvidenceRecord | null;
 
   // ---- findings -----------------------------------------------------------------------
-  /** Open findings first, then resolved; newest update first within each group. */
+  /**
+   * Unresolved findings first, then those of them that are marked as not a problem, then the
+   * resolved ones; newest update first within each group. With `status`, only those that have it: of
+   * the unresolved ones then only those without such a mark, which still ask for something.
+   */
   listFindings(userId: string, projectId: string, options?: { status?: FindingStatus }): Finding[];
   getFinding(userId: string, findingId: string): FindingWithEvents | null;
   /** System use (reconciler). */
@@ -301,6 +306,10 @@ export interface Store {
   insertFinding(input: NewFinding): Finding;
   updateFinding(findingId: string, patch: FindingPatch): Finding;
   addFindingEvent(input: NewFindingEvent): FindingEvent;
+  /** Marks a finding as not a problem. A finding carries one mark at a time: null when it has one already. */
+  dismissFinding(findingId: string, input: Pick<FindingDismissal, 'reason' | 'note'>): Finding | null;
+  /** Ends the mark on a finding, if it has one. */
+  restoreFinding(findingId: string): void;
   /** Events for one run, across findings (for the report page). Owner-scoped. */
   listFindingEventsForRun(userId: string, runId: string): FindingEvent[];
 
@@ -755,6 +764,8 @@ export interface CheckComparison {
     findingId: string | null;
     /** The stored status of that finding now, apart from what these two runs show. */
     findingStatus?: FindingStatus | null;
+    /** Set while the owner has that finding marked as not a problem. */
+    findingDismissal?: FindingDismissal | null;
     /** One plain sentence explaining the change, e.g. why it does not count as fixed. */
     explanation: string;
   }>;

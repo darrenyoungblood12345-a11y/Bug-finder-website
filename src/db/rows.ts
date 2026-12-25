@@ -14,8 +14,10 @@ import type {
   CommitRelation,
   EvidenceRecord,
   EvidenceType,
+  DismissalReason,
   Finding,
   FindingEvent,
+  FindingDismissalRecord,
   FindingEventType,
   FindingKind,
   FindingStatus,
@@ -166,6 +168,18 @@ export interface FindingRow {
   resolved_run_id: string | null;
   created_at: string;
   updated_at: string;
+  /** Of the mark the finding carries now, all NULL when it has none (see FINDING_COLUMNS in index.ts). */
+  dismissed_reason: string | null;
+  dismissed_note: string | null;
+  dismissed_at: string | null;
+}
+
+export interface FindingDismissalRow {
+  reason: string;
+  note: string;
+  created_at: string;
+  ended_at: string | null;
+  ended_by: string | null;
 }
 
 export interface FindingEventRow {
@@ -410,7 +424,12 @@ export function toFinding(row: FindingRow): Finding {
     resolvedRunId: row.resolved_run_id,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+    dismissal: row.dismissed_reason === null ? null : { reason: row.dismissed_reason as DismissalReason, note: row.dismissed_note ?? '', createdAt: row.dismissed_at as string },
   };
+}
+
+export function toFindingDismissal(row: FindingDismissalRow): FindingDismissalRecord {
+  return { reason: row.reason as DismissalReason, note: row.note, createdAt: row.created_at, endedAt: row.ended_at, endedBy: row.ended_by as FindingDismissalRecord['endedBy'] };
 }
 
 export function toFindingEvent(row: FindingEventRow): FindingEvent {

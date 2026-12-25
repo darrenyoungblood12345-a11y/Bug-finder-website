@@ -6,6 +6,7 @@
  */
 import { CHECK_CATALOG, catalogTitle, findCatalogEntry, isUnreliableLegacyInputPass, legacyInputPassWarning } from '../checks/catalog.ts';
 import { entryNotFoundWords } from '../checks/input-evidence.ts';
+import { dismissalWords, isUnresolved } from './dismissal.ts';
 import { shownEvidence } from './shown-evidence.ts';
 import type { Store } from '../core/ports.ts';
 import type {
@@ -69,7 +70,7 @@ export interface RunExport {
   findings: ExportedFinding[];
   /** Runs named by those findings, by id. */
   runs: ReadonlyMap<string, RunRef>;
-  /** Findings of the project that are open now and that this run says nothing about. */
+  /** Findings of the project that are open now, not marked as not a problem, and that this run says nothing about. */
   otherOpenFindings: number;
   otherVerificationRequired: number;
   /** ISO time the records were read. */
@@ -108,7 +109,7 @@ export function collectRunExport(store: Store, userId: string, runId: string, ex
     const findings = exported(store, userId, own, reportReader(store, userId));
     const runs = new Map<string, RunRef>([[report.run.id, report.run]]);
     addRuns(store, userId, findings, runs);
-    return { report, findings, runs, otherOpenFindings: all.filter((f) => f.status === 'open' && !own.includes(f)).length, otherVerificationRequired: all.filter((f) => f.status === 'verification_required' && !own.includes(f)).length, exportedAt };
+    return { report, findings, runs, otherOpenFindings: all.filter((f) => f.status === 'open' && !f.dismissal && !own.includes(f)).length, otherVerificationRequired: all.filter((f) => f.status === 'verification_required' && !f.dismissal && !own.includes(f)).length, exportedAt };
   });
 }
 
@@ -330,11 +331,19 @@ function compareText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+/** What is open now, then what its owner marked as not a problem, then what is resolved. */
+function rank(bug: Bug): number {
+  if (!isUnresolved(bug)) return 2;
+  return bug.record?.finding.dismissal ? 1 : 0;
+}
+
+const isMarked = (bug: Bug): boolean => rank(bug) === 1;
+
 /** Open first, then the most severe, then by title. */
 function sortBugs(bugs: Bug[]): Bug[] {
   return [...bugs].sort(
     (a, b) =>
-      Number(a.status !== 'open' && a.status !== 'verification_required') - Number(b.status !== 'open' && b.status !== 'verification_required') ||
+      rank(a) - rank(b) ||
       SEVERITY_ORDER.indexOf(a.severity) - SEVERITY_ORDER.indexOf(b.severity) ||
       compareText(a.title, b.title) ||
       compareText(a.check.id, b.check.id) ||
@@ -350,8 +359,9 @@ function weakCount(records: ReadonlyArray<ExportedFinding>): string {
 
 function stateText(record: ExportedFinding | null, runs: ReadonlyMap<string, RunRef>): string {
   if (!record) return 'Not recorded: this observation has no finding in the records';
-  const { status, resolvedRunId } = record.finding;
-  return `${FINDING_STATUS_LABELS[status]}${(status === 'verified_fixed' || status === 'no_longer_flagged') && resolvedRunId ? `, by ${runText(resolvedRunId, runs)}` : ''}${record.weak ? `. ${record.ambiguous ? AMBIGUOUS_RESULT_NOTE : WEAK_RESULT_NOTE}` : ''}`;
+  const { status, resolvedRunId, dismissal } = record.finding;
+  const state = `${FINDING_STATUS_LABELS[status]}${(status === 'verified_fixed' || status === 'no_longer_flagged') && resolvedRunId ? `, by ${runText(resolvedRunId, runs)}` : ''}${record.weak ? `. ${record.ambiguous ? AMBIGUOUS_RESULT_NOTE : WEAK_RESULT_NOTE}` : ''}`;
+  return dismissal ? `${sentence(state)} Marked by the project's owner as not a problem: ${dismissalWords(dismissal, formatTime, inline)}` : state;
 }
 
 function scalar(value: JsonValue): value is string | number | boolean | null {
@@ -450,6 +460,13 @@ function bugSection(bug: Bug, index: number, runs: ReadonlyMap<string, RunRef>, 
     );
   }
   if (record && record.events.length > 0) blocks.push('**History**', historyLines(record.events, record.weakEventIds, record.ambiguousEventIds).join('\n'));
+  const marks = record?.dismissals ?? [];
+  if (marks.length > 0) {
+    blocks.push(
+      "**Marked as not a problem by the project's owner**",
+      marks.map((d) => `- ${dismissalWords(d, formatTime, inline)}${d.endedAt === null ? '' : `, until ${formatTime(d.endedAt)}${d.endedBy === 'seen_again' ? ', when a review of another commit reported it again' : ''}`}.`).join('\n'),
+    );
+  }
   return blocks.join('\n\n');
 }
 
@@ -651,10 +668,12 @@ export function runExportMarkdown(data: RunExport, site: ExportSite): string {
 
   const settledAs = (status: FindingStatus) => settled.filter(({ record }) => record.finding.status === status).length;
   const notCounted = settledBefore.length ? `. Not counted: ${plural(settledBefore.length, 'finding')} it settled at first, which ${settledBefore.length === 1 ? 'is' : 'are'} open again or settled by another review now` : '';
-  const openNow = bugs.filter((b) => b.record?.finding.status === 'open').length;
-  const verificationNow = bugs.filter((b) => b.record?.finding.status === 'verification_required').length;
+  const openNow = bugs.filter((b) => b.record?.finding.status === 'open' && !isMarked(b)).length;
+  const verificationNow = bugs.filter((b) => b.record?.finding.status === 'verification_required' && !isMarked(b)).length;
+  const markedNow = bugs.filter(isMarked).length;
   const summary = [
     fact('Bugs found by this review', `${bugs.length}${isActive(run) ? ' so far' : ''}${bySeverity(bugs.map((b) => b.severity))}${bugs.length > 0 ? `, ${openNow} of them open now` : ''}`),
+    ...(markedNow ? [fact("Marked by the project's owner as not a problem", `${markedNow}; that is their judgement, and no check has shown a fix`)] : []),
     ...(verificationNow ? [fact('Verification required now', `${verificationNow}; withdrawal does not imply a new failure`)] : []),
     ...countLines(bugs),
     fact('Earlier findings settled by this review', `${settledAs('verified_fixed')} verified fixed, ${settledAs('no_longer_flagged')} no longer flagged${weakCount(settled.map((s) => s.record))}${notCounted}`),
@@ -717,8 +736,9 @@ export function projectExportMarkdown(data: ProjectExport, site: ExportSite): st
       };
     }),
   );
-  const open = bugs.filter((b) => b.status === 'open');
-  const count = (status: FindingStatus) => bugs.filter((b) => b.status === status).length;
+  const marked = bugs.filter(isMarked).length;
+  const open = bugs.filter((b) => b.status === 'open' && !isMarked(b));
+  const count = (status: FindingStatus) => bugs.filter((b) => b.status === status && !isMarked(b)).length;
 
   const header = [
     fact('Repository', code(project.repoFullName)),
@@ -730,7 +750,7 @@ export function projectExportMarkdown(data: ProjectExport, site: ExportSite): st
     fact('Exported', `${formatTime(data.exportedAt)}. "State now" below means at this time.`),
   ];
   const summary = [
-    fact('Findings', `${bugs.length}: ${open.length} open${bySeverity(open.map((b) => b.severity))}, ${count('verification_required')} verification required, ${count('verified_fixed')} verified fixed, ${count('no_longer_flagged')} no longer flagged${weakCount(data.findings)}`),
+    fact('Findings', `${bugs.length}: ${open.length} open${bySeverity(open.map((b) => b.severity))}, ${count('verification_required')} verification required, ${marked ? `${marked} marked by the project's owner as not a problem, ` : ''}${count('verified_fixed')} verified fixed, ${count('no_longer_flagged')} no longer flagged${weakCount(data.findings)}`),
     ...countLines(bugs),
   ];
   const limits = latestFinished

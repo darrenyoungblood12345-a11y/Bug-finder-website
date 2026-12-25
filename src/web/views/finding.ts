@@ -2,13 +2,25 @@ import { catalogTitle } from '../../checks/catalog.ts';
 import type { FindingWithEvents } from '../../core/types.ts';
 import { WEAK_RESULT_NOTE } from '../../reviews/disposition.ts';
 import { html } from '../html.ts';
-import { findingEventLabel, FINDING_KIND_LABELS, findingStatusBadge, formatTime, shortSha } from '../labels.ts';
+import { findingEventLabel, FINDING_KIND_LABELS, formatTime, shortSha } from '../labels.ts';
 import { layout } from '../layout.ts';
 import type { PageContext } from '../layout.ts';
+import { dismissalEntries, dismissalSection, findingState } from './dismissal.ts';
+import type { DismissalFailure } from './dismissal.ts';
 
 /** `weak`: it is resolved by a result that is not evidence any more (see restsOnWeakResult). */
-export function renderFinding(ctx: PageContext, data: FindingWithEvents, weak: boolean | string = false, eventWarnings: ReadonlyMap<string, string> = new Map()): string {
+export function renderFinding(ctx: PageContext, data: FindingWithEvents, weak: boolean | string = false, eventWarnings: ReadonlyMap<string, string> = new Map(), failure: DismissalFailure | null = null): string {
   const { finding, events } = data;
+  const history = [
+    ...events.map((e) => ({
+      at: e.createdAt,
+      entry: html`<li><strong>${findingEventLabel(e, events)}</strong> <span class="muted">${formatTime(e.createdAt)}</span>
+              <p>${e.detail}</p>
+              ${eventWarnings.has(e.id) ? html`<p class="notice notice--warning">${eventWarnings.get(e.id)}</p>` : ''}
+              <p><a href="/runs/${e.runId}">Run ${e.runId}</a></p></li>`,
+    })),
+    ...dismissalEntries(data),
+  ].sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
   return layout(ctx, {
     section: 'projects',
     title: finding.title,
@@ -16,7 +28,7 @@ export function renderFinding(ctx: PageContext, data: FindingWithEvents, weak: b
       <section class="card">
         <dl class="facts">
           <dt>Kind</dt><dd>${FINDING_KIND_LABELS[finding.kind]}</dd>
-          <dt>Status</dt><dd>${findingStatusBadge(finding.status)}</dd>
+          <dt>Status</dt><dd>${findingState(finding)}</dd>
           <dt>Check</dt><dd>${catalogTitle(finding.checkId)}</dd>
           <dt>Severity</dt><dd>${finding.severity}</dd>
           <dt>First recorded</dt><dd><a href="/runs/${finding.firstRunId}">${finding.firstRunId}</a></dd>
@@ -26,15 +38,11 @@ export function renderFinding(ctx: PageContext, data: FindingWithEvents, weak: b
         ${weak ? html`<p>${typeof weak === 'string' ? weak : WEAK_RESULT_NOTE}</p>` : ''}
         <p><a href="/projects/${finding.projectId}">Back to the project</a></p>
       </section>
+      ${dismissalSection(ctx, finding, failure)}
       <section class="card">
         <h2>History</h2>
         <ol class="events">
-          ${events.map(
-            (e) => html`<li><strong>${findingEventLabel(e, events)}</strong> <span class="muted">${formatTime(e.createdAt)}</span>
-              <p>${e.detail}</p>
-              ${eventWarnings.has(e.id) ? html`<p class="notice notice--warning">${eventWarnings.get(e.id)}</p>` : ''}
-              <p><a href="/runs/${e.runId}">Run ${e.runId}</a></p></li>`,
-          )}
+          ${history.map(({ entry }) => entry)}
         </ol>
       </section>`,
   });

@@ -305,6 +305,7 @@ export function compareReports(store: Store, baseReport: RunReport, headReport: 
         head: hObs && headSide.result ? observationReliability(headSide.result, hObs) : null,
         findingId: finding?.id ?? null,
         findingStatus: finding?.status ?? null,
+        findingDismissal: finding?.dismissal ?? null,
         explanation,
       };
     });

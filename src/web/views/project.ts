@@ -7,6 +7,7 @@ import { checkRefKey } from '../../lab/contract.ts';
 import { FINDING_KIND_LABELS, findingStatusBadge, formatTime, runStateBadge, shortSha } from '../labels.ts';
 import { csrfField, layout, notice } from '../layout.ts';
 import type { PageContext } from '../layout.ts';
+import { setAsideSection } from './dismissal.ts';
 
 export type CommitListState =
   | { state: 'ok'; commits: CommitInfo[] }
@@ -184,8 +185,8 @@ function reviewForm(ctx: PageContext, view: ProjectView): SafeHtml {
 
 export function renderProject(ctx: PageContext, view: ProjectView): string {
   const { project, runs } = view;
-  const open = view.findings.filter((f) => f.status === 'open');
-  const needsVerification = view.findings.filter((f) => f.status === 'verification_required');
+  const open = view.findings.filter((f) => f.status === 'open' && !f.dismissal);
+  const needsVerification = view.findings.filter((f) => f.status === 'verification_required' && !f.dismissal);
   const resolved = view.findings.filter((f) => f.status === 'verified_fixed' || f.status === 'no_longer_flagged');
   const last = view.latestRun;
   const access = project.accessState === 'ok' ? 'Confirmed' : project.accessState === 'revoked' ? 'Revoked' : 'Not checked yet';
@@ -219,6 +220,7 @@ export function renderProject(ctx: PageContext, view: ProjectView): string {
         <h2>Open findings</h2>
         ${open.length ? findingRows(open) : html`<p class="muted">No open findings.</p>`}
       </section>
+      ${setAsideSection(view.findings)}
       <section class="card">
         <h2>Resolved findings</h2>
         ${resolved.length ? findingRows(resolved) : html`<p class="muted">No resolved findings.</p>`}

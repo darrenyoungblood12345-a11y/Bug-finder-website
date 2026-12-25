@@ -19,6 +19,7 @@ import { checkRefKey } from '../../lab/contract.ts';
 import type { RepoRef, Store } from '../../core/ports.ts';
 import type { Chat, ChatSummary, CheckRef, Citation, FindingWithEvents, Project, Run, User } from '../../core/types.ts';
 import { GITHUB_UNAVAILABLE } from '../errors.ts';
+import { DismissalConflictError, dismissFinding, restoreFinding } from '../../reviews/dismissal.ts';
 import { labWaitNotes } from '../../reviews/lab-wait.ts';
 import { AMBIGUOUS_RESULT_NOTE, WEAK_RESULT_NOTE, dispositionOf, resolverOf, weakResultForEvent } from '../../reviews/disposition.ts';
 import { RESOLVED_EVENTS } from '../../reviews/history.ts';
@@ -30,6 +31,7 @@ import { renderAssistant } from '../views/assistant.ts';
 import { NEWEST_MESSAGE_ID, chatHref } from '../views/chats.ts';
 import type { ChatChoiceView, ChatListView } from '../views/chats.ts';
 import { renderCompare } from '../views/compare.ts';
+import type { DismissalFailure } from '../views/dismissal.ts';
 import { renderExport } from '../views/export.ts';
 import { renderFinding } from '../views/finding.ts';
 import { renderPersonalAgent } from '../views/personal-agent.ts';
@@ -348,6 +350,24 @@ async function sendAssistantPage(services: Services, request: FastifyRequest, re
   );
 }
 
+/** A finding of the user in the current mode. Anything else does not exist for them. */
+function ownedFinding(services: Services, userId: string, findingId: string): FindingWithEvents {
+  const finding = services.store.getFinding(userId, findingId);
+  if (!finding) throw new NotFoundError();
+  ownedProject(services, userId, finding.finding.projectId);
+  return finding;
+}
+
+function sendFindingPage(services: Services, request: FastifyRequest, reply: FastifyReply, user: User, findingId: string, failure: DismissalFailure | null = null, status = 200): FastifyReply {
+  const { store } = services;
+  const finding = ownedFinding(services, user.id, findingId);
+  const resolver = resolverOf(finding);
+  const report = resolver !== null ? store.getRunReport(user.id, resolver) : null;
+  const weak = resolver !== null ? weakResultForEvent(finding, report, dispositionOf(finding, resolver)?.event ?? null) : null;
+  const warning = weak === 'ambiguous' ? AMBIGUOUS_RESULT_NOTE : weak ? WEAK_RESULT_NOTE : false;
+  return sendHtml(reply, renderFinding(pageContext(services, request), finding, warning, findingEventWarnings(store, user.id, finding), failure), status);
+}
+
 interface Export {
   markdown: string;
   fileName: string;
@@ -519,15 +539,27 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
 
   app.get('/findings/:findingId', async (request, reply) => {
     const { user } = requireAuth(services, request);
-    const finding = store.getFinding(user.id, idParam(params(request)['findingId'], 'fnd'));
-    if (!finding) throw new NotFoundError();
-    ownedProject(services, user.id, finding.finding.projectId);
-    const resolver = resolverOf(finding);
-    const report = resolver !== null ? store.getRunReport(user.id, resolver) : null;
-    const weak = resolver !== null ? weakResultForEvent(finding, report, dispositionOf(finding, resolver)?.event ?? null) : null;
-    const warning = weak === 'ambiguous' ? AMBIGUOUS_RESULT_NOTE : weak ? WEAK_RESULT_NOTE : false;
-    return sendHtml(reply, renderFinding(pageContext(services, request), finding, warning, findingEventWarnings(store, user.id, finding)));
+    return sendFindingPage(services, request, reply, user, idParam(params(request)['findingId'], 'fnd'));
+  });
 
+  app.post('/findings/:findingId/dismiss', async (request, reply) => {
+    const { user } = requirePost(services, request);
+    const { finding } = ownedFinding(services, user.id, idParam(params(request)['findingId'], 'fnd'));
+    try {
+      dismissFinding(store, user.id, finding.id, { reason: formField(request.body, 'reason'), note: formField(request.body, 'note') });
+    } catch (err) {
+      if (!(err instanceof ValidationError || err instanceof DismissalConflictError)) throw err;
+      const failure = { problem: err.message, reason: typedField(request.body, 'reason'), note: typedField(request.body, 'note') };
+      return sendFindingPage(services, request, reply, user, finding.id, failure, err instanceof DismissalConflictError ? 409 : 400);
+    }
+    return reply.redirect(`/findings/${finding.id}`, 303);
+  });
+
+  app.post('/findings/:findingId/restore', async (request, reply) => {
+    const { user } = requirePost(services, request);
+    const { finding } = ownedFinding(services, user.id, idParam(params(request)['findingId'], 'fnd'));
+    restoreFinding(store, user.id, finding.id);
+    return reply.redirect(`/findings/${finding.id}`, 303);
   });
 
   app.get('/projects/:projectId/compare', async (request, reply) => {
