@@ -4,7 +4,9 @@ import { catalogTitle } from '../../checks/catalog.ts';
 import { html } from '../html.ts';
 import type { SafeHtml } from '../html.ts';
 import { checkRefKey } from '../../lab/contract.ts';
-import { FINDING_KIND_LABELS, findingStatusBadge, formatTime, runStateBadge, shortSha } from '../labels.ts';
+import { noFindingsCaveat } from '../../reviews/verdicts.ts';
+import type { VerdictCount } from '../../reviews/verdicts.ts';
+import { FINDING_KIND_LABELS, findingStatusBadge, formatTime, runResultBadge, shortSha } from '../labels.ts';
 import { csrfField, layout, notice } from '../layout.ts';
 import type { PageContext } from '../layout.ts';
 
@@ -32,6 +34,10 @@ export interface ProjectView {
   /** The run chosen as comparison base on this or another page of runs, or null. */
   compareBase: Run | null;
   latestRun: Run | null;
+  /** How many checks gave a verdict, for the finished ones of `runs` and `latestRun`, by run id. */
+  verdicts: ReadonlyMap<string, VerdictCount>;
+  /** The same for the newest run that finished, which can be on another page. Null when none has. */
+  latestFinished: VerdictCount | null;
   findings: Finding[];
   commits: CommitListState;
   checks: CatalogEntry[];
@@ -188,6 +194,7 @@ export function renderProject(ctx: PageContext, view: ProjectView): string {
   const needsVerification = view.findings.filter((f) => f.status === 'verification_required');
   const resolved = view.findings.filter((f) => f.status === 'verified_fixed' || f.status === 'no_longer_flagged');
   const last = view.latestRun;
+  const caveat = noFindingsCaveat(view.latestFinished);
   const access = project.accessState === 'ok' ? 'Confirmed' : project.accessState === 'revoked' ? 'Revoked' : 'Not checked yet';
   return layout(ctx, {
     section: 'projects',
@@ -201,7 +208,7 @@ export function renderProject(ctx: PageContext, view: ProjectView): string {
           <dt>Default branch</dt><dd>${project.defaultBranch}</dd>
           <dt>Access</dt><dd>${access}${project.accessCheckedAt ? html` <span class="muted">(checked ${formatTime(project.accessCheckedAt)})</span>` : ''}</dd>
           <dt>Lab</dt><dd>${view.lab.online ? 'Online' : 'Offline'}</dd>
-          <dt>Last run</dt><dd>${last ? html`<a href="/runs/${last.id}">${shortSha(last.commitSha)} ${last.commitSummary}</a> ${runStateBadge(last.state)}` : 'No runs yet'}</dd>
+          <dt>Last run</dt><dd>${last ? html`<a href="/runs/${last.id}">${shortSha(last.commitSha)} ${last.commitSummary}</a> ${runResultBadge(last, view.verdicts.get(last.id))}` : 'No runs yet'}</dd>
         </dl>
         ${project.accessState === 'revoked' ? '' : recheckForm(ctx, project)}
         <p><a href="/projects/${project.id}/assistant">Ask the assistant about this project</a></p>
@@ -217,7 +224,7 @@ export function renderProject(ctx: PageContext, view: ProjectView): string {
       </section>
       <section class="card">
         <h2>Open findings</h2>
-        ${open.length ? findingRows(open) : html`<p class="muted">No open findings.</p>`}
+        ${open.length ? findingRows(open) : html`<p class="muted">No open findings.${caveat ? ` ${caveat}` : ''}</p>`}
       </section>
       <section class="card">
         <h2>Resolved findings</h2>
@@ -229,13 +236,13 @@ export function renderProject(ctx: PageContext, view: ProjectView): string {
           ? last
             ? html`<p class="empty">There are no older runs.</p>`
             : html`<p class="empty">No runs yet. Pick a commit and the checks above, then start a review.</p>`
-          : html`<table class="table">
+          : html`<div class="table-scroll" role="region" aria-label="Runs" tabindex="0"><table class="table">
               <thead><tr><th>Commit</th><th>State</th><th>Started</th><th></th></tr></thead>
               <tbody>${runs.map(
-                (r) => html`<tr><td><a href="/runs/${r.id}">${shortSha(r.commitSha)}</a> ${r.commitSummary}</td><td>${runStateBadge(r.state)}</td><td>${formatTime(r.createdAt)}</td>
+                (r) => html`<tr><td><a href="/runs/${r.id}">${shortSha(r.commitSha)}</a> ${r.commitSummary}</td><td>${runResultBadge(r, view.verdicts.get(r.id))}</td><td>${formatTime(r.createdAt)}</td>
                   <td>${last && r.id !== last.id ? html`<a href="/projects/${project.id}/compare?base=${r.id}&head=${last.id}">Compare with latest</a>` : ''}${hasOtherPages(view) ? html` ${r.id === view.compareBase?.id ? html`<span class="muted">Chosen as base</span>` : html`<a href="${historyUrl(view, view.runsBefore, r)}">Use as base</a>`}` : ''}</td></tr>`,
               )}</tbody>
-            </table>`}
+            </table></div>`}
         ${runPager(view)}
         <h3>Compare two runs</h3>
         ${compareForm(view)}

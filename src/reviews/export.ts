@@ -47,6 +47,8 @@ import {
 import { AMBIGUOUS_RESULT_NOTE, WEAK_RESULT_NOTE, dispositionOf, resolverOf, restsOnWeakResult, weakResultForEvent } from './disposition.ts';
 import { RESOLVED_EVENTS } from './reconcile.ts';
 import { resultReliability } from './reliability.ts';
+import { countVerdicts, verdictWords } from './verdicts.ts';
+import type { VerdictCount } from './verdicts.ts';
 import type { Disposition } from './disposition.ts';
 import { LOST_JOB_WAIT_HOURS } from './lab-wait.ts';
 import { hasVerdict, isProblemObservation, whyUnproven } from './ledger.ts';
@@ -510,11 +512,12 @@ function commitText(run: Run): string {
   return `${code(run.commitSha)} ${inline(run.commitSummary)}${run.commitCommittedAt ? `, committed ${formatTime(run.commitCommittedAt)}` : ', commit date not recorded'}`;
 }
 
-function runState(run: Run): string {
+/** `verdicts`: of the run, when its results are at hand. */
+function runState(run: Run, verdicts: VerdictCount | null): string {
   if (run.state === 'failed') {
     return `${INCOMPLETE_LABEL}. ${run.failure ? `${code(run.failure.code)}: ${inline(run.failure.message)}` : 'No reason was recorded.'}`;
   }
-  if (!isActive(run)) return RUN_STATE_LABELS[run.state];
+  if (!isActive(run)) return `${RUN_STATE_LABELS[run.state]}${verdicts ? `. ${verdictWords(verdicts)}` : ''}`;
   const progress = run.progress ? ` (${inline(run.progress.phase)}, ${run.progress.checks_done} of ${run.progress.checks_total} checks done)` : '';
   return `${RUN_STATE_LABELS[run.state]}${progress}. This review is not finished: the results of its ${plural(run.checksRequested.length, 'check')} and any change to findings are missing from this report`;
 }
@@ -632,15 +635,15 @@ export function runExportMarkdown(data: RunExport, site: ExportSite): string {
   // What was withdrawn has a section of its own.
   const unsettled = standings.filter((s) => s.kind === 'not_settled').filter((s) => s.event.type !== 'verification_withdrawn' && !eventInvalidated(s.event, s.record.events));
   const corrected = data.findings.flatMap((record) => record.events.filter((event) => event.runId === run.id && (event.type === 'verification_withdrawn' || eventInvalidated(event, record.events))).map((event) => ({ record, event })));
-  const unreliablePasses = rows.filter(({ result }) => result && result.outcome === 'pass' && resultReliability(result).reliability !== 'normal').length;
-  const verdicts = rows.filter(({ result }) => result && hasVerdict(result) && !(result.outcome === 'pass' && resultReliability(result).reliability !== 'normal')).length;
+  const counted = countVerdicts(run, report.checks);
+  const { given: verdicts, unreliable: unreliablePasses } = counted;
 
   const header = [
     fact('Repository', code(project.repoFullName)),
     fact('Commit', commitText(run)),
     fact('Requested', formatTime(run.createdAt)),
     fact('Finished', run.finishedAt ? formatTime(run.finishedAt) : 'not finished'),
-    fact('State', runState(run)),
+    fact('State', runState(run, counted)),
     fact('Mode', run.mode === 'fixture' ? 'fixture: built-in demo users, repositories and lab, nothing here is a live result' : run.mode),
     fact('Lab runner', run.labRunner ?? 'not reported yet'),
     ...(run.attempt > 1 ? [fact('Attempt', String(run.attempt))] : []),
@@ -725,7 +728,7 @@ export function projectExportMarkdown(data: ProjectExport, site: ExportSite): st
     fact('Default branch', code(project.defaultBranch)),
     fact('Mode', project.mode === 'fixture' ? 'fixture: built-in demo users, repositories and lab, nothing here is a live result' : project.mode),
     fact('Reviews', String(data.runCount)),
-    fact('Latest review', latestRun ? `${runText(latestRun.id, runs)}. State: ${runState(latestRun)}` : 'none yet'),
+    fact('Latest review', latestRun ? `${runText(latestRun.id, runs)}. State: ${runState(latestRun, latestFinished?.run.id === latestRun.id ? countVerdicts(latestRun, latestFinished.checks) : null)}` : 'none yet'),
     fact('Project', `${code(project.id)}, ${pageAt(site, `/projects/${project.id}`)}`),
     fact('Exported', `${formatTime(data.exportedAt)}. "State now" below means at this time.`),
   ];
@@ -738,7 +741,7 @@ export function projectExportMarkdown(data: ProjectExport, site: ExportSite): st
         `These are the limits of the latest finished review, ${runText(latestFinished.run.id, runs)}. Earlier reviews may have asked for other checks and have limits of their own.`,
         limitLines(latestFinished).join('\n'),
         ...(latestRun && latestRun.id !== latestFinished.run.id
-          ? [`A newer review, run ${code(latestRun.id)} on commit ${code(latestRun.commitSha)}, has no results: ${sentence(runState(latestRun))}`]
+          ? [`A newer review, run ${code(latestRun.id)} on commit ${code(latestRun.commitSha)}, has no results: ${sentence(runState(latestRun, null))}`]
           : []),
       ]
     : ['No review of this project has finished with results, so this report says nothing about whether the repository has bugs.'];

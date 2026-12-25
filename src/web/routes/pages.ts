@@ -23,6 +23,7 @@ import { labWaitNotes } from '../../reviews/lab-wait.ts';
 import { AMBIGUOUS_RESULT_NOTE, WEAK_RESULT_NOTE, dispositionOf, resolverOf, weakResultForEvent } from '../../reviews/disposition.ts';
 import { RESOLVED_EVENTS } from '../../reviews/history.ts';
 import { UNCONFIRMED_SESSION_WARNING } from '../../reviews/reliability.ts';
+import { reviewStanding, verdictsOf } from '../../reviews/verdicts.ts';
 import { collectProjectExport, collectRunExport, exportFileName, projectExportMarkdown, runExportMarkdown } from '../../reviews/export.ts';
 import { formField, idParam, newRequestToken, pageContext, requireAuth, requirePost, sendHtml, textField } from '../context.ts';
 import { formatTime, shortSha } from '../labels.ts';
@@ -130,7 +131,7 @@ async function projectsView(services: Services, user: User, message: Message | n
     const project = repo ? refreshProjectRepo(services, user, stored, repo) : stored;
     return {
       project,
-      lastRun: services.store.listRuns(user.id, project.id, { limit: 1 })[0] ?? null,
+      ...reviewStanding(services.store, user.id, project.id),
       openFindings: services.store.listFindings(user.id, project.id, { status: 'open' }).length,
       verificationRequired: services.store.listFindings(user.id, project.id, { status: 'verification_required' }).length,
     };
@@ -194,6 +195,7 @@ async function projectView(services: Services, user: User, stored: Project, mess
   }
   const runsBefore = history.before;
   const page = services.store.listRunsPage(user.id, project.id, { before: runsBefore });
+  const { latestRun, latestFinished } = reviewStanding(services.store, user.id, project.id);
   return {
     project,
     lab,
@@ -201,7 +203,9 @@ async function projectView(services: Services, user: User, stored: Project, mess
     runsBefore: runsBefore ?? null,
     nextRunsBefore: page.nextBefore,
     compareBase: history.compareBase ?? null,
-    latestRun: runsBefore === undefined ? (page.runs[0] ?? null) : (services.store.listRuns(user.id, project.id, { limit: 1 })[0] ?? null),
+    latestRun,
+    verdicts: verdictsOf(services.store, user.id, latestRun ? [...page.runs, latestRun] : page.runs),
+    latestFinished,
     findings: services.store.listFindings(user.id, project.id),
     commits,
     checks: services.reviews.listChecks(),

@@ -8,6 +8,7 @@
  */
 import type { ChatPage } from '../chats/exchanges.ts';
 import type { ChatChoice } from '../chats/index.ts';
+import type { ReviewStanding } from '../reviews/verdicts.ts';
 import type { CheckRef, CheckResultV1, JobAcceptedV1, JobRequestV1, JobStatusV1, JsonValue, LabHealthV1 } from '../lab/contract.ts';
 import type {
   AccessState,
@@ -104,6 +105,14 @@ export interface StoredCheckResult {
  * every other observation.
  */
 export type ItemObservation = Pick<import('./types.ts').ObservationRecord, 'id' | 'checkResultId' | 'key' | 'status'> & { path: string | null; sessionCheck: JsonValue; testEntries: Array<Record<string, JsonValue>> };
+
+/**
+ * What a check of a run came to. `observations` is filled only where the outcome alone does not say
+ * whether it is a verdict: for a pass of the session-cookie check (see resultReliability).
+ */
+export type RunOutcome = Pick<import('./types.ts').CheckResultRecord, 'checkId' | 'checkVersion' | 'outcome'> & {
+  observations: Array<Pick<ItemObservation, 'key' | 'status' | 'sessionCheck' | 'testEntries'>>;
+};
 
 /**
  * Whether the archive a review reads held a file of its commit: the commit does not have the file
@@ -243,6 +252,13 @@ export interface Store {
    * page; `nextBefore` is set when older runs exist. An unknown or foreign `before` gives an empty page.
    */
   listRunsPage(userId: string, projectId: string, options?: { limit?: number; before?: string }): { runs: Run[]; nextBefore: string | null };
+  /** The newest run of the project that finished with its results stored, or null. */
+  getLatestFinishedRun(userId: string, projectId: string): Run | null;
+  /**
+   * The outcomes of these runs' checks, by run id, without what the checks observed: enough to say
+   * which of them gave a verdict. Runs without a result, and runs that are not the user's, are not in it.
+   */
+  listRunOutcomes(userId: string, runIds: readonly string[]): Map<string, RunOutcome[]>;
   /** The run of the same project just before this one in the listing order, or null. */
   getPreviousRun(userId: string, runId: string): Run | null;
   /** System use (poller): every run that is queued or running, oldest first. */
@@ -901,9 +917,8 @@ export interface PersonalAgentStatus {
 }
 
 /** One of the user's projects as the personal agent section lists it. */
-export interface PersonalAgentProject {
+export interface PersonalAgentProject extends ReviewStanding {
   project: Project;
-  latestRun: Run | null;
   openFindings: number;
   verificationRequired: number;
 }
