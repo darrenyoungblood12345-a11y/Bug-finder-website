@@ -580,7 +580,7 @@ function plural(n: number, one: string, many: string): string {
  */
 export function createModelSourceReviewer(deps: { model: ModelClient; secret?: string }): SourceReviewer {
   const secret = deps.secret ?? randomBytes(32).toString('hex');
-  return async function review(input: SourceReviewInput): Promise<CheckResultV1> {
+  async function review(input: SourceReviewInput): Promise<CheckResultV1> {
     const fingerprint = fingerprintWith(secret, input.project);
     const startedAt = performance.now();
     const check: CheckRef = { id: input.check.id, version: input.check.version };
@@ -883,5 +883,6 @@ export function createModelSourceReviewer(deps: { model: ModelClient; secret?: s
       if (input.signal.aborted) return cancelled();
       return fail('The model source review did not produce a result.', REASON_INTERNAL);
     }
-  };
+  }
+  return Object.assign(review, { available: () => deps.model.available() });
 }

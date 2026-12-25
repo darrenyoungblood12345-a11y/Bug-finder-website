@@ -1,4 +1,4 @@
-import type { CatalogEntry, CommitInfo } from '../../core/ports.ts';
+import type { CatalogEntry, CommitInfo, ReviewPreview } from '../../core/ports.ts';
 import type { Finding, Project, Run } from '../../core/types.ts';
 import { catalogTitle } from '../../checks/catalog.ts';
 import { html } from '../html.ts';
@@ -7,6 +7,7 @@ import { checkRefKey } from '../../lab/contract.ts';
 import { FINDING_KIND_LABELS, findingStatusBadge, formatTime, runStateBadge, shortSha } from '../labels.ts';
 import { csrfField, layout, notice } from '../layout.ts';
 import type { PageContext } from '../layout.ts';
+import { checkWarning, forecastBadge, forecastOf, reviewWarning, startsTicked } from './review-preview.ts';
 
 export type CommitListState =
   | { state: 'ok'; commits: CommitInfo[] }
@@ -35,16 +36,24 @@ export interface ProjectView {
   findings: Finding[];
   commits: CommitListState;
   checks: CatalogEntry[];
+  /** What is known before a review of the chosen commit. Null when none can be started from this page. */
+  preview: ReviewPreview | null;
   requestToken: string;
   message: { kind: 'info' | 'warning' | 'error'; text: string } | null;
   /** The commit and checks to show as chosen, after a submission came back with an error. */
   selection?: ReviewSelection | null;
 }
 
-/** `checks` holds `id@version` values; null means the default (every check the lab offers). */
+/** `checks` holds `id@version` values; null means the default (every check that the lab offers and nothing stands in the way of). */
 export interface ReviewSelection {
   commitSha: string | null;
   checks: string[] | null;
+}
+
+/** The commit the review form shows as chosen: the asked one if the list has it, else the newest. */
+export function chosenCommit(commits: CommitListState, selection: ReviewSelection | null | undefined): CommitInfo | null {
+  if (commits.state !== 'ok') return null;
+  return commits.commits.find((c) => c.sha === selection?.commitSha) ?? commits.commits[0] ?? null;
 }
 
 export const LAB_OFFLINE_TEXT = 'The lab is offline. Reports stay readable; new reviews cannot start until it is back.';
@@ -136,10 +145,12 @@ function commitSelect(view: ProjectView): SafeHtml {
     return notice('warning', 'GitHub is unavailable right now, so the commit list cannot be loaded. Try again in a few minutes.');
   }
   if (commits.commits.length === 0) return html`<p class="muted">No commits were found on the default branch.</p>`;
+  const chosen = chosenCommit(commits, view.selection);
   return html`<label class="field">Commit (newest first)
     <select name="commitSha" required>
-      ${commits.commits.map((c) => html`<option value="${c.sha}"${c.sha === view.selection?.commitSha ? html` selected` : ''}>${shortSha(c.sha)} ${c.summary} (${formatTime(c.committedAt)})</option>`)}
-    </select></label>`;
+      ${commits.commits.map((c) => html`<option value="${c.sha}"${c === chosen ? html` selected` : ''}>${shortSha(c.sha)} ${c.summary} (${formatTime(c.committedAt)})</option>`)}
+    </select></label>
+    ${view.preview === null ? '' : html`<noscript><p><button type="submit" class="button" formaction="/projects/${view.project.id}/reviews/preview">Show which checks can run on this commit</button></p></noscript>`}`;
 }
 
 function recheckForm(ctx: PageContext, project: Project): SafeHtml {
@@ -152,11 +163,14 @@ function checkOption(view: ProjectView, check: CatalogEntry): SafeHtml {
   const value = checkRefKey(check.ref);
   // While the lab cannot be asked, nothing is known about its checks (and nothing can be started).
   const offered = view.lab.checks === null || view.lab.checks.includes(value);
-  const chosen = offered && (view.selection?.checks?.includes(value) ?? true);
+  const forecast = offered ? forecastOf(view.preview, check.ref) : null;
+  const chosen = offered && (view.selection?.checks?.includes(value) ?? startsTicked(forecast));
   return html`<div class="check-option">
           <label><input type="checkbox" name="checks" value="${value}"${chosen ? html` checked` : ''}${offered ? '' : html` disabled`}> <strong>${check.title}</strong>
             <span class="muted">(${check.kind === 'assertion' ? 'assertion' : 'source review'}${check.needsModel ? ', needs the local model' : ''})</span></label>
+            ${forecastBadge(forecast)}
           ${offered ? '' : html`<p><strong>Not available:</strong> the connected lab does not offer version ${check.ref.version} of this check, so it cannot be selected. The operator may need to update the lab.</p>`}
+          ${checkWarning(forecast)}
           <p>${check.description}</p>
           <p class="muted">Not tested: ${check.notTested}</p>
           <p class="muted">Supported: ${check.supportedStacks}</p>
@@ -174,8 +188,10 @@ function reviewForm(ctx: PageContext, view: ProjectView): SafeHtml {
     ${csrfField(ctx)}
     <input type="hidden" name="requestToken" value="${view.requestToken}">
     ${commitSelect(view)}
-    <fieldset class="checks">
+    <p id="review-preview-status" class="muted" role="status"></p>
+    <fieldset class="checks" id="review-checks" data-commit="${view.preview?.commitSha ?? ''}">
       <legend>Checks</legend>
+      ${reviewWarning(view.preview, view.checks, view.lab.checks)}
       ${view.checks.map((check) => checkOption(view, check))}
     </fieldset>
     <button type="submit" class="button button--primary"${canSubmit ? '' : html` disabled`}>Start review</button>
@@ -192,6 +208,7 @@ export function renderProject(ctx: PageContext, view: ProjectView): string {
   return layout(ctx, {
     section: 'projects',
     title: project.repoFullName,
+    scripts: view.preview ? ['review-preview.js'] : [],
     body: html`<h1>${project.repoFullName}</h1>
       <p><a class="button" href="/projects/${project.id}/export">Export all findings</a></p>
       ${view.message ? notice(view.message.kind, view.message.text) : ''}

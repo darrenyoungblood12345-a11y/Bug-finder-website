@@ -41,6 +41,8 @@ function modelBlock(page: string): string {
 async function standInModels(usageFor: (model: string) => unknown, gate: Promise<void>) {
   let asked = 0;
   const server = http.createServer((req, res) => {
+    // The project page has the lab ask whether the server is there.
+    if (req.method === 'GET') return void res.end('{"data":[]}');
     const chunks: Buffer[] = [];
     req.on('data', (chunk: Buffer) => chunks.push(chunk));
     req.on('end', async () => {

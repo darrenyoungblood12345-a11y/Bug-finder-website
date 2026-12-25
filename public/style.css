@@ -365,7 +365,10 @@ h1, h2, h3, h4, h5 { line-height: 1.25; margin: 0 0 0.5rem; }
   font: inherit;
 }
 .checks { border: 1px solid var(--color-border); border-radius: var(--radius); margin: 0 0 0.75rem; }
+.checks[aria-busy="true"] { opacity: 0.6; }
+.check-summary { margin: 0.25rem 0 0.75rem; }
 .check-option p { margin: 0.25rem 0 0.25rem 1.6rem; }
+.check-option .check-option__warning { padding-left: 0.6rem; border-left: 3px solid var(--color-flag-text); }
 
 .button {
   display: inline-block;

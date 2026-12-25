@@ -33,7 +33,8 @@ describe('demo click path', () => {
     expect(projectPage.body).toContain('No runs yet');
     for (const check of services.reviews.listChecks()) {
       expect(projectPage.body).toContain(escapeHtml(check.notTested));
-      expect(projectPage.body).toContain(`value="${check.ref.id}@${check.ref.version}" checked`);
+      // Fixture mode has no model, and this repository no bugfinder.json: those two are left unticked.
+      expect(projectPage.body).toContain(`value="${check.ref.id}@${check.ref.version}"${check.needsModel ? '>' : ' checked>'}`);
     }
     expect(projectPage.body).toContain('needs the local model');
     bodies.push(projectPage.body);

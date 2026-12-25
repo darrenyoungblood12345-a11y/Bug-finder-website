@@ -42,6 +42,8 @@ export interface TrafficWriter {
   write(request: WriteRequest): Promise<string>;
   /** The same writer with its model calls counted by one job's meter. */
   metered?(meter: ModelMeter): TrafficWriter;
+  /** Whether the model's server answers. Never rejects. */
+  available?(): Promise<boolean>;
 }
 
 /** The writers as one job uses them. */
@@ -83,6 +85,7 @@ export function createTrafficWriters(model: ModelConfig, names: readonly string[
       });
       return reply.content;
     },
+    available: () => client.available(),
     // MODEL_CONTEXT_TOKENS describes MODEL_NAME; nothing says how large another model's window is.
     metered: (meter) => writerWith(name, meter.wrap(client, name === model.name ? model.contextTokens : null)),
   });

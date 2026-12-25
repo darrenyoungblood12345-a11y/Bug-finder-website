@@ -24,7 +24,7 @@ export interface CommitFiles {
 }
 
 /** A `.gitattributes` file larger than this is not read: it may leave out anything. */
-const MAX_ATTRIBUTES_BYTES = 20_000;
+export const MAX_ATTRIBUTES_BYTES = 20_000;
 
 /**
  * Whether the pattern of a line of `.gitattributes` matches `path`, both seen from the directory the

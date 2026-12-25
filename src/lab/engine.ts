@@ -1,5 +1,5 @@
 import { CONTRACT_VERSION, FAILURE_CODES, checkRefKey, checkResultSchema, jobProgressSchema, jobRequestSchema, jobStatusSchema, modelUsageListSchema } from './contract.ts';
-import type { CheckResultV1, FailureCode, JobAcceptedV1, JobRequestV1, JobStatusV1, LabHealthV1 } from './contract.ts';
+import type { CheckResultV1, FailureCode, JobAcceptedV1, JobRequestV1, JobStatusV1, LabHealthV1, LabModelsV1 } from './contract.ts';
 import { JobFailure, LabContractError } from './ports.ts';
 import type { JobExecutor, LabEngine } from './ports.ts';
 import type { JobStore, StoredJob } from './job-store.ts';
@@ -42,6 +42,8 @@ const MAX_TIMEOUT_GRACE_MS = 30_000;
 const DEFAULT_SAVE_RETRY_INTERVAL_MS = 5_000;
 const DEFAULT_READINESS_POLL_MS = 1_000;
 const DETAIL_MAX = 500;
+/** How long an answer about the models is given again: every open project page asks. */
+const MODELS_KEPT_MS = 5_000;
 
 const DEFAULT_STOP_TIMEOUT_MS = 10_000;
 
@@ -183,6 +185,20 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
   let readinessTimer: NodeJS.Timeout | undefined;
 
   const now = () => clock.now().toISOString();
+
+  /** The last question to the executor about its models, which may still be open. */
+  let modelsAsked: { at: number; answer: Promise<LabModelsV1['checks']> } | null = null;
+
+  function askForModels(): Promise<LabModelsV1['checks']> {
+    const at = clock.now().getTime();
+    if (modelsAsked && at - modelsAsked.at < MODELS_KEPT_MS) return modelsAsked.answer;
+    const answer = (async () => (await executor.modelStates?.()) ?? [])().catch((err: unknown) => {
+      log.error(`could not ask whether the models are there: ${short(errorText(err), 500)}`);
+      return [];
+    });
+    modelsAsked = { at, answer };
+    return answer;
+  }
 
   function queuedJobs(): StoredJob[] {
     return jobs.list().filter((j) => j.state === 'queued' && !unsaved.has(j.job_id));
@@ -554,6 +570,16 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
         queued: queuedJobs().length,
         running: running ? 1 : 0,
         detail,
+      };
+    },
+
+    async models(): Promise<LabModelsV1> {
+      const states = await askForModels();
+      // Some model servers answer nothing else while they write a reply.
+      const waiting = running?.record.model_usage?.some((usage) => usage.in_flight !== null) ?? false;
+      return {
+        contract_version: CONTRACT_VERSION,
+        checks: states.map(({ check, state }) => ({ check, state: state === 'unavailable' && waiting ? 'busy' : state })),
       };
     },
 

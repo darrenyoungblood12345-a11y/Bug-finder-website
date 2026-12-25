@@ -1,9 +1,8 @@
-import { constants as fsConstants } from 'node:fs';
-import { lstat, open } from 'node:fs/promises';
-import path from 'node:path';
 import { z } from 'zod';
 import type { InputAccepted } from '../../../lab-probe/probe.mjs';
 import { clipText, plainText } from './common.ts';
+import { rootFilesIn } from './root-files.ts';
+import type { RootFiles } from './root-files.ts';
 
 /**
  * bugfinder.json at the repository root tells the lab where the app signs in and which form
@@ -174,7 +173,8 @@ export interface InputManifest {
   inputs: DeclaredInput[];
 }
 
-export type ManifestReading = { ok: true; manifest: InputManifest } | { ok: false; reason: string };
+/** `detail` is what is wrong; `reason` says what the file is for as well. */
+export type ManifestReading = { ok: true; manifest: InputManifest } | { ok: false; reason: string; detail: string };
 
 const EXAMPLE =
   '{"version":1,"signIn":{"path":"/login","usernameField":"username","passwordField":"password"},"inputs":[{"path":"/notes","label":"New note","fields":["title","body"],"accepted":{"status":303,"location":"/notes"}}]}';
@@ -182,6 +182,7 @@ const EXAMPLE =
 function problem(detail: string): ManifestReading {
   return {
     ok: false,
+    detail,
     reason: clipText(
       `${detail} This check only submits the routes the repository declares in ${INPUT_MANIFEST_FILE} at its root, for example ${EXAMPLE} (use "signIn": null when the app has no sign-in).`,
       1000,
@@ -194,22 +195,17 @@ function describeIssue(issue: { path: PropertyKey[]; message: string }): string 
   return plainText(`${where}: ${issue.message}`);
 }
 
-/** Reads and validates bugfinder.json in `dir` without following links. */
-export async function readInputManifest(dir: string): Promise<ManifestReading> {
-  const file = path.join(dir, INPUT_MANIFEST_FILE);
-  const stat = await lstat(file).catch(() => null);
+/** Reads and validates bugfinder.json in a directory, without following links, or among these root files. */
+export async function readInputManifest(source: string | RootFiles): Promise<ManifestReading> {
+  const files = typeof source === 'string' ? rootFilesIn(source) : source;
+  const stat = await files.stat(INPUT_MANIFEST_FILE);
   if (!stat) return problem(`There is no ${INPUT_MANIFEST_FILE} at the repository root.`);
-  if (!stat.isFile()) return problem(`${INPUT_MANIFEST_FILE} at the repository root is not a regular file.`);
+  if (!stat.regular) return problem(`${INPUT_MANIFEST_FILE} at the repository root is not a regular file.`);
   if (stat.size > MAX_MANIFEST_BYTES) return problem(`${INPUT_MANIFEST_FILE} is larger than ${MAX_MANIFEST_BYTES / 1024} KB.`);
 
   let value: unknown;
   try {
-    const handle = await open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
-    try {
-      value = JSON.parse(await handle.readFile('utf8'));
-    } finally {
-      await handle.close();
-    }
+    value = JSON.parse(await files.read(INPUT_MANIFEST_FILE));
   } catch {
     return problem(`${INPUT_MANIFEST_FILE} could not be read as JSON.`);
   }
