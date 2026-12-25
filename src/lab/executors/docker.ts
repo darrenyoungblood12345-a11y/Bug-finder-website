@@ -4,13 +4,14 @@ import { chmod, copyFile, mkdir, mkdtemp, readdir, rm, stat, writeFile } from 'n
 import path from 'node:path';
 import { setTimeout as sleepFor } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { CHECK_COOKIE_FLAGS_SOURCE, CHECK_INPUT_NOT_LOGGED, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../../checks/catalog.ts';
+import { CHECK_COMMITTED_SECRETS, CHECK_COOKIE_FLAGS_SOURCE, CHECK_INPUT_NOT_LOGGED, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../../checks/catalog.ts';
 import type { WorkerConfig } from '../../config.ts';
 import { checkRefKey, checkResultSchema } from '../contract.ts';
 import type { CheckKind, CheckRef, CheckResultV1, JobRequestV1 } from '../contract.ts';
 import { JobFailure } from '../ports.ts';
 import type { ExecutionContext, JobExecutor, SourceReviewer } from '../ports.ts';
 import { elapsedMs, noVerdictResult } from '../checks/common.ts';
+import { committedSecretsResult } from '../checks/committed-secrets.ts';
 import { cookieFlagsSourceResult } from '../checks/cookie-flags-source.ts';
 import { probeTimeMs } from '../../../lab-probe/probe.mjs';
 import type { InputProbePlan } from '../../../lab-probe/probe.mjs';
@@ -1207,6 +1208,10 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
             const read = await untilAborted(readSources(), time.signal);
             // The job's signal: at the end of this check's own time, what it found by then counts.
             return cookieFlagsSourceResult(read.files, { signal, leftMs: time.leftMs, omitted: read.omitted });
+          })],
+          [checkRefKey(CHECK_COMMITTED_SECRETS), guarded('source_review', async (_check, time) => {
+            const read = await untilAborted(readSources(), time.signal);
+            return committedSecretsResult(read.files, { signal, leftMs: time.leftMs, omitted: read.omitted });
           })],
           [checkRefKey(CHECK_MODEL_SOURCE_REVIEW), guarded('source_review', async (check, time) => modelReview(check, job, await untilAborted(readSources(), time.signal), meter, time.signal))],
         ]);

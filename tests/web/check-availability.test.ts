@@ -8,7 +8,7 @@ afterEach(closeWorlds);
 const COOKIE: CheckRef = { id: 'session-cookie-httponly', version: '1' };
 const SOURCE: CheckRef = { id: 'cookie-flags-source', version: '1' };
 const MODEL: CheckRef = { id: 'model-source-review', version: '1' };
-/** What a worker from before input logging version 3 accepts. */
+/** What a worker from before input logging version 3, and before the check for committed secrets, accepts. */
 const OLDER_WORKER = [COOKIE, SOURCE, MODEL, { id: 'input-not-logged', version: '2' }];
 
 async function projectWithLab(checks: CheckRef[]) {
@@ -35,7 +35,7 @@ describe('the review form with a worker on another release', () => {
     const page = (await alex.get(`/projects/${projectId}`)).body;
     expect(boxes(page)).toEqual(
       CHECK_CATALOG.map(({ ref }) => {
-        const offered = ref.id !== 'input-not-logged';
+        const offered = OLDER_WORKER.some((check) => check.id === ref.id && check.version === ref.version);
         return { value: `${ref.id}@${ref.version}`, checked: offered, disabled: !offered };
       }),
     );

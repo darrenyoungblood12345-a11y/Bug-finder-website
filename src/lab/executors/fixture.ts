@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:net';
-import { CHECK_COOKIE_FLAGS_SOURCE, CHECK_INPUT_NOT_LOGGED, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../../checks/catalog.ts';
+import { CHECK_COMMITTED_SECRETS, CHECK_COOKIE_FLAGS_SOURCE, CHECK_INPUT_NOT_LOGGED, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../../checks/catalog.ts';
 import { resolveFixtureSnapshot } from '../../../fixtures/manifest.ts';
 import { checkRefKey } from '../contract.ts';
 import type { CheckRef, CheckResultV1, JobRequestV1 } from '../contract.ts';
@@ -12,6 +12,7 @@ import type { InputProbePlan } from '../../../lab-probe/probe.mjs';
 import { stepTimeMs } from '../check-time.ts';
 import type { CheckTime } from '../check-time.ts';
 import { elapsedMs, noVerdictResult } from '../checks/common.ts';
+import { committedSecretsResult } from '../checks/committed-secrets.ts';
 import { cookieFlagsSourceResult } from '../checks/cookie-flags-source.ts';
 import { inputLoggingResult, planInputLogging } from '../checks/input-logging.ts';
 import { createModelMeter } from '../model-meter.ts';
@@ -325,6 +326,13 @@ export function createFixtureExecutor(options: FixtureExecutorOptions = {}): Job
           async (_check, time) => {
             const read = await untilAborted(readSources(), time.signal);
             return cookieFlagsSourceResult(read.files, { signal: ctx.signal, leftMs: time.leftMs, omitted: read.omitted });
+          },
+        ],
+        [
+          checkRefKey(CHECK_COMMITTED_SECRETS),
+          async (_check, time) => {
+            const read = await untilAborted(readSources(), time.signal);
+            return committedSecretsResult(read.files, { signal: ctx.signal, leftMs: time.leftMs, omitted: read.omitted });
           },
         ],
         [

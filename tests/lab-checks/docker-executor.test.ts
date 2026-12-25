@@ -5,7 +5,7 @@ import path from 'node:path';
 import { create, WriteEntry } from 'tar';
 import { afterEach, describe, expect, it } from 'vitest';
 import { FIXTURE_REPOS_DIR } from '../../fixtures/manifest.ts';
-import { CHECK_COOKIE_FLAGS_SOURCE, CHECK_INPUT_NOT_LOGGED, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../../src/checks/catalog.ts';
+import { CHECK_COMMITTED_SECRETS, CHECK_COOKIE_FLAGS_SOURCE, CHECK_INPUT_NOT_LOGGED, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../../src/checks/catalog.ts';
 import type { WorkerConfig } from '../../src/config.ts';
 import type { CheckRef, CheckResultV1, ModelUsageV1 } from '../../src/lab/contract.ts';
 import { JobFailure } from '../../src/lab/ports.ts';
@@ -178,7 +178,7 @@ describe('docker executor', () => {
     const { executor } = await setup();
     expect(executor.runner).toBe('docker');
     expect(executor.modes).toEqual(['live']);
-    expect(executor.supportedChecks()).toEqual([CHECK_SESSION_COOKIE_HTTPONLY, CHECK_INPUT_NOT_LOGGED, CHECK_COOKIE_FLAGS_SOURCE, CHECK_MODEL_SOURCE_REVIEW]);
+    expect(executor.supportedChecks()).toEqual([CHECK_SESSION_COOKIE_HTTPONLY, CHECK_INPUT_NOT_LOGGED, CHECK_COOKIE_FLAGS_SOURCE, CHECK_COMMITTED_SECRETS, CHECK_MODEL_SOURCE_REVIEW]);
   });
 
   it('hardens both containers, uses an internal network and read-only mounts, and cleans up on success', async () => {
@@ -335,6 +335,15 @@ describe('docker executor', () => {
     results.forEach(expectValidResult);
     expect(results[0]?.outcome).toBe('unsupported');
     expect(results[1]?.outcome).toBe('unsupported');
+    expect(runCalls(fake.calls)).toEqual([]);
+  });
+
+  it('looks for committed secrets in an app that it cannot start, without a container', async () => {
+    const { executor, job, fake } = await setup('demo-notes/rev-2-export-password');
+    const results = await executor.execute({ ...job, checks: [{ ...CHECK_COMMITTED_SECRETS }] }, makeContext().ctx);
+    results.forEach(expectValidResult);
+    expect(results[0]).toMatchObject({ check: CHECK_COMMITTED_SECRETS, outcome: 'flagged', coverage: { complete: true } });
+    expect(results[0]!.observations).toHaveLength(1);
     expect(runCalls(fake.calls)).toEqual([]);
   });
 

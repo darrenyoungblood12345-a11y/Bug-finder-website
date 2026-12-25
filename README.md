@@ -21,7 +21,7 @@ The styling in `public/style.css` is a deliberate placeholder.
 | Built, and run against a real Hermes with a stand-in model | Project agents, behind the per-project assistant: one Hermes agent per user and project, each with its own home and memory. Twelve more tests drive a real Hermes Agent 0.19.0 gateway (run them with `REAL_HERMES_BIN`); a thirteenth, for a personal agent, is written but has not been run. Not yet run against a real model. See [deploy/hermes](deploy/hermes/README.md). |
 | Built, and run with real Docker and a real Hermes with a stand-in model | One container per user for the Hermes agents (`AGENT_ISOLATION=containers`, off by default): each user's agents in a container of their own with its own storage, key and private network, behind an agent door that is the only way in and the only way out to the model. Twelve tests drive real containers (run them with `REAL_AGENT_IMAGE` and `REAL_DOOR_IMAGE`), including a look from inside one user's container for a way to another's, to the machine or around the door. Needs Docker 28 or later. Not yet run under rootless Docker or with a real model. See [deploy/hermes](deploy/hermes/README.md#one-container-per-user). |
 | Built and tested here, the agent host's part not yet run on a real install | The Stats page (`/stats`): each user's agent memory (read-only), storage used and token use. The token counts of agent answers rest on what Hermes Agent 0.19.0 reports with a finished run, which was read in its source and not yet seen from a real run with a real model. The read of a stopped container's storage ran against a real Docker with the real agent image (`tests/hermes/real-stats-read.test.ts`). |
-| Not built | Deployment scripts, a reverse proxy or TLS setup, any check beyond the four listed below. |
+| Not built | Deployment scripts, a reverse proxy or TLS setup, any check beyond the five listed below. |
 
 ## Requirements
 
@@ -106,8 +106,11 @@ npm run typecheck
 5. Start a review of commit `c3d5e7f` ("Load settings from a config file"). The app does not
    start, so the assertion ends as **Error (no verdict)** with the errors the app printed, and no
    finding changes.
-6. Add `fixture-lab/demo-notes` (a Python app) and review it: both runnable checks end as
-   **Unsupported (did not run)**.
+6. Add `fixture-lab/demo-notes` (a Python app) and review commit `3b9d1f5` ("Ask for a password
+   before the notes are exported") with all checks. The checks that start the app, and
+   the one that reads JavaScript, do not run, but Committed secrets is **Flagged (suspicion
+   from source)** at `app.py` line 9, without showing the password. On `7e1a3c5` ("Read the export
+   password from the environment") the finding becomes **No longer flagged**.
 7. Open the assistant and ask "What changed since my last run?". The answer comes from the
    stored records and cites run and finding ids.
 8. Open "Personal agent" in the header and ask "What changed?". The answer comes from the
@@ -368,6 +371,7 @@ report as one block of Markdown to paste into a chat, an issue or a document.
 | `session-cookie-httponly@1` | assertion (runs the app) | Starts the app from the snapshot, signs in with a synthetic account (`POST /login`), and checks that every cookie set by the sign-in response carries `HttpOnly`. It gives a verdict only when the sign-in is confirmed: the page the sign-in redirects to (else `/`) must accept the request with those cookies and turn it away (redirect, 401 or 403) without them, and also with the cookies of a second sign-in made with a wrong password. After that the right password must open the page once more, so that a locked account is not read as a refused password. Otherwise the result is an error, never a pass. Cookie values are never stored. |
 | `input-not-logged@4` | assertion (runs the app, needs local models) | Local models play four kinds of users (new user, power user, messy paste, other language) and write text for every form field declared in `bugfinder.json`. The lab signs in with a synthetic account, posts that text with a unique marker in each entry, and fails the check if a marker or the sign-in password appears in the app's stdout or stderr. The text of an entry found without its marker gives no verdict, and neither does an entry that the app did not answer the way `bugfinder.json` declares for one it takes. A pass is evidence about these entries only, not proof about all user input. |
 | `cookie-flags-source@1` | source review (rule based) | Reads JavaScript and TypeScript files and flags places where a cookie appears to be set without `HttpOnly`. |
+| `committed-secrets@1` | source review (rule based) | Reads every text file, in any language, and flags passwords, keys and tokens that are written into it (see [Committed secrets](#committed-secrets)). Needs no model and starts nothing. The value itself is never stored or tried. |
 | `model-source-review@1` | source review (local model) | Asks the local model for concerns, and keeps only those whose file and line match the real source. |
 
 Only an assertion can pass or fail. A source review can only flag or not flag.
@@ -400,6 +404,34 @@ reviews are simpler; that does not delete the old data.
 
 Supported stack for the assertions: `node-server-js@1`, a `server.js` at the repository root
 with no dependencies to install. Anything else is reported as unsupported.
+
+### Committed secrets
+
+`committed-secrets` reads every text file of the commit, also of apps the lab cannot start, and
+flags three kinds of places:
+
+- **Keys in a known format**: AWS, GitHub, GitLab, Slack, Discord, Stripe, OpenAI, Anthropic,
+  OpenRouter, Google, npm, PyPI, Hugging Face, SendGrid, DigitalOcean, Databricks, Shopify, Supabase,
+  Atlassian, Linear, Telegram, age, and private key blocks. Obvious samples (`ghp_xxxx…`) and keys
+  that are made to be seen (Stripe `pk_`, Supabase `anon`) are left alone.
+- **Values given to a name that says what they are**: `DB_PASSWORD=…`, `jwtSecret: '…'`,
+  `process.env.JWT_SECRET || '…'`, `define('DB_PASSWORD', '…')`. Placeholders, references to the
+  environment, field names and common defaults (`postgres`) are left alone.
+- **Passwords in addresses and connection strings**: `postgres://app:…@db.example.com`.
+
+What to know about it:
+
+- The value goes nowhere: not into the evidence, the export or a prompt, and no digest of it either,
+  because a digest confirms a guessed password. The evidence shows the line up to the value. The lab
+  never tries a value, so a finding does not say that it works.
+- A finding is known by its file, its rule and the name of the setting. Replacing the secret by another
+  one in the same place keeps the finding open; reading it from the environment ends it as "No longer
+  flagged".
+- **"No longer flagged" does not make a leaked secret safe.** Only the files of the chosen commit are
+  read. The old value stays in the history of the repository until it is revoked.
+- In tests, examples and documents only known formats are flagged, one step less serious. Lock files,
+  binary files and files over 256 KB are not read; the last count as not reviewed.
+- One result lists at most 50 places, the most serious first. When there are more, it closes no finding.
 
 ### Declaring inputs: `bugfinder.json`
 

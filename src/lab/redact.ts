@@ -309,7 +309,7 @@ const TECHNICAL_COMPOUND = new RegExp(`^(?:${TECHNICAL})(?:[-_][a-z]+)*$`, 'i');
  * reset", "token expired" and "secret config.js" are ordinary text, and so is a value that is an
  * ordinary word, which cannot be told apart from them.
  */
-function isSpokenValue(word: string): boolean {
+export function isSpokenValue(word: string): boolean {
   const bare = word.slice(0, 200).replace(/[.,!?:]+$/, '');
   if (bare.length < 6 || !/[A-Za-z]/.test(bare) || !/[0-9@#$%^*!]/.test(bare)) return false;
   // A placeholder, something in brackets, a path, a URL, `name=value`.
@@ -732,7 +732,7 @@ const KEY_WORDS = new Set(
  * field, `'x-api-key'` a header. It is removed where it stands, but taking the word out of every
  * other line would hide code that holds no secret.
  */
-function isKeyName(value: string): boolean {
+export function isKeyName(value: string): boolean {
   if (value.length > 60) return false;
   const words = value.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
   return words.length > 0 && words.every((word) => KEY_WORDS.has(word));

@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { FIXTURE_REPOS, FIXTURE_REPOS_DIR, fixtureSnapshotId } from '../../fixtures/manifest.ts';
-import { CHECK_COOKIE_FLAGS_SOURCE, CHECK_INPUT_NOT_LOGGED, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../../src/checks/catalog.ts';
+import { CHECK_COMMITTED_SECRETS, CHECK_COOKIE_FLAGS_SOURCE, CHECK_INPUT_NOT_LOGGED, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../../src/checks/catalog.ts';
 import type { CheckRef } from '../../src/lab/contract.ts';
 import { JobFailure } from '../../src/lab/ports.ts';
 import { createFixtureExecutor, fixtureAppEnv } from '../../src/lab/executors/fixture.ts';
@@ -34,7 +34,7 @@ describe('fixture executor', () => {
   it('declares itself', () => {
     expect(executor.runner).toBe('fixture');
     expect(executor.modes).toEqual(['fixture']);
-    expect(executor.supportedChecks()).toEqual([CHECK_SESSION_COOKIE_HTTPONLY, CHECK_INPUT_NOT_LOGGED, CHECK_COOKIE_FLAGS_SOURCE, CHECK_MODEL_SOURCE_REVIEW]);
+    expect(executor.supportedChecks()).toEqual([CHECK_SESSION_COOKIE_HTTPONLY, CHECK_INPUT_NOT_LOGGED, CHECK_COOKIE_FLAGS_SOURCE, CHECK_COMMITTED_SECRETS, CHECK_MODEL_SOURCE_REVIEW]);
   });
 
   it('rev-1: fail with a violated session-cookie observation and no cookie value in evidence', async () => {
@@ -95,6 +95,18 @@ describe('fixture executor', () => {
     expect(results[0]?.reason).toContain('server.js');
     expect(results[1]?.outcome).toBe('unsupported');
     expect(results[2]?.outcome).toBe('skipped');
+  });
+
+  it('demo-notes: a committed password is found in an app the lab cannot start', async () => {
+    const run = async (rev: string) => (await executor.execute(jobFor(rev, [CHECK_COMMITTED_SECRETS]), makeContext().ctx))[0]!;
+    const flagged = await run('demo-notes/rev-2-export-password');
+    expectValidResult(flagged);
+    expect(flagged.outcome).toBe('flagged');
+    expect(flagged.observations.map((o) => o.location)).toEqual([{ type: 'source', path: 'app.py', line_start: 9, line_end: 9 }]);
+    expect(JSON.stringify(flagged)).not.toContain('harbor');
+    for (const rev of ['demo-notes/rev-1-python', 'demo-notes/rev-3-password-from-environment', 'demo-shop/rev-1-missing-httponly', 'team-notes/rev-1-logs-input']) {
+      expect((await run(rev)).outcome, rev).toBe('nothing_flagged');
+    }
   });
 
   it('returns results in request order', async () => {
