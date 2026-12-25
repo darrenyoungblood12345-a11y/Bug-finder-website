@@ -81,6 +81,9 @@ personal agent, answers questions about all of the user's projects together.
    shape no pattern knows can still get through (see "Security" in the README).
 5. **The lab decides nothing from user input** beyond the commit and the list of approved
    check ids. No request carries a command, a path, a mount, a network or a URL to probe.
+   Nothing of a repository or of its packages runs outside the app container, so the lab never runs
+   npm: `src/lab/dependencies.ts` reads the lock file as data and downloads only from the npm
+   registry, only files that have the hash given there.
    The input-logging check takes its routes from `bugfinder.json` inside the snapshot, accepts
    only same-origin paths, and posts them only to the app container on the internal network. The
    file also declares what the app answers when it takes an entry; without that answer a field is

@@ -31,8 +31,12 @@ export function makeTempDirs() {
 }
 
 /** Writes a snapshot of a fixture revision into `snapshotDir` and returns its id. */
-export async function writeSnapshot(snapshotDir: string, revisionDir: string): Promise<string> {
-  const src = path.join(FIXTURE_REPOS_DIR, revisionDir);
+export function writeSnapshot(snapshotDir: string, revisionDir: string): Promise<string> {
+  return snapshotOfDir(snapshotDir, path.join(FIXTURE_REPOS_DIR, revisionDir));
+}
+
+/** Writes a snapshot of the files directly in `src` into `snapshotDir` and returns its id. */
+export async function snapshotOfDir(snapshotDir: string, src: string): Promise<string> {
   const top = 'example-org-shop-app-0123456/';
   const entries = [new WriteEntry({ path: top, type: 'Directory', mode: 0o755 })];
   for (const name of readdirSync(src).sort()) {

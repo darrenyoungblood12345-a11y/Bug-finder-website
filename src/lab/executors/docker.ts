@@ -18,7 +18,8 @@ import { stepTimeMs } from '../check-time.ts';
 import type { CheckTime } from '../check-time.ts';
 import { inputLoggingResult, parseInputProbeOutput, planInputLogging } from '../checks/input-logging.ts';
 import { parseProbeOutput, sessionCookieResult } from '../checks/session-cookie.ts';
-import { detectStack } from '../checks/stack.ts';
+import { prepareApp } from '../dependencies.ts';
+import type { FetchPackage, PreparedApp } from '../dependencies.ts';
 import { extractSnapshot, readSourceFiles } from '../snapshots.ts';
 import type { SourceReadLimits } from '../snapshots.ts';
 import { createModelMeter } from '../model-meter.ts';
@@ -50,6 +51,8 @@ export interface DockerExecutorOptions {
   sourceReviewer: SourceReviewer | null;
   /** Local models for the input-logging check. None, and that check is skipped. */
   trafficWriters?: readonly TrafficWriter[];
+  /** Where the packages of an app come from. None, and apps with dependencies are not started. */
+  fetchPackage?: FetchPackage | null;
   run?: DockerRun;
   /**
    * Owner label value for everything this executor creates, and the prefix of its scratch
@@ -113,6 +116,8 @@ const PROBE_REQUEST_TIMEOUT_MS = 5_000;
 const PROBE_EXIT_MS = 2_000;
 /** For stopping the app and reading its output once more. */
 const LAST_READS_MS = 5_000;
+/** The most a job waits for an install to stop. Files it still leaves behind are removed by a retry. */
+const PREPARE_STOP_MS = 2_000;
 const INPUT_PLAN_FILE = 'inputs.json';
 const APP_PORT = 8080;
 const CONTAINER_USER = '10001:10001';
@@ -405,6 +410,9 @@ const readSourcesUntilAborted: (dir: string, limits: SourceReadLimits | undefine
 /** Scratch directories of the layout before owner prefixes: `job-` and mkdtemp's six characters. */
 const LEGACY_SCRATCH = /^job-[0-9A-Za-z]{6}$/;
 
+/** Gets the app of the job ready to be started. Rejects when the time of the check that asks is up. */
+type PrepareForCheck = (time: CheckTime) => Promise<PreparedApp>;
+
 /** Something in Docker that is not confirmed gone, found by a label. */
 interface Leftover {
   scope: CleanupScope;
@@ -443,6 +451,7 @@ interface CheckResources {
 export function createDockerExecutor(options: DockerExecutorOptions): DockerExecutor {
   const { docker, snapshotDir, workDir, sourceReviewer } = options;
   const trafficWriters = options.trafficWriters ?? [];
+  const fetchPackage = options.fetchPackage ?? null;
   const probeDir = path.resolve(options.probeDir ?? DEFAULT_PROBE_DIR);
   const run = options.run ?? defaultDockerRun(docker.bin);
   const owner = options.owner ?? createHash('sha256').update(path.resolve(workDir)).digest('hex').slice(0, 16);
@@ -826,13 +835,11 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     return null;
   }
 
-  async function sessionCookieCheck(check: CheckRef, appDir: string, probeMount: string, time: CheckTime): Promise<CheckResultV1> {
+  async function sessionCookieCheck(check: CheckRef, prepare: PrepareForCheck, probeMount: string, time: CheckTime): Promise<CheckResultV1> {
     const { signal } = time;
     const started = performance.now();
-    const stack = await detectStack(appDir);
-    if (!stack.supported) {
-      return noVerdictResult(check, 'assertion', 'unsupported', 'The app was not started because its stack is not supported.', stack.reason, elapsedMs(started));
-    }
+    const prepared = await prepare(time);
+    if (!prepared.ready) return noVerdictResult(check, 'assertion', prepared.outcome, prepared.summary, prepared.reason, elapsedMs(started));
 
     const resources = checkResources();
     const { network, app, probe, labels } = resources;
@@ -853,7 +860,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
           '--network-alias', 'app',
           ...labels,
           ...hardening,
-          ...bindMount(appDir, '/app'),
+          ...bindMount(prepared.dir, '/app'),
           '-w', '/app',
           '-e', `PORT=${APP_PORT}`,
           '-e', `LAB_SYNTHETIC_USER=${username}`,
@@ -900,7 +907,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
         const logs = await cli(['logs', '--tail', '500', app], signal);
         logTail = logs.cutOff ? null : `${logs.stdout}\n${logs.stderr}`.trim() || null;
       }
-      return sessionCookieResult({ probe: result, startupTimeoutMs: docker.startupTimeoutMs, exitCode, logTail, durationMs: elapsedMs(started) });
+      return sessionCookieResult({ probe: result, startupTimeoutMs: docker.startupTimeoutMs, exitCode, logTail, scriptsNotRun: prepared.scriptsNotRun, durationMs: elapsedMs(started) });
     } finally {
       await resources.remove(time.cleanupMs());
     }
@@ -922,12 +929,12 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     return false;
   }
 
-  async function inputLoggingCheck(check: CheckRef, writers: readonly TrafficWriter[], appDir: string, probeMount: string, time: CheckTime, writingMs: number): Promise<CheckResultV1> {
+  async function inputLoggingCheck(check: CheckRef, writers: readonly TrafficWriter[], appDir: string, prepare: PrepareForCheck, probeMount: string, time: CheckTime, writingMs: number): Promise<CheckResultV1> {
     const { signal } = time;
     const started = performance.now();
-    const planned = await planInputLogging(appDir, writers, signal, started, writingMs);
+    const planned = await planInputLogging(appDir, () => prepare(time), writers, signal, started, writingMs);
     if ('result' in planned) return planned.result;
-    const { plan } = planned;
+    const { plan, app: prepared } = planned;
 
     const resources = checkResources();
     const { network, app, probe, labels } = resources;
@@ -952,7 +959,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
           '--network-alias', 'app',
           ...labels,
           ...hardening,
-          ...bindMount(appDir, '/app'),
+          ...bindMount(prepared.dir, '/app'),
           '-w', '/app',
           '-e', `PORT=${APP_PORT}`,
           '-e', `LAB_SYNTHETIC_USER=${username}`,
@@ -1056,6 +1063,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
         password,
         startupTimeoutMs: docker.startupTimeoutMs,
         exitCode,
+        scriptsNotRun: prepared.scriptsNotRun,
         durationMs: elapsedMs(started),
       });
     } finally {
@@ -1151,6 +1159,8 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
 
       await mkdir(workDir, { recursive: true, mode: 0o700 });
       const jobDir = await mkdtemp(path.join(workDir, scratchPrefix));
+      const jobOver = new AbortController();
+      let preparing: Promise<PreparedApp> | null = null;
       try {
         const appDir = path.join(jobDir, 'src');
         await mkdir(appDir, { mode: 0o755 });
@@ -1170,6 +1180,12 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
             throw new JobFailure('runtime_unavailable', 'The lab worker could not prepare its sign-in probe.', { cause: err });
           }
         }
+        // Once for the job: a check that ran out of time while packages were downloaded leaves the
+        // download to the next one.
+        const prepare: PrepareForCheck = (time) => {
+          preparing ??= prepareApp({ sourceDir: appDir, runDir: path.join(jobDir, 'app'), fetchPackage, signal: AbortSignal.any([signal, jobOver.signal]) });
+          return untilAborted(preparing, time.signal);
+        };
         let sources: ReturnType<typeof readSourceFiles> | null = null;
         const readSources = () =>
           (sources ??= readSourcesUntilAborted(appDir, undefined, signal).then((read) => ({ ...read, omitted: [...read.omitted, ...extracted.omitted] })));
@@ -1201,8 +1217,8 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
           };
 
         const handlers = new Map<string, CheckHandler>([
-          [checkRefKey(CHECK_SESSION_COOKIE_HTTPONLY), appCheck(guarded('assertion', (check, time) => sessionCookieCheck(check, appDir, probeMount, time)))],
-          [checkRefKey(CHECK_INPUT_NOT_LOGGED), appCheck(guarded('assertion', (check, time) => inputLoggingCheck(check, writers, appDir, probeMount, time, trafficDeadlineMs(jobMs, time.leftMs()))))],
+          [checkRefKey(CHECK_SESSION_COOKIE_HTTPONLY), appCheck(guarded('assertion', (check, time) => sessionCookieCheck(check, prepare, probeMount, time)))],
+          [checkRefKey(CHECK_INPUT_NOT_LOGGED), appCheck(guarded('assertion', (check, time) => inputLoggingCheck(check, writers, appDir, prepare, probeMount, time, trafficDeadlineMs(jobMs, time.leftMs()))))],
           [checkRefKey(CHECK_COOKIE_FLAGS_SOURCE), guarded('source_review', async (_check, time) => {
             const read = await untilAborted(readSources(), time.signal);
             // The job's signal: at the end of this check's own time, what it found by then counts.
@@ -1212,6 +1228,9 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
         ]);
         return await runChecksInOrder(job, ctx, handlers);
       } finally {
+        // It writes in the directory that is removed next.
+        jobOver.abort(new Error('the job is over'));
+        if (preparing) await waitAtMost(preparing, PREPARE_STOP_MS);
         // Must not cost the job its results; what is left is retried and holds back the next job.
         if (!(await removeScratch(jobDir))) {
           scratchLeft.add(jobDir);
