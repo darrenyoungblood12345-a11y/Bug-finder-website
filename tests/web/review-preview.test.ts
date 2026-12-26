@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { CHECK_CATALOG } from '../../src/checks/catalog.ts';
 import type { ModelState } from '../../src/lab/contract.ts';
-import { C2, C3, NOTES, SHOP, addProject, closeWorlds, makeWorld, reviewForm, signIn } from './helpers.ts';
+import { C2, C3, NOTES, SHOP, addProject, closeWorlds, makeWorld, reviewForm, signIn, startReview } from './helpers.ts';
 import { FIXTURE_REPOS } from '../../fixtures/manifest.ts';
 
 afterEach(closeWorlds);
@@ -52,6 +52,16 @@ describe('the warning before a review', () => {
     expect(checks[MODEL]).toEqual({ ticked: false, badge: 'Model not answering', warnings: ['The local model did not answer just now. While it is down, this check ends without a verdict.'] });
     expect(checks[INPUT]).toMatchObject({ ticked: false, badge: 'Model not answering' });
     expect(checks[SESSION]).toMatchObject({ ticked: true, badge: 'Can run' });
+  });
+
+  it('stands in the form, apart from the button that repeats the last review', async () => {
+    const { alex, projectId, url } = await projectWith(SHOP.id);
+    await startReview(alex, projectId, C2);
+    const page = (await alex.get(url)).body;
+    expect(page).toContain('1 commit since your last review');
+    expect(commitOf(page)).toBe(C3);
+    expect(checksOf(page)[MODEL]).toMatchObject({ ticked: false, badge: 'No model set up' });
+    expect(checksOf(page)[SESSION]).toMatchObject({ ticked: true, badge: 'Can run' });
   });
 
   it('says what a repository in another language lacks, and what the demo has no model for', async () => {
