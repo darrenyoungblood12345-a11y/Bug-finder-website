@@ -91,8 +91,11 @@ npm run typecheck
 
 ### The demo path and what to expect
 
-1. Sign in as Alex and add `fixture-lab/demo-shop`.
-2. Start a review of commit `a1f3c5e` ("Add sign-in with a session cookie") with all checks.
+1. Sign in as Alex and add `fixture-lab/demo-shop`. The review form says that 2 of 4 checks can run
+   and leaves the other two unticked: the repository has no `bugfinder.json`, and fixture mode has
+   no model.
+2. Tick "Model source review" as well, and start a review of commit `a1f3c5e` ("Add sign-in with a
+   session cookie").
    - Session cookie is HttpOnly: **Failed**. Evidence lists the `sid` cookie with its value redacted.
    - Cookie settings in source: **Flagged (suspicion from source)** at `server.js` line 88.
    - Model source review: **Skipped (did not run)**, because fixture mode has no model.
@@ -106,13 +109,14 @@ npm run typecheck
 5. Start a review of commit `c3d5e7f` ("Load settings from a config file"). The app does not
    start, so the assertion ends as **Error (no verdict)** with the errors the app printed, and no
    finding changes.
-6. Add `fixture-lab/demo-notes` (a Python app) and review commit `3b9d1f5` ("Ask for a password
-   before the notes are exported") with all checks. The checks that start the app, and
-   the one that reads JavaScript, do not run, but Committed secrets is **Flagged (suspicion
-   from source)** at `app.py` line 9, without showing the password. The run page opens with "1 of 5
-   checks gave a verdict". On `7e1a3c5` ("Read the export password from the environment") the
-   finding becomes **No longer flagged**. Without Committed secrets, no check gives a verdict on
-   this app, and the project shows the review as **Finished, no verdict**.
+6. Add `fixture-lab/demo-notes` (a Python app) and choose commit `3b9d1f5` ("Ask for a password
+   before the notes are exported"): the form says that 1 of 5 checks can run on it, and only
+   Committed secrets is ticked. Review it: the check is **Flagged (suspicion from source)** at
+   `app.py` line 9, without showing the password. On `7e1a3c5` ("Read the export password from the
+   environment") the finding becomes **No longer flagged**.
+   Then tick only "Session cookie is HttpOnly" and "Cookie settings in source" and review it all the
+   same: both end as **Unsupported (did not run)**. The run page opens with "0 of 2 checks gave a
+   verdict", and the project shows the review as **Finished, no verdict**.
 7. Open the assistant and ask "What changed since my last run?". The answer comes from the
    stored records and cites run and finding ids.
 8. Open "Personal agent" in the header and ask "What changed?". The answer comes from the
@@ -198,6 +202,34 @@ browser ── website (src/server.ts) ──────────── GitH
 
 More detail, including the rules the code is held to, is in
 [docs/architecture.md](docs/architecture.md).
+
+## The warning before a review
+
+The review form says which checks can run on the chosen commit before anything is started. A check
+that would end without a verdict starts unticked, with the reason under it. It can still be ticked:
+this is a warning, and it changes nothing about how a review runs.
+
+- **The commit**: the website lists the commit's files through GitHub and reads `package.json`,
+  `bugfinder.json`, the npm lock file and `.gitattributes` at its root. The rules are the lab's own code, so the form and
+  the report say the same. What a commit means for the checks is kept in the website's memory, so
+  each commit is asked about once.
+- **Dependencies**: for an app that has any, the form says whether its lock file is one the lab can
+  install from. Nothing is downloaded for that, so a package that is too large, or that the registry
+  does not have, shows only in the review. The worker also says whether it installs packages at all
+  (`LAB_INSTALL_DEPENDENCIES`). A lock file of more than 1 MB is not looked at beforehand.
+- **The model**: the website asks the lab worker (`GET /v1/models`), because the worker is what
+  uses the models. The worker asks each model server for its list of models, with a limit of three
+  seconds, and gives the same answer again for five. An answer shows that the server is there. It
+  does not show that the model is loaded or how well it works.
+- **Not known**: when GitHub or the lab does not say in time, or the worker is from before it could
+  say, the form says that it is not known, and the check stays ticked.
+- "Can run" is not a promise of a verdict. The app can still fail to start, or answer the sign-in in
+  a way the check cannot read.
+- The two buttons that review the newest commit without choosing it (see "After a fix") start at once
+  with the checks they name. The warning is not shown on them, only in the form.
+- When another commit is chosen, `public/review-preview.js` fetches the list of checks again. Without
+  scripts a button does the same. `/projects/<id>?commit=<full commit id>` opens the form with that
+  commit chosen, when it is among the commits listed.
 
 ## What a finished review says
 
@@ -626,6 +658,7 @@ Defined, with validation, in [`src/lab/contract.ts`](src/lab/contract.ts).
 | Request | Answer |
 |---|---|
 | `GET /v1/health` | `200` health: contract version, worker id, runner, offered checks, queue sizes |
+| `GET /v1/models` | `200` for each check that needs a local model: `available`, `busy` (silent while a review waits for its reply), `unavailable` or `not_configured`. A worker from before this route answers `404`, and the website then says that it is not known. `installs_packages` says whether the worker starts apps with dependencies |
 | `POST /v1/jobs` | `202` accepted (new job) or `200` accepted (same `idempotency_key` seen before) |
 | `GET /v1/jobs/:job_id` | `200` status, or `404` |
 
@@ -643,8 +676,8 @@ Every request carries `Authorization: Bearer <shared secret>`.
   `x-lab-result-fields` header of its status request. A website from before a field existed can
   still read the result, a result without `coverage` counts as unknown coverage, and a status
   without `model_usage` is shown as not reported.
-- **Upgrade order**: update the website first, then the worker. The project page offers and
-  preselects only the check versions the connected worker lists in its health answer, says which
+- **Upgrade order**: update the website first, then the worker. The project page offers only the
+  check versions the connected worker lists in its health answer, says which
   ones are not available, and refuses any other selection before it downloads anything. The other
   way round, an older website may ask for a check version the updated worker no longer runs, and
   the worker refuses that review. Let running reviews finish before updating the worker: it

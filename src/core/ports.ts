@@ -9,7 +9,7 @@
 import type { ChatPage } from '../chats/exchanges.ts';
 import type { ChatChoice } from '../chats/index.ts';
 import type { ReviewStanding } from '../reviews/verdicts.ts';
-import type { CheckRef, CheckResultV1, JobAcceptedV1, JobRequestV1, JobStatusV1, JsonValue, LabHealthV1 } from '../lab/contract.ts';
+import type { CheckRef, CheckResultV1, JobAcceptedV1, JobRequestV1, JobStatusV1, JsonValue, LabHealthV1, LabModelsV1, ModelState } from '../lab/contract.ts';
 import type {
   AccessState,
   AssistantMessage,
@@ -550,6 +550,20 @@ export interface AuthorizedRepos {
   partial?: boolean;
 }
 
+/** What a commit holds, as far as it tells which checks can run on it. */
+export interface CommitContents {
+  /** The paths of its regular files. */
+  files: string[];
+  /** False when GitHub cut its list of files short. */
+  complete: boolean;
+  /**
+   * What is directly at the root. `text` is there for the regular files that were asked for, unless
+   * they are too large to be of use. `mayBeLeftOut`: `.gitattributes` keeps it, or may keep it, out of
+   * the archive a review reads.
+   */
+  root: ReadonlyMap<string, { regular: boolean; size: number; text?: string; mayBeLeftOut?: true }>;
+}
+
 export interface GitHubProvider {
   readonly mode: Mode;
   /** Where to send the user to install the app on more repositories. Null in fixture mode. */
@@ -572,6 +586,11 @@ export interface GitHubProvider {
   compareCommits(userId: string, repo: RepoRef, baseSha: string, headSha: string): Promise<CommitRelation>;
   /** As compareCommits, with the number of commits that `headSha` has and `baseSha` does not. */
   commitsSince(userId: string, repo: RepoRef, baseSha: string, headSha: string): Promise<CommitDistance>;
+  /**
+   * Lists the files of a commit and reads those of `names` that are at its root. Only for a
+   * repository whose access was just confirmed. Throws like `getCommit`, also for an unknown commit.
+   */
+  commitContents?(userId: string, repo: RepoRef, sha: string, names: readonly string[]): Promise<CommitContents>;
   /**
    * Fetches the source at exactly this commit into the snapshot directory the lab reads,
    * and returns its snapshot id (sha256). The token never leaves this module.
@@ -604,6 +623,8 @@ export interface GitHubProvider {
 export interface LabAdapter {
   /** Never throws: an unreachable lab is `{ online: false }`. */
   health(): Promise<{ online: true; health: LabHealthV1 } | { online: false; detail: string }>;
+  /** Whether the models of the lab's checks can be asked just now, and whether it installs packages. Null when the lab does not say, as one from before it could. Never throws. */
+  models?(): Promise<LabModelsV1 | null>;
   /** Throws LabUnavailableError (cannot reach it) or LabRejectedError (it said no). */
   submit(request: JobRequestV1): Promise<JobAcceptedV1>;
   /** Returns null when the lab does not know the job. Throws LabUnavailableError when unreachable. */
@@ -825,11 +846,39 @@ export interface AccessRecheck extends Project {
   recheckDetail?: string;
 }
 
+/** Whether a commit has what a check needs. `note` says what is missing or what to know, in a sentence for the user. */
+export interface CommitForecast {
+  state: 'ready' | 'blocked' | 'unknown';
+  note: string | null;
+  /** How many dependencies the app has, when it has any: the check then also needs a lab that installs packages. */
+  dependencies?: number;
+}
+export type ModelForecast = ModelState | 'not_needed' | 'unknown';
+
+/** What is known of one check before a review of a commit starts (see src/reviews/preview.ts). */
+export interface CheckForecast {
+  check: CheckRef;
+  commit: CommitForecast;
+  model: ModelForecast;
+}
+
+export interface ReviewPreview {
+  commitSha: string;
+  /** One entry per check of `listChecks`, in that order. */
+  checks: CheckForecast[];
+}
+
 export interface ReviewService {
   /** Operator-approved checks, in display order. */
   listChecks(): CatalogEntry[];
   /** `checks` is what the connected lab says it accepts. Present only when it is online. */
   labStatus(): Promise<{ online: boolean; detail: string | null; checks?: CheckRef[] }>;
+  /**
+   * Which checks can run on this commit, and whether the models they need are there. For a
+   * repository of a project of the user whose access was just confirmed. What GitHub or the lab
+   * does not say in time is `unknown`. Never throws, and records nothing.
+   */
+  previewReview(user: User, repo: RepoRef, commitSha: string): Promise<ReviewPreview>;
   /**
    * Rechecks repository access with GitHub and records the result on the project.
    * Returns the updated project, or null if the user does not own it.

@@ -7,8 +7,9 @@ import {
   CHECK_SESSION_COOKIE_HTTPONLY,
 } from '../../checks/catalog.ts';
 import { checkRefKey } from '../contract.ts';
-import type { CheckRef, CheckResultV1, JobRequestV1 } from '../contract.ts';
-import type { ExecutionContext } from '../ports.ts';
+import type { CheckRef, CheckResultV1, JobRequestV1, LabModelsV1, ModelState } from '../contract.ts';
+import type { ExecutionContext, SourceReviewer } from '../ports.ts';
+import type { TrafficWriter } from '../traffic.ts';
 import { startCheckTime } from '../check-time.ts';
 import type { CheckTime } from '../check-time.ts';
 import { elapsedMs, kindOf, noVerdictResult, outOfTimeResult } from '../checks/common.ts';
@@ -20,6 +21,22 @@ export const ALL_LAB_CHECKS: readonly CheckRef[] = [
   CHECK_COMMITTED_SECRETS,
   CHECK_MODEL_SOURCE_REVIEW,
 ];
+
+/** The state of what the model checks need. The input-logging check needs an answer of every one of its writers. */
+export async function modelStates(writers: readonly TrafficWriter[], reviewer: SourceReviewer | null): Promise<LabModelsV1['checks']> {
+  const stateOf = async (models: ReadonlyArray<{ available?(): Promise<boolean> }>): Promise<ModelState | null> => {
+    if (models.length === 0) return 'not_configured';
+    // Not said by a stand-in of a test.
+    if (models.some((model) => !model.available)) return null;
+    const answers = await Promise.all(models.map((model) => model.available!()));
+    return answers.every(Boolean) ? 'available' : 'unavailable';
+  };
+  const [writing, review] = await Promise.all([stateOf(writers), stateOf(reviewer ? [reviewer] : [])]);
+  return [
+    ...(writing ? [{ check: { ...CHECK_INPUT_NOT_LOGGED }, state: writing }] : []),
+    ...(review ? [{ check: { ...CHECK_MODEL_SOURCE_REVIEW }, state: review }] : []),
+  ];
+}
 
 /** Runs one check within `time`. It may reject when `time` is up; see runChecksInOrder. */
 export type CheckHandler = (check: CheckRef, time: CheckTime) => Promise<CheckResultV1>;

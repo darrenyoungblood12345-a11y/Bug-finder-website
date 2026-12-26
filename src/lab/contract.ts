@@ -466,8 +466,29 @@ export const labHealthSchema = z.strictObject({
 export type LabHealthV1 = z.infer<typeof labHealthSchema>;
 
 /**
+ * GET /v1/models: for each check that needs a local model, whether that model could be asked just now.
+ *  - `available`: its server answers. That says nothing about how well or how fast the model works;
+ *  - `busy`: its server did not answer, while a check that is running waits for a reply of it;
+ *  - `unavailable`: its server did not answer, or refused the question;
+ *  - `not_configured`: the lab has no model for this check.
+ * Not strict, so that a later worker can say more. A worker from before this route answers 404: then
+ * nothing is known, and the same goes for a check that is not listed.
+ *
+ * `installs_packages` says whether the worker starts apps with dependencies. Left out: it does not say.
+ */
+export const MODEL_STATES = ['available', 'busy', 'unavailable', 'not_configured'] as const;
+export type ModelState = (typeof MODEL_STATES)[number];
+export const labModelsSchema = z.object({
+  contract_version: z.literal(CONTRACT_VERSION),
+  checks: z.array(z.object({ check: checkRefSchema, state: z.enum(MODEL_STATES) })).max(50),
+  installs_packages: z.boolean().optional(),
+});
+export type LabModelsV1 = z.infer<typeof labModelsSchema>;
+
+/**
  * HTTP binding (worker service):
  *   GET  /v1/health            -> 200 LabHealthV1
+ *   GET  /v1/models            -> 200 LabModelsV1
  *   POST /v1/jobs              -> 202 JobAcceptedV1 (new) or 200 JobAcceptedV1 (duplicate)
  *   GET  /v1/jobs/:job_id      -> 200 JobStatusV1 | 404 LabErrorBody
  * Every request carries `Authorization: Bearer <shared secret>`. Errors use LabErrorBody.
@@ -476,6 +497,7 @@ export type LabHealthV1 = z.infer<typeof labHealthSchema>;
  */
 export const LAB_ROUTES = {
   health: '/v1/health',
+  models: '/v1/models',
   jobs: '/v1/jobs',
   job: (jobId: string) => `/v1/jobs/${encodeURIComponent(jobId)}`,
 } as const;
