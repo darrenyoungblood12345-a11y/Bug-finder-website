@@ -13,6 +13,7 @@ import type {
   JobStatusV1,
   LabErrorCode,
   LabHealthV1,
+  LabModelsV1,
   Mode,
   ModelUsageV1,
   RunnerKind,
@@ -75,6 +76,10 @@ export interface JobExecutor {
    * without it is always ready.
    */
   readiness?(): { ok: boolean; detail: string | null };
+  /** Asks the server of each model a check needs whether it is there. A check about which nothing can be said is left out. */
+  modelStates?(): Promise<LabModelsV1['checks']>;
+  /** Whether apps with dependencies are started. Left out: it is not known. */
+  installsPackages?: boolean;
 }
 
 export interface LabEngine {
@@ -83,6 +88,8 @@ export interface LabEngine {
   /** Stops taking work and aborts the running job WITHOUT marking it finished (as a crash would). */
   stop(): Promise<void>;
   health(): LabHealthV1;
+  /** Whether the models the checks need could be asked just now, and whether packages are installed. Never rejects. */
+  models(): Promise<LabModelsV1>;
   /** Validates and accepts a job. Throws LabContractError. */
   submit(body: unknown): JobAcceptedV1;
   status(jobId: string): JobStatusV1 | null;
@@ -120,4 +127,7 @@ export interface SourceReviewInput {
  * Runs the model source review and returns a finished check result
  * (flagged / nothing_flagged / error). Provided by src/assistant, injected into executors.
  */
-export type SourceReviewer = (input: SourceReviewInput) => Promise<CheckResultV1>;
+export type SourceReviewer = ((input: SourceReviewInput) => Promise<CheckResultV1>) & {
+  /** Whether the server of its model answers. Never rejects. */
+  available?(): Promise<boolean>;
+};

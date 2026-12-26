@@ -16,13 +16,15 @@ import {
   ReviewLimitError,
   ValidationError,
 } from '../core/errors.ts';
-import type { AccessRecheck, CatalogEntry, GitHubProvider, LabAdapter, NewRun, RepoRef, ReviewService, RunPatch, StartedReview, StartReviewInput, Store } from '../core/ports.ts';
+import type { AccessRecheck, CatalogEntry, GitHubProvider, LabAdapter, NewRun, RepoRef, ReviewPreview, ReviewService, RunPatch, StartedReview, StartReviewInput, Store } from '../core/ports.ts';
 import type { CommitRelation, Mode, ModelUsage, Project, Run, User } from '../core/types.ts';
 import { isCancelling } from './cancelled.ts';
 import { compareReports } from './compare.ts';
 import { earlierFindings } from './earlier.ts';
 import { LOST_JOB_WAIT_HOURS } from './lab-wait.ts';
 import { FINDING_RULE } from './ledger.ts';
+import { PREVIEW_FILES, forecastChecks, forecastCommit } from './preview.ts';
+import type { CommitForecasts } from './preview.ts';
 import { createRelationResolver } from './relations.ts';
 import { observedCommitsSinceResolved, reconcileCompletedRun, reconcileFailedRun, settleProject } from './reconcile.ts';
 import { shortSha } from './text.ts';
@@ -58,6 +60,10 @@ const SUBMISSION_OPEN_MS = 3 * 60_000;
 const LOST_JOB_WAIT_MS = LOST_JOB_WAIT_HOURS * 3_600_000;
 /** After the wait, how long the lab must have kept saying so without a break before the run ends. */
 const LOST_JOB_CONFIRM_MS = 10 * 60_000;
+/** The longest a page waits to be told which checks can run. */
+const PREVIEW_WAIT_MS = 5_000;
+/** Commits whose forecast is kept. A commit never changes, so neither does what it means for a check. */
+const MAX_KEPT_FORECASTS = 200;
 
 const silentLogger: ReviewLogger = { info() {}, warn() {}, error() {} };
 
@@ -293,6 +299,46 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
   /** Stored relations first; GitHub only for pairs not confirmed yet (see relations.ts). */
   async function commitRelations(user: User, project: Project, repo: Parameters<GitHubProvider['compareCommits']>[1], sha: string) {
     return relations.relationsFor(user.id, project.id, repo, sha, relationCommits(user, project));
+  }
+
+  /** By repository and commit, the one used last at the end. */
+  const commitForecasts = new Map<string, CommitForecasts>();
+
+  async function forecastOfCommit(user: User, repo: RepoRef, commitSha: string): Promise<CommitForecasts | null> {
+    if (!github.commitContents || !SHA_PATTERN.test(commitSha)) return null;
+    const key = `${repo.id} ${commitSha}`;
+    let forecasts = commitForecasts.get(key);
+    if (!forecasts) forecasts = await forecastCommit(CHECK_CATALOG, await github.commitContents(user.id, repo, commitSha, PREVIEW_FILES));
+    commitForecasts.delete(key);
+    commitForecasts.set(key, forecasts);
+    for (const oldest of commitForecasts.keys()) {
+      if (commitForecasts.size <= MAX_KEPT_FORECASTS) break;
+      commitForecasts.delete(oldest);
+    }
+    return forecasts;
+  }
+
+  /** What `asked` answers, or null when it fails or takes longer than a page waits. */
+  async function forPage<T>(what: string, asked: Promise<T | null>): Promise<T | null> {
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<null>((resolve) => (timer = setTimeout(() => resolve(null), PREVIEW_WAIT_MS)));
+    const answer = asked.catch((err: unknown) => {
+      logger.warn(`reviews: could not tell ${what}: ${errorLabel(err)}`);
+      return null;
+    });
+    try {
+      return await Promise.race([answer, late]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function previewReview(user: User, repo: RepoRef, commitSha: string): Promise<ReviewPreview> {
+    const [commit, models] = await Promise.all([
+      forPage('which checks can run on a commit', forecastOfCommit(user, repo, commitSha)),
+      forPage('whether the models of the lab are there', (async () => (await lab.models?.()) ?? null)()),
+    ]);
+    return { commitSha, checks: forecastChecks(CHECK_CATALOG, commit, models) };
   }
 
   /** Concurrent requests with the same key in this process share one submission, if they ask for the same thing. */
@@ -861,6 +907,8 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     listChecks(): CatalogEntry[] {
       return CHECK_CATALOG.map((entry) => ({ ...entry, ref: { ...entry.ref } }));
     },
+
+    previewReview,
 
     async labStatus() {
       const result = await lab.health();

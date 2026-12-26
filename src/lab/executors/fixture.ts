@@ -21,7 +21,7 @@ import { sessionCookieResult } from '../checks/session-cookie.ts';
 import { prepareApp } from '../dependencies.ts';
 import { readSourceFiles } from '../snapshots.ts';
 import type { SourceReadResult } from '../snapshots.ts';
-import { ALL_LAB_CHECKS, DRAINED_EXIT_CODE, DRAIN_NODE_ARGS, DRAIN_SIGNAL, DRAIN_WAIT_MS, OUTPUT_WAIT_MAX_MS, abortError, readWhenQuiet, runChecksInOrder, untilAborted } from './common.ts';
+import { ALL_LAB_CHECKS, DRAINED_EXIT_CODE, DRAIN_NODE_ARGS, DRAIN_SIGNAL, DRAIN_WAIT_MS, OUTPUT_WAIT_MAX_MS, abortError, modelStates, readWhenQuiet, runChecksInOrder, untilAborted } from './common.ts';
 import type { CheckHandler } from './common.ts';
 
 export interface FixtureExecutorOptions {
@@ -294,6 +294,8 @@ export function createFixtureExecutor(options: FixtureExecutorOptions = {}): Job
     runner: 'fixture',
     modes: ['fixture'],
     supportedChecks: (): CheckRef[] => ALL_LAB_CHECKS.map((check) => ({ ...check })),
+    modelStates: () => modelStates(trafficWriters, null),
+    installsPackages: false,
 
     async execute(job: JobRequestV1, ctx: ExecutionContext): Promise<CheckResultV1[]> {
       if (ctx.signal.aborted) throw abortError(ctx.signal);

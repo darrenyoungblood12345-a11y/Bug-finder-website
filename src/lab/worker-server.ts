@@ -83,6 +83,8 @@ export function createWorkerServer(options: WorkerServerOptions): FastifyInstanc
 
   app.get(LAB_ROUTES.health, async () => engine.health());
 
+  app.get(LAB_ROUTES.models, async () => engine.models());
+
   app.post(LAB_ROUTES.jobs, async (request, reply) => {
     try {
       const accepted = engine.submit(request.body);

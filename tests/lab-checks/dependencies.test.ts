@@ -353,6 +353,7 @@ describe('a job on an app with dependencies', () => {
       fetchPackage,
       run: docker.run,
     });
+    expect(executor.installsPackages).toBe(true);
     const job = makeJob({ ...REVIEW, snapshotId: await snapshotOfDir(snapshotDir, source), checks });
     job.mode = 'live';
     const results = await executor.execute(job, makeContext().ctx);

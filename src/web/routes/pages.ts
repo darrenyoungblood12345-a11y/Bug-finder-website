@@ -40,6 +40,7 @@ import { renderExport } from '../views/export.ts';
 import { renderFinding } from '../views/finding.ts';
 import { renderPersonalAgent } from '../views/personal-agent.ts';
 import { renderProject } from '../views/project.ts';
+import { chosenCommit } from '../views/project.ts';
 import type { CommitListState, ProjectView, ReviewSelection } from '../views/project.ts';
 import { renderProjects } from '../views/projects.ts';
 import type { ProjectsView, RepoListState } from '../views/projects.ts';
@@ -171,6 +172,14 @@ function historyQuery(services: Services, userId: string, projectId: string, que
   return { before, compareBase };
 }
 
+/** The commit the address of a project page asks to have chosen in the review form (`commit`), or null. */
+function commitQuery(query: unknown): ReviewSelection | null {
+  const value = ((query ?? {}) as Record<string, unknown>)['commit'];
+  if (value === undefined || value === '') return null;
+  if (typeof value !== 'string' || !SHA_PATTERN.test(value)) throw new ValidationError('commit must be a full 40-character commit id');
+  return { commitSha: value, checks: null };
+}
+
 /** What the newest commit has over the last review. A count that cannot be had is left out: the page is not worth less for it. */
 async function sinceLastReview(services: Services, user: User, project: Project, repo: RepoRef, newest: CommitInfo | undefined): Promise<SinceReviewWithDistance | null> {
   const since = sinceReview(services.store.listRuns(user.id, project.id, { limit: RUNS_SCANNED_FOR_LAST_REVIEW }), newest);
@@ -194,6 +203,7 @@ async function projectView(services: Services, user: User, stored: Project, mess
   }
   let project = stored;
   let commits: CommitListState = { state: 'not_loaded' };
+  let preview: ProjectView['preview'] = null;
   let since: SinceReviewWithDistance | null = null;
   if (project.accessState !== 'revoked') {
     // The picker uses the repository as GitHub has it now (resolved by id), not the name and default
@@ -206,7 +216,12 @@ async function projectView(services: Services, user: User, stored: Project, mess
         project = refreshProjectRepo(services, user, project, repo);
         const listed = await services.github.listCommits(user.id, repo, { limit: 30 });
         commits = { state: 'ok', commits: listed };
-        since = await sinceLastReview(services, user, project, repo, listed[0]);
+        const chosen = chosenCommit(commits, selection);
+        [since, preview] = await Promise.all([
+          sinceLastReview(services, user, project, repo, listed[0]),
+          // Without the lab no review can start, so there is nothing to warn about.
+          chosen && lab.online ? services.reviews.previewReview(user, repo, chosen.sha) : null,
+        ]);
       }
     } catch (err) {
       if (err instanceof GitHubAuthRequiredError) commits = { state: 'github_auth' };
@@ -235,6 +250,7 @@ async function projectView(services: Services, user: User, stored: Project, mess
     commits,
     since,
     checks: services.reviews.listChecks(),
+    preview,
     requestToken: newRequestToken(),
     repeatToken: newRequestToken(),
     message,
@@ -484,7 +500,15 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
   app.get('/projects/:projectId', async (request, reply) => {
     const { user } = requireAuth(services, request);
     const project = ownedProject(services, user.id, params(request)['projectId']);
-    return sendProjectPage(services, request, reply, user, project.id, null, 200, historyQuery(services, user.id, project.id, request.query));
+    return sendProjectPage(services, request, reply, user, project.id, null, 200, historyQuery(services, user.id, project.id, request.query), commitQuery(request.query));
+  });
+
+  // For a browser without scripts: the review form shows what the chosen commit means for the checks.
+  app.post('/projects/:projectId/reviews/preview', async (request, reply) => {
+    const { user } = requirePost(services, request);
+    const project = ownedProject(services, user.id, params(request)['projectId']);
+    const chosen = commitQuery({ commit: formField(request.body, 'commitSha') });
+    return reply.redirect(`/projects/${project.id}${chosen ? `?commit=${chosen.commitSha}` : ''}`, 303);
   });
 
   app.post('/projects/:projectId/reviews', async (request, reply) => {
