@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { LabRejectedError, LabUnavailableError, ReviewLimitError } from '../../src/core/errors.ts';
-import type { ReviewService } from '../../src/core/ports.ts';
+import type { CommitInfo, ReviewService } from '../../src/core/ports.ts';
 import type { Project, Run, User } from '../../src/core/types.ts';
 import { createReviewService } from '../../src/reviews/index.ts';
+import { sinceReview } from '../../src/reviews/since-review.ts';
 import { C1, C2, COOKIE, NOTES, cookieResult, quietLogger, scriptedLab, service, token, world } from './helpers.ts';
 import type { Script } from './helpers.ts';
 
@@ -48,6 +49,26 @@ describe('cancelling a review', () => {
     lab.script.set(run.labJobId!, { kind: 'complete', results: [cookieResult('fail')] });
     expect((await reviews.cancelReview(w.alex.id, run.id))?.state).toBe('complete');
     expect(w.store.listFindings(w.alex.id, w.shop.id, { status: 'open' })).toHaveLength(1);
+  });
+
+  it('does not take a review that is being cancelled for the check of a fix, or for the last review', async () => {
+    const { w, lab, reviews, start } = setup();
+    const first = await start('running');
+    lab.script.set(first.labJobId!, { kind: 'complete', results: [cookieResult('fail')] });
+    await reviews.syncActiveRuns();
+    const finding = w.store.listFindings(w.alex.id, w.shop.id)[0]!;
+    lab.nextScript = { kind: 'status', state: 'running' };
+    const check = await reviews.checkFix(w.alex, finding.id, token());
+    expect((await reviews.checkFix(w.alex, finding.id, token())).run.id).toBe(check.run.id);
+    const newest = { sha: check.run.commitSha, summary: '', committedAt: '' } as CommitInfo;
+    const last = () => sinceReview(w.store.listRuns(w.alex.id, w.shop.id), newest)?.review.id;
+    expect(last()).toBe(check.run.id);
+
+    expect((await reviews.cancelReview(w.alex.id, check.run.id))?.state).toBe('running');
+    expect(last()).toBe(first.id);
+    const again = await reviews.checkFix(w.alex, finding.id, token());
+    expect(again.created).toBe(true);
+    expect(again.run.id).not.toBe(check.run.id);
   });
 
   it('leaves findings as they are', async () => {

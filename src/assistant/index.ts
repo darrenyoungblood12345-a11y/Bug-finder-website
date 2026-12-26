@@ -9,10 +9,12 @@ import { AgentBusyError, InferenceUnavailableError, NotFoundError, ValidationErr
 import type { AgentDirectory, AssistantService, MessageOutline, ModelChatResponse, ModelClient, ReviewService, Store } from '../core/ports.ts';
 import type { AssistantMessage, Chat, Citation, Mode, Project, RunReport, User } from '../core/types.ts';
 import { wasCancelled } from '../reviews/cancelled.ts';
+import { noFindingsCaveat, reviewStanding } from '../reviews/verdicts.ts';
 import { recordTokenUse, recordUnansweredUse } from '../stats/record.ts';
 import { checkModelCitations, checkOutcomeClaims, markLegacyInputLimitations, markUnverified, withoutCopiedNotes, withoutUnverifiedNote } from './citations.ts';
 import { buildAssistantPrompt, DEFAULT_PROMPT_RUNS, MAX_HISTORY_PAIRS } from './prompt.ts';
-import { buildChangeSummary, openFindingLine, runOutcomeLine } from './summary.ts';
+import { buildChangeSummary, openFindingLine, runOutcomeLine, setAsideLine } from './summary.ts';
+import { setAside } from '../reviews/dismissal.ts';
 import type { SummaryLine } from './summary.ts';
 import { shortSha } from './wording.ts';
 
@@ -78,11 +80,20 @@ export function mergeCitations(lines: SummaryLine[]): Citation[] {
   return out;
 }
 
+function noFindingsLines(store: Store, userId: string, projectId: string): SummaryLine[] {
+  const caveat = noFindingsCaveat(reviewStanding(store, userId, projectId).latestFinished);
+  return [{ text: 'There are no open findings for this project.', citations: [] }, ...(caveat ? [{ text: caveat, citations: [] }] : [])];
+}
+
 function findingsLines(store: Store, userId: string, projectId: string): SummaryLine[] {
   const open = store.listFindings(userId, projectId, { status: 'open' });
   const required = store.listFindings(userId, projectId, { status: 'verification_required' });
-  const lines = open.length === 0 ? (required.length ? [] : [{ text: 'There are no open findings for this project.', citations: [] }]) : [{ text: `There ${open.length === 1 ? 'is 1 open finding' : `are ${open.length} open findings`}:`, citations: [] }, ...open.map(openFindingLine)];
-  return [...lines, ...required.map(openFindingLine)];
+  const lines = open.length === 0 ? (required.length ? [] : noFindingsLines(store, userId, projectId)) : [{ text: `There ${open.length === 1 ? 'is 1 open finding' : `are ${open.length} open findings`}:`, citations: [] }, ...open.map(openFindingLine)];
+  const marked = store.listFindings(userId, projectId).flatMap((f) => {
+    const dismissal = setAside(f);
+    return dismissal ? [setAsideLine(f, dismissal)] : [];
+  });
+  return [...lines, ...required.map(openFindingLine), ...marked];
 }
 
 function overviewLines(store: Store, userId: string, projectId: string, changes: SummaryLine[]): SummaryLine[] {
@@ -99,9 +110,10 @@ function overviewLines(store: Store, userId: string, projectId: string, changes:
     );
   }
   const findings = store.listFindings(userId, projectId);
-  const open = findings.filter((f) => f.status === 'open').length;
-  const required = findings.filter((f) => f.status === 'verification_required').length;
-  lines.push({ text: `Findings: ${open} open, ${required ? `${required} verification required, ` : ''}${findings.length - open - required} resolved.`, citations: [] });
+  const marked = findings.filter(setAside).length;
+  const open = findings.filter((f) => f.status === 'open' && !f.dismissal).length;
+  const required = findings.filter((f) => f.status === 'verification_required' && !f.dismissal).length;
+  lines.push({ text: `Findings: ${open} open, ${required ? `${required} verification required, ` : ''}${marked ? `${marked} marked by you as not a problem, ` : ''}${findings.length - open - required - marked} resolved.`, citations: [] });
   return [...lines, ...changes];
 }
 

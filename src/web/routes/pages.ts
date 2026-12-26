@@ -17,20 +17,25 @@ import { CHAT_LIST_LIMIT, NEW_CHAT, chatOfOldPage, searchText } from '../../chat
 import type { ChatChoice } from '../../chats/index.ts';
 import { isId } from '../../core/ids.ts';
 import { checkRefKey } from '../../lab/contract.ts';
-import type { RepoRef, Store } from '../../core/ports.ts';
+import type { CommitInfo, RepoRef, Store } from '../../core/ports.ts';
 import type { Chat, ChatSummary, CheckRef, Citation, FindingWithEvents, Project, Run, User } from '../../core/types.ts';
 import { GITHUB_UNAVAILABLE } from '../errors.ts';
+import { DismissalConflictError, dismissFinding, restoreFinding } from '../../reviews/dismissal.ts';
 import { labWaitNotes } from '../../reviews/lab-wait.ts';
 import { AMBIGUOUS_RESULT_NOTE, WEAK_RESULT_NOTE, dispositionOf, resolverOf, weakResultForEvent } from '../../reviews/disposition.ts';
 import { RESOLVED_EVENTS } from '../../reviews/history.ts';
 import { UNCONFIRMED_SESSION_WARNING } from '../../reviews/reliability.ts';
-import { collectProjectExport, collectRunExport, exportFileName, projectExportMarkdown, runExportMarkdown } from '../../reviews/export.ts';
+import { reviewStanding, verdictsOf } from '../../reviews/verdicts.ts';
+import { RUNS_SCANNED_FOR_LAST_REVIEW, sinceReview } from '../../reviews/since-review.ts';
+import type { SinceReviewWithDistance } from '../../reviews/since-review.ts';
+import { collectProjectExport, collectRunExport, exportFileName, problemOf, projectExportMarkdown, runExportMarkdown } from '../../reviews/export.ts';
 import { formField, idParam, newRequestToken, pageContext, requireAuth, requirePost, sendHtml, textField } from '../context.ts';
 import { formatTime, shortSha } from '../labels.ts';
 import { renderAssistant } from '../views/assistant.ts';
 import { NEWEST_MESSAGE_ID, chatHref } from '../views/chats.ts';
 import type { ChatChoiceView, ChatListView } from '../views/chats.ts';
 import { renderCompare } from '../views/compare.ts';
+import type { DismissalFailure } from '../views/dismissal.ts';
 import { renderExport } from '../views/export.ts';
 import { renderFinding } from '../views/finding.ts';
 import { renderPersonalAgent } from '../views/personal-agent.ts';
@@ -89,15 +94,15 @@ export function parseCheckRefs(value: unknown): CheckRef[] {
   });
 }
 
-/** Errors from starting a review that are shown on the project page, with their status code. */
-export function reviewErrorMessage(err: unknown): { status: number; text: string } | null {
+/** Errors from starting a review that are shown on the page it was started from, with their status code. `listed`: where that page's reader finds a refused one. */
+export function reviewErrorMessage(err: unknown, listed = 'below'): { status: number; text: string } | null {
   if (err instanceof ValidationError) return { status: 400, text: err.message };
   if (err instanceof AccessRevokedError) return { status: 409, text: 'Access to this repository was revoked, so the review was not started. Recheck access once the GitHub App can read the repository again.' };
   if (err instanceof RepoNotApprovedError) return { status: 403, text: "This repository is not on the operator's approved list, so the review was not started." };
   if (err instanceof ReviewLimitError) return { status: 429, text: err.message };
   if (err instanceof LabUnavailableError) return { status: 503, text: 'The lab is offline, so the review was not started and nothing was recorded. Reports stay readable.' };
   // Only a review that is already recorded reaches the lab.
-  if (err instanceof LabRejectedError) return { status: 502, text: `The lab refused this review (${err.labCode}), so it did not run. It is listed below as incomplete.` };
+  if (err instanceof LabRejectedError) return { status: 502, text: `The lab refused this review (${err.labCode}), so it did not run. It is listed ${listed} as incomplete.` };
   if (err instanceof GitHubAuthRequiredError) return { status: 401, text: 'Your GitHub sign-in has expired. Sign in with GitHub again to start a review.' };
   if (err instanceof GitHubAccessInconclusiveError) return { status: 502, text: `The review was not started and nothing was recorded. ${err.message}` };
   if (err instanceof AppError && err.code === GITHUB_UNAVAILABLE) return { status: 502, text: 'GitHub could not be reached, so the review was not started and nothing was recorded. Try again shortly.' };
@@ -132,7 +137,7 @@ async function projectsView(services: Services, user: User, message: Message | n
     const project = repo ? refreshProjectRepo(services, user, stored, repo) : stored;
     return {
       project,
-      lastRun: services.store.listRuns(user.id, project.id, { limit: 1 })[0] ?? null,
+      ...reviewStanding(services.store, user.id, project.id),
       openFindings: services.store.listFindings(user.id, project.id, { status: 'open' }).length,
       verificationRequired: services.store.listFindings(user.id, project.id, { status: 'verification_required' }).length,
     };
@@ -166,6 +171,19 @@ function historyQuery(services: Services, userId: string, projectId: string, que
   return { before, compareBase };
 }
 
+/** What the newest commit has over the last review. A count that cannot be had is left out: the page is not worth less for it. */
+async function sinceLastReview(services: Services, user: User, project: Project, repo: RepoRef, newest: CommitInfo | undefined): Promise<SinceReviewWithDistance | null> {
+  const since = sinceReview(services.store.listRuns(user.id, project.id, { limit: RUNS_SCANNED_FOR_LAST_REVIEW }), newest);
+  if (since === null) return null;
+  if (since.reviewed) return { ...since, distance: null };
+  try {
+    return { ...since, distance: await services.github.commitsSince(user.id, repo, since.review.commitSha, since.newest.sha) };
+  } catch (err) {
+    services.logger.warn(`web: counting the commits since the last review failed: ${err instanceof Error ? err.name : 'unknown error'}`);
+    return { ...since, distance: null };
+  }
+}
+
 async function projectView(services: Services, user: User, stored: Project, message: Message | null, history: HistoryQuery = {}, selection: ReviewSelection | null = null): Promise<ProjectView> {
   let lab: ProjectView['lab'];
   try {
@@ -176,6 +194,7 @@ async function projectView(services: Services, user: User, stored: Project, mess
   }
   let project = stored;
   let commits: CommitListState = { state: 'not_loaded' };
+  let since: SinceReviewWithDistance | null = null;
   if (project.accessState !== 'revoked') {
     // The picker uses the repository as GitHub has it now (resolved by id), not the name and default
     // branch saved when it was added, and the saved ones are brought up to date.
@@ -185,7 +204,9 @@ async function projectView(services: Services, user: User, stored: Project, mess
         commits = { state: 'no_access' };
       } else {
         project = refreshProjectRepo(services, user, project, repo);
-        commits = { state: 'ok', commits: await services.github.listCommits(user.id, repo, { limit: 30 }) };
+        const listed = await services.github.listCommits(user.id, repo, { limit: 30 });
+        commits = { state: 'ok', commits: listed };
+        since = await sinceLastReview(services, user, project, repo, listed[0]);
       }
     } catch (err) {
       if (err instanceof GitHubAuthRequiredError) commits = { state: 'github_auth' };
@@ -197,6 +218,8 @@ async function projectView(services: Services, user: User, stored: Project, mess
   const runsBefore = history.before;
   const page = services.store.listRunsPage(user.id, project.id, { before: runsBefore });
   const active = services.reviews.activeReviews(user.id);
+  const { latestRun, latestFinished } = reviewStanding(services.store, user.id, project.id);
+  const shown = [...page.runs, latestRun, since?.onNewest[0]].filter((run) => run !== null && run !== undefined);
   return {
     project,
     lab,
@@ -204,12 +227,16 @@ async function projectView(services: Services, user: User, stored: Project, mess
     runsBefore: runsBefore ?? null,
     nextRunsBefore: page.nextBefore,
     compareBase: history.compareBase ?? null,
-    latestRun: runsBefore === undefined ? (page.runs[0] ?? null) : (services.store.listRuns(user.id, project.id, { limit: 1 })[0] ?? null),
+    latestRun,
+    verdicts: verdictsOf(services.store, user.id, shown),
+    latestFinished,
     active: { reviews: active.runs.map((run) => ({ run, repoFullName: services.store.getProject(user.id, run.projectId)?.repoFullName ?? '' })), limit: active.limit },
     findings: services.store.listFindings(user.id, project.id),
     commits,
+    since,
     checks: services.reviews.listChecks(),
     requestToken: newRequestToken(),
+    repeatToken: newRequestToken(),
     message,
     selection,
   };
@@ -350,6 +377,34 @@ async function sendAssistantPage(services: Services, request: FastifyRequest, re
     }),
     failureStatus(failure),
   );
+}
+
+/** A finding of the user in the current mode. Anything else does not exist for them. */
+function ownedFinding(services: Services, userId: string, findingId: string): FindingWithEvents {
+  const finding = services.store.getFinding(userId, findingId);
+  if (!finding) throw new NotFoundError();
+  ownedProject(services, userId, finding.finding.projectId);
+  return finding;
+}
+
+/** Why a form on a finding's page did nothing, shown next to that form. */
+interface FindingPageFailure {
+  status: number;
+  checkFix?: string;
+  dismissal?: DismissalFailure;
+}
+
+function sendFindingPage(services: Services, request: FastifyRequest, reply: FastifyReply, user: User, findingId: string, failure: FindingPageFailure | null = null): FastifyReply {
+  const { store } = services;
+  const finding = ownedFinding(services, user.id, findingId);
+  const project = ownedProject(services, user.id, finding.finding.projectId);
+  const resolver = resolverOf(finding);
+  const report = resolver !== null ? store.getRunReport(user.id, resolver) : null;
+  const weak = resolver !== null ? weakResultForEvent(finding, report, dispositionOf(finding, resolver)?.event ?? null) : null;
+  const warning = weak === 'ambiguous' ? AMBIGUOUS_RESULT_NOTE : weak ? WEAK_RESULT_NOTE : false;
+  const seen = { problem: problemOf(finding.finding, store.getRunReport(user.id, finding.finding.lastSeenRunId)), githubWebUrl: services.config.github.webBaseUrl };
+  const checkFix = { project, requestToken: newRequestToken(), problem: failure?.checkFix ?? null };
+  return sendHtml(reply, renderFinding(pageContext(services, request), finding, warning, findingEventWarnings(store, user.id, finding), seen, checkFix, failure?.dismissal ?? null), failure?.status);
 }
 
 interface Export {
@@ -530,15 +585,40 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
 
   app.get('/findings/:findingId', async (request, reply) => {
     const { user } = requireAuth(services, request);
-    const finding = store.getFinding(user.id, idParam(params(request)['findingId'], 'fnd'));
-    if (!finding) throw new NotFoundError();
-    ownedProject(services, user.id, finding.finding.projectId);
-    const resolver = resolverOf(finding);
-    const report = resolver !== null ? store.getRunReport(user.id, resolver) : null;
-    const weak = resolver !== null ? weakResultForEvent(finding, report, dispositionOf(finding, resolver)?.event ?? null) : null;
-    const warning = weak === 'ambiguous' ? AMBIGUOUS_RESULT_NOTE : weak ? WEAK_RESULT_NOTE : false;
-    return sendHtml(reply, renderFinding(pageContext(services, request), finding, warning, findingEventWarnings(store, user.id, finding)));
+    return sendFindingPage(services, request, reply, user, idParam(params(request)['findingId'], 'fnd'));
+  });
 
+  app.post('/findings/:findingId/dismiss', async (request, reply) => {
+    const { user } = requirePost(services, request);
+    const { finding } = ownedFinding(services, user.id, idParam(params(request)['findingId'], 'fnd'));
+    try {
+      dismissFinding(store, user.id, finding.id, { reason: formField(request.body, 'reason'), note: formField(request.body, 'note') });
+    } catch (err) {
+      if (!(err instanceof ValidationError || err instanceof DismissalConflictError)) throw err;
+      const dismissal = { problem: err.message, reason: typedField(request.body, 'reason'), note: typedField(request.body, 'note') };
+      return sendFindingPage(services, request, reply, user, finding.id, { status: err instanceof DismissalConflictError ? 409 : 400, dismissal });
+    }
+    return reply.redirect(`/findings/${finding.id}`, 303);
+  });
+
+  app.post('/findings/:findingId/restore', async (request, reply) => {
+    const { user } = requirePost(services, request);
+    const { finding } = ownedFinding(services, user.id, idParam(params(request)['findingId'], 'fnd'));
+    restoreFinding(store, user.id, finding.id);
+    return reply.redirect(`/findings/${finding.id}`, 303);
+  });
+
+  app.post('/findings/:findingId/check-fix', async (request, reply) => {
+    const { user } = requirePost(services, request);
+    const findingId = idParam(params(request)['findingId'], 'fnd');
+    try {
+      const { run } = await services.reviews.checkFix(user, findingId, textField(request.body, 'requestToken', 'The request token'));
+      return reply.redirect(`/runs/${run.id}`, 303);
+    } catch (err) {
+      const known = reviewErrorMessage(err, 'on the project page');
+      if (!known) throw err;
+      return sendFindingPage(services, request, reply, user, findingId, { status: known.status, checkFix: known.text });
+    }
   });
 
   app.get('/projects/:projectId/compare', async (request, reply) => {

@@ -78,6 +78,7 @@ export function fakeGitHub(): FakeGitHub {
       if (b === -1 || h === -1) return 'unknown';
       return h > b ? 'ahead' : h < b ? 'behind' : 'identical';
     },
+    commitsSince: async () => ({ relation: 'unknown', count: null }),
     async prepareSnapshot(_userId: string, repo: RepoRef, sha: string) {
       gh.calls.prepareSnapshot += 1;
       return { snapshotId: fixtureSnapshotId(repo.fullName, sha) };

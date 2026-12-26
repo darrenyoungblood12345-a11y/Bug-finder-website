@@ -73,6 +73,9 @@ personal agent, answers questions about all of the user's projects together.
    the rule, and `settled_findings` in the database says under which one a project's findings were
    last brought in line. The site does that at its start for every project that is not up to date,
    and withdraws a resolution that nothing on record supports. Raise the version with the rule.
+   What the owner says of a finding ("Not a problem", `src/reviews/dismissal.ts`) is no evidence, so
+   it is stored apart (`finding_dismissals`) and never changes a status. Whatever counts or lists
+   open findings leaves the marked ones out and says so.
 4. **Secrets stay on the trusted server.** GitHub tokens are encrypted at rest and never
    reach the browser, the lab, a model prompt or a log line. What the lab itself puts in
    evidence never holds the values of cookies it received or its synthetic password. Of a line

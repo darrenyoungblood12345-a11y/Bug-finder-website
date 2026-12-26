@@ -188,7 +188,8 @@ describe('run pages', () => {
     const res = await alex.post(`/projects/${projectId}/reviews`, { ...form });
     expect(res.status).toBe(503);
     expect(res.body).toContain('The lab is offline, so the review was not started');
-    expect(res.body.match(/href="\/runs\/run_[0-9a-z]+"/g)).toEqual([`href="/runs/${runId}"`, `href="/runs/${runId}"`]);
+    // The last run, the notice of new commits and the list of runs: no other run is named.
+    expect(res.body.match(/href="\/runs\/run_[0-9a-z]+"/g)).toEqual(Array(3).fill(`href="/runs/${runId}"`));
     const userId = userIdOf(world, alex);
     expect(world.services.store.listRuns(userId, projectId).map((r) => r.id)).toEqual([runId]);
 

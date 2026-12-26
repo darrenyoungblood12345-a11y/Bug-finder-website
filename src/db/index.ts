@@ -9,7 +9,7 @@ import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
 import { AccountNotConfirmedError, INSTANCE_CORRECTED_MESSAGE, NotFoundError, ValidationError } from '../core/errors.ts';
 import { newId } from '../core/ids.ts';
-import type { AgentRun, ArchiveFileRecord, ArchiveFileState, ChatOutline, FindingPatch, ItemObservation, MessageOutline, NewFinding, NewFindingEvent, NewProject, NewRun, ReviewModelUse, RunPatch, Store, StoredCommitRelation } from '../core/ports.ts';
+import type { AgentRun, ArchiveFileRecord, ArchiveFileState, ChatOutline, FindingPatch, ItemObservation, MessageOutline, NewFinding, NewFindingEvent, NewProject, NewRun, ReviewModelUse, RunOutcome, RunPatch, Store, StoredCommitRelation } from '../core/ports.ts';
 import type {
   CheckResultRecord,
   CheckResultWithObservations,
@@ -35,6 +35,7 @@ import {
   toCheckResult,
   toEvidence,
   toFinding,
+  toFindingDismissal,
   toFindingEvent,
   toGitHubToken,
   toJson,
@@ -52,6 +53,7 @@ import type {
   PersonalAgentMessageRow,
   CheckResultRow,
   EvidenceRow,
+  FindingDismissalRow,
   FindingEventRow,
   FindingRow,
   GitHubTokenRow,
@@ -101,7 +103,11 @@ const RUN_PATCH_KEYS = [
 
 const FINDING_PATCH_KEYS = ['title', 'severity', 'status', 'lastSeenRunId', 'lastSeenCommitSha', 'resolvedRunId'] as const;
 
-const FINDING_ORDER = `CASE WHEN f.status IN ('open', 'verification_required') THEN 0 ELSE 1 END, f.updated_at DESC, f.rowid DESC`;
+/** A finding `f` with the mark its owner put on it, if there is one now. */
+const FINDING_COLUMNS = 'f.*, d.reason AS dismissed_reason, d.note AS dismissed_note, d.created_at AS dismissed_at';
+const FINDING_TABLE = 'findings f LEFT JOIN finding_dismissals d ON d.finding_id = f.id AND d.ended_at IS NULL';
+
+const FINDING_ORDER = `CASE WHEN f.status NOT IN ('open', 'verification_required') THEN 2 WHEN d.reason IS NOT NULL THEN 1 ELSE 0 END, f.updated_at DESC, f.rowid DESC`;
 
 function applyPatch<T extends object, K extends keyof T>(current: T, patch: Partial<Pick<T, K>>, keys: readonly K[]): T {
   const next = { ...current };
@@ -323,6 +329,27 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
        WHERE r.created_at < c.created_at OR (r.created_at = c.created_at AND r.rowid < c.rowid)
        ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1`,
     ),
+    latestFinishedRun: db.prepare(
+      `SELECT r.* FROM runs r JOIN projects p ON p.id = r.project_id AND p.user_id = r.user_id
+       WHERE r.project_id = ? AND r.user_id = ? AND r.state = 'complete'
+       ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1`,
+    ),
+    outcomesForRuns: db.prepare(
+      `SELECT c.run_id, c.check_id, c.check_version, c.outcome,
+              CASE WHEN c.check_id = '${CHECK_SESSION_COOKIE_HTTPONLY.id}' AND c.outcome = 'pass' THEN (
+                SELECT json_group_array(json_object('key', o.key, 'status', o.status, 'sessionCheck', json((
+                  SELECT json_extract(e.data, '$.session_check') FROM evidence e
+                  WHERE e.observation_id = o.id AND json_type(e.data, '$.session_check') = 'object'
+                  ORDER BY e.position, e.rowid LIMIT 1
+                )), 'testEntries', json('[]')))
+                FROM observations o WHERE o.check_result_id = c.id
+              ) END AS observations
+       FROM json_each(?) wanted
+       JOIN runs r ON r.id = wanted.value AND r.user_id = ?
+       JOIN projects p ON p.id = r.project_id AND p.user_id = r.user_id
+       JOIN check_results c ON c.run_id = r.id
+       ORDER BY c.run_id, c.position, c.rowid`,
+    ),
     listActiveRuns: db.prepare(`SELECT * FROM runs WHERE state IN ('queued', 'running') ORDER BY created_at, rowid`),
     listUserActiveRuns: db.prepare(`SELECT * FROM runs WHERE user_id = ? AND mode = ? AND state IN ('queued', 'running') ORDER BY created_at, rowid`),
     updateRun: db.prepare(
@@ -385,14 +412,14 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
     ),
 
     listFindingsOwned: db.prepare(
-      `SELECT f.* FROM findings f JOIN projects p ON p.id = f.project_id
-       WHERE f.project_id = @projectId AND p.user_id = @userId AND (@status IS NULL OR f.status = @status)
+      `SELECT ${FINDING_COLUMNS} FROM ${FINDING_TABLE} JOIN projects p ON p.id = f.project_id
+       WHERE f.project_id = @projectId AND p.user_id = @userId AND (@status IS NULL OR (f.status = @status AND (d.reason IS NULL OR f.status NOT IN ('open', 'verification_required'))))
        ORDER BY ${FINDING_ORDER}`,
     ),
-    listFindingsForProject: db.prepare(`SELECT f.* FROM findings f WHERE f.project_id = ? ORDER BY ${FINDING_ORDER}`),
-    findingOwned: db.prepare('SELECT f.* FROM findings f JOIN projects p ON p.id = f.project_id WHERE f.id = ? AND p.user_id = ?'),
-    findingById: db.prepare('SELECT * FROM findings WHERE id = ?'),
-    findingByKey: db.prepare('SELECT * FROM findings WHERE project_id = ? AND check_id = ? AND key = ?'),
+    listFindingsForProject: db.prepare(`SELECT ${FINDING_COLUMNS} FROM ${FINDING_TABLE} WHERE f.project_id = ? ORDER BY ${FINDING_ORDER}`),
+    findingOwned: db.prepare(`SELECT ${FINDING_COLUMNS} FROM ${FINDING_TABLE} JOIN projects p ON p.id = f.project_id WHERE f.id = ? AND p.user_id = ?`),
+    findingById: db.prepare(`SELECT ${FINDING_COLUMNS} FROM ${FINDING_TABLE} WHERE f.id = ?`),
+    findingByKey: db.prepare(`SELECT ${FINDING_COLUMNS} FROM ${FINDING_TABLE} WHERE f.project_id = ? AND f.check_id = ? AND f.key = ?`),
     insertFinding: db.prepare(
       `INSERT INTO findings (id, project_id, check_id, key, kind, title, severity, status, first_run_id, last_seen_run_id,
          last_seen_commit_sha, resolved_run_id, created_at, updated_at)
@@ -410,6 +437,13 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
     ),
     findingEventById: db.prepare('SELECT * FROM finding_events WHERE id = ?'),
     eventsForFinding: db.prepare('SELECT * FROM finding_events WHERE finding_id = ? ORDER BY created_at, rowid'),
+    dismissFinding: db.prepare(
+      `INSERT INTO finding_dismissals (finding_id, project_id, reason, note, seen_on, created_at)
+       SELECT id, project_id, @reason, @note, last_seen_commit_sha, @createdAt FROM findings WHERE id = @id
+       ON CONFLICT DO NOTHING`,
+    ),
+    restoreFinding: db.prepare("UPDATE finding_dismissals SET ended_at = ?, ended_by = 'user' WHERE finding_id = ? AND ended_at IS NULL"),
+    dismissalsForFinding: db.prepare('SELECT reason, note, created_at, ended_at, ended_by FROM finding_dismissals WHERE finding_id = ? ORDER BY id'),
     commitRelation: db.prepare('SELECT relation FROM commit_relations WHERE project_id = ? AND base_sha = ? AND head_sha = ?'),
     commitRelationsForProject: db.prepare('SELECT base_sha, head_sha, relation FROM commit_relations WHERE project_id = ?').raw(true),
     putCommitRelation: db.prepare(
@@ -951,6 +985,28 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
       return { runs, nextBefore: rows.length > limit ? (runs.at(-1)?.id ?? null) : null };
     },
 
+    getLatestFinishedRun(userId, projectId) {
+      const row = q.latestFinishedRun.get(projectId, userId) as RunRow | undefined;
+      return row ? toRun(row) : null;
+    },
+
+    listRunOutcomes(userId, runIds) {
+      const byRun = new Map<string, RunOutcome[]>();
+      const rows = q.outcomesForRuns.all(JSON.stringify([...new Set(runIds)]), userId) as Array<Pick<CheckResultRow, 'run_id' | 'check_id' | 'check_version' | 'outcome'> & { observations: string | null }>;
+      for (const row of rows) {
+        const outcome: RunOutcome = {
+          checkId: row.check_id,
+          checkVersion: row.check_version,
+          outcome: row.outcome as RunOutcome['outcome'],
+          observations: row.observations === null ? [] : (JSON.parse(row.observations) as RunOutcome['observations']),
+        };
+        const known = byRun.get(row.run_id);
+        if (known) known.push(outcome);
+        else byRun.set(row.run_id, [outcome]);
+      }
+      return byRun;
+    },
+
     getPreviousRun(userId, runId) {
       const row = q.previousRun.get(runId, userId) as RunRow | undefined;
       return row ? toRun(row) : null;
@@ -1109,7 +1165,8 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
         const row = q.findingOwned.get(findingId, userId) as FindingRow | undefined;
         if (!row) return null;
         const events = (q.eventsForFinding.all(row.id) as FindingEventRow[]).map(toFindingEvent);
-        return { finding: toFinding(row), events };
+        const dismissals = (q.dismissalsForFinding.all(row.id) as FindingDismissalRow[]).map(toFindingDismissal);
+        return { finding: toFinding(row), events, dismissals };
       });
     },
 
@@ -1176,6 +1233,17 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
         });
         return toFindingEvent(q.findingEventById.get(id) as FindingEventRow);
       });
+    },
+
+    dismissFinding(findingId, { reason, note }) {
+      return tx(() => {
+        if (!findingUnscoped(findingId)) throw new NotFoundError('Finding not found');
+        return q.dismissFinding.run({ id: findingId, reason, note, createdAt: now() }).changes === 0 ? null : findingUnscoped(findingId);
+      });
+    },
+
+    restoreFinding(findingId) {
+      q.restoreFinding.run(now(), findingId);
     },
 
     listFindingEventsForRun(userId, runId) {

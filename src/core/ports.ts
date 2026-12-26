@@ -8,6 +8,7 @@
  */
 import type { ChatPage } from '../chats/exchanges.ts';
 import type { ChatChoice } from '../chats/index.ts';
+import type { ReviewStanding } from '../reviews/verdicts.ts';
 import type { CheckRef, CheckResultV1, JobAcceptedV1, JobRequestV1, JobStatusV1, JsonValue, LabHealthV1 } from '../lab/contract.ts';
 import type {
   AccessState,
@@ -21,6 +22,7 @@ import type {
   EvidenceRecord,
   Finding,
   FindingEvent,
+  FindingDismissal,
   FindingEventType,
   FindingKind,
   FindingStatus,
@@ -104,6 +106,14 @@ export interface StoredCheckResult {
  * every other observation.
  */
 export type ItemObservation = Pick<import('./types.ts').ObservationRecord, 'id' | 'checkResultId' | 'key' | 'status'> & { path: string | null; sessionCheck: JsonValue; testEntries: Array<Record<string, JsonValue>> };
+
+/**
+ * What a check of a run came to. `observations` is filled only where the outcome alone does not say
+ * whether it is a verdict: for a pass of the session-cookie check (see resultReliability).
+ */
+export type RunOutcome = Pick<import('./types.ts').CheckResultRecord, 'checkId' | 'checkVersion' | 'outcome'> & {
+  observations: Array<Pick<ItemObservation, 'key' | 'status' | 'sessionCheck' | 'testEntries'>>;
+};
 
 /**
  * Whether the archive a review reads held a file of its commit: the commit does not have the file
@@ -243,6 +253,13 @@ export interface Store {
    * page; `nextBefore` is set when older runs exist. An unknown or foreign `before` gives an empty page.
    */
   listRunsPage(userId: string, projectId: string, options?: { limit?: number; before?: string }): { runs: Run[]; nextBefore: string | null };
+  /** The newest run of the project that finished with its results stored, or null. */
+  getLatestFinishedRun(userId: string, projectId: string): Run | null;
+  /**
+   * The outcomes of these runs' checks, by run id, without what the checks observed: enough to say
+   * which of them gave a verdict. Runs without a result, and runs that are not the user's, are not in it.
+   */
+  listRunOutcomes(userId: string, runIds: readonly string[]): Map<string, RunOutcome[]>;
   /** The run of the same project just before this one in the listing order, or null. */
   getPreviousRun(userId: string, runId: string): Run | null;
   /** System use (poller): every run that is queued or running, oldest first. */
@@ -294,7 +311,11 @@ export interface Store {
   getEvidence(userId: string, evidenceId: string): EvidenceRecord | null;
 
   // ---- findings -----------------------------------------------------------------------
-  /** Open findings first, then resolved; newest update first within each group. */
+  /**
+   * Unresolved findings first, then those of them that are marked as not a problem, then the
+   * resolved ones; newest update first within each group. With `status`, only those that have it: of
+   * the unresolved ones then only those without such a mark, which still ask for something.
+   */
   listFindings(userId: string, projectId: string, options?: { status?: FindingStatus }): Finding[];
   getFinding(userId: string, findingId: string): FindingWithEvents | null;
   /** System use (reconciler). */
@@ -303,6 +324,10 @@ export interface Store {
   insertFinding(input: NewFinding): Finding;
   updateFinding(findingId: string, patch: FindingPatch): Finding;
   addFindingEvent(input: NewFindingEvent): FindingEvent;
+  /** Marks a finding as not a problem. A finding carries one mark at a time: null when it has one already. */
+  dismissFinding(findingId: string, input: Pick<FindingDismissal, 'reason' | 'note'>): Finding | null;
+  /** Ends the mark on a finding, if it has one. */
+  restoreFinding(findingId: string): void;
   /** Events for one run, across findings (for the report page). Owner-scoped. */
   listFindingEventsForRun(userId: string, runId: string): FindingEvent[];
 
@@ -512,6 +537,12 @@ export interface CommitInfo {
   committedAt: string;
 }
 
+export interface CommitDistance {
+  relation: CommitRelation;
+  /** Null when the relation is not known. */
+  count: number | null;
+}
+
 export interface AuthorizedRepos {
   /** Number of installations of the GitHub App this user can see. 0 means "not installed yet". */
   installationCount: number;
@@ -543,6 +574,8 @@ export interface GitHubProvider {
   getCommit(userId: string, repo: RepoRef, sha: string): Promise<CommitInfo | null>;
   /** How `headSha` relates to `baseSha`: "ahead" means head is a descendant of base. */
   compareCommits(userId: string, repo: RepoRef, baseSha: string, headSha: string): Promise<CommitRelation>;
+  /** As compareCommits, with the number of commits that `headSha` has and `baseSha` does not. */
+  commitsSince(userId: string, repo: RepoRef, baseSha: string, headSha: string): Promise<CommitDistance>;
   /**
    * Fetches the source at exactly this commit into the snapshot directory the lab reads,
    * and returns its snapshot id (sha256). The token never leaves this module.
@@ -766,6 +799,8 @@ export interface CheckComparison {
     findingId: string | null;
     /** The stored status of that finding now, apart from what these two runs show. */
     findingStatus?: FindingStatus | null;
+    /** Set while the owner has that finding marked as not a problem. */
+    findingDismissal?: FindingDismissal | null;
     /** One plain sentence explaining the change, e.g. why it does not count as fixed. */
     explanation: string;
   }>;
@@ -826,6 +861,13 @@ export interface ReviewService {
    * Throws NotFoundError when the project is not the user's.
    */
   startReview(user: User, projectId: string, input: StartReviewInput): Promise<StartedReview>;
+  /**
+   * Runs the check of an unresolved finding again on the newest commit of the default branch, in
+   * the version that can be selected now. Throws like startReview, and a ValidationError when that
+   * could not settle the finding: it is resolved already, or was seen on that very commit. A review
+   * of that commit with the check that is still waiting or running is returned instead of a second one.
+   */
+  checkFix(user: User, findingId: string, requestToken: string): Promise<StartedReview>;
   /**
    * Takes up what an earlier process of the site left behind when it stopped: nobody hears any more
    * how the submissions it was waiting for ended, so those runs wait for the next sync. Called once,
@@ -921,9 +963,8 @@ export interface PersonalAgentStatus {
 }
 
 /** One of the user's projects as the personal agent section lists it. */
-export interface PersonalAgentProject {
+export interface PersonalAgentProject extends ReviewStanding {
   project: Project;
-  latestRun: Run | null;
   openFindings: number;
   verificationRequired: number;
 }

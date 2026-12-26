@@ -28,6 +28,19 @@ export function createFixtureGitHubProvider(): FixtureGitHubProvider {
     return { sha: commit.sha, summary: commit.summary, authorName: commit.authorName, committedAt: commit.committedAt };
   }
 
+  /** How many commits `headSha` is after `baseSha` on the straight line of history; negative when it is before it. */
+  function stepsBetween(ref: RepoRef, baseSha: string, headSha: string): number | null {
+    const shas = (repoFor(ref)?.commits ?? []).map((c) => c.sha);
+    const base = shas.indexOf(baseSha);
+    const head = shas.indexOf(headSha);
+    return base < 0 || head < 0 ? null : head - base;
+  }
+
+  function relationOf(steps: number | null): CommitRelation {
+    if (steps === null) return 'unknown';
+    return steps === 0 ? 'identical' : steps > 0 ? 'ahead' : 'behind';
+  }
+
   return {
     mode: 'fixture',
 
@@ -58,13 +71,12 @@ export function createFixtureGitHubProvider(): FixtureGitHubProvider {
     },
 
     async compareCommits(_userId, ref, baseSha, headSha): Promise<CommitRelation> {
-      const repo = repoFor(ref);
-      if (repo === null) return 'unknown';
-      const base = repo.commits.findIndex((c) => c.sha === baseSha);
-      const head = repo.commits.findIndex((c) => c.sha === headSha);
-      if (base < 0 || head < 0) return 'unknown';
-      if (head === base) return 'identical';
-      return head > base ? 'ahead' : 'behind';
+      return relationOf(stepsBetween(ref, baseSha, headSha));
+    },
+
+    async commitsSince(_userId, ref, baseSha, headSha) {
+      const steps = stepsBetween(ref, baseSha, headSha);
+      return { relation: relationOf(steps), count: steps === null ? null : Math.max(0, steps) };
     },
 
     async prepareSnapshot(_userId, ref, sha) {

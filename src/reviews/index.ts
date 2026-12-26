@@ -16,14 +16,16 @@ import {
   ReviewLimitError,
   ValidationError,
 } from '../core/errors.ts';
-import type { AccessRecheck, CatalogEntry, GitHubProvider, LabAdapter, NewRun, ReviewService, RunPatch, StartedReview, StartReviewInput, Store } from '../core/ports.ts';
+import type { AccessRecheck, CatalogEntry, GitHubProvider, LabAdapter, NewRun, RepoRef, ReviewService, RunPatch, StartedReview, StartReviewInput, Store } from '../core/ports.ts';
 import type { CommitRelation, Mode, ModelUsage, Project, Run, User } from '../core/types.ts';
+import { isCancelling } from './cancelled.ts';
 import { compareReports } from './compare.ts';
 import { earlierFindings } from './earlier.ts';
 import { LOST_JOB_WAIT_HOURS } from './lab-wait.ts';
 import { FINDING_RULE } from './ledger.ts';
 import { createRelationResolver } from './relations.ts';
 import { observedCommitsSinceResolved, reconcileCompletedRun, reconcileFailedRun, settleProject } from './reconcile.ts';
+import { shortSha } from './text.ts';
 
 export interface ReviewLogger {
   info(msg: string): void;
@@ -345,7 +347,8 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     }
   }
 
-  async function submitReview(user: User, project: Project, commitSha: string, checks: CheckRef[], idempotencyKey: string): Promise<StartedReview> {
+  /** The repository as GitHub has it now, after a fresh access check whose outcome is recorded on the project. */
+  async function confirmedRepo(user: User, project: Project): Promise<RepoRef> {
     // An inconclusive answer throws (github_unavailable) and records nothing; only a complete "no" revokes.
     const repo = await github.checkRepoAccess(user.id, project.repoId);
     if (!repo) {
@@ -355,6 +358,38 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     store.setProjectAccess(project.id, 'ok', now());
     // The repository is resolved by id: keep a renamed repository's name and a new default branch.
     store.updateProjectRepo(project.id, { repoFullName: repo.fullName, defaultBranch: repo.defaultBranch, installationId: repo.installationId });
+    return repo;
+  }
+
+  async function checkFix(user: User, findingId: string, requestToken: string): Promise<StartedReview> {
+    const finding = store.getFinding(user.id, findingId)?.finding;
+    const project = finding && store.getProject(user.id, finding.projectId);
+    if (!project || project.mode !== mode) throw new NotFoundError('Finding not found');
+    if (typeof requestToken !== 'string' || !REQUEST_TOKEN_PATTERN.test(requestToken)) throw new ValidationError('The request token is missing or invalid');
+    const check = CHECK_CATALOG.find((entry) => entry.ref.id === finding.checkId)?.ref;
+    if (!check) throw new ValidationError('The check that found this can no longer be run.');
+
+    // The same form sent again names its run, also when a newer commit or that run's own result came in between.
+    const earlier = store.getRunByIdempotencyKey(idempotencyKeyFor(user.id, project.id, requestToken));
+    if (earlier) return replay(earlier, earlier.commitSha, [check]);
+
+    if (finding.status !== 'open' && finding.status !== 'verification_required') throw new ValidationError('This finding is already resolved, so there is no fix to check.');
+    const repo = await confirmedRepo(user, project);
+    const [newest] = await github.listCommits(user.id, repo, { limit: 1 });
+    if (!newest) throw new ValidationError(`No commits were found on ${repo.defaultBranch}.`);
+    // A result on a commit that has the problem on record never settles it (see ledger.ts).
+    if (observedCommitsSinceResolved(store, user.id, finding).includes(newest.sha)) {
+      throw new ValidationError(`There is no fix to check yet: this was seen on ${shortSha(newest.sha)}, which is still the newest commit on ${repo.defaultBranch}. Push the fix to ${repo.defaultBranch}, then try again.`);
+    }
+    const active = store
+      .listRuns(user.id, project.id, { limit: RUNS_SCANNED_FOR_RELATIONS })
+      .find((run) => !isTerminal(run) && !isCancelling(run) && run.commitSha === newest.sha && run.checksRequested.some((ref) => checkRefKey(ref) === checkRefKey(check)));
+    if (active) return { run: active, created: false };
+    return startReview(user, project.id, { commitSha: newest.sha, checks: [check], requestToken });
+  }
+
+  async function submitReview(user: User, project: Project, commitSha: string, checks: CheckRef[], idempotencyKey: string): Promise<StartedReview> {
+    const repo = await confirmedRepo(user, project);
     project = store.getProject(user.id, project.id) ?? project;
 
     const commit = await github.getCommit(user.id, repo, commitSha);
@@ -867,6 +902,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     },
 
     startReview,
+    checkFix,
 
     activeReviews: (userId) => ({ runs: store.listUserActiveRuns(userId, mode), limit: maxActive }),
 

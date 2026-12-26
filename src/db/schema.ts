@@ -656,6 +656,38 @@ export const MIGRATIONS: readonly string[] = [
   CREATE INDEX assistant_messages_turn ON assistant_messages (chat_id, turn_id);
   `,
 
+  // What the owner of a project said about a finding: "Not a problem", and why. It is kept apart
+  // from the finding's status, which follows from the evidence alone (see src/reviews/ledger.ts).
+  // A row that has not ended is the mark the finding carries now; the others are its history.
+  // "It no longer applies" says that what was flagged is gone, so it ends when a review of another
+  // commit than the one the problem was last seen on reports it again. A trigger, so that it holds
+  // for whatever records that a review saw the problem.
+  `
+  CREATE TABLE finding_dismissals (
+    id         INTEGER PRIMARY KEY,
+    finding_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    reason     TEXT NOT NULL CHECK (reason IN ('wrong', 'outdated', 'accepted')),
+    note       TEXT NOT NULL,
+    seen_on    TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    ended_at   TEXT,
+    ended_by   TEXT CHECK (ended_by IN ('user', 'seen_again')),
+    CHECK ((ended_at IS NULL) = (ended_by IS NULL)),
+    FOREIGN KEY (finding_id, project_id) REFERENCES findings (id, project_id) ON DELETE CASCADE
+  );
+  CREATE INDEX finding_dismissals_finding ON finding_dismissals (finding_id, project_id);
+  CREATE UNIQUE INDEX finding_dismissals_current ON finding_dismissals (finding_id) WHERE ended_at IS NULL;
+
+  CREATE TRIGGER finding_dismissals_seen_again
+  AFTER INSERT ON finding_events WHEN NEW.type IN ('observed_again', 'reopened')
+  BEGIN
+    UPDATE finding_dismissals SET ended_at = NEW.created_at, ended_by = 'seen_again'
+      WHERE finding_id = NEW.finding_id AND ended_at IS NULL AND reason = 'outdated'
+        AND seen_on <> (SELECT commit_sha FROM runs WHERE id = NEW.run_id);
+  END;
+  `,
+
   // cancel_requested_at: when the user cancelled the review. jobs_ahead: how many jobs the lab does
   // before this one, as it last said. Both NULL for most runs.
   `

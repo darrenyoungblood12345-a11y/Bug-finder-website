@@ -13,6 +13,7 @@ import { AgentBusyError, InferenceUnavailableError, NotFoundError, ValidationErr
 import { newId } from '../core/ids.ts';
 import type { AgentClient, AgentDirectory, MessageOutline, ModelChatResponse, ModelClient, PersonalAgentService, PersonalAgentStatus, PersonalAgentWaiting, ReviewService, Store } from '../core/ports.ts';
 import type { AssistantSource, Chat, Citation, Mode, PersonalAgentMessage, Project, Run, RunReport, User } from '../core/types.ts';
+import { reviewStanding } from '../reviews/verdicts.ts';
 import { recordTokenUse, recordUnansweredUse } from '../stats/record.ts';
 import { checkPersonalClaims } from './claims.ts';
 import { buildPersonalPrompt } from './prompt.ts';
@@ -345,7 +346,7 @@ export function createPersonalAgentService(deps: PersonalAgentDeps): PersonalAge
     projects: (userId) =>
       store.listProjects(userId, mode).map((project) => ({
         project,
-        latestRun: store.listRuns(userId, project.id, { limit: 1 })[0] ?? null,
+        ...reviewStanding(store, userId, project.id),
         openFindings: store.listFindings(userId, project.id, { status: 'open' }).length,
         verificationRequired: store.listFindings(userId, project.id, { status: 'verification_required' }).length,
       })),

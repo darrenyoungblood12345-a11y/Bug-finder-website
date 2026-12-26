@@ -266,6 +266,29 @@ export interface Finding {
   resolvedRunId: string | null;
   createdAt: string;
   updatedAt: string;
+  /** Set while its owner has it marked as not a problem. The status does not change with it: that is what the evidence says. */
+  dismissal?: FindingDismissal | null;
+}
+
+/**
+ * Why the owner says that a finding is not a problem:
+ * wrong    - the check misread the code or the app
+ * outdated - what was flagged is gone; ends by itself when a review of another commit reports it again
+ * accepted - it is true, but fine for this app
+ */
+export type DismissalReason = 'wrong' | 'outdated' | 'accepted';
+
+export interface FindingDismissal {
+  reason: DismissalReason;
+  /** What the owner wrote with it; empty when nothing. */
+  note: string;
+  createdAt: string;
+}
+
+/** A mark on a finding, with what ended it. Both are null for the one that stands. */
+export interface FindingDismissalRecord extends FindingDismissal {
+  endedAt: string | null;
+  endedBy: 'user' | 'seen_again' | null;
 }
 
 export type FindingEventType =
@@ -294,6 +317,8 @@ export interface FindingEvent {
 export interface FindingWithEvents {
   finding: Finding;
   events: FindingEvent[];
+  /** Every time its owner marked it as not a problem, oldest first. */
+  dismissals?: FindingDismissalRecord[];
 }
 
 // ---------------------------------------------------------------------------------------

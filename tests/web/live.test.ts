@@ -26,6 +26,9 @@ function fakeGitHub(overrides: Partial<GitHubProvider> = {}): GitHubProvider {
     async compareCommits() {
       return 'unknown';
     },
+    async commitsSince() {
+      return { relation: 'unknown', count: null };
+    },
     async prepareSnapshot() {
       throw new Error('not used');
     },
