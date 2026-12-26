@@ -22,6 +22,7 @@ describe('"Not a problem" on the site', () => {
     const page = await alex.get(url);
     expect(page.body).toContain('Mark this finding as not a problem');
     expect(page.body).not.toContain('<details open');
+    expect(page.body).toContain('>Check the fix</button>');
     expect((await alex.get(`/projects/${projectId}`)).body).not.toContain('Marked as not a problem');
 
     const note = '<b>set</b> in lib/cookies.js';
@@ -35,6 +36,7 @@ describe('"Not a problem" on the site', () => {
     expect(marked).not.toContain(note);
     expect(marked).toContain('<span class="badge badge--fail">Open</span> <span class="badge badge--neutral">Not a problem</span>');
     expect(marked).toContain('Marked as not a problem by you');
+    expect(marked).not.toContain('Check the fix');
 
     const project = (await alex.get(`/projects/${projectId}`)).body;
     const openPart = project.slice(project.indexOf('<h2>Open findings</h2>'), project.indexOf('<h2>Marked as not a problem (1)</h2>'));
@@ -55,6 +57,7 @@ describe('"Not a problem" on the site', () => {
     const back = (await alex.get(url)).body;
     expect(back).toContain('Brought back');
     expect(back).toContain('Mark this finding as not a problem');
+    expect(back).toContain('>Check the fix</button>');
     expect(source().dismissal).toBeNull();
   });
 

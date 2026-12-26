@@ -273,6 +273,21 @@ describe('real GitHub provider: commits', () => {
     expect(await provider.compareCommits(user.id, APPROVED, SHA1, SHA2)).toBe('unknown');
     expect(await provider.compareCommits(user.id, APPROVED, 'bad', SHA2)).toBe('unknown');
   });
+
+  it('counts the commits since another one, without asking for the changed files', async () => {
+    let answer: () => Response = () => json({ status: 'ahead', ahead_by: 3 });
+    const { provider, gh, user } = setup(() => answer());
+    expect(await provider.commitsSince(user.id, APPROVED, SHA1, SHA1)).toEqual({ relation: 'identical', count: 0 });
+    expect(await provider.commitsSince(user.id, APPROVED, 'bad', SHA2)).toEqual({ relation: 'unknown', count: null });
+    expect(gh.calls).toHaveLength(0);
+    expect(await provider.commitsSince(user.id, APPROVED, SHA1, SHA2)).toEqual({ relation: 'ahead', count: 3 });
+    expect(gh.calls[0]!.url.pathname).toBe(`/repos/example-org/approved-repo/compare/${SHA1}...${SHA2}`);
+    expect(gh.calls[0]!.url.searchParams.get('page')).toBe('2');
+    answer = () => json({}, 404);
+    expect(await provider.commitsSince(user.id, APPROVED, SHA1, SHA2)).toEqual({ relation: 'unknown', count: null });
+    answer = () => json({ status: 'weird' });
+    await expect(provider.commitsSince(user.id, APPROVED, SHA1, SHA2)).rejects.toThrow(AppError);
+  });
 });
 
 describe('real GitHub provider: snapshots', () => {

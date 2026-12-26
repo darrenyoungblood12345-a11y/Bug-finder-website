@@ -517,6 +517,12 @@ export interface CommitInfo {
   committedAt: string;
 }
 
+export interface CommitDistance {
+  relation: CommitRelation;
+  /** Null when the relation is not known. */
+  count: number | null;
+}
+
 export interface AuthorizedRepos {
   /** Number of installations of the GitHub App this user can see. 0 means "not installed yet". */
   installationCount: number;
@@ -548,6 +554,8 @@ export interface GitHubProvider {
   getCommit(userId: string, repo: RepoRef, sha: string): Promise<CommitInfo | null>;
   /** How `headSha` relates to `baseSha`: "ahead" means head is a descendant of base. */
   compareCommits(userId: string, repo: RepoRef, baseSha: string, headSha: string): Promise<CommitRelation>;
+  /** As compareCommits, with the number of commits that `headSha` has and `baseSha` does not. */
+  commitsSince(userId: string, repo: RepoRef, baseSha: string, headSha: string): Promise<CommitDistance>;
   /**
    * Fetches the source at exactly this commit into the snapshot directory the lab reads,
    * and returns its snapshot id (sha256). The token never leaves this module.
@@ -826,6 +834,13 @@ export interface ReviewService {
    * Throws NotFoundError when the project is not the user's.
    */
   startReview(user: User, projectId: string, input: StartReviewInput): Promise<StartedReview>;
+  /**
+   * Runs the check of an unresolved finding again on the newest commit of the default branch, in
+   * the version that can be selected now. Throws like startReview, and a ValidationError when that
+   * could not settle the finding: it is resolved already, or was seen on that very commit. A review
+   * of that commit with the check that is still waiting or running is returned instead of a second one.
+   */
+  checkFix(user: User, findingId: string, requestToken: string): Promise<StartedReview>;
   /**
    * Takes up what an earlier process of the site left behind when it stopped: nobody hears any more
    * how the submissions it was waiting for ended, so those runs wait for the next sync. Called once,

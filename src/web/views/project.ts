@@ -8,6 +8,8 @@ import { FINDING_KIND_LABELS, findingStatusBadge, formatTime, runStateBadge, sho
 import { csrfField, layout, notice } from '../layout.ts';
 import type { PageContext } from '../layout.ts';
 import { setAsideSection } from './dismissal.ts';
+import type { SinceReviewWithDistance } from '../../reviews/since-review.ts';
+import { sinceReviewNotice } from './since-review.ts';
 
 export type CommitListState =
   | { state: 'ok'; commits: CommitInfo[] }
@@ -35,8 +37,12 @@ export interface ProjectView {
   latestRun: Run | null;
   findings: Finding[];
   commits: CommitListState;
+  /** What is new since the last review; null when there was none or the commits could not be loaded. */
+  since: SinceReviewWithDistance | null;
   checks: CatalogEntry[];
   requestToken: string;
+  /** Of the form that repeats the last review: a token stands for one selection, so each form has its own. */
+  repeatToken: string;
   message: { kind: 'info' | 'warning' | 'error'; text: string } | null;
   /** The commit and checks to show as chosen, after a submission came back with an error. */
   selection?: ReviewSelection | null;
@@ -209,6 +215,7 @@ export function renderProject(ctx: PageContext, view: ProjectView): string {
       </section>
       <section class="card">
         <h2>Start a review</h2>
+        ${view.since ? sinceReviewNotice(ctx, { since: view.since, projectId: project.id, branch: project.defaultBranch, lab: view.lab, requestToken: view.repeatToken }) : ''}
         ${reviewForm(ctx, view)}
       </section>
       <section class="card">
