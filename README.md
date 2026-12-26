@@ -109,8 +109,10 @@ npm run typecheck
 6. Add `fixture-lab/demo-notes` (a Python app) and review commit `3b9d1f5` ("Ask for a password
    before the notes are exported") with all checks. The checks that start the app, and
    the one that reads JavaScript, do not run, but Committed secrets is **Flagged (suspicion
-   from source)** at `app.py` line 9, without showing the password. On `7e1a3c5` ("Read the export
-   password from the environment") the finding becomes **No longer flagged**.
+   from source)** at `app.py` line 9, without showing the password. The run page opens with "1 of 5
+   checks gave a verdict". On `7e1a3c5` ("Read the export password from the environment") the
+   finding becomes **No longer flagged**. Without Committed secrets, no check gives a verdict on
+   this app, and the project shows the review as **Finished, no verdict**.
 7. Open the assistant and ask "What changed since my last run?". The answer comes from the
    stored records and cites run and finding ids.
 8. Open "Personal agent" in the header and ask "What changed?". The answer comes from the
@@ -195,6 +197,22 @@ browser ── website (src/server.ts) ──────────── GitH
 
 More detail, including the rules the code is held to, is in
 [docs/architecture.md](docs/architecture.md).
+
+## What a finished review says
+
+A review finishes when the lab is done with it, also when every check was skipped or could not
+run. So a finished review is never shown as "Finished" alone:
+
+- Its page opens with how many of its checks gave a verdict ("1 of 4 checks gave a verdict"), what
+  those reported, and why each of the others gave none.
+- The lists of runs and of projects, the "Personal agent" page and the exports show the same count.
+  A review in which no check gave a verdict has the state "Finished, no verdict".
+- "No open findings" says so when the newest finished review had checks without a verdict, or when no
+  review has finished yet.
+
+Passed, Failed, Flagged and Nothing flagged are verdicts. Skipped, Unsupported and Error are not, and
+neither is a stored pass of an earlier check version that could pass without proving it. The count
+says how many checks came to a result, not how much of the app they cover.
 
 ## Model and token use of a review
 
@@ -327,6 +345,40 @@ no form and no other route, so nothing on it can be changed from the site.
 - A further stat is a new source in `src/stats/` (see `StatSource` in `src/stats/index.ts`), a
   new member of `StatData` in `src/core/ports.ts` and its view in `src/web/views/stats.ts`.
 
+## The page of a finding
+
+A finding's page shows what the review that saw it last stored about it: the file and line, the
+line of code, what is wrong, the suggested fix, and the rest of the evidence. In live mode it links
+to that line on GitHub, at the commit of that review, so the link still fits after the branch moved
+on (reading a private repository there needs a GitHub account that can). A finding from a check that
+runs the app has no line: its page names the step of the test and links to the commit.
+
+- Only the flagged line is stored, redacted, and at most 300 characters of it. The page never reads
+  the source again; the code around the line is behind the link.
+- Demo repositories are not on GitHub, so fixture mode shows no link.
+
+## Marking a finding as not a problem
+
+An open finding, or one that requires verification, can be set aside on its own page with a
+reason and an optional note of up to 500 characters:
+
+| Reason | For | When a later review reports it again |
+|---|---|---|
+| The finding is wrong | The check misread the code or the app | It stays marked |
+| It no longer applies | What was flagged is gone, but no review can close the finding | It is open again, unless the review was of the commit it was last seen on |
+| It is true, but fine here | Demo code, or something the app does on purpose | It stays marked |
+
+- The mark is the owner's judgement and not a result. The finding keeps the status the evidence
+  gives it, reviews go on recording what they see of it, and one can still resolve it. Nothing
+  calls a marked finding fixed.
+- Marked findings have a list of their own on the project page and are not counted as open there,
+  in exports or by the assistants. An export has them after the open ones, with the reason and the
+  note, so do not write anything into a note that a reader of the export should not see.
+- "Bring it back" on the finding's page takes the mark off. The history on that page shows
+  every mark, why it was set and what ended it.
+- A mark is on one finding: one item of one check. When a check finds the same problem in another
+  place, that is another finding.
+
 ## Exporting a report
 
 "Export report" on a run page, and "Export all findings" on a project page, give the whole
@@ -353,7 +405,7 @@ report as one block of Markdown to paste into a chat, an issue or a document.
   with its date and the state now. One whose evidence turned out not to show a fix stands under
   "Withdrawn verification history". The run page follows the same rule.
 - Addresses in the text begin with `PUBLIC_BASE_URL`, so they work outside the site.
-- A project export has every finding, open ones first, with the evidence of the review that last
+- A project export has every finding, open ones first, then those marked as not a problem, with the evidence of the review that last
   saw it, and the limits of the latest finished review.
 - The excerpts are the stored evidence, which was redacted before it was stored (see the limits
   of that under Security notes). The export never reads the source again.
@@ -375,6 +427,19 @@ report as one block of Markdown to paste into a chat, an issue or a document.
 | `model-source-review@1` | source review (local model) | Asks the local model for concerns, and keeps only those whose file and line match the real source. |
 
 Only an assertion can pass or fail. A source review can only flag or not flag.
+
+**After a fix:** there are two ways to review the newest commit without choosing it by hand.
+
+- An unresolved finding's page has a **Check the fix** button, unless you marked the finding as not
+  a problem. It runs only the check that found the problem, on the newest commit of the default
+  branch, and opens that review. The finding closes under the same rule as with any other review.
+  The button starts nothing while the newest commit is one the problem was seen on, and opens the
+  review that is already under way when there is one.
+- The project page says how many commits came **since your last review** and offers to repeat that
+  review, with the same checks, on the newest one. A review that did not finish does not count, and a
+  review with fewer checks does not hide that the other checks have not seen the newest commit. GitHub
+  counts the commits; when it cannot, or when the reviewed commit is not on the branch any more, the
+  page says so instead.
 
 **Findings closed by an older version:** a pass closes a finding only when its stored evidence
 shows that the item was looked at. These do not, and a comparison calls them "not evaluated":

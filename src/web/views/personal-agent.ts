@@ -2,7 +2,8 @@ import type { PersonalAgentProject, PersonalAgentStatus, PersonalAgentWaiting } 
 import type { PersonalAgentMessage } from '../../core/types.ts';
 import { html } from '../html.ts';
 import type { SafeHtml } from '../html.ts';
-import { formatTime, runStateBadge, shortSha } from '../labels.ts';
+import { zeroFindingsNote } from '../../reviews/verdicts.ts';
+import { formatTime, runResultBadge, shortSha } from '../labels.ts';
 import { csrfField, layout, notice } from '../layout.ts';
 import type { PageContext } from '../layout.ts';
 import { SOURCE_LABELS, linkCitations } from './assistant.ts';
@@ -111,9 +112,9 @@ function projectList(view: PersonalAgentView): SafeHtml {
   return html`<p class="muted">${PROJECTS_NOTE[expectedAnswer(view.status)]}</p>
     <ul class="plain-list agent-projects">
       ${view.projects.map(
-        ({ project, latestRun, openFindings, verificationRequired }) => html`<li class="agent-projects__item"><a href="/projects/${project.id}">${project.repoFullName}</a>:
-          ${latestRun ? html`latest run <a href="/runs/${latestRun.id}">${shortSha(latestRun.commitSha)}</a> ${runStateBadge(latestRun.state)}` : html`<span class="muted">no runs yet</span>`},
-          ${openFindings === 1 ? '1 open finding' : `${openFindings} open findings`}, ${verificationRequired} verification required</li>`,
+        ({ project, latestRun, latestRunVerdicts, latestFinished, openFindings, verificationRequired }) => html`<li class="agent-projects__item"><a href="/projects/${project.id}">${project.repoFullName}</a>:
+          ${latestRun ? html`latest run <a href="/runs/${latestRun.id}">${shortSha(latestRun.commitSha)}</a> ${runResultBadge(latestRun, latestRunVerdicts)}` : html`<span class="muted">no runs yet</span>`},
+          ${openFindings === 1 ? '1 open finding' : `${openFindings} open findings`}${openFindings === 0 && zeroFindingsNote(latestFinished) ? ` (${zeroFindingsNote(latestFinished)})` : ''}, ${verificationRequired} verification required</li>`,
       )}
     </ul>`;
 }

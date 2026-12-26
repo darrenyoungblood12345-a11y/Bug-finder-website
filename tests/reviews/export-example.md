@@ -4,7 +4,7 @@
 - **Commit:** `b2e4d6f8a0c1e3b5d7f9a1c3e5b7d9f1a2c4e6b8` Set HttpOnly on the session cookie, committed 2026-12-03 10:00:00 UTC
 - **Requested:** 2026-12-19 12:01:00 UTC
 - **Finished:** 2026-12-19 12:02:10 UTC
-- **State:** Finished
+- **State:** Finished. 3 of 4 checks gave a verdict
 - **Mode:** fixture: built-in demo users, repositories and lab, nothing here is a live result
 - **Lab runner:** fixture
 - **Run:** `run_example1`, page on the site: https://bugs.example/runs/run_example1
