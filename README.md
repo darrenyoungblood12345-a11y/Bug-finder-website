@@ -324,6 +324,18 @@ no form and no other route, so nothing on it can be changed from the site.
 - A further stat is a new source in `src/stats/` (see `StatSource` in `src/stats/index.ts`), a
   new member of `StatData` in `src/core/ports.ts` and its view in `src/web/views/stats.ts`.
 
+## The page of a finding
+
+A finding's page shows what the review that saw it last stored about it: the file and line, the
+line of code, what is wrong, the suggested fix, and the rest of the evidence. In live mode it links
+to that line on GitHub, at the commit of that review, so the link still fits after the branch moved
+on (reading a private repository there needs a GitHub account that can). A finding from a check that
+runs the app has no line: its page names the step of the test and links to the commit.
+
+- Only the flagged line is stored, redacted, and at most 300 characters of it. The page never reads
+  the source again; the code around the line is behind the link.
+- Demo repositories are not on GitHub, so fixture mode shows no link.
+
 ## Exporting a report
 
 "Export report" on a run page, and "Export all findings" on a project page, give the whole

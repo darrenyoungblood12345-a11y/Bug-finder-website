@@ -25,7 +25,7 @@ import { RESOLVED_EVENTS } from '../../reviews/history.ts';
 import { UNCONFIRMED_SESSION_WARNING } from '../../reviews/reliability.ts';
 import { RUNS_SCANNED_FOR_LAST_REVIEW, sinceReview } from '../../reviews/since-review.ts';
 import type { SinceReviewWithDistance } from '../../reviews/since-review.ts';
-import { collectProjectExport, collectRunExport, exportFileName, projectExportMarkdown, runExportMarkdown } from '../../reviews/export.ts';
+import { collectProjectExport, collectRunExport, exportFileName, problemOf, projectExportMarkdown, runExportMarkdown } from '../../reviews/export.ts';
 import { formField, idParam, newRequestToken, pageContext, requireAuth, requirePost, sendHtml, textField } from '../context.ts';
 import { formatTime, shortSha } from '../labels.ts';
 import { renderAssistant } from '../views/assistant.ts';
@@ -546,8 +546,9 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
     const report = resolver !== null ? store.getRunReport(userId, resolver) : null;
     const weak = resolver !== null ? weakResultForEvent(finding, report, dispositionOf(finding, resolver)?.event ?? null) : null;
     const warning = weak === 'ambiguous' ? AMBIGUOUS_RESULT_NOTE : weak ? WEAK_RESULT_NOTE : false;
+    const seen = { problem: problemOf(finding.finding, store.getRunReport(userId, finding.finding.lastSeenRunId)), githubWebUrl: services.config.github.webBaseUrl };
     const checkFix = { project, requestToken: newRequestToken(), problem: problem?.text ?? null };
-    return sendHtml(reply, renderFinding(pageContext(services, request), finding, warning, findingEventWarnings(store, userId, finding), checkFix), problem?.status);
+    return sendHtml(reply, renderFinding(pageContext(services, request), finding, warning, findingEventWarnings(store, userId, finding), seen, checkFix), problem?.status);
   }
 
   app.get('/findings/:findingId', async (request, reply) => {
