@@ -24,7 +24,7 @@ import { labWaitNotes } from '../../reviews/lab-wait.ts';
 import { AMBIGUOUS_RESULT_NOTE, WEAK_RESULT_NOTE, dispositionOf, resolverOf, weakResultForEvent } from '../../reviews/disposition.ts';
 import { RESOLVED_EVENTS } from '../../reviews/history.ts';
 import { UNCONFIRMED_SESSION_WARNING } from '../../reviews/reliability.ts';
-import { collectProjectExport, collectRunExport, exportFileName, projectExportMarkdown, runExportMarkdown } from '../../reviews/export.ts';
+import { collectProjectExport, collectRunExport, exportFileName, problemOf, projectExportMarkdown, runExportMarkdown } from '../../reviews/export.ts';
 import { formField, idParam, newRequestToken, pageContext, requireAuth, requirePost, sendHtml, textField } from '../context.ts';
 import { formatTime, shortSha } from '../labels.ts';
 import { renderAssistant } from '../views/assistant.ts';
@@ -365,7 +365,8 @@ function sendFindingPage(services: Services, request: FastifyRequest, reply: Fas
   const report = resolver !== null ? store.getRunReport(user.id, resolver) : null;
   const weak = resolver !== null ? weakResultForEvent(finding, report, dispositionOf(finding, resolver)?.event ?? null) : null;
   const warning = weak === 'ambiguous' ? AMBIGUOUS_RESULT_NOTE : weak ? WEAK_RESULT_NOTE : false;
-  return sendHtml(reply, renderFinding(pageContext(services, request), finding, warning, findingEventWarnings(store, user.id, finding), failure), status);
+  const seen = { problem: problemOf(finding.finding, store.getRunReport(user.id, finding.finding.lastSeenRunId)), githubWebUrl: services.config.github.webBaseUrl };
+  return sendHtml(reply, renderFinding(pageContext(services, request), finding, warning, findingEventWarnings(store, user.id, finding), seen, failure), status);
 }
 
 interface Export {

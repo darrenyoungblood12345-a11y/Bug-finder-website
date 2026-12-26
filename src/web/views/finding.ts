@@ -1,15 +1,23 @@
 import { catalogTitle } from '../../checks/catalog.ts';
 import type { FindingWithEvents } from '../../core/types.ts';
 import { WEAK_RESULT_NOTE } from '../../reviews/disposition.ts';
+import type { ProblemInRun } from '../../reviews/export.ts';
 import { html } from '../html.ts';
 import { findingEventLabel, FINDING_KIND_LABELS, formatTime, shortSha } from '../labels.ts';
 import { layout } from '../layout.ts';
 import type { PageContext } from '../layout.ts';
 import { dismissalEntries, dismissalSection, findingState } from './dismissal.ts';
 import type { DismissalFailure } from './dismissal.ts';
+import { problemSection } from './finding-problem.ts';
+
+/** What the run that saw the finding last stored about it, and where GitHub's pages are. */
+export interface FindingProblem {
+  problem: ProblemInRun | null;
+  githubWebUrl: string;
+}
 
 /** `weak`: it is resolved by a result that is not evidence any more (see restsOnWeakResult). */
-export function renderFinding(ctx: PageContext, data: FindingWithEvents, weak: boolean | string = false, eventWarnings: ReadonlyMap<string, string> = new Map(), failure: DismissalFailure | null = null): string {
+export function renderFinding(ctx: PageContext, data: FindingWithEvents, weak: boolean | string = false, eventWarnings: ReadonlyMap<string, string> = new Map(), seen: FindingProblem = { problem: null, githubWebUrl: '' }, failure: DismissalFailure | null = null): string {
   const { finding, events } = data;
   const history = [
     ...events.map((e) => ({
@@ -38,6 +46,7 @@ export function renderFinding(ctx: PageContext, data: FindingWithEvents, weak: b
         ${weak ? html`<p>${typeof weak === 'string' ? weak : WEAK_RESULT_NOTE}</p>` : ''}
         <p><a href="/projects/${finding.projectId}">Back to the project</a></p>
       </section>
+      ${problemSection(finding, seen.problem, seen.githubWebUrl)}
       ${dismissalSection(ctx, finding, failure)}
       <section class="card">
         <h2>History</h2>

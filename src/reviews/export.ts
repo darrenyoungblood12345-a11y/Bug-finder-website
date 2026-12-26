@@ -268,6 +268,21 @@ function checkRows(report: RunReport): CheckRow[] {
   }));
 }
 
+/** A problem a run observed, with the run it is from. */
+export interface ProblemInRun {
+  run: Run;
+  project: Project;
+  result: CheckResultWithObservations;
+  observation: ObservationWithEvidence;
+}
+
+/** What the run that saw the finding last stored about it. Null when its records no longer hold it. */
+export function problemOf(finding: Finding, lastSeen: RunReport | null): ProblemInRun | null {
+  if (!lastSeen || lastSeen.run.id !== finding.lastSeenRunId) return null;
+  const seen = problemsOf(lastSeen).find(({ result, observation }) => result.checkId === finding.checkId && observation.key === finding.key);
+  return seen ? { run: lastSeen.run, project: lastSeen.project, ...seen } : null;
+}
+
 /** The problems a run observed. A result for a check the run did not ask for is never evidence. */
 function problemsOf(report: RunReport): Array<{ result: CheckResultWithObservations; observation: ObservationWithEvidence }> {
   return checkRows(report).flatMap(({ result }) =>
@@ -724,7 +739,7 @@ export function projectExportMarkdown(data: ProjectExport, site: ExportSite): st
   const bugs = sortBugs(
     data.findings.map(({ lastSeen, ...record }) => {
       const { finding } = record;
-      const seen = lastSeen ? problemsOf(lastSeen).find(({ result, observation }) => result.checkId === finding.checkId && observation.key === finding.key) : undefined;
+      const seen = problemOf(finding, lastSeen);
       return {
         title: finding.title,
         severity: finding.severity,
