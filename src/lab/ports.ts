@@ -78,6 +78,8 @@ export interface JobExecutor {
   readiness?(): { ok: boolean; detail: string | null };
   /** Asks the server of each model a check needs whether it is there. A check about which nothing can be said is left out. */
   modelStates?(): Promise<LabModelsV1['checks']>;
+  /** Whether apps with dependencies are started. Left out: it is not known. */
+  installsPackages?: boolean;
 }
 
 export interface LabEngine {
@@ -86,7 +88,7 @@ export interface LabEngine {
   /** Stops taking work and aborts the running job WITHOUT marking it finished (as a crash would). */
   stop(): Promise<void>;
   health(): LabHealthV1;
-  /** Whether the models the checks need could be asked just now. Never rejects. */
+  /** Whether the models the checks need could be asked just now, and whether packages are installed. Never rejects. */
   models(): Promise<LabModelsV1>;
   /** Validates and accepts a job. Throws LabContractError. */
   submit(body: unknown): JobAcceptedV1;

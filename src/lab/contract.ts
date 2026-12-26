@@ -473,12 +473,15 @@ export type LabHealthV1 = z.infer<typeof labHealthSchema>;
  *  - `not_configured`: the lab has no model for this check.
  * Not strict, so that a later worker can say more. A worker from before this route answers 404: then
  * nothing is known, and the same goes for a check that is not listed.
+ *
+ * `installs_packages` says whether the worker starts apps with dependencies. Left out: it does not say.
  */
 export const MODEL_STATES = ['available', 'busy', 'unavailable', 'not_configured'] as const;
 export type ModelState = (typeof MODEL_STATES)[number];
 export const labModelsSchema = z.object({
   contract_version: z.literal(CONTRACT_VERSION),
   checks: z.array(z.object({ check: checkRefSchema, state: z.enum(MODEL_STATES) })).max(50),
+  installs_packages: z.boolean().optional(),
 });
 export type LabModelsV1 = z.infer<typeof labModelsSchema>;
 

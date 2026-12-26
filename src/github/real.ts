@@ -54,7 +54,7 @@ const treeSchema = z.object({
 });
 /** How git marks a symbolic link in a tree, where it is a blob like any file. */
 const LINK_MODE = '120000';
-/** A file at the root larger than this is not read before a review: no rule reads one of that size. */
+/** A file at the root larger than this is not read before a review. Only a lock file can be larger and still count for the lab. */
 const MAX_ROOT_FILE_BYTES = 1024 * 1024;
 const blobSchema = z.object({ content: z.string(), encoding: z.literal('base64') });
 

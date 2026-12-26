@@ -18,7 +18,7 @@ import { createModelMeter } from '../model-meter.ts';
 import { meteredWriters, trafficDeadlineMs } from '../traffic.ts';
 import type { TrafficWriter } from '../traffic.ts';
 import { sessionCookieResult } from '../checks/session-cookie.ts';
-import { detectStack } from '../checks/stack.ts';
+import { prepareApp } from '../dependencies.ts';
 import { readSourceFiles } from '../snapshots.ts';
 import type { SourceReadResult } from '../snapshots.ts';
 import { ALL_LAB_CHECKS, DRAINED_EXIT_CODE, DRAIN_NODE_ARGS, DRAIN_SIGNAL, DRAIN_WAIT_MS, OUTPUT_WAIT_MAX_MS, abortError, modelStates, readWhenQuiet, runChecksInOrder, untilAborted } from './common.ts';
@@ -185,6 +185,9 @@ function probeEndsAt(inputs: InputProbePlan | null, startupTimeoutMs: number, la
   return Date.now() + stepTimeMs(probeTimeMs({ startupTimeoutMs, requestTimeoutMs: REQUEST_TIMEOUT_MS, inputs }), time.leftMs(), laterMs);
 }
 
+/** On this machine, outside any container, the lab starts no app that brings packages along. */
+const prepareFixtureApp = (dir: string, signal: AbortSignal) => prepareApp({ sourceDir: dir, runDir: dir, fetchPackage: null, signal });
+
 async function runFixtureApp(dir: string, startupTimeoutMs: number, time: CheckTime): Promise<CheckResultV1> {
   const { signal } = time;
   const started = performance.now();
@@ -224,7 +227,7 @@ export async function runFixtureInputs(
 ): Promise<CheckResultV1> {
   const { signal } = time;
   const started = performance.now();
-  const planned = await planInputLogging(dir, writers, signal, started, writingMs);
+  const planned = await planInputLogging(dir, () => prepareFixtureApp(dir, signal), writers, signal, started, writingMs);
   if ('result' in planned) return planned.result;
   const { plan } = planned;
 
@@ -292,6 +295,7 @@ export function createFixtureExecutor(options: FixtureExecutorOptions = {}): Job
     modes: ['fixture'],
     supportedChecks: (): CheckRef[] => ALL_LAB_CHECKS.map((check) => ({ ...check })),
     modelStates: () => modelStates(trafficWriters, null),
+    installsPackages: false,
 
     async execute(job: JobRequestV1, ctx: ExecutionContext): Promise<CheckResultV1[]> {
       if (ctx.signal.aborted) throw abortError(ctx.signal);
@@ -313,10 +317,8 @@ export function createFixtureExecutor(options: FixtureExecutorOptions = {}): Job
           checkRefKey(CHECK_SESSION_COOKIE_HTTPONLY),
           async (check, time) => {
             const started = performance.now();
-            const stack = await detectStack(dir);
-            if (!stack.supported) {
-              return noVerdictResult(check, 'assertion', 'unsupported', 'The app was not started because its stack is not supported.', stack.reason, elapsedMs(started));
-            }
+            const app = await prepareFixtureApp(dir, time.signal);
+            if (!app.ready) return noVerdictResult(check, 'assertion', app.outcome, app.summary, app.reason, elapsedMs(started));
             return runFixtureApp(dir, startupTimeoutMs, time);
           },
         ],

@@ -623,7 +623,7 @@ export interface GitHubProvider {
 export interface LabAdapter {
   /** Never throws: an unreachable lab is `{ online: false }`. */
   health(): Promise<{ online: true; health: LabHealthV1 } | { online: false; detail: string }>;
-  /** Whether the models of the lab's checks can be asked just now. Null when the lab does not say, as one from before it could. Never throws. */
+  /** Whether the models of the lab's checks can be asked just now, and whether it installs packages. Null when the lab does not say, as one from before it could. Never throws. */
   models?(): Promise<LabModelsV1 | null>;
   /** Throws LabUnavailableError (cannot reach it) or LabRejectedError (it said no). */
   submit(request: JobRequestV1): Promise<JobAcceptedV1>;
@@ -850,6 +850,8 @@ export interface AccessRecheck extends Project {
 export interface CommitForecast {
   state: 'ready' | 'blocked' | 'unknown';
   note: string | null;
+  /** How many dependencies the app has, when it has any: the check then also needs a lab that installs packages. */
+  dependencies?: number;
 }
 export type ModelForecast = ModelState | 'not_needed' | 'unknown';
 

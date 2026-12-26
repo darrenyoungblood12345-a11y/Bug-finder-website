@@ -5,6 +5,7 @@ import type { CommitContents } from '../../src/core/ports.ts';
 import { createFixtureGitHubProvider } from '../../src/github/fixture.ts';
 import { readInputManifest } from '../../src/lab/checks/input-manifest.ts';
 import { detectStack } from '../../src/lab/checks/stack.ts';
+import { REGISTRY_ORIGIN } from '../../src/lab/dependencies.ts';
 import type { LabModelsV1, ModelState } from '../../src/lab/contract.ts';
 import { PREVIEW_FILES, canRun, forecastChecks, forecastCommit } from '../../src/reviews/preview.ts';
 
@@ -24,16 +25,34 @@ const forecast = async (contents: CommitContents) => Object.fromEntries(await fo
 const READY = { state: 'ready', note: null };
 const manifest = (accepted?: object) => JSON.stringify({ version: 1, signIn: null, inputs: [{ path: '/notes', fields: ['body'], ...(accepted ? { accepted } : {}) }] });
 
+const express = { 'server.js': '', 'package.json': '{"dependencies":{"express":"^5.0.0"}}' };
+const lockFile = (resolved = `${REGISTRY_ORIGIN}/express/-/express-5.0.0.tgz`) =>
+  JSON.stringify({ lockfileVersion: 3, packages: { '': { dependencies: { express: '^5.0.0' } }, 'node_modules/express': { version: '5.0.0', resolved, integrity: `sha512-${Buffer.alloc(64).toString('base64')}` } } });
+
 describe('what a commit means for each check', () => {
   it('has nothing against a commit that holds all a check needs', async () => {
     const all = await forecast(commit({ 'server.js': '', 'package.json': '{}', 'bugfinder.json': manifest({ status: 303, location: '/notes' }) }));
     expect(all).toEqual({ [SESSION]: READY, [INPUT]: READY, [COOKIES]: READY, [MODEL]: READY });
   });
 
-  it('names the dependencies that keep the app from starting, for both checks that start it', async () => {
-    const all = await forecast(commit({ 'server.js': '', 'package.json': '{"dependencies":{"express":"5"}}', 'bugfinder.json': manifest() }));
-    const blocked = { state: 'blocked', note: 'package.json lists 1 dependency, and the lab never installs packages.' };
-    expect(all).toEqual({ [SESSION]: blocked, [INPUT]: blocked, [COOKIES]: READY, [MODEL]: READY });
+  it('reads the lock file of an app with dependencies by the rules of the lab, for both checks that start it', async () => {
+    const accepted = manifest({ status: 303, location: '/notes' });
+    const needs = { state: 'ready', note: null, dependencies: 1 };
+    for (const name of ['package-lock.json', 'npm-shrinkwrap.json']) {
+      expect(await forecast(commit({ ...express, 'bugfinder.json': accepted, [name]: lockFile() }))).toEqual({ [SESSION]: needs, [INPUT]: needs, [COOKIES]: READY, [MODEL]: READY });
+    }
+    const noLock = await forecast(commit({ ...express, 'bugfinder.json': accepted }));
+    expect(noLock[SESSION]).toMatchObject({ state: 'blocked', note: expect.stringContaining('no package-lock.json at the repository root') });
+    expect(noLock[INPUT]).toEqual(noLock[SESSION]);
+    const elsewhere = await forecast(commit({ ...express, 'package-lock.json': lockFile('git+ssh://git@example.com/a/express.git') }));
+    expect(elsewhere[SESSION]).toMatchObject({ state: 'blocked', note: expect.stringContaining('"express" does not come from the npm registry') });
+  });
+
+  it('does not guess about a lock file that was not read, but still sees that bugfinder.json is missing', async () => {
+    const all = await forecast(commit({ ...express, 'package-lock.json': { size: 2 * 1024 * 1024 } }));
+    expect(all[SESSION]).toEqual({ state: 'unknown', note: 'package-lock.json is too large to look at before a review.', dependencies: 1 });
+    expect(all[INPUT]).toEqual({ state: 'blocked', note: 'There is no bugfinder.json at the repository root.' });
+    expect((await forecast(commit({ ...express, 'package-lock.json': { mayBeLeftOut: true } })))[SESSION]).toMatchObject({ state: 'unknown' });
   });
 
   it('says what is missing in a repository of another language, which the model can still read', async () => {
@@ -90,6 +109,23 @@ describe('whether a check can run', () => {
     expect(all[MODEL]).toBe(answer);
     // The checks without a model do not care.
     expect(all[SESSION]).toBe('yes');
+  });
+
+  it('needs a lab that installs packages when the app has dependencies, and says so when it does not', async () => {
+    const session = async (contents: CommitContents, installs?: boolean) => {
+      const all = forecastChecks(CHECK_CATALOG, await forecastCommit(CHECK_CATALOG, contents), { ...lab('available'), ...(installs === undefined ? {} : { installs_packages: installs }) });
+      const found = all.find((f) => f.check.id === SESSION)!;
+      return [canRun(found), found.commit.note];
+    };
+    const app = commit({ ...express, 'package-lock.json': lockFile() });
+    expect(await session(app, true)).toEqual(['yes', null]);
+    expect(await session(app, false)).toEqual(['no', 'package.json lists 1 dependency, and this lab does not install packages.']);
+    expect(await session(app)).toEqual(['unknown', 'The app has dependencies, and the lab did not say whether it installs packages.']);
+    // A better lock file would not help there.
+    expect((await session(commit(express), false))[1]).toBe('package.json lists 1 dependency, and this lab does not install packages.');
+    expect((await session(commit(express)))[0]).toBe('no');
+    // An app without any does not care.
+    expect(await session(commit({ 'server.js': '' }), false)).toEqual(['yes', null]);
   });
 
   it('is not known without word of the lab or of GitHub, but a certain obstacle still counts', async () => {

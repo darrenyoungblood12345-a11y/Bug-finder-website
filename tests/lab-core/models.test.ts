@@ -86,6 +86,9 @@ describe('what a lab says of its models', () => {
     expect(await adapter(SECRET, older).models!()).toBeNull();
     const down: typeof fetch = async () => Promise.reject(new Error('down'));
     expect(await adapter(SECRET, down).models!()).toBeNull();
+    // Whether it installs packages comes along when the executor says so.
+    executor.installsPackages = true;
+    expect(await adapter(SECRET).models!()).toEqual({ ...want, installs_packages: true });
     // A later worker may say more than this website knows.
     const later: typeof fetch = async () => Response.json({ ...want, extra: 1, checks: [{ ...want.checks[0], since: 'x' }] });
     expect(await adapter(SECRET, later).models!()).toEqual(want);

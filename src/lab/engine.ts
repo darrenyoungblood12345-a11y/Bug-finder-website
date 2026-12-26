@@ -580,6 +580,7 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
       return {
         contract_version: CONTRACT_VERSION,
         checks: states.map(({ check, state }) => ({ check, state: state === 'unavailable' && waiting ? 'busy' : state })),
+        ...(executor.installsPackages === undefined ? {} : { installs_packages: executor.installsPackages }),
       };
     },
 

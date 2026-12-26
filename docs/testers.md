@@ -27,9 +27,11 @@ Changing either list needs a restart of the website.
 - A review downloads one commit of the repository to the operator's machines. The code is
   read by rule-based checks and, when a local model is configured, by that model. It is not
   sent to any outside service by this software.
-- The check that actually runs an app only supports one stack today: a `server.js` at the
-  repository root with no dependencies to install. Other repositories get source reviews
-  only, and the report says so.
+- The checks that actually run an app only support one stack today: a `server.js` at the
+  repository root, with any npm dependencies locked in a committed `package-lock.json`. Other
+  repositories get source reviews only, and the report says so. To run an app with
+  dependencies, the lab downloads the packages named there from the npm registry, which can
+  see their names.
 - Only an assertion (a check that ran the app) can pass or fail. A source review can only
   flag something for a person to look at, and the model's flags can be wrong.
 - The assistant on a project explains that project's results from the stored records. The

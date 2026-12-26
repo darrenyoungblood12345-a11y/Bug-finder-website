@@ -13,6 +13,8 @@ import type { FastifyInstance } from 'fastify';
 import type { WorkerConfig } from '../config.ts';
 import { createDockerExecutor, defaultDockerRun } from './executors/docker.ts';
 import type { DockerExecutor, DockerRun } from './executors/docker.ts';
+import { fetchFromRegistry } from './dependencies.ts';
+import type { FetchPackage } from './dependencies.ts';
 import { createFileJobStore } from './job-store.ts';
 import { createLabEngine } from './engine.ts';
 import type { LabEngine, SourceReviewer } from './ports.ts';
@@ -32,8 +34,9 @@ export interface WorkerStartOptions {
   logger: WorkerLogger;
   sourceReviewer: SourceReviewer | null;
   trafficWriters: readonly TrafficWriter[];
-  /** For tests: a fake container CLI, a lock probe and the probe script folder. */
+  /** For tests: a fake container CLI, a stand-in for the npm registry, a lock probe and the probe script folder. */
   run?: DockerRun;
+  fetchPackage?: FetchPackage;
   lockProbe?: LockProbe;
   probeDir?: string;
 }
@@ -74,6 +77,7 @@ export async function startWorker(options: WorkerStartOptions): Promise<RunningW
       ...(options.probeDir ? { probeDir: options.probeDir } : {}),
       sourceReviewer: options.sourceReviewer,
       trafficWriters: options.trafficWriters,
+      fetchPackage: config.installDependencies ? (options.fetchPackage ?? fetchFromRegistry) : null,
       run: options.run ?? defaultDockerRun(config.docker.bin),
       owner: lock.ownerKey,
       held: () => lock.held(),

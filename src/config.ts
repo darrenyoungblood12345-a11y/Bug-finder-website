@@ -170,6 +170,8 @@ export interface WorkerConfig {
   workDir: string;
   maxAttempts: number;
   jobTimeoutMs: number;
+  /** Whether apps with dependencies are started, with packages from the npm registry (see src/lab/dependencies.ts). */
+  installDependencies: boolean;
   docker: {
     bin: string;
     /** Image the app under test and the probe run in. Must already be present; the lab never pulls. */
@@ -715,6 +717,7 @@ export function loadWorkerConfig(env: Env = process.env): WorkerConfig {
     workDir: path.resolve(str(env, 'LAB_WORK_DIR') ?? path.join(dataDir, 'lab-work')),
     maxAttempts: int(env, 'LAB_MAX_ATTEMPTS', 2, 1, 5),
     jobTimeoutMs: int(env, 'LAB_JOB_TIMEOUT_MS', 900_000, 1000, 3_600_000),
+    installDependencies: str(env, 'LAB_INSTALL_DEPENDENCIES') === null || flag(env, 'LAB_INSTALL_DEPENDENCIES'),
     docker: {
       bin: str(env, 'LAB_DOCKER_BIN') ?? 'docker',
       runtimeImage: str(env, 'LAB_RUNTIME_IMAGE') ?? 'node:22-slim',

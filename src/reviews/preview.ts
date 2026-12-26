@@ -12,45 +12,62 @@ import type { RootFiles } from '../lab/checks/root-files.ts';
 import { detectStack } from '../lab/checks/stack.ts';
 import { checkRefKey } from '../lab/contract.ts';
 import type { LabModelsV1 } from '../lab/contract.ts';
+import { DependencyError, LOCK_FILES, installsNothing, readInstallPlan } from '../lab/dependencies.ts';
 
 /** The files at the root whose content the rules look at. */
-export const PREVIEW_FILES: readonly string[] = ['package.json', INPUT_MANIFEST_FILE];
+export const PREVIEW_FILES: readonly string[] = ['package.json', INPUT_MANIFEST_FILE, ...LOCK_FILES];
 
 type CommitRule = (contents: CommitContents) => Promise<CommitForecast>;
 
 const READY: CommitForecast = { state: 'ready', note: null };
 
-/** Thrown when a rule asks for a file that a review may not get to see. */
-class MayBeLeftOut extends Error {}
+/** Thrown when a rule asks for a file about which nothing certain can be said beforehand. */
+class NotKnown extends Error {}
 
 function rootFilesOf(contents: CommitContents): RootFiles {
   return {
     async stat(name) {
       const file = contents.root.get(name);
-      if (file?.mayBeLeftOut) throw new MayBeLeftOut(`.gitattributes may keep ${name} out of what a review reads.`);
+      if (file?.mayBeLeftOut) throw new NotKnown(`.gitattributes may keep ${name} out of what a review reads.`);
       return file ?? null;
     },
     async read(name) {
+      if (!PREVIEW_FILES.includes(name)) throw new Error(`${name} is not among the files that are read`);
       const text = contents.root.get(name)?.text;
-      if (typeof text !== 'string') throw new Error(`${name} was not read`);
+      if (text === undefined) throw new NotKnown(`${name} is too large to look at before a review.`);
       return text;
     },
   };
 }
 
 const appStarts: CommitRule = async (contents) => {
-  const stack = await detectStack(rootFilesOf(contents));
-  return stack.supported ? READY : { state: 'blocked', note: stack.detail };
+  const files = rootFilesOf(contents);
+  const stack = await detectStack(files);
+  if (!stack.supported) return { state: 'blocked', note: stack.detail };
+  if (stack.dependencies === 0) return READY;
+  const { dependencies } = stack;
+  try {
+    await readInstallPlan(files);
+    return { ...READY, dependencies };
+  } catch (err) {
+    if (err instanceof NotKnown) return { state: 'unknown', note: err.message, dependencies };
+    if (err instanceof DependencyError) return { state: 'blocked', note: err.message, dependencies };
+    throw err;
+  }
 };
 
+/** In the order in which the check looks: the kind of app, bugfinder.json, the dependencies. */
 const inputsDeclared: CommitRule = async (contents) => {
+  const files = rootFilesOf(contents);
+  const stack = await detectStack(files);
+  if (!stack.supported) return { state: 'blocked', note: stack.detail };
+  const reading = await readInputManifest(files);
+  if (!reading.ok) return { state: 'blocked', note: reading.detail };
   const app = await appStarts(contents);
   if (app.state !== 'ready') return app;
-  const reading = await readInputManifest(rootFilesOf(contents));
-  if (!reading.ok) return { state: 'blocked', note: reading.detail };
   const open = reading.manifest.inputs.filter((input) => !input.accepted).map((input) => input.path);
-  if (open.length === 0) return READY;
-  return { state: 'ready', note: `${INPUT_MANIFEST_FILE} does not say what the app answers when it takes an entry ("accepted") for ${[...new Set(open)].join(', ')}. The check can still find input in the output there, but it cannot pass.` };
+  if (open.length === 0) return app;
+  return { ...app, note: `${INPUT_MANIFEST_FILE} does not say what the app answers when it takes an entry ("accepted") for ${[...new Set(open)].join(', ')}. The check can still find input in the output there, but it cannot pass.` };
 };
 
 /** Directories the lab never reads, wherever they are. */
@@ -76,19 +93,28 @@ export async function forecastCommit(checks: readonly CatalogEntry[], contents: 
     try {
       return (await COMMIT_RULES.get(id)?.(contents)) ?? READY;
     } catch (err) {
-      if (err instanceof MayBeLeftOut) return { state: 'unknown', note: err.message };
+      if (err instanceof NotKnown) return { state: 'unknown', note: err.message };
       throw err;
     }
   };
   return new Map(await Promise.all(checks.map(async ({ ref }) => [ref.id, await forecast(ref.id)] as const)));
 }
 
-/** Puts together what the commit and the lab's models mean for each check. Null for either: it is not known. */
-export function forecastChecks(checks: readonly CatalogEntry[], commit: CommitForecasts | null, models: LabModelsV1 | null): CheckForecast[] {
-  const states = new Map(models?.checks.map(({ check, state }) => [checkRefKey(check), state]));
+/** Whether the lab installs packages counts for an app that needs some, and comes before what its lock file says. */
+function withLab(commit: CommitForecast, installs: boolean | undefined): CommitForecast {
+  const { dependencies } = commit;
+  if (dependencies === undefined || installs === true) return commit;
+  if (installs === false) return { ...commit, state: 'blocked', note: installsNothing(dependencies) };
+  if (commit.state !== 'ready') return commit;
+  return { ...commit, state: 'unknown', note: 'The app has dependencies, and the lab did not say whether it installs packages.' };
+}
+
+/** Puts together what the commit and what the lab has mean for each check. Null for either: it is not known. */
+export function forecastChecks(checks: readonly CatalogEntry[], commit: CommitForecasts | null, lab: LabModelsV1 | null): CheckForecast[] {
+  const states = new Map(lab?.checks.map(({ check, state }) => [checkRefKey(check), state]));
   return checks.map(({ ref, needsModel }) => {
     const model: ModelForecast = needsModel ? (states.get(checkRefKey(ref)) ?? 'unknown') : 'not_needed';
-    return { check: ref, commit: commit?.get(ref.id) ?? { state: 'unknown', note: null }, model };
+    return { check: ref, commit: withLab(commit?.get(ref.id) ?? { state: 'unknown', note: null }, lab?.installs_packages), model };
   });
 }
 
