@@ -87,6 +87,19 @@ describe('a review in which no check gave a verdict', () => {
   });
 });
 
+it('the line that the newest commit has been reviewed says when that review had checks without a verdict', async () => {
+  const world = makeWorld();
+  const client = await signIn(world.app);
+  const projectId = await addProject(client, NOTES.id);
+  const sha = NOTES.commits.at(-1)!.sha;
+  await finishRun(world, client, await startReview(client, projectId, sha));
+  const line = `No new commits since your last review: ${sha.slice(0, 7)} , the newest on main, has been reviewed`;
+  expect(text((await client.get(`/projects/${projectId}`)).body)).toContain(`${line}, but 0 of 3 checks gave a verdict.`);
+  // Also when that review is not on the page of runs shown.
+  const oldest = world.services.store.listRuns(userIdOf(world, client), projectId)[0]!.id;
+  expect(text((await client.get(`/projects/${projectId}?runs_before=${oldest}`)).body)).toContain(`${line}, but 0 of 3 checks gave a verdict.`);
+});
+
 it('keeps the lists with the longer state inside a narrow screen: they scroll in a box of their own', async () => {
   const { world, client, projectId } = await shopWorld();
   addRun(world, client, projectId, FOUR, NONE);

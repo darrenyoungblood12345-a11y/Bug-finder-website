@@ -75,6 +75,7 @@ const github: GitHubProvider = {
   listCommits: async () => [],
   getCommit: async () => null,
   compareCommits: async () => 'unknown',
+  commitsSince: async () => ({ relation: 'unknown', count: null }),
   prepareSnapshot: async () => {
     throw new Error('not used');
   },

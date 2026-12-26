@@ -47,6 +47,7 @@ const commitSchema = z.object({
   }),
 });
 const compareSchema = z.object({ status: z.string() });
+const distanceSchema = z.object({ status: z.enum(['ahead', 'behind', 'identical', 'diverged']), ahead_by: z.number().int().nonnegative() });
 const treeSchema = z.object({
   tree: z.array(z.object({ path: z.string(), type: z.enum(['blob', 'tree', 'commit']), sha: z.string().regex(SHA_PATTERN), size: z.number().optional() })),
   truncated: z.boolean(),
@@ -578,6 +579,17 @@ export function createRealGitHubProvider(deps: { config: AppConfig; store: Store
       if (!parsed.success) return 'unknown';
       const status = parsed.data.status;
       return status === 'ahead' || status === 'behind' || status === 'identical' || status === 'diverged' ? status : 'unknown';
+    },
+
+    async commitsSince(userId, repo, baseSha, headSha) {
+      const unknown = { relation: 'unknown', count: null } as const;
+      if (!SHA_PATTERN.test(baseSha) || !SHA_PATTERN.test(headSha)) return unknown;
+      if (baseSha === headSha) return { relation: 'identical', count: 0 };
+      // The first page lists the changed files with their patches; the counts are on every page.
+      const response = await apiGet(userId, `${repoPath(repo)}/compare/${baseSha}...${headSha}?per_page=1&page=2`, [404, 422]);
+      if (!response.ok) return unknown;
+      const { status, ahead_by: count } = await readJson(response, distanceSchema);
+      return { relation: status, count };
     },
 
     async prepareSnapshot(userId, repo, sha) {
