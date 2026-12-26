@@ -89,9 +89,9 @@ describe('docker executor: recovery and new jobs do not overlap', () => {
     if (down) await executor.recoverLeftovers();
     down = false;
     const listing = gate();
-    vi.mocked(fsp.readdir).mockImplementation((async (dir: string) => {
+    vi.mocked(fsp.readdir).mockImplementation((async (dir: string, options?: { withFileTypes: true }) => {
       if (dir === workDir) await listing.pass();
-      return real.readdir(dir);
+      return real.readdir(dir, options!);
     }) as unknown as typeof fsp.readdir);
     const recovery = when === 'retry' ? executor.retryCleanup() : executor.recoverLeftovers();
     await listing.waiting;

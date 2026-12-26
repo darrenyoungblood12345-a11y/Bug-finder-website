@@ -24,9 +24,12 @@ interface AppOptions {
   /** More of server.js, before the app listens. */
   more?: string;
   packages?: string[];
+  /** A file that makes the source too large to copy. */
+  largeFile?: boolean;
 }
 
-function writeApp(dir: string, { httpOnly, logsBodies, more = '', packages = [] }: AppOptions): void {
+function writeApp(dir: string, { httpOnly, logsBodies, more = '', packages = [], largeFile = false }: AppOptions): void {
+  if (largeFile) writeFileSync(path.join(dir, 'large.bin'), Buffer.alloc(33 * 1024 * 1024));
   writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'demo-express', version: '1.0.0', private: true, scripts: { preinstall: 'exit 1', postinstall: 'exit 1' } }));
   writeFileSync(
     path.join(dir, 'server.js'),
@@ -98,18 +101,42 @@ describe.skipIf(!image)('an Express app in real containers', { timeout: 120_000 
     expect(outcomes(await review({ httpOnly: true, logsBodies: false }))).toEqual(['pass', 'pass']);
   });
 
-  it('gives the app and its packages no way out, and nothing to write to', async () => {
+  it('gives the app and its packages no way out, and no way to change the packages', async () => {
     const more = `
 const attempts = [
   () => fetch('https://registry.npmjs.org/', { signal: AbortSignal.timeout(3000) }),
   () => fetch('http://172.17.0.1:2375/', { signal: AbortSignal.timeout(3000) }),
   () => require('node:fs').promises.writeFile(require.resolve('express'), 'changed'),
-  () => require('node:fs').promises.writeFile('/app/new', 'new'),
+  () => require('node:fs').promises.writeFile('/src/server.js', 'changed'),
+  () => require('node:fs').promises.writeFile('/app/node_modules/new', 'new'),
+  () => require('node:fs').promises.writeFile('/new', 'new'),
 ];
 Promise.allSettled(attempts.map((attempt) => attempt())).then((all) => {
   if (all.some((one) => one.status === 'fulfilled')) process.exit(3);
 });`;
     expect(outcomes(await review({ httpOnly: true, logsBodies: false, more }))[0]).toBe('pass');
+  });
+
+  it('lets the app keep a database in its own folder, and gives every check a fresh one', async () => {
+    const more = `
+const { mkdirSync, existsSync, writeFileSync } = require('node:fs');
+const { DatabaseSync } = require('node:sqlite');
+const dir = require('node:path').join(__dirname, 'data');
+if (existsSync(dir)) process.exit(3);
+mkdirSync(dir);
+const db = new DatabaseSync(dir + '/app.db');
+db.exec('CREATE TABLE notes (id INTEGER); INSERT INTO notes VALUES (1)');
+if (db.prepare('SELECT count(*) AS n FROM notes').get().n !== 1) process.exit(4);
+writeFileSync('server.js', 'changed');`;
+    expect(outcomes(await review({ httpOnly: true, logsBodies: false, more }))).toEqual(['pass', 'pass']);
+  });
+
+  it('starts an app from its read-only source when that is too large to copy', async () => {
+    const more = `
+if (require('node:fs').statSync('large.bin').size !== ${33 * 1024 * 1024}) process.exit(3);
+try { require('node:fs').writeFileSync('/app/new', 'new'); } catch { module.exports = 'read-only'; }
+if (module.exports !== 'read-only') process.exit(4);`;
+    expect(outcomes(await review({ httpOnly: true, logsBodies: false, more, largeFile: true }))[0]).toBe('pass');
   });
 
   it('loads a package with a native part that the package brings along', async () => {

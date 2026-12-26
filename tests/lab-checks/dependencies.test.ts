@@ -346,7 +346,10 @@ describe('a job on an app with dependencies', () => {
     const workDir = path.join(temps.make(), 'work');
     const mounted: string[][] = [];
     const docker = stateDocker((args) => {
-      if (args[0] === 'run' && args.includes('-d')) mounted.push(filesIn(mountedAt(args, '/app')));
+      if (args[0] === 'run' && args.includes('-d')) {
+        mounted.push(filesIn(mountedAt(args, '/src')));
+        expect(mountedAt(args, '/app/node_modules')).toBe(path.join(mountedAt(args, '/src'), 'node_modules'));
+      }
       return undefined;
     });
     const executor = createDockerExecutor({

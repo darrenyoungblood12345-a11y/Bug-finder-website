@@ -27,6 +27,7 @@ import { createModelMeter } from '../model-meter.ts';
 import type { ModelMeter } from '../model-meter.ts';
 import { meteredWriters, trafficDeadlineMs } from '../traffic.ts';
 import type { TrafficWriter } from '../traffic.ts';
+import { appFiles, bindMount } from './app-files.ts';
 import { ALL_LAB_CHECKS, CONTAINER_DRAIN_NODE_ARGS, DRAINED_EXIT_CODE, DRAIN_SIGNAL, DRAIN_WAIT_MS, OUTPUT_WAIT_MAX_MS, abortError, modelStates, readWhenQuiet, runChecksInOrder, untilAborted, waitAtMost } from './common.ts';
 import type { CheckHandler } from './common.ts';
 
@@ -381,16 +382,6 @@ function hardeningFlags(docker: WorkerConfig['docker']): string[] {
     CONTAINER_USER,
     ...LOG_FLAGS,
   ];
-}
-
-/**
- * A read-only mount of a directory of the job. Not `-v`: when Docker creates the container only
- * after the job is over and its directory gone, `-v` makes the directory again, as root, and a worker
- * under its own account can never remove it. With `--mount` Docker refuses to create the container.
- */
-function bindMount(source: string, target: string): string[] {
-  // The value is a line of CSV, so a path with a comma or a quote in it needs quotes.
-  return ['--mount', `type=bind,"source=${source.replaceAll('"', '""')}",target=${target},readonly`];
 }
 
 /** Whether `version` (e.g. "29.0.1", "28.0.0-rc.1") is at least MIN_DOCKER_VERSION. */
@@ -841,6 +832,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     const started = performance.now();
     const prepared = await prepare(time);
     if (!prepared.ready) return noVerdictResult(check, 'assertion', prepared.outcome, prepared.summary, prepared.reason, elapsedMs(started));
+    const files = await appFiles(prepared.dir, CONTAINER_USER, signal);
 
     const resources = checkResources();
     const { network, app, probe, labels } = resources;
@@ -861,14 +853,13 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
           '--network-alias', 'app',
           ...labels,
           ...hardening,
-          ...bindMount(prepared.dir, '/app'),
-          '-w', '/app',
+          ...files.flags,
           '-e', `PORT=${APP_PORT}`,
           '-e', `LAB_SYNTHETIC_USER=${username}`,
           '-e', `LAB_SYNTHETIC_PASSWORD=${password}`,
           '-e', 'NODE_ENV=production',
           docker.runtimeImage,
-          'node', 'server.js',
+          ...files.command(['server.js']),
         ],
         signal,
       );
@@ -936,6 +927,7 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     const planned = await planInputLogging(appDir, () => prepare(time), writers, signal, started, writingMs);
     if ('result' in planned) return planned.result;
     const { plan, app: prepared } = planned;
+    const files = await appFiles(prepared.dir, CONTAINER_USER, signal);
 
     const resources = checkResources();
     const { network, app, probe, labels } = resources;
@@ -960,14 +952,13 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
           '--network-alias', 'app',
           ...labels,
           ...hardening,
-          ...bindMount(prepared.dir, '/app'),
-          '-w', '/app',
+          ...files.flags,
           '-e', `PORT=${APP_PORT}`,
           '-e', `LAB_SYNTHETIC_USER=${username}`,
           '-e', `LAB_SYNTHETIC_PASSWORD=${password}`,
           '-e', 'NODE_ENV=production',
           docker.runtimeImage,
-          'node', ...CONTAINER_DRAIN_NODE_ARGS, 'server.js',
+          ...files.command([...CONTAINER_DRAIN_NODE_ARGS, 'server.js']),
         ],
         signal,
       );

@@ -212,8 +212,11 @@ describe('docker executor', () => {
     expect(hasSequence(probe.args, ['--network', network])).toBe(true);
     expect(hasSequence(app.args, ['--network-alias', 'app'])).toBe(true);
 
-    expect(mountedAt(app.args, '/app').startsWith(workDir)).toBe(true);
-    expect(app.args.slice(-3)).toEqual([DOCKER.runtimeImage, 'node', 'server.js']);
+    // The app writes into a copy in memory; the job's own files are mounted read-only.
+    expect(mountedAt(app.args, '/src').startsWith(workDir)).toBe(true);
+    expect(hasSequence(app.args, ['--tmpfs', '/app:rw,noexec,nosuid,nodev,size=96m,mode=0755,uid=10001,gid=10001'])).toBe(true);
+    for (const [i, arg] of app.args.entries()) if (arg === '--mount') expect(app.args[i + 1]).toMatch(/,readonly$/);
+    expect(app.args.slice(app.args.indexOf(DOCKER.runtimeImage) + 1)).toEqual(['sh', '-c', 'node -e "$0" && exec node "$@"', expect.stringContaining("cpSync('/src', '/app'"), 'server.js']);
     const probeMount = mountedAt(probe.args, '/probe');
     expect(probeMount).toMatch(/\/probe$/);
     expect(probeMount.startsWith(workDir)).toBe(true);
