@@ -7,6 +7,8 @@ import { RESOLVED_EVENTS } from '../../reviews/history.ts';
 import { labWaitNotes } from '../../reviews/lab-wait.ts';
 import { isProblemObservation, whyUnproven } from '../../reviews/ledger.ts';
 import { observationReliability, resultReliability, UNCONFIRMED_SESSION_WARNING } from '../../reviews/reliability.ts';
+import { clause, outcomeWords } from '../../reviews/text.ts';
+import { countVerdicts, givesVerdict, verdictWords } from '../../reviews/verdicts.ts';
 import { countedCalls, modelTotalsLine, modelUsageNotes, noAnswerLine, noModelUsageLine } from '../../reviews/model-use.ts';
 import { html, jsonBlock } from '../html.ts';
 import type { SafeHtml } from '../html.ts';
@@ -23,7 +25,7 @@ import {
   formatTime,
   noResultBadge,
   outcomeBadge,
-  runStateBadge,
+  runResultBadge,
 } from '../labels.ts';
 import { layout, notice } from '../layout.ts';
 import type { PageContext } from '../layout.ts';
@@ -227,17 +229,51 @@ function changeItem(record: FindingWithEvents, report: RunReport): SafeHtml {
   }</li>`;
 }
 
+/** Why a check of a finished run says nothing about the commit, to follow its title. */
+function whyNoVerdict(result: CheckResultWithObservations | null): string {
+  if (!result) return 'has no result, although the run finished.';
+  // A pass that does not count: its warning stands with the check.
+  if (result.outcome === 'pass') return 'passed, but this version of the check could pass without proving it.';
+  return `${outcomeWords(result.outcome)}${result.reason ? `: ${clause(result.reason)}` : ''}.`;
+}
+
+/**
+ * What a finished run found out, before anything else on its page: a run finishes just the same
+ * when every check was skipped or could not run.
+ */
+function resultNotice({ run, checks }: RunReport): SafeHtml {
+  const verdicts = countVerdicts(run, checks);
+  const rows = run.checksRequested.map((ref) => ({ ref, result: checks.find((c) => c.checkId === ref.id && c.checkVersion === ref.version) ?? null }));
+  const silent = rows.filter(({ result }) => !result || !givesVerdict(result));
+  const problems = rows.flatMap(({ result }) => (result && givesVerdict(result) ? result.observations.filter(isProblemObservation) : [])).length;
+  const found =
+    verdicts.given === 0
+      ? 'This review says nothing about whether the commit has bugs.'
+      : problems > 0
+        ? `${verdicts.given === 1 ? 'It' : 'They'} reported ${problems} ${problems === 1 ? 'problem' : 'problems'} on this commit.`
+        : `${verdicts.given === 1 ? 'It' : 'They'} reported no problem on this commit. That is not proof that there are none.`;
+  return notice(
+    silent.length > 0 ? 'warning' : 'info',
+    html`<p><strong>${verdictWords(verdicts)}.</strong> ${found}</p>
+      ${silent.length > 0
+        ? html`<p>${verdicts.given === 0 ? 'Why:' : 'Nothing is known from the others:'}</p>
+          <ul>${silent.map(({ ref, result }) => html`<li><strong>${findCatalogEntry(ref)?.title ?? catalogTitle(ref.id)}</strong> ${whyNoVerdict(result)}</li>`)}</ul>`
+        : ''}`,
+  );
+}
+
 export function renderRun(ctx: PageContext, view: RunView): string {
   const { run, project, checks } = view.report;
   const active = run.state === 'queued' || run.state === 'running';
   const finished = !active;
+  const verdicts = countVerdicts(run, checks);
 
   const status = html`<dl class="facts">
     <dt>Repository</dt><dd><a href="/projects/${project.id}">${project.repoFullName}</a></dd>
     <dt>Commit</dt><dd><code>${run.commitSha}</code> ${run.commitSummary}</dd>
     <dt>Mode</dt><dd>${run.mode}</dd>
     <dt>Lab runner</dt><dd>${run.labRunner ?? 'not reported yet'}</dd>
-    <dt>State</dt><dd>${runStateBadge(run.state)}${run.progress && active ? html` ${run.progress.phase} (${run.progress.checks_done} of ${run.progress.checks_total} checks done)` : ''}</dd>
+    <dt>State</dt><dd>${runResultBadge(run, verdicts)}${run.progress && active ? html` ${run.progress.phase} (${run.progress.checks_done} of ${run.progress.checks_total} checks done)` : ''}</dd>
     ${run.attempt > 1 ? html`<dt>Attempt</dt><dd>${run.attempt}</dd>` : ''}
     <dt>Requested</dt><dd>${formatTime(run.createdAt)}</dd>
     ${run.finishedAt ? html`<dt>Finished</dt><dd>${formatTime(run.finishedAt)}</dd>` : ''}
@@ -274,6 +310,7 @@ export function renderRun(ctx: PageContext, view: RunView): string {
       ${view.syncFailed ? notice('warning', 'The latest status could not be fetched from the lab. Showing the stored run.') : ''}
       ${labWaitNotes(run, formatTime).map((note) => notice('warning', note))}
       ${failure}
+      ${run.state === 'complete' ? resultNotice(view.report) : ''}
       <section class="card">${status}</section>
       ${modelSection(run, view.syncFailed || Boolean(run.labUnreachableSince ?? run.labJobMissingSince))}
       <h2>Checks</h2>

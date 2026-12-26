@@ -107,7 +107,8 @@ npm run typecheck
    start, so the assertion ends as **Error (no verdict)** with the errors the app printed, and no
    finding changes.
 6. Add `fixture-lab/demo-notes` (a Python app) and review it: both runnable checks end as
-   **Unsupported (did not run)**.
+   **Unsupported (did not run)**. The run page opens with "0 of 4 checks gave a verdict", and the
+   project shows the review as **Finished, no verdict**.
 7. Open the assistant and ask "What changed since my last run?". The answer comes from the
    stored records and cites run and finding ids.
 8. Open "Personal agent" in the header and ask "What changed?". The answer comes from the
@@ -192,6 +193,22 @@ browser ── website (src/server.ts) ──────────── GitH
 
 More detail, including the rules the code is held to, is in
 [docs/architecture.md](docs/architecture.md).
+
+## What a finished review says
+
+A review finishes when the lab is done with it, also when every check was skipped or could not
+run. So a finished review is never shown as "Finished" alone:
+
+- Its page opens with how many of its checks gave a verdict ("1 of 4 checks gave a verdict"), what
+  those reported, and why each of the others gave none.
+- The lists of runs and of projects, the "Personal agent" page and the exports show the same count.
+  A review in which no check gave a verdict has the state "Finished, no verdict".
+- "No open findings" says so when the newest finished review had checks without a verdict, or when no
+  review has finished yet.
+
+Passed, Failed, Flagged and Nothing flagged are verdicts. Skipped, Unsupported and Error are not, and
+neither is a stored pass of an earlier check version that could pass without proving it. The count
+says how many checks came to a result, not how much of the app they cover.
 
 ## Model and token use of a review
 

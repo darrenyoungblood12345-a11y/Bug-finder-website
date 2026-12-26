@@ -1,7 +1,9 @@
-import type { CheckKind, CheckOutcome, CommitRelation, FindingEvent, FindingEventType, FindingKind, FindingStatus, Location, RunState } from '../core/types.ts';
+import type { CheckKind, CheckOutcome, CommitRelation, FindingEvent, FindingEventType, FindingKind, FindingStatus, Location, Run, RunState } from '../core/types.ts';
 import type { ComparisonSideState, ObservationChange } from '../core/ports.ts';
 import { eventInvalidated } from '../reviews/history.ts';
 import { DISMISSED_LABEL } from '../reviews/dismissal.ts';
+import { verdictWords } from '../reviews/verdicts.ts';
+import type { VerdictCount } from '../reviews/verdicts.ts';
 import { html } from './html.ts';
 import type { SafeHtml } from './html.ts';
 
@@ -47,6 +49,15 @@ export const RUN_STATE_LABELS: Record<RunState, string> = {
 export function runStateBadge(state: RunState): SafeHtml {
   const cls = state === 'failed' ? 'badge--error' : state === 'complete' ? 'badge--neutral' : 'badge--active';
   return html`<span class="badge ${cls}">${RUN_STATE_LABELS[state]}</span>`;
+}
+
+export const NO_VERDICT_LABEL = 'Finished, no verdict';
+
+/** The state of a run and, once it has finished, how many of its checks gave a verdict: "Finished" alone reads as if all did. */
+export function runResultBadge(run: Pick<Run, 'state'>, verdicts: VerdictCount | null | undefined): SafeHtml {
+  if (run.state !== 'complete' || !verdicts) return runStateBadge(run.state);
+  const badge = verdicts.given === 0 ? html`<span class="badge badge--noverdict">${NO_VERDICT_LABEL}</span>` : runStateBadge(run.state);
+  return html`${badge} <span class="muted">${verdictWords(verdicts)}</span>`;
 }
 
 export const CHECK_KIND_LABELS: Record<CheckKind, string> = {

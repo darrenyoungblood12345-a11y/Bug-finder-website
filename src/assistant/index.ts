@@ -8,6 +8,7 @@ import { newId } from '../core/ids.ts';
 import { AgentBusyError, InferenceUnavailableError, NotFoundError, ValidationError } from '../core/errors.ts';
 import type { AgentDirectory, AssistantService, MessageOutline, ModelChatResponse, ModelClient, ReviewService, Store } from '../core/ports.ts';
 import type { AssistantMessage, Chat, Citation, Mode, Project, RunReport, User } from '../core/types.ts';
+import { noFindingsCaveat, reviewStanding } from '../reviews/verdicts.ts';
 import { recordTokenUse, recordUnansweredUse } from '../stats/record.ts';
 import { checkModelCitations, checkOutcomeClaims, markLegacyInputLimitations, markUnverified, withoutCopiedNotes, withoutUnverifiedNote } from './citations.ts';
 import { buildAssistantPrompt, DEFAULT_PROMPT_RUNS, MAX_HISTORY_PAIRS } from './prompt.ts';
@@ -78,10 +79,15 @@ export function mergeCitations(lines: SummaryLine[]): Citation[] {
   return out;
 }
 
+function noFindingsLines(store: Store, userId: string, projectId: string): SummaryLine[] {
+  const caveat = noFindingsCaveat(reviewStanding(store, userId, projectId).latestFinished);
+  return [{ text: 'There are no open findings for this project.', citations: [] }, ...(caveat ? [{ text: caveat, citations: [] }] : [])];
+}
+
 function findingsLines(store: Store, userId: string, projectId: string): SummaryLine[] {
   const open = store.listFindings(userId, projectId, { status: 'open' });
   const required = store.listFindings(userId, projectId, { status: 'verification_required' });
-  const lines = open.length === 0 ? (required.length ? [] : [{ text: 'There are no open findings for this project.', citations: [] }]) : [{ text: `There ${open.length === 1 ? 'is 1 open finding' : `are ${open.length} open findings`}:`, citations: [] }, ...open.map(openFindingLine)];
+  const lines = open.length === 0 ? (required.length ? [] : noFindingsLines(store, userId, projectId)) : [{ text: `There ${open.length === 1 ? 'is 1 open finding' : `are ${open.length} open findings`}:`, citations: [] }, ...open.map(openFindingLine)];
   const marked = store.listFindings(userId, projectId).flatMap((f) => {
     const dismissal = setAside(f);
     return dismissal ? [setAsideLine(f, dismissal)] : [];

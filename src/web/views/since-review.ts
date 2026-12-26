@@ -1,6 +1,8 @@
 import { checkRefKey } from '../../lab/contract.ts';
 import { catalogTitle } from '../../checks/catalog.ts';
 import type { SinceReviewWithDistance } from '../../reviews/since-review.ts';
+import { verdictWords } from '../../reviews/verdicts.ts';
+import type { VerdictCount } from '../../reviews/verdicts.ts';
 import { html } from '../html.ts';
 import type { SafeHtml } from '../html.ts';
 import { formatCount, formatTime, shortSha } from '../labels.ts';
@@ -13,6 +15,8 @@ export interface SinceReviewView {
   branch: string;
   lab: { online: boolean; checks: string[] | null };
   requestToken: string;
+  /** Of the newest run of the newest commit, when it has finished. */
+  newestVerdicts: VerdictCount | null;
 }
 
 /** The first sentence: how far the default branch has moved on since the last review. */
@@ -36,7 +40,9 @@ export function sinceReviewNotice(ctx: PageContext, view: SinceReviewView): Safe
   const newestRun = onNewest[0];
   if (since.reviewed && newestRun) {
     const active = onNewest.some((run) => run.state !== 'complete');
-    return html`<p class="muted">No new commits since your last review: <a href="/runs/${newestRun.id}"><code>${shortSha(newest.sha)}</code></a>, the newest on ${branch}, ${active ? 'is being reviewed now' : 'has been reviewed'}.</p>`;
+    const verdicts = view.newestVerdicts;
+    const reviewed = verdicts && verdicts.given < verdicts.asked ? `has been reviewed, but ${verdictWords(verdicts)}` : 'has been reviewed';
+    return html`<p class="muted">No new commits since your last review: <a href="/runs/${newestRun.id}"><code>${shortSha(newest.sha)}</code></a>, the newest on ${branch}, ${active ? 'is being reviewed now' : reviewed}.</p>`;
   }
   const offered = since.checks.filter((check) => lab.checks === null || lab.checks.includes(checkRefKey(check.ref)));
   const ran = [...new Set(onNewest.flatMap((run) => run.checksRequested.map((ref) => ref.id)))].map(catalogTitle);
