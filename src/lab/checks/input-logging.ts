@@ -8,6 +8,7 @@ import { clipText, elapsedMs, noVerdictResult, plainText } from './common.ts';
 import { readInputManifest, type DeclaredInput, type DeclaredSignIn, type InputManifest } from './input-manifest.ts';
 import { outputLine, startupDiagnostics, withoutTerminalCodes } from './output-lines.ts';
 import { outOfTimeSchema, sessionEstablished, signedInAgainSchema, wrongPasswordAnswered, wrongPasswordSchema } from './session-cookie.ts';
+import { scriptsNotRunNote, unsupportedStack, type PreparedApp } from '../dependencies.ts';
 import { detectStack } from './stack.ts';
 
 export type { InputProbeResult } from '../../../lab-probe/probe.mjs';
@@ -85,6 +86,8 @@ export interface InputLoggingInput {
   durationMs: number;
   /** Exit code of the app process, when it had exited. */
   exitCode?: number | null;
+  /** Packages of the app whose install script the lab did not run. */
+  scriptsNotRun?: readonly string[];
 }
 
 const KIND = 'assertion' as const;
@@ -368,17 +371,20 @@ export interface InputLoggingPlan {
 }
 
 /**
- * Everything decided before the app starts: the stack, bugfinder.json, and the models' writing.
+ * Everything decided before the app starts: the stack, bugfinder.json, the app's packages, and the
+ * models' writing, in an order that downloads and writes nothing for an app that cannot be tested.
  * Returns a finished no-verdict result when the check cannot run.
  */
 export async function planInputLogging(
   dir: string,
+  /** Gets the app ready to be started, or says why it cannot be. */
+  prepare: () => Promise<PreparedApp>,
   writers: readonly TrafficWriter[],
   signal: AbortSignal,
   startedAt: number,
   /** The most writing the traffic may take; see trafficDeadlineMs. */
   trafficDeadlineMs: number = DEFAULT_TRAFFIC_DEADLINE_MS,
-): Promise<{ plan: InputLoggingPlan } | { result: CheckResultV1 }> {
+): Promise<{ plan: InputLoggingPlan; app: PreparedApp & { ready: true } } | { result: CheckResultV1 }> {
   const check = CHECK_INPUT_NOT_LOGGED;
   if (writers.length === 0) {
     return {
@@ -392,16 +398,17 @@ export async function planInputLogging(
       ),
     };
   }
+  const noApp = (app: PreparedApp & { ready: false }) => ({ result: noVerdictResult(check, KIND, app.outcome, app.summary, app.reason, elapsedMs(startedAt)) });
   const stack = await detectStack(dir);
-  if (!stack.supported) {
-    return { result: noVerdictResult(check, KIND, 'unsupported', 'The app was not started because its stack is not supported.', stack.reason, elapsedMs(startedAt)) };
-  }
+  if (!stack.supported) return noApp(unsupportedStack(stack.reason));
   const reading = await readInputManifest(dir);
   if (!reading.ok) {
     return {
       result: noVerdictResult(check, KIND, 'unsupported', 'The repository does not declare its inputs in bugfinder.json.', reading.reason, elapsedMs(startedAt)),
     };
   }
+  const app = await prepare();
+  if (!app.ready) return noApp(app);
   const written = await writeTraffic(writers, reading.manifest.inputs, signal, trafficDeadlineMs);
   if (!written.ok) {
     const summary = written.timedOut
@@ -409,7 +416,7 @@ export async function planInputLogging(
       : 'A local model did not write its input, so the check did not run.';
     return { result: noVerdictResult(check, KIND, 'error', summary, clipText(written.reason, 1000), elapsedMs(startedAt)) };
   }
-  return { plan: { manifest: reading.manifest, writings: written.writings, submissions: submissionsFrom(written.writings, reading.manifest.inputs) } };
+  return { app, plan: { manifest: reading.manifest, writings: written.writings, submissions: submissionsFrom(written.writings, reading.manifest.inputs) } };
 }
 
 function describeAnswer(answer: ProbeAnswer, probe: InputProbeResult, manifest: InputManifest): string {
@@ -549,7 +556,7 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
     const outOfTime = probe.outOfTime === true && typeof input.exitCode !== 'number';
     let reason = outOfTime ? `The time for this check ran out before the app had the ${seconds} seconds it may take to start` : `The app did not start within ${seconds} seconds`;
     if (typeof input.exitCode === 'number') reason += ` (it exited with code ${input.exitCode})`;
-    reason += '.';
+    reason += `.${scriptsNotRunNote(input.scriptsNotRun ?? [])}`;
     // Only some lines are shown, but all of it is redacted first: a secret such as a private key is
     // recognized by its first line, which may be far above.
     reason += startupDiagnostics(redacted(withoutTerminalCodes(input.output)));

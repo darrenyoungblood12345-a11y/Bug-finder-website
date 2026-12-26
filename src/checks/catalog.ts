@@ -48,7 +48,7 @@ export const CHECK_CATALOG: readonly CatalogEntry[] = [
       'Starts the app from the selected commit in a throwaway lab, signs in with a synthetic account, and checks that every cookie set by the sign-in response carries the HttpOnly attribute. The cookie value is never stored.',
     notTested:
       'Only the sign-in response is examined. Other cookies, the Secure and SameSite attributes, and how the session is used afterwards are not covered. A pass does not mean the app is secure.',
-    supportedStacks: 'Node apps with a server.js at the repository root and no install step.',
+    supportedStacks: 'Node apps with a server.js at the repository root. Dependencies must come from the npm registry and be locked in package-lock.json.',
     needsModel: false,
   },
   {
@@ -59,7 +59,7 @@ export const CHECK_CATALOG: readonly CatalogEntry[] = [
       'Local models play four kinds of users (new, power user, messy paste, other language) and write text for every form field the repository declares in bugfinder.json. The lab starts the app, signs in with a synthetic account, submits that text with a unique marker in each entry, and then reads everything the app printed. A marker or the sign-in password found in that output fails the check; the text of an entry found without its marker leaves it without a verdict. So does an entry that the app did not answer the way bugfinder.json declares for one it takes.',
     notTested:
       'Only the routes and fields listed in bugfinder.json are submitted, once per kind of user. Fields it gives a fixed value are sent along and not looked for. Whether the app took an entry is told by the answer the repository declares for that: an app that answers a rejected entry in the same way cannot be told apart. Log files the app writes to disk, logs sent to other services, and what the app stores are not examined. A pass means that neither the markers nor the text of these generated entries were found in the captured output of this commit. A short text, or one of symbols, is searched for as it is, so an app that prints the same by itself gets no verdict. It is evidence about these entries, not proof about all user input: content the app logs shortened or changed, or keeps in memory to print once enough has come together, can be missed.',
-    supportedStacks: 'Node apps with a server.js at the repository root, no install step, and a bugfinder.json at the root.',
+    supportedStacks: 'Node apps with a server.js and a bugfinder.json at the repository root. Dependencies must come from the npm registry and be locked in package-lock.json.',
     needsModel: true,
   },
   {

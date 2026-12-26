@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { CHECK_SESSION_COOKIE_HTTPONLY, SCENARIO_SYNTHETIC_SIGN_IN } from '../../checks/catalog.ts';
 import type { CheckResultV1, EvidenceV1, JsonValue } from '../contract.ts';
 import type { ProbeResult, ProbeSession, ProbeSignedInAgain, ProbeWrongPassword } from '../../../lab-probe/probe.mjs';
+import { scriptsNotRunNote } from '../dependencies.ts';
 import { redactText } from '../redact.ts';
 import { clipText, noVerdictResult, plainText } from './common.ts';
 import { startupDiagnostics, withoutTerminalCodes } from './output-lines.ts';
@@ -169,6 +170,8 @@ export interface SessionCookieInput {
    * here: clipped first, a secret could lose the start it is recognized by.
    */
   logTail?: string | null;
+  /** Packages of the app whose install script the lab did not run. */
+  scriptsNotRun?: readonly string[];
 }
 
 const KIND = 'assertion' as const;
@@ -229,7 +232,7 @@ export function sessionCookieResult(input: SessionCookieInput): CheckResultV1 {
     const outOfTime = probe.outOfTime === true && typeof input.exitCode !== 'number';
     let reason = outOfTime ? `The time for this check ran out before the app had the ${seconds} seconds it may take to start` : `The app did not start within ${seconds} seconds`;
     if (typeof input.exitCode === 'number') reason += ` (it exited with code ${input.exitCode})`;
-    reason += '.';
+    reason += `.${scriptsNotRunNote(input.scriptsNotRun ?? [])}`;
     if (input.logTail) reason += safeLogTail(input.logTail);
     const summary = outOfTime ? 'The time for this check ran out before the app answered, so it has no verdict.' : 'The app could not be started, so the check did not run.';
     return noVerdictResult(check, KIND, 'error', summary, reason, durationMs);
