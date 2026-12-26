@@ -1,11 +1,12 @@
 import { catalogTitle, CHECK_INPUT_NOT_LOGGED } from '../checks/catalog.ts';
 import { inputEvidence } from '../checks/input-evidence.ts';
 import type { ChangeSummary, CheckComparison, ReviewService, Store } from '../core/ports.ts';
-import type { Citation, Finding, Run } from '../core/types.ts';
+import type { Citation, Finding, FindingDismissal, Run } from '../core/types.ts';
 import { shownOutcome } from './shown.ts';
 import { checkTitle, cite, describeOutcome, describeRunState, isNonVerdict, isSourceReviewCheck, relationPhrase, shortSha } from './wording.ts';
 import { hasLegacyInputSatisfaction, isLegacyInputPass, legacyInputSatisfiedWarning, legacyInputWarning, legacyInputWarnings } from './legacy-input.ts';
 import { hasUnconfirmedSession, SESSION_WARNING } from './weak-result.ts';
+import { reasonLabel } from '../reviews/dismissal.ts';
 import { isUnconfirmedSession, speaksForItem } from '../reviews/ledger.ts';
 
 export type SummaryLine = ChangeSummary['lines'][number];
@@ -29,6 +30,14 @@ export function openFindingLine(finding: Finding): SummaryLine {
   return {
     text: `Open finding ${cite(finding.id)}: "${finding.title}" (${catalogTitle(finding.checkId)}, ${kind}, ${finding.severity} severity), last seen on commit ${shortSha(finding.lastSeenCommitSha)} in ${cite(finding.lastSeenRunId)}.`,
     citations: [findingCitation(finding.id), runCitation(finding.lastSeenRunId)],
+  };
+}
+
+/** What the user set aside, for a list of what is open: it is neither open for them nor resolved. */
+export function setAsideLine(finding: Finding, dismissal: FindingDismissal): SummaryLine {
+  return {
+    text: `You marked finding ${cite(finding.id)} as not a problem: "${finding.title}" (${catalogTitle(finding.checkId)}, ${finding.severity} severity). Your reason: ${reasonLabel(dismissal.reason)}${dismissal.note ? ` ("${dismissal.note.replace(/\s+/g, ' ')}")` : ''}. No check has shown that it is fixed.`,
+    citations: [findingCitation(finding.id)],
   };
 }
 
@@ -85,7 +94,7 @@ function observationLine(cc: CheckComparison, o: CheckComparison['observations']
   }
   const citations: Citation[] = [runCitation(base.id), runCitation(head.id)];
   if (o.findingId) {
-    text += ` Finding ${cite(o.findingId)}.`;
+    text += ` Finding ${cite(o.findingId)}${o.findingDismissal ? ', which you marked as not a problem' : ''}.`;
     citations.push(findingCitation(o.findingId));
   }
   return { text, citations };

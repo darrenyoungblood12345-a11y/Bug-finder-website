@@ -19,10 +19,12 @@ import { checkRefKey } from '../../lab/contract.ts';
 import type { CommitInfo, RepoRef, Store } from '../../core/ports.ts';
 import type { Chat, ChatSummary, CheckRef, Citation, FindingWithEvents, Project, Run, User } from '../../core/types.ts';
 import { GITHUB_UNAVAILABLE } from '../errors.ts';
+import { DismissalConflictError, dismissFinding, restoreFinding } from '../../reviews/dismissal.ts';
 import { labWaitNotes } from '../../reviews/lab-wait.ts';
 import { AMBIGUOUS_RESULT_NOTE, WEAK_RESULT_NOTE, dispositionOf, resolverOf, weakResultForEvent } from '../../reviews/disposition.ts';
 import { RESOLVED_EVENTS } from '../../reviews/history.ts';
 import { UNCONFIRMED_SESSION_WARNING } from '../../reviews/reliability.ts';
+import { reviewStanding, verdictsOf } from '../../reviews/verdicts.ts';
 import { RUNS_SCANNED_FOR_LAST_REVIEW, sinceReview } from '../../reviews/since-review.ts';
 import type { SinceReviewWithDistance } from '../../reviews/since-review.ts';
 import { collectProjectExport, collectRunExport, exportFileName, problemOf, projectExportMarkdown, runExportMarkdown } from '../../reviews/export.ts';
@@ -32,6 +34,7 @@ import { renderAssistant } from '../views/assistant.ts';
 import { NEWEST_MESSAGE_ID, chatHref } from '../views/chats.ts';
 import type { ChatChoiceView, ChatListView } from '../views/chats.ts';
 import { renderCompare } from '../views/compare.ts';
+import type { DismissalFailure } from '../views/dismissal.ts';
 import { renderExport } from '../views/export.ts';
 import { renderFinding } from '../views/finding.ts';
 import { renderPersonalAgent } from '../views/personal-agent.ts';
@@ -133,7 +136,7 @@ async function projectsView(services: Services, user: User, message: Message | n
     const project = repo ? refreshProjectRepo(services, user, stored, repo) : stored;
     return {
       project,
-      lastRun: services.store.listRuns(user.id, project.id, { limit: 1 })[0] ?? null,
+      ...reviewStanding(services.store, user.id, project.id),
       openFindings: services.store.listFindings(user.id, project.id, { status: 'open' }).length,
       verificationRequired: services.store.listFindings(user.id, project.id, { status: 'verification_required' }).length,
     };
@@ -227,6 +230,8 @@ async function projectView(services: Services, user: User, stored: Project, mess
   }
   const runsBefore = history.before;
   const page = services.store.listRunsPage(user.id, project.id, { before: runsBefore });
+  const { latestRun, latestFinished } = reviewStanding(services.store, user.id, project.id);
+  const shown = [...page.runs, latestRun, since?.onNewest[0]].filter((run) => run !== null && run !== undefined);
   return {
     project,
     lab,
@@ -234,7 +239,9 @@ async function projectView(services: Services, user: User, stored: Project, mess
     runsBefore: runsBefore ?? null,
     nextRunsBefore: page.nextBefore,
     compareBase: history.compareBase ?? null,
-    latestRun: runsBefore === undefined ? (page.runs[0] ?? null) : (services.store.listRuns(user.id, project.id, { limit: 1 })[0] ?? null),
+    latestRun,
+    verdicts: verdictsOf(services.store, user.id, shown),
+    latestFinished,
     findings: services.store.listFindings(user.id, project.id),
     commits,
     since,
@@ -382,6 +389,34 @@ async function sendAssistantPage(services: Services, request: FastifyRequest, re
     }),
     failureStatus(failure),
   );
+}
+
+/** A finding of the user in the current mode. Anything else does not exist for them. */
+function ownedFinding(services: Services, userId: string, findingId: string): FindingWithEvents {
+  const finding = services.store.getFinding(userId, findingId);
+  if (!finding) throw new NotFoundError();
+  ownedProject(services, userId, finding.finding.projectId);
+  return finding;
+}
+
+/** Why a form on a finding's page did nothing, shown next to that form. */
+interface FindingPageFailure {
+  status: number;
+  checkFix?: string;
+  dismissal?: DismissalFailure;
+}
+
+function sendFindingPage(services: Services, request: FastifyRequest, reply: FastifyReply, user: User, findingId: string, failure: FindingPageFailure | null = null): FastifyReply {
+  const { store } = services;
+  const finding = ownedFinding(services, user.id, findingId);
+  const project = ownedProject(services, user.id, finding.finding.projectId);
+  const resolver = resolverOf(finding);
+  const report = resolver !== null ? store.getRunReport(user.id, resolver) : null;
+  const weak = resolver !== null ? weakResultForEvent(finding, report, dispositionOf(finding, resolver)?.event ?? null) : null;
+  const warning = weak === 'ambiguous' ? AMBIGUOUS_RESULT_NOTE : weak ? WEAK_RESULT_NOTE : false;
+  const seen = { problem: problemOf(finding.finding, store.getRunReport(user.id, finding.finding.lastSeenRunId)), githubWebUrl: services.config.github.webBaseUrl };
+  const checkFix = { project, requestToken: newRequestToken(), problem: failure?.checkFix ?? null };
+  return sendHtml(reply, renderFinding(pageContext(services, request), finding, warning, findingEventWarnings(store, user.id, finding), seen, checkFix, failure?.dismissal ?? null), failure?.status);
 }
 
 interface Export {
@@ -561,23 +596,29 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
     return sendMarkdown(reply, projectExport(services, user.id, params(request)['projectId']));
   });
 
-  /** A finding's page. `problem`: why the fix was not checked, after the button was pressed. */
-  function sendFindingPage(request: FastifyRequest, reply: FastifyReply, userId: string, findingId: string, problem: { status: number; text: string } | null = null) {
-    const finding = store.getFinding(userId, findingId);
-    if (!finding) throw new NotFoundError();
-    const project = ownedProject(services, userId, finding.finding.projectId);
-    const resolver = resolverOf(finding);
-    const report = resolver !== null ? store.getRunReport(userId, resolver) : null;
-    const weak = resolver !== null ? weakResultForEvent(finding, report, dispositionOf(finding, resolver)?.event ?? null) : null;
-    const warning = weak === 'ambiguous' ? AMBIGUOUS_RESULT_NOTE : weak ? WEAK_RESULT_NOTE : false;
-    const seen = { problem: problemOf(finding.finding, store.getRunReport(userId, finding.finding.lastSeenRunId)), githubWebUrl: services.config.github.webBaseUrl };
-    const checkFix = { project, requestToken: newRequestToken(), problem: problem?.text ?? null };
-    return sendHtml(reply, renderFinding(pageContext(services, request), finding, warning, findingEventWarnings(store, userId, finding), seen, checkFix), problem?.status);
-  }
-
   app.get('/findings/:findingId', async (request, reply) => {
     const { user } = requireAuth(services, request);
-    return sendFindingPage(request, reply, user.id, idParam(params(request)['findingId'], 'fnd'));
+    return sendFindingPage(services, request, reply, user, idParam(params(request)['findingId'], 'fnd'));
+  });
+
+  app.post('/findings/:findingId/dismiss', async (request, reply) => {
+    const { user } = requirePost(services, request);
+    const { finding } = ownedFinding(services, user.id, idParam(params(request)['findingId'], 'fnd'));
+    try {
+      dismissFinding(store, user.id, finding.id, { reason: formField(request.body, 'reason'), note: formField(request.body, 'note') });
+    } catch (err) {
+      if (!(err instanceof ValidationError || err instanceof DismissalConflictError)) throw err;
+      const dismissal = { problem: err.message, reason: typedField(request.body, 'reason'), note: typedField(request.body, 'note') };
+      return sendFindingPage(services, request, reply, user, finding.id, { status: err instanceof DismissalConflictError ? 409 : 400, dismissal });
+    }
+    return reply.redirect(`/findings/${finding.id}`, 303);
+  });
+
+  app.post('/findings/:findingId/restore', async (request, reply) => {
+    const { user } = requirePost(services, request);
+    const { finding } = ownedFinding(services, user.id, idParam(params(request)['findingId'], 'fnd'));
+    restoreFinding(store, user.id, finding.id);
+    return reply.redirect(`/findings/${finding.id}`, 303);
   });
 
   app.post('/findings/:findingId/check-fix', async (request, reply) => {
@@ -589,7 +630,7 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
     } catch (err) {
       const known = reviewErrorMessage(err, 'on the project page');
       if (!known) throw err;
-      return sendFindingPage(request, reply, user.id, findingId, known);
+      return sendFindingPage(services, request, reply, user, findingId, { status: known.status, checkFix: known.text });
     }
   });
 

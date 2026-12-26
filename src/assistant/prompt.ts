@@ -1,6 +1,7 @@
 import { catalogTitle } from '../checks/catalog.ts';
 import type { ModelClient, Store } from '../core/ports.ts';
 import type { AssistantMessage, Project, ProjectNote, RunReport } from '../core/types.ts';
+import { isUnresolved, reasonLabel, setAside } from '../reviews/dismissal.ts';
 import { eventInvalidated } from '../reviews/history.ts';
 import { UNCONFIRMED_NOTE, shownOutcome, shownStatus } from './shown.ts';
 import type { SummaryLine } from './summary.ts';
@@ -15,6 +16,7 @@ export const RECORD_RULES = [
   "- Only the lab's checks decide pass or fail. Never declare anything passed, fixed or secure beyond what the records state.",
   '- A source-review flag is a suspicion, not an observed failure.',
   '- verification_required is unresolved: an earlier verification was withdrawn, not a new failure. Never claim that withdrawn verification established a fix, even if later evidence resolves the finding. Events marked invalidated are historical, unsupported claims.',
+  '- A finding with "markedNotAProblem" was set aside by the user. That is their judgement, not a result: do not count it as open, and never call it fixed or passed because of it.',
   '- skipped, unsupported, error, unconfirmed and failed runs are not passes.',
   '- Input-not-logged versions 1 and 2 could miss input in output, and version 3 could count a test entry that the app had rejected. Their historical passes and satisfied observations are unreliable, including in failed results; they do not establish success. Only what version 3 says of the sign-in password stands. Report the rest only with that limitation; retain violations.',
   '- A session-cookie satisfied observation without a confirmed session does not establish a fix. Report historical weak resolutions only with their specific warning, including when citing the finding alone.',
@@ -94,6 +96,7 @@ export function findingRecords(store: Store, userId: string, projectId: string) 
     const full = store.getFinding(userId, f.id);
     if (!full || full.finding.projectId !== projectId) return [];
     const { finding, events } = full;
+    const dismissal = setAside(finding);
     const resolverRuns = new Set([finding.resolvedRunId, ...events.filter((e) => e.type === 'verified_fixed').map((e) => e.runId)].filter((id): id is string => !!id));
     const weakResolutions = [...resolverRuns].flatMap((runId) => {
       const warning = weakResolution(full, store.getRunReport(userId, runId), runId);
@@ -108,6 +111,7 @@ export function findingRecords(store: Store, userId: string, projectId: string) 
         title: finding.title,
         severity: finding.severity,
         status: finding.status,
+        ...(dismissal ? { markedNotAProblem: { reason: reasonLabel(dismissal.reason), note: dismissal.note, at: dismissal.createdAt } } : {}),
         firstRunId: finding.firstRunId,
         lastSeenRunId: finding.lastSeenRunId,
         lastSeenCommit: finding.lastSeenCommitSha,
@@ -143,6 +147,11 @@ export interface BuiltPrompt {
 }
 
 export type FindingRecord = ReturnType<typeof findingRecords>[number];
+
+/** A finding that still asks for something: not resolved, and not set aside by the user. */
+export function needsAttention(f: Pick<FindingRecord, 'status' | 'markedNotAProblem'>): boolean {
+  return isUnresolved(f) && !f.markedNotAProblem;
+}
 
 /** Run and finding ids the question names: those records are sent first, or the model is not asked. */
 export const ASKED_ID = /(?<![A-Za-z0-9_])(?:run|fnd)_[0-9a-z]{8,40}(?![A-Za-z0-9_])/g;
@@ -245,10 +254,10 @@ export function buildAssistantPrompt(input: PromptInput, model: ModelClient): Bu
   input.changes.forEach((l, i) => add('changes', i, false, itemCost(l.text)));
   // Open findings come before runs: they are the project's current state, while older runs
   // are history (and were the first thing dropped before every section was budgeted).
-  allFindings.forEach((f, i) => !asked.has(f.id) && (f.status === 'open' || f.status === 'verification_required') && add('findings', i, false, itemCost(f)));
+  allFindings.forEach((f, i) => !asked.has(f.id) && needsAttention(f) && add('findings', i, false, itemCost(f)));
   for (let i = pairs.length - 1; i >= 0; i--) add('exchanges', i, false, pairs[i]!.reduce((n, m) => n + model.estimateTokens(m.content), 0));
   runRecords.forEach((r, i) => !asked.has(r.id) && add('runs', i, false, itemCost(r)));
-  allFindings.forEach((f, i) => !asked.has(f.id) && f.status !== 'open' && f.status !== 'verification_required' && add('findings', i, false, itemCost(f)));
+  allFindings.forEach((f, i) => !asked.has(f.id) && !needsAttention(f) && add('findings', i, false, itemCost(f)));
   for (let i = notes.length - 1; i >= 0; i--) add('notes', i, false, itemCost(notes[i]));
 
   for (const section of Object.keys(kept) as Section[]) kept[section].clear();

@@ -1,6 +1,9 @@
-import type { CheckKind, CheckOutcome, CommitRelation, FindingEvent, FindingEventType, FindingKind, FindingStatus, Location, RunState } from '../core/types.ts';
+import type { CheckKind, CheckOutcome, CommitRelation, FindingEvent, FindingEventType, FindingKind, FindingStatus, Location, Run, RunState } from '../core/types.ts';
 import type { ComparisonSideState, ObservationChange } from '../core/ports.ts';
 import { eventInvalidated } from '../reviews/history.ts';
+import { DISMISSED_LABEL } from '../reviews/dismissal.ts';
+import { verdictWords } from '../reviews/verdicts.ts';
+import type { VerdictCount } from '../reviews/verdicts.ts';
 import { html } from './html.ts';
 import type { SafeHtml } from './html.ts';
 
@@ -48,6 +51,15 @@ export function runStateBadge(state: RunState): SafeHtml {
   return html`<span class="badge ${cls}">${RUN_STATE_LABELS[state]}</span>`;
 }
 
+export const NO_VERDICT_LABEL = 'Finished, no verdict';
+
+/** The state of a run and, once it has finished, how many of its checks gave a verdict: "Finished" alone reads as if all did. */
+export function runResultBadge(run: Pick<Run, 'state'>, verdicts: VerdictCount | null | undefined): SafeHtml {
+  if (run.state !== 'complete' || !verdicts) return runStateBadge(run.state);
+  const badge = verdicts.given === 0 ? html`<span class="badge badge--noverdict">${NO_VERDICT_LABEL}</span>` : runStateBadge(run.state);
+  return html`${badge} <span class="muted">${verdictWords(verdicts)}</span>`;
+}
+
 export const CHECK_KIND_LABELS: Record<CheckKind, string> = {
   assertion: 'Assertion (runs the app)',
   source_review: 'Source review (reads the code)',
@@ -68,6 +80,11 @@ export const FINDING_STATUS_LABELS: Record<FindingStatus, string> = {
 export function findingStatusBadge(status: FindingStatus): SafeHtml {
   const cls = status === 'open' ? 'badge--fail' : status === 'verification_required' ? 'badge--noverdict' : status === 'verified_fixed' ? 'badge--pass' : 'badge--neutral';
   return html`<span class="badge ${cls}">${FINDING_STATUS_LABELS[status]}</span>`;
+}
+
+/** The owner's own mark on a finding. Never styled as a success: it is no result. */
+export function dismissedBadge(): SafeHtml {
+  return html`<span class="badge badge--neutral">${DISMISSED_LABEL}</span>`;
 }
 
 export const FINDING_EVENT_LABELS: Record<FindingEventType, string> = {

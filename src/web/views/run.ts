@@ -5,8 +5,10 @@ import type { CheckResultWithObservations, EvidenceRecord, FindingWithEvents, Mo
 import { AMBIGUOUS_RESULT_NOTE, WEAK_RESULT_NOTE, dispositionOf, weakResultForEvent } from '../../reviews/disposition.ts';
 import { RESOLVED_EVENTS } from '../../reviews/history.ts';
 import { labWaitNotes } from '../../reviews/lab-wait.ts';
-import { whyUnproven } from '../../reviews/ledger.ts';
+import { isProblemObservation, whyUnproven } from '../../reviews/ledger.ts';
 import { observationReliability, resultReliability, UNCONFIRMED_SESSION_WARNING } from '../../reviews/reliability.ts';
+import { clause, outcomeWords } from '../../reviews/text.ts';
+import { countVerdicts, givesVerdict, verdictWords } from '../../reviews/verdicts.ts';
 import { countedCalls, modelTotalsLine, modelUsageNotes, noAnswerLine, noModelUsageLine } from '../../reviews/model-use.ts';
 import { html, jsonBlock } from '../html.ts';
 import type { SafeHtml } from '../html.ts';
@@ -16,13 +18,14 @@ import {
   findingEventLabel,
   INCOMPLETE_LABEL,
   describeLocation,
+  dismissedBadge,
   formatCount,
   formatDuration,
   formatShare,
   formatTime,
   noResultBadge,
   outcomeBadge,
-  runStateBadge,
+  runResultBadge,
 } from '../labels.ts';
 import { layout, notice } from '../layout.ts';
 import type { PageContext } from '../layout.ts';
@@ -91,9 +94,10 @@ export function evidenceBlock(e: EvidenceRecord, checkVersion: string): SafeHtml
 }
 
 /** `unproven`: why a satisfied item is not counted as evidence (see whyUnproven); null when it is. */
-export function observationBlock(o: ObservationWithEvidence, checkVersion: string, legacyInput = false, unconfirmedSession = false, unproven: string | null = null): SafeHtml {
+export function observationBlock(o: ObservationWithEvidence, checkVersion: string, legacyInput = false, unconfirmedSession = false, unproven: string | null = null, marked: SafeHtml | null = null): SafeHtml {
   return html`<div class="observation observation--${o.status}">
     <h4>${o.title}</h4>
+    ${marked}
     ${legacyInput && o.status === 'satisfied' ? html`<p class="notice notice--warning">Unreliable negative evidence: this historical satisfied observation cannot establish that input ${checkVersion === '3' ? 'the app processes stays out of the captured output' : 'was absent from captured output'}.</p>` : ''}
     ${unconfirmedSession ? html`<p class="notice notice--warning">${UNCONFIRMED_SESSION_WARNING}</p>` : ''}
     <dl class="facts">
@@ -119,7 +123,14 @@ const LEGACY_INPUT_NOTE = {
     'Input-logging check version 3 has unreliable negative evidence for form fields: it could count a test entry that the app had rejected, for example with the form shown again. Its passes and satisfied form fields cannot establish that input the app processes stays out of the captured output. What it says of the synthetic password does not depend on that.',
 };
 
-function checkBlock(title: string, kindLabel: string, result: CheckResultWithObservations | null, finished: boolean): SafeHtml {
+/** Said with a problem the run reported when its owner has the finding marked as not a problem. */
+function markedNote(findings: FindingWithEvents[], result: CheckResultWithObservations, o: ObservationWithEvidence): SafeHtml {
+  const marked = findings.find(({ finding }) => finding.checkId === result.checkId && finding.key === o.key && finding.dismissal)?.finding;
+  if (!marked || !isProblemObservation(o)) return html``;
+  return html`<p>${dismissedBadge()} <a href="/findings/${marked.id}">You marked this finding as not a problem</a></p>`;
+}
+
+function checkBlock(title: string, kindLabel: string, result: CheckResultWithObservations | null, finished: boolean, findings: FindingWithEvents[]): SafeHtml {
   if (!result) {
     return html`<article class="card check">
       <h3>${title}</h3>
@@ -139,7 +150,7 @@ function checkBlock(title: string, kindLabel: string, result: CheckResultWithObs
         : html`<p class="muted">${INPUT_MARKER_NOTE}</p>`
       : ''}
     ${result.reason ? html`<p><strong>Reason:</strong> ${result.reason}</p>` : ''}
-    ${result.observations.map((o) => observationBlock(o, result.checkVersion, isLegacyInputResult(result) && whyVersionUnproven(result.checkVersion, o.key) !== null, result.checkId !== CHECK_INPUT_NOT_LOGGED.id && !observationReliability(result, o).reliable, whyUnproven(result, o)))}
+    ${result.observations.map((o) => observationBlock(o, result.checkVersion, isLegacyInputResult(result) && whyVersionUnproven(result.checkVersion, o.key) !== null, result.checkId !== CHECK_INPUT_NOT_LOGGED.id && !observationReliability(result, o).reliable, whyUnproven(result, o), markedNote(findings, result, o)))}
   </article>`;
 }
 
@@ -213,22 +224,56 @@ function changeItem(record: FindingWithEvents, report: RunReport): SafeHtml {
   const by = finding.resolvedRunId !== null && finding.resolvedRunId !== runId ? html`, by <a href="/runs/${finding.resolvedRunId}">another run</a>` : '';
   return html`<li><a href="/findings/${finding.id}">${finding.title}</a>: ${
     event ? `${findingEventLabel(event, record.events)}. ${event.detail}` : `${FINDING_STATUS_LABELS[finding.status]}. The records name this run as the one that settled it, but not when.`
-  } ${(disposition.kind === 'settled' || disposition.kind === 'settled_before') ? warning(event) : ''}<span class="muted">${event ? `Recorded ${formatTime(event.createdAt)}. ` : ''}State now: ${FINDING_STATUS_LABELS[finding.status]}${by}.</span>${
+  } ${(disposition.kind === 'settled' || disposition.kind === 'settled_before') ? warning(event) : ''}<span class="muted">${event ? `Recorded ${formatTime(event.createdAt)}. ` : ''}State now: ${FINDING_STATUS_LABELS[finding.status]}${by}${finding.dismissal ? ', marked by you as not a problem' : ''}.</span>${
     earlier.length ? html` <span class="muted">Recorded before that: ${earlier.map((e) => `${formatTime(e.createdAt)}, ${findingEventLabel(e, record.events)}${RESOLVED_EVENTS.has(e.type) && warning(e) ? `. ${warning(e)}` : ''}`).join('; ')}.</span>` : ''
   }</li>`;
+}
+
+/** Why a check of a finished run says nothing about the commit, to follow its title. */
+function whyNoVerdict(result: CheckResultWithObservations | null): string {
+  if (!result) return 'has no result, although the run finished.';
+  // A pass that does not count: its warning stands with the check.
+  if (result.outcome === 'pass') return 'passed, but this version of the check could pass without proving it.';
+  return `${outcomeWords(result.outcome)}${result.reason ? `: ${clause(result.reason)}` : ''}.`;
+}
+
+/**
+ * What a finished run found out, before anything else on its page: a run finishes just the same
+ * when every check was skipped or could not run.
+ */
+function resultNotice({ run, checks }: RunReport): SafeHtml {
+  const verdicts = countVerdicts(run, checks);
+  const rows = run.checksRequested.map((ref) => ({ ref, result: checks.find((c) => c.checkId === ref.id && c.checkVersion === ref.version) ?? null }));
+  const silent = rows.filter(({ result }) => !result || !givesVerdict(result));
+  const problems = rows.flatMap(({ result }) => (result && givesVerdict(result) ? result.observations.filter(isProblemObservation) : [])).length;
+  const found =
+    verdicts.given === 0
+      ? 'This review says nothing about whether the commit has bugs.'
+      : problems > 0
+        ? `${verdicts.given === 1 ? 'It' : 'They'} reported ${problems} ${problems === 1 ? 'problem' : 'problems'} on this commit.`
+        : `${verdicts.given === 1 ? 'It' : 'They'} reported no problem on this commit. That is not proof that there are none.`;
+  return notice(
+    silent.length > 0 ? 'warning' : 'info',
+    html`<p><strong>${verdictWords(verdicts)}.</strong> ${found}</p>
+      ${silent.length > 0
+        ? html`<p>${verdicts.given === 0 ? 'Why:' : 'Nothing is known from the others:'}</p>
+          <ul>${silent.map(({ ref, result }) => html`<li><strong>${findCatalogEntry(ref)?.title ?? catalogTitle(ref.id)}</strong> ${whyNoVerdict(result)}</li>`)}</ul>`
+        : ''}`,
+  );
 }
 
 export function renderRun(ctx: PageContext, view: RunView): string {
   const { run, project, checks } = view.report;
   const active = run.state === 'queued' || run.state === 'running';
   const finished = !active;
+  const verdicts = countVerdicts(run, checks);
 
   const status = html`<dl class="facts">
     <dt>Repository</dt><dd><a href="/projects/${project.id}">${project.repoFullName}</a></dd>
     <dt>Commit</dt><dd><code>${run.commitSha}</code> ${run.commitSummary}</dd>
     <dt>Mode</dt><dd>${run.mode}</dd>
     <dt>Lab runner</dt><dd>${run.labRunner ?? 'not reported yet'}</dd>
-    <dt>State</dt><dd>${runStateBadge(run.state)}${run.progress && active ? html` ${run.progress.phase} (${run.progress.checks_done} of ${run.progress.checks_total} checks done)` : ''}</dd>
+    <dt>State</dt><dd>${runResultBadge(run, verdicts)}${run.progress && active ? html` ${run.progress.phase} (${run.progress.checks_done} of ${run.progress.checks_total} checks done)` : ''}</dd>
     ${run.attempt > 1 ? html`<dt>Attempt</dt><dd>${run.attempt}</dd>` : ''}
     <dt>Requested</dt><dd>${formatTime(run.createdAt)}</dd>
     ${run.finishedAt ? html`<dt>Finished</dt><dd>${formatTime(run.finishedAt)}</dd>` : ''}
@@ -249,7 +294,7 @@ export function renderRun(ctx: PageContext, view: RunView): string {
     // A retired version keeps the title of its check: the bare id (`input-not-logged`) says more than the check shows.
     const title = entry?.title ?? catalogTitle(ref.id);
     const kind = result?.kind ?? entry?.kind ?? 'assertion';
-    return checkBlock(title, CHECK_KIND_LABELS[kind], result, finished);
+    return checkBlock(title, CHECK_KIND_LABELS[kind], result, finished, view.events);
   });
 
   const events = view.events.length
@@ -265,6 +310,7 @@ export function renderRun(ctx: PageContext, view: RunView): string {
       ${view.syncFailed ? notice('warning', 'The latest status could not be fetched from the lab. Showing the stored run.') : ''}
       ${labWaitNotes(run, formatTime).map((note) => notice('warning', note))}
       ${failure}
+      ${run.state === 'complete' ? resultNotice(view.report) : ''}
       <section class="card">${status}</section>
       ${modelSection(run, view.syncFailed || Boolean(run.labUnreachableSince ?? run.labJobMissingSince))}
       <h2>Checks</h2>

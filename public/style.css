@@ -377,6 +377,8 @@ h1, h2, h3, h4, h5 { line-height: 1.25; margin: 0 0 0.5rem; }
   margin-top: 0.25rem;
   font: inherit;
 }
+#not-a-problem summary { cursor: pointer; color: var(--color-link); }
+.dismiss-form { margin-top: 0.75rem; }
 .checks { border: 1px solid var(--color-border); border-radius: var(--radius); margin: 0 0 0.75rem; }
 .checks[aria-busy="true"] { opacity: 0.6; }
 .check-summary { margin: 0.25rem 0 0.75rem; }

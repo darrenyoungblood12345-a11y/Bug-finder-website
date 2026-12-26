@@ -1,5 +1,6 @@
 import { catalogTitle } from '../../checks/catalog.ts';
 import type { Finding, Project } from '../../core/types.ts';
+import { isUnresolved } from '../../reviews/dismissal.ts';
 import { html } from '../html.ts';
 import type { SafeHtml } from '../html.ts';
 import { csrfField, notice } from '../layout.ts';
@@ -12,10 +13,10 @@ export interface CheckFixView {
   problem: string | null;
 }
 
-/** The button that runs a finding's check again on the newest commit. Nothing for a finding that is resolved. */
+/** The button that runs a finding's check again on the newest commit. Nothing for a finding that is resolved, or marked as not a problem. */
 export function checkFixSection(ctx: PageContext, finding: Finding, view: CheckFixView): SafeHtml {
   const problem = view.problem === null ? '' : notice('error', view.problem);
-  if (finding.status !== 'open' && finding.status !== 'verification_required') return html`${problem}`;
+  if (!isUnresolved(finding) || finding.dismissal) return html`${problem}`;
   const { project } = view;
   const body =
     project.accessState === 'revoked'

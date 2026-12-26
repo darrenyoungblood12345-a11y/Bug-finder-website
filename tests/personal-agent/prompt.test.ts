@@ -128,7 +128,7 @@ describe('the personal prompt', () => {
     const { w } = unevenWorld();
     w.store.addPersonalAgentMessage({ userId: w.alice.id, chatId: chatIn(w.store, w.alice.id), role: 'user', content: 'earlier-question', citations: [], source: 'user', turnId: 't1' });
     w.store.addPersonalAgentMessage({ userId: w.alice.id, chatId: chatIn(w.store, w.alice.id), role: 'assistant', content: 'earlier-answer', citations: [], source: 'agent', turnId: 't1' });
-    const { agent, personal } = answering(w, () => 'ok', budgetOf(13_000));
+    const { agent, personal } = answering(w, () => 'ok', budgetOf(13_100));
     await personal.ask(w.alice, 'And now?');
     const request = agent.requests[0]!;
     expect(request.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'user']);
