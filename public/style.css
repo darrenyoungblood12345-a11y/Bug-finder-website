@@ -368,6 +368,9 @@ h1, h2, h3, h4, h5 { line-height: 1.25; margin: 0 0 0.5rem; }
   align-items: flex-end;
   gap: 0.75rem;
 }
+/* A choice with a long commit title is cut off by the box, and does not make the page wider. */
+.form-row label { max-width: 100%; }
+.form-row select { max-width: 100%; }
 .field { display: block; margin-bottom: 0.75rem; }
 
 .field select,

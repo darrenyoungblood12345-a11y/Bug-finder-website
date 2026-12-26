@@ -75,8 +75,8 @@ export function chosenCommit(commits: CommitListState, selection: ReviewSelectio
 export const LAB_OFFLINE_TEXT = 'The lab is offline. Reports stay readable; new reviews cannot start until it is back.';
 export const REVOKED_TEXT = 'Access to this repository was revoked or could not be confirmed. Earlier reports stay readable. Reinstall the GitHub App on this repository or ask the operator to approve it, then recheck access.';
 
-function findingRows(findings: Finding[]): SafeHtml {
-  return html`<table class="table">
+function findingRows(label: string, findings: Finding[]): SafeHtml {
+  return html`<div class="table-scroll" role="region" aria-label="${label}" tabindex="0"><table class="table">
     <thead><tr><th>Finding</th><th>Kind</th><th>Check</th><th>Severity</th><th>Status</th></tr></thead>
     <tbody>
       ${findings.map(
@@ -89,7 +89,7 @@ function findingRows(findings: Finding[]): SafeHtml {
         </tr>`,
       )}
     </tbody>
-  </table>`;
+  </table></div>`;
 }
 
 /** Reviews of every project count towards the limit, so they are listed here whatever project they are of. */
@@ -270,16 +270,16 @@ export function renderProject(ctx: PageContext, view: ProjectView): string {
       <section class="card">
         <h2>Verification required (${needsVerification.length})</h2>
         <p>A prior verification was withdrawn; this does not mean a new failure was observed.</p>
-        ${needsVerification.length ? findingRows(needsVerification) : html`<p class="muted">No findings require verification.</p>`}
+        ${needsVerification.length ? findingRows('Findings that require verification', needsVerification) : html`<p class="muted">No findings require verification.</p>`}
       </section>
       <section class="card">
         <h2>Open findings</h2>
-        ${open.length ? findingRows(open) : html`<p class="muted">No open findings.${caveat ? ` ${caveat}` : ''}</p>`}
+        ${open.length ? findingRows('Open findings', open) : html`<p class="muted">No open findings.${caveat ? ` ${caveat}` : ''}</p>`}
       </section>
       ${setAsideSection(view.findings)}
       <section class="card">
         <h2>Resolved findings</h2>
-        ${resolved.length ? findingRows(resolved) : html`<p class="muted">No resolved findings.</p>`}
+        ${resolved.length ? findingRows('Resolved findings', resolved) : html`<p class="muted">No resolved findings.</p>`}
       </section>
       <section class="card">
         <h2>Runs</h2>
