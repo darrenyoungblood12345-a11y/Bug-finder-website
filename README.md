@@ -168,6 +168,7 @@ browser ── website (src/server.ts) ──────────── GitH
               │  SQLite store, sessions, findings, assistant
               │  job contract v1 over HTTP, shared secret
            lab worker (src/lab/worker-main.ts) ── Docker (no network, read-only, limits)
+              │                             └──── npm registry (locked packages, only downloads)
               │
            local model (optional, OpenAI-compatible, your own hardware)
               ▲
@@ -462,8 +463,37 @@ Results of version 1 to 3 jobs that finish after the website was updated are sti
 their own version and with its limits. For disposable demo data, a fresh `DATA_DIR` and new
 reviews are simpler; that does not delete the old data.
 
-Supported stack for the assertions: `node-server-js@1`, a `server.js` at the repository root
-with no dependencies to install. Anything else is reported as unsupported.
+Supported stack for the assertions: `node-server-js@1`, a `server.js` at the repository root.
+An app with dependencies, such as an Express app, also needs a `package-lock.json` (see below).
+Anything else is reported as unsupported.
+
+### Apps with dependencies
+
+The lab worker installs the packages of an app itself. It never runs npm, git or a script of the
+repository or of a package:
+
+- It reads `package-lock.json` (or `npm-shrinkwrap.json`) at the repository root as data, in the
+  format of npm 7 or later, and takes what an app needs in production on Linux.
+- It downloads exactly the files that the lock file names, from `https://registry.npmjs.org` and
+  nowhere else, follows no redirect, and uses a file only when it has the SHA-256, SHA-384 or
+  SHA-512 hash that the lock file gives.
+- It unpacks them as it unpacks a snapshot (regular files and directories only, nothing outside
+  the package's own directory) next to a copy of the source, and mounts that copy read-only in the
+  app's container. Code of a package runs there for the first time, when the app loads it: without
+  a network, and with the same limits as the app.
+
+These end as **Unsupported**, with the reason: no lock file, a lock file that does not match
+`package.json`, a lock file of yarn, pnpm or bun, workspaces, and packages from git, a local
+folder or another registry. So do more than 1,500 packages, 25 MB for one download, 200 MB for all
+of them, and 500 MB or 60,000 files unpacked. A download that fails, or has another hash, ends as
+**Error**. The source reviews run in all of these cases, and do not read the packages.
+
+Install scripts do not run, so a package that compiles or downloads something in one works only
+when it also ships what it needs ready-made. When an app with such packages does not start, the
+result names them. The packages are downloaded again for each review, and the names of those it
+needs reach the npm registry, also for a private repository. `LAB_INSTALL_DEPENDENCIES=false`
+on the worker turns all of this off: apps with dependencies are then unsupported. Fixture mode
+never installs packages.
 
 ### Declaring inputs: `bugfinder.json`
 
@@ -785,6 +815,7 @@ Every value in `.env.example` is a placeholder.
 | `LAB_JOBS_DIR`, `LAB_WORK_DIR` | worker | Job records and scratch space |
 | `LAB_MAX_ATTEMPTS` | worker | How often a job may be started in all, when the worker keeps being stopped in the middle of it. Default 2 |
 | `LAB_JOB_TIMEOUT_MS` | worker | Time limit of a whole job, shared by its checks. Default 900,000 (15 minutes). Much less than that leaves slow models or apps without a verdict |
+| `LAB_INSTALL_DEPENDENCIES` | worker | Whether apps with dependencies are started, with packages the worker downloads from the npm registry. Default `true`; see "Apps with dependencies" |
 | `LAB_DOCKER_BIN`, `LAB_RUNTIME_IMAGE` | worker | Docker command and the image apps run in |
 | `LAB_APP_MEMORY`, `LAB_APP_CPUS`, `LAB_APP_PIDS`, `LAB_APP_STARTUP_TIMEOUT_MS` | worker | Limits for the app under test |
 | `MODEL_BASE_URL`, `MODEL_API_KEY`, `MODEL_NAME` | both | Optional local model, OpenAI-compatible, ending in `/v1` |
@@ -832,6 +863,10 @@ Every value in `.env.example` is a placeholder.
   engine the worker refuses checks that start the app. Container logs use Docker's `local`
   driver with a size limit (at most 64 MB per container, removed with it). Repository content
   and model output are treated as data and are escaped wherever they are shown.
+- The packages of an app are chosen by its repository, so the worker treats them as it treats the
+  repository: it runs nothing of them outside the app's container. The worker itself, which can
+  use Docker, does the downloading and unpacking. The repository can only choose which files
+  of the npm registry it asks for, never another address.
 - Evidence is redacted before it is stored, and each record says what was removed. App output
   (a startup log tail, logged lines) and source lines kept by a check go through one shared
   redactor (`src/lab/redact.ts`) that removes values after secret-like names, credentials in
@@ -895,7 +930,8 @@ Every value in `.env.example` is a placeholder.
   at its next start after a crash. Archives from earlier versions and unfinished downloads
   (`.download-*.part`) stay in `SNAPSHOT_DIR`: another website may be using them. Delete them by
   hand while no website that uses the directory has a review waiting or running.
-- Only one application stack is supported by the assertion checks.
+- Only one application stack is supported by the assertion checks. An app must start with
+  `node server.js`: a start script, a build step or another entry file is not used.
 - The session-cookie check gives a verdict only when the page the sign-in leads to (its
   redirect target, else `/`) accepts the request with the sign-in's cookies and turns it away
   without them. An app that signs in without such a page gets no verdict, and neither does one

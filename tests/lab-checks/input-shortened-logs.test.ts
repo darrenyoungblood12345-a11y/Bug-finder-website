@@ -194,7 +194,7 @@ describe('regression: a text of a word or two', () => {
     try {
       writeFileSync(path.join(dir, 'server.js'), '');
       writeFileSync(path.join(dir, 'bugfinder.json'), JSON.stringify({ version: 1, ...MANIFEST }));
-      const planned = await planInputLogging(dir, fakeWriters(['m'], () => 'ok').writers, new AbortController().signal, 0);
+      const planned = await planInputLogging(dir, async () => ({ ready: true, dir, scriptsNotRun: [] }), fakeWriters(['m'], () => 'ok').writers, new AbortController().signal, 0);
       if (!('plan' in planned)) throw new Error(planned.result.reason ?? '');
       expect(planned.plan.submissions[0]!.fields.title).toMatch(/^bfm-[0-9a-f]{8} ok ref bfm-[0-9a-f]{16}$/);
     } finally {
