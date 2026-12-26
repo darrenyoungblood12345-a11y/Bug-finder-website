@@ -3,6 +3,7 @@ import { entryNotFoundWords, whyVersionUnproven } from '../../checks/input-evide
 import { shownEvidence } from '../../reviews/shown-evidence.ts';
 import type { CheckResultWithObservations, EvidenceRecord, FindingWithEvents, ModelUsage, ObservationWithEvidence, Run, RunReport } from '../../core/types.ts';
 import { AMBIGUOUS_RESULT_NOTE, WEAK_RESULT_NOTE, dispositionOf, weakResultForEvent } from '../../reviews/disposition.ts';
+import { isCancelling, wasCancelled } from '../../reviews/cancelled.ts';
 import { RESOLVED_EVENTS } from '../../reviews/history.ts';
 import { labWaitNotes } from '../../reviews/lab-wait.ts';
 import { isProblemObservation, whyUnproven } from '../../reviews/ledger.ts';
@@ -13,6 +14,7 @@ import { countedCalls, modelTotalsLine, modelUsageNotes, noAnswerLine, noModelUs
 import { html, jsonBlock } from '../html.ts';
 import type { SafeHtml } from '../html.ts';
 import {
+  CANCELLED_LABEL,
   CHECK_KIND_LABELS,
   FINDING_STATUS_LABELS,
   findingEventLabel,
@@ -25,9 +27,10 @@ import {
   formatTime,
   noResultBadge,
   outcomeBadge,
+  placeInLine,
   runResultBadge,
 } from '../labels.ts';
-import { layout, notice } from '../layout.ts';
+import { cancelReviewForm, layout, notice } from '../layout.ts';
 import type { PageContext } from '../layout.ts';
 
 export interface RunView {
@@ -266,6 +269,8 @@ export function renderRun(ctx: PageContext, view: RunView): string {
   const { run, project, checks } = view.report;
   const active = run.state === 'queued' || run.state === 'running';
   const finished = !active;
+  const cancelled = wasCancelled(run);
+  const place = placeInLine(run);
   const verdicts = countVerdicts(run, checks);
 
   const status = html`<dl class="facts">
@@ -274,6 +279,7 @@ export function renderRun(ctx: PageContext, view: RunView): string {
     <dt>Mode</dt><dd>${run.mode}</dd>
     <dt>Lab runner</dt><dd>${run.labRunner ?? 'not reported yet'}</dd>
     <dt>State</dt><dd>${runResultBadge(run, verdicts)}${run.progress && active ? html` ${run.progress.phase} (${run.progress.checks_done} of ${run.progress.checks_total} checks done)` : ''}</dd>
+    ${place === null ? '' : html`<dt>Place in line</dt><dd>${place}. <span class="muted">The lab runs one review at a time, for everyone on this site.</span></dd>`}
     ${run.attempt > 1 ? html`<dt>Attempt</dt><dd>${run.attempt}</dd>` : ''}
     <dt>Requested</dt><dd>${formatTime(run.createdAt)}</dd>
     ${run.finishedAt ? html`<dt>Finished</dt><dd>${formatTime(run.finishedAt)}</dd>` : ''}
@@ -281,9 +287,9 @@ export function renderRun(ctx: PageContext, view: RunView): string {
 
   const failure =
     run.state === 'failed'
-      ? html`<div class="notice notice--error" role="alert">
-          <p><strong>${INCOMPLETE_LABEL}</strong></p>
-          ${run.failure ? html`<p>${run.failure.code}: ${run.failure.message}</p>` : ''}
+      ? html`<div class="notice notice--${cancelled ? 'info' : 'error'}" role="${cancelled ? 'status' : 'alert'}">
+          <p><strong>${cancelled ? CANCELLED_LABEL : INCOMPLETE_LABEL}</strong></p>
+          ${run.failure && !cancelled ? html`<p>${run.failure.code}: ${run.failure.message}</p>` : ''}
           <p>Nothing in this run counts as a pass, and nothing here is evidence of a fix.</p>
         </div>`
       : '';
@@ -306,7 +312,9 @@ export function renderRun(ctx: PageContext, view: RunView): string {
     title: `Run on ${run.commitSha.slice(0, 7)}`,
     refreshSeconds: active ? 3 : undefined,
     body: html`<h1>Review of ${project.repoFullName}</h1>
-      <p><a class="button" href="/runs/${run.id}/export">Export report</a></p>
+      <p><a class="button" href="/runs/${run.id}/export">Export report</a>${active && !isCancelling(run) ? html` ${cancelReviewForm(ctx, run.id)}` : ''}</p>
+      ${isCancelling(run) ? notice('info', 'This review is being cancelled. It ends as soon as the lab has stopped it.') : ''}
+      ${run.state === 'complete' && run.cancelRequestedAt ? notice('info', 'This review was finished before it could be cancelled, so its results are here.') : ''}
       ${view.syncFailed ? notice('warning', 'The latest status could not be fetched from the lab. Showing the stored run.') : ''}
       ${labWaitNotes(run, formatTime).map((note) => notice('warning', note))}
       ${failure}

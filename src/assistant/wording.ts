@@ -2,6 +2,7 @@ import { catalogTitle, findCatalogEntry } from '../checks/catalog.ts';
 import type { CheckComparison } from '../core/ports.ts';
 import type { CheckOutcome, CommitRelation, Run } from '../core/types.ts';
 import { NON_VERDICT_OUTCOMES } from '../lab/contract.ts';
+import { wasCancelled } from '../reviews/cancelled.ts';
 import type { Unconfirmed } from './shown.ts';
 
 export function shortSha(sha: string): string {
@@ -55,6 +56,7 @@ export function describeRunState(run: Run): string {
     case 'running':
       return 'is still running, so its results are not in yet';
     case 'failed':
+      if (wasCancelled(run)) return 'was cancelled before it finished and produced no results; a cancelled run is not a pass';
       return `failed${run.failure ? ` (${run.failure.code}: ${run.failure.message})` : ''} and produced no results; a failed run is not a pass`;
     default:
       return 'completed';

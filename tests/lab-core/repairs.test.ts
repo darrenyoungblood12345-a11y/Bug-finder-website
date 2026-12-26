@@ -44,6 +44,7 @@ function flakyStore(shouldThrow: (job: StoredJob) => boolean): JobStore & { inne
     list: inner.list,
     get: inner.get,
     getByIdempotencyKey: inner.getByIdempotencyKey,
+    countQueuedBefore: inner.countQueuedBefore,
     nextSeq: inner.nextSeq,
     save(job) {
       if (shouldThrow(job)) throw new Error('disk full (simulated)');

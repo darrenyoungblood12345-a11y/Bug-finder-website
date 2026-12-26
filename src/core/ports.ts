@@ -73,7 +73,7 @@ export interface NewRun {
 
 /** Fields the review service may change on a run after it is created. */
 export type RunPatch = Partial<
-  Pick<Run, 'labJobId' | 'state' | 'attempt' | 'progress' | 'failure' | 'labRunner' | 'labWorkerId' | 'labUnreachableSince' | 'labJobMissingSince' | 'reconciled' | 'startedAt' | 'finishedAt' | 'modelUsage'>
+  Pick<Run, 'labJobId' | 'state' | 'attempt' | 'progress' | 'failure' | 'labRunner' | 'labWorkerId' | 'labUnreachableSince' | 'labJobMissingSince' | 'cancelRequestedAt' | 'jobsAhead' | 'reconciled' | 'startedAt' | 'finishedAt' | 'modelUsage'>
 >;
 
 export interface NewFinding {
@@ -264,6 +264,8 @@ export interface Store {
   getPreviousRun(userId: string, runId: string): Run | null;
   /** System use (poller): every run that is queued or running, oldest first. */
   listActiveRuns(): Run[];
+  /** The user's queued and running runs of one mode, over all of their projects, oldest first. */
+  listUserActiveRuns(userId: string, mode: Mode): Run[];
   /** System use. */
   getRunUnscoped(runId: string): Run | null;
   /** System use: the job request recorded with the run, or null for runs recorded before requests were kept. */
@@ -476,6 +478,8 @@ export interface ReviewModelUse extends Pick<Run, 'state' | 'attempt' | 'checksR
   /** The time it counts under: when it finished, else started, else was asked for. */
   at: string;
   failureCode: string | null;
+  /** Whether the lab reported a start of it. */
+  started: boolean;
   /** Empty when the lab reported that no model was asked. Null when it reported nothing. `unreadable` when what is stored cannot be read. */
   usage: ModelUsage[] | null | 'unreadable';
 }
@@ -629,6 +633,13 @@ export interface LabAdapter {
   submit(request: JobRequestV1): Promise<JobAcceptedV1>;
   /** Returns null when the lab does not know the job. Throws LabUnavailableError when unreachable. */
   status(jobId: string): Promise<JobStatusV1 | null>;
+  /**
+   * Tells the lab to stop this job, and returns the job's status after that: still `running` until
+   * it has stopped, and unchanged when it was over already. Safe to repeat. Returns null when the
+   * lab does not know the job, or is from before jobs could be cancelled; `status` tells which.
+   * Throws like `status`.
+   */
+  cancel(jobId: string): Promise<JobStatusV1 | null>;
 }
 
 // =======================================================================================
@@ -888,7 +899,7 @@ export interface ReviewService {
    * Starts a review. In order: check the project is the user's (NotFoundError), validate
    * the input against the catalog (ValidationError), return the existing run for a
    * repeated requestToken with the same commit and checks (a different selection is a
-   * ValidationError), recheck access (AccessRevokedError), resolve the commit
+   * ValidationError), check the user's limit (ReviewLimitError, nothing recorded), recheck access (AccessRevokedError), resolve the commit
    * (ValidationError if unknown), check the lab is online (LabUnavailableError, nothing
    * recorded) and offers every chosen check (ValidationError, nothing recorded), prepare the
    * snapshot, record the run with its exact job request, submit the
@@ -912,6 +923,15 @@ export interface ReviewService {
    * when no other site can be running on the database.
    */
   recover?(): void;
+  /**
+   * Cancels a review. That is recorded first and then told to the lab, by every sync until the lab
+   * has stopped the job, so it holds through a restart and while the lab cannot be reached. Returns
+   * the run as it is after the first try: cancelled, still active, or finished if the lab was
+   * faster. A review that is over is returned unchanged. Null if it is not theirs.
+   */
+  cancelReview(userId: string, runId: string): Promise<Run | null>;
+  /** The user's reviews that wait or run, over all of their projects, oldest first, and how many they may have. */
+  activeReviews(userId: string): { runs: Run[]; limit: number };
   /** Polls the lab once for this run and updates records and findings. Owner-scoped: null if not theirs. */
   syncRun(userId: string, runId: string): Promise<Run | null>;
   /** One poller tick: syncs every active run. Never throws. */

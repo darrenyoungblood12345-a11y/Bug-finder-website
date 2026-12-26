@@ -17,6 +17,7 @@ describe('starting a review with a worker on another release', () => {
       },
       submit: (request) => lab.submit(request),
       status: (jobId) => lab.status(jobId),
+      cancel: (jobId) => lab.cancel(jobId),
     };
     return { w, lab, reviews: service(w, adapter) };
   }

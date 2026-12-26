@@ -83,6 +83,7 @@ const lab: LabAdapter = {
     throw new Error('not used');
   },
   status: async () => null,
+  cancel: async () => null,
 };
 const live = (dir: string): AppConfig => ({ ...liveConfig(dir), hermes: hermesConfig() });
 

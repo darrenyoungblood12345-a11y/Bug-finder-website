@@ -95,12 +95,14 @@ export function fakeGitHub(): FakeGitHub {
 // Scripted lab
 // ---------------------------------------------------------------------------------------
 
-export type Script = { kind: 'status'; state: 'queued' | 'running' } | { kind: 'complete'; results: CheckResultV1[] } | { kind: 'failed'; failure: JobFailureInfo } | { kind: 'null' } | { kind: 'unreachable' } | { kind: 'mismatch'; results: CheckResultV1[] };
+export type Script = { kind: 'status'; state: 'queued' | 'running' } | { kind: 'complete'; results: CheckResultV1[] } | { kind: 'failed'; failure: JobFailureInfo; neverStarted?: boolean } | { kind: 'null' } | { kind: 'unreachable' } | { kind: 'mismatch'; results: CheckResultV1[] };
 
 export interface ScriptedLab extends LabAdapter {
   requests: JobRequestV1[];
   submits: number;
   statusCalls: number;
+  /** The jobs the lab was told to cancel, one entry per call. A waiting job ends at once, as in the real lab; a running one goes by its script. */
+  cancels: string[];
   offline: boolean;
   /** What the next status call for each job returns. Defaults to "complete" with the queued results. */
   script: Map<string, Script>;
@@ -117,6 +119,7 @@ export function scriptedLab(): ScriptedLab {
     requests: [],
     submits: 0,
     statusCalls: 0,
+    cancels: [],
     offline: false,
     script: new Map(),
     nextResults: null,
@@ -168,12 +171,19 @@ export function scriptedLab(): ScriptedLab {
         return { ...base, state: script.state, started_at: script.state === 'running' ? '2026-12-19T12:00:01.000Z' : null, progress: { phase: script.state, checks_done: 0, checks_total: request.checks.length } };
       }
       const finished = { started_at: '2026-12-19T12:00:01.000Z', finished_at: '2026-12-19T12:00:05.000Z' };
-      if (script.kind === 'failed') return { ...base, ...finished, state: 'failed', attempt: 2, failure: script.failure };
+      if (script.kind === 'failed') return { ...base, ...finished, state: 'failed', attempt: 2, failure: script.failure, ...(script.neverStarted ? { started_at: null } : {}) };
       const progress = { phase: 'done', checks_done: request.checks.length, checks_total: request.checks.length };
       if (script.kind === 'mismatch') {
         return { ...base, ...finished, progress, state: 'complete', results: script.results, source: { ...request.source, commit_sha: 'f'.repeat(40) } };
       }
       return { ...base, ...finished, progress, state: 'complete', results: script.results };
+    },
+    async cancel(jobId: string): Promise<JobStatusV1 | null> {
+      if (lab.offline) throw new LabUnavailableError();
+      lab.cancels.push(jobId);
+      const script = lab.script.get(jobId);
+      if (script?.kind === 'status' && script.state === 'queued') lab.script.set(jobId, { kind: 'failed', failure: { code: 'cancelled', message: 'Cancelled.' }, neverStarted: true });
+      return lab.status(jobId);
     },
   };
   return lab;

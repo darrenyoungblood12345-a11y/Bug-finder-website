@@ -93,6 +93,8 @@ const RUN_PATCH_KEYS = [
   'labWorkerId',
   'labUnreachableSince',
   'labJobMissingSince',
+  'cancelRequestedAt',
+  'jobsAhead',
   'reconciled',
   'startedAt',
   'finishedAt',
@@ -349,10 +351,11 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
        ORDER BY c.run_id, c.position, c.rowid`,
     ),
     listActiveRuns: db.prepare(`SELECT * FROM runs WHERE state IN ('queued', 'running') ORDER BY created_at, rowid`),
+    listUserActiveRuns: db.prepare(`SELECT * FROM runs WHERE user_id = ? AND mode = ? AND state IN ('queued', 'running') ORDER BY created_at, rowid`),
     updateRun: db.prepare(
       `UPDATE runs SET lab_job_id = @labJobId, state = @state, attempt = @attempt, progress = @progress, failure = @failure,
          lab_runner = @labRunner, lab_worker_id = @labWorkerId, lab_unreachable_since = @labUnreachableSince,
-         lab_job_missing_since = @labJobMissingSince, reconciled = @reconciled, started_at = @startedAt, finished_at = @finishedAt, model_usage = @modelUsage
+         lab_job_missing_since = @labJobMissingSince, cancel_requested_at = @cancelRequestedAt, jobs_ahead = @jobsAhead, reconciled = @reconciled, started_at = @startedAt, finished_at = @finishedAt, model_usage = @modelUsage
        WHERE id = @id`,
     ),
 
@@ -579,7 +582,7 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
     firstTokenUseAt: db.prepare('SELECT MIN(created_at) AS at FROM token_use WHERE user_id = ? AND mode = ?'),
     listReviewModelUse: db.prepare(
       `SELECT COALESCE(r.finished_at, r.started_at, r.created_at) AS at, r.state, r.attempt, r.checks_requested AS checksRequested,
-              json_extract(r.failure, '$.code') AS failureCode, r.model_usage AS usage
+              json_extract(r.failure, '$.code') AS failureCode, r.started_at IS NOT NULL AS started, r.model_usage AS usage
        FROM runs r
        WHERE r.user_id = ? AND r.mode = ?
        ORDER BY r.created_at, r.rowid`,
@@ -687,6 +690,8 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
       labWorkerId: run.labWorkerId,
       labUnreachableSince: run.labUnreachableSince,
       labJobMissingSince: run.labJobMissingSince ?? null,
+      cancelRequestedAt: run.cancelRequestedAt ?? null,
+      jobsAhead: run.jobsAhead ?? null,
       reconciled: run.reconciled ? 1 : 0,
       startedAt: run.startedAt,
       finishedAt: run.finishedAt,
@@ -1009,6 +1014,10 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
 
     listActiveRuns() {
       return (q.listActiveRuns.all() as RunRow[]).map(toRun);
+    },
+
+    listUserActiveRuns(userId, mode) {
+      return (q.listUserActiveRuns.all(userId, mode) as RunRow[]).map(toRun);
     },
 
     getRunUnscoped: runUnscoped,
@@ -1494,10 +1503,11 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
       return (q.firstTokenUseAt.get(userId, mode) as { at: string | null }).at;
     },
     listReviewModelUse(userId, mode) {
-      const rows = q.listReviewModelUse.all(userId, mode) as Array<Omit<ReviewModelUse, 'checksRequested' | 'usage'> & { checksRequested: string; usage: string | null }>;
+      const rows = q.listReviewModelUse.all(userId, mode) as Array<Omit<ReviewModelUse, 'checksRequested' | 'started' | 'usage'> & { checksRequested: string; started: number; usage: string | null }>;
       return rows.map((row) => ({
         ...row,
         checksRequested: JSON.parse(row.checksRequested) as CheckRef[],
+        started: row.started === 1,
         usage: row.usage === null ? null : (parseModelUsage(row.usage) ?? 'unreadable'),
       }));
     },

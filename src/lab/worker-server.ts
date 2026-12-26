@@ -104,5 +104,16 @@ export function createWorkerServer(options: WorkerServerOptions): FastifyInstanc
     return statusForReader(status, request.headers[RESULT_FIELDS_HEADER]);
   });
 
+  app.post<{ Params: { job_id: string } }>(`${LAB_ROUTES.jobs}/:job_id/cancel`, async (request, reply) => {
+    try {
+      const status = engine.cancel(request.params.job_id);
+      if (!status) return sendError(reply, 404, 'not_found', 'No such job.');
+      return statusForReader(status, request.headers[RESULT_FIELDS_HEADER]);
+    } catch (err) {
+      if (!(err instanceof LabContractError)) throw err;
+      return sendError(reply, CONTRACT_ERROR_STATUS[err.code], err.code, err.message);
+    }
+  });
+
   return app;
 }

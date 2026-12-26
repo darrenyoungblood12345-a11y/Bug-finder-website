@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { CONTRACT_VERSION, checkRefKey } from '../lab/contract.ts';
+import { DEFAULT_MAX_ACTIVE_REVIEWS } from '../config.ts';
+import { CANCELLED_MESSAGE, CONTRACT_VERSION, checkRefKey } from '../lab/contract.ts';
 import type { CheckRef, JobAcceptedV1, JobRequestV1, JobStatusV1, LabErrorCode } from '../lab/contract.ts';
 import { CHECK_CATALOG, catalogTitle, findCatalogEntry } from '../checks/catalog.ts';
 import { systemClock } from '../core/clock.ts';
@@ -12,10 +13,12 @@ import {
   LabUnavailableError,
   NotFoundError,
   RepoNotApprovedError,
+  ReviewLimitError,
   ValidationError,
 } from '../core/errors.ts';
 import type { AccessRecheck, CatalogEntry, GitHubProvider, LabAdapter, NewRun, RepoRef, ReviewPreview, ReviewService, RunPatch, StartedReview, StartReviewInput, Store } from '../core/ports.ts';
 import type { CommitRelation, Mode, ModelUsage, Project, Run, User } from '../core/types.ts';
+import { isCancelling } from './cancelled.ts';
 import { compareReports } from './compare.ts';
 import { earlierFindings } from './earlier.ts';
 import { LOST_JOB_WAIT_HOURS } from './lab-wait.ts';
@@ -37,6 +40,8 @@ export interface ReviewServiceDeps {
   github: GitHubProvider;
   lab: LabAdapter;
   mode: Mode;
+  /** How many reviews one user may have waiting or running. Default DEFAULT_MAX_ACTIVE_REVIEWS. */
+  maxActivePerUser?: number;
   clock?: Clock;
   logger?: ReviewLogger;
 }
@@ -185,6 +190,8 @@ function withoutOpenCalls(run: Run): ModelUsage[] | null {
   return run.modelUsage?.map((usage) => ({ ...usage, inFlight: null })) ?? null;
 }
 
+const CANCELLED_FAILURE = { code: 'cancelled', message: CANCELLED_MESSAGE };
+
 function refusedMessage(code: string): string {
   return `The lab refused this review (${code}), so it did not run.`;
 }
@@ -196,6 +203,7 @@ export function idempotencyKeyFor(userId: string, projectId: string, requestToke
 
 export function createReviewService(deps: ReviewServiceDeps): ReviewService {
   const { store, github, lab, mode } = deps;
+  const maxActive = deps.maxActivePerUser ?? DEFAULT_MAX_ACTIVE_REVIEWS;
   const clock = deps.clock ?? systemClock;
   const logger = deps.logger ?? silentLogger;
   const now = (): string => clock.now().toISOString();
@@ -335,6 +343,12 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
 
   /** Concurrent requests with the same key in this process share one submission, if they ask for the same thing. */
   const inFlight = new Map<string, { commitSha: string; checks: string; started: Promise<StartedReview> }>();
+  /** Requests being prepared that have no run row yet, by key, with their user: they count towards the limit too. */
+  const unrecorded = new Map<string, string>();
+
+  function checkLimit(userId: string, alsoStarting: number): void {
+    if (store.listUserActiveRuns(userId, mode).length + alsoStarting >= maxActive) throw new ReviewLimitError(maxActive);
+  }
 
   /** Replays a stored run for a repeated token, or refuses when the token was used for another selection. */
   function replay(run: Run, commitSha: string, checks: CheckRef[]): StartedReview {
@@ -366,11 +380,15 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       if (existing.userId === user.id && existing.projectId === project.id) return replay(existing, commitSha, checks);
       throw new ValidationError('The request token was already used');
     }
+    // Nothing is awaited between this and the reservation, so requests sent at once cannot pass it together.
+    checkLimit(user.id, [...unrecorded.values()].filter((id) => id === user.id).length);
+    unrecorded.set(idempotencyKey, user.id);
     const started = submitReview(user, project, commitSha, checks, idempotencyKey);
     inFlight.set(idempotencyKey, { commitSha, checks: checksKey(checks), started });
     try {
       return await started;
     } finally {
+      unrecorded.delete(idempotencyKey);
       if (inFlight.get(idempotencyKey)?.started === started) inFlight.delete(idempotencyKey);
     }
   }
@@ -411,7 +429,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     }
     const active = store
       .listRuns(user.id, project.id, { limit: RUNS_SCANNED_FOR_RELATIONS })
-      .find((run) => !isTerminal(run) && run.commitSha === newest.sha && run.checksRequested.some((ref) => checkRefKey(ref) === checkRefKey(check)));
+      .find((run) => !isTerminal(run) && !isCancelling(run) && run.commitSha === newest.sha && run.checksRequested.some((ref) => checkRefKey(ref) === checkRefKey(check)));
     if (active) return { run: active, created: false };
     return startReview(user, project.id, { commitSha: newest.sha, checks: [check], requestToken });
   }
@@ -471,10 +489,16 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
         commitRelations: relations,
         labRequest: request,
       };
-      ({ run, submission } = store.transaction(() => {
-        const created = store.createRun(newRun);
-        return { run: created, submission: store.beginSubmission(created.id) };
-      }));
+      ({ run, submission } = store.transaction(
+        () => {
+          // Again, for what another website process recorded meanwhile.
+          checkLimit(user.id, 0);
+          const created = store.createRun(newRun);
+          return { run: created, submission: store.beginSubmission(created.id) };
+        },
+        { immediate: true },
+      ));
+      unrecorded.delete(idempotencyKey);
     } catch (err) {
       recordError = err;
     } finally {
@@ -718,6 +742,8 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       const current = store.getRunUnscoped(run.id);
       if (!current || current.state === 'complete' || current.state === 'failed' || current.reconciled) return null;
       if (current.labJobId !== run.labJobId) return null;
+      // It never ran, or nobody can say how it ended: for a review the user has given up, that is the reason that counts.
+      if (current.cancelRequestedAt && !status) failure = CANCELLED_FAILURE;
       store.endSubmissions(run.id);
       reconcileFailedRun(store, current, failure);
       const final: RunPatch = status
@@ -730,7 +756,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
             modelUsage: modelUsageFrom(current, status),
           }
         : { modelUsage: withoutOpenCalls(current) };
-      return store.updateRun(run.id, { ...final, state: 'failed', failure, finishedAt, labUnreachableSince: null, labJobMissingSince: null, reconciled: true });
+      return store.updateRun(run.id, { ...final, state: 'failed', failure, finishedAt, labUnreachableSince: null, labJobMissingSince: null, jobsAhead: null, reconciled: true });
     });
   }
 
@@ -777,6 +803,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
         labWorkerId: status.lab.worker_id,
         labUnreachableSince: null,
         labJobMissingSince: null,
+        jobsAhead: null,
         modelUsage: modelUsageFrom(current, status),
       });
     });
@@ -820,7 +847,9 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     // From here on the lab confirmed the job: a null status means that it does not know it now.
     let status: JobStatusV1 | null;
     try {
-      status = await lab.status(run.labJobId);
+      // Told again with every sync until the job is over: a worker that restarts meanwhile runs it again.
+      status = run.cancelRequestedAt ? await lab.cancel(run.labJobId) : null;
+      status ??= await lab.status(run.labJobId);
       if (status !== null) unknownToLab.delete(run.id);
     } catch (err) {
       unknownToLab.delete(run.id);
@@ -835,7 +864,8 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     let finished: Run | null;
     const mismatch = status === null ? null : statusMismatch(run, status);
     if (status === null) {
-      finished = jobUnknown(run);
+      // Whether the job comes back does not matter once the user has given it up.
+      finished = run.cancelRequestedAt ? failRun(run, CANCELLED_FAILURE, now()) : jobUnknown(run);
     } else if (mismatch !== null) {
       finished = failRun(run, { code: 'lab_mismatch', message: `The lab's answer does not match this run (${mismatch}), so its results were not used.` }, now());
     } else if (status.state === 'queued' || status.state === 'running') {
@@ -851,6 +881,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
           labWorkerId: active.lab.worker_id,
           labUnreachableSince: null,
           labJobMissingSince: null,
+          jobsAhead: active.jobs_ahead ?? null,
           modelUsage: modelUsageFrom(run, active),
         },
         (current) => isAhead(active, current, run),
@@ -920,6 +951,32 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
 
     startReview,
     checkFix,
+
+    activeReviews: (userId) => ({ runs: store.listUserActiveRuns(userId, mode), limit: maxActive }),
+
+    async cancelReview(userId: string, runId: string): Promise<Run | null> {
+      const run = store.getRun(userId, runId);
+      if (!run || run.mode !== mode) return null;
+      const recorded = store.transaction(
+        () => {
+          const current = store.getRunUnscoped(runId);
+          if (!current || isTerminal(current)) return false;
+          if (!current.cancelRequestedAt) store.updateRun(runId, { cancelRequestedAt: now() });
+          return true;
+        },
+        { immediate: true },
+      );
+      if (recorded) {
+        try {
+          // A sync that is in progress may have read the run before this was recorded.
+          await syncing.get(runId)?.catch(() => undefined);
+          await syncSerialized(run);
+        } catch (err) {
+          logger.warn(`reviews: run ${runId} is to be cancelled, and the lab could not be told yet: ${errorLabel(err)}`);
+        }
+      }
+      return store.getRun(userId, runId);
+    },
 
     recover(): void {
       for (const run of store.listRunsBeingSubmitted()) {

@@ -42,6 +42,7 @@ export function testConfig(overrides: { mode?: 'fixture' | 'live'; publicBaseUrl
       maxSnapshotBytes: overrides.maxSnapshotBytes ?? 1024 * 1024,
     },
     lab: { url: null, sharedSecret: null, requestTimeoutMs: 1000, pollIntervalMs: 1000 },
+    reviews: { maxActivePerUser: 3 },
     model: { baseUrl: null, apiKey: null, name: null, contextTokens: 4096, maxOutputTokens: 256, timeoutMs: 1000 },
     traffic: { models: [] },
     hermes: { isolation: 'profiles', baseUrl: null, apiKey: null, agentKeySecret: null, managerUrl: null, managerSecret: null, managerTimeoutMs: 1000 },

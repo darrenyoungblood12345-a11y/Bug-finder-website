@@ -13,6 +13,9 @@
  *  - Worker interruption: a job found `running` when the worker starts is queued again
  *    with `attempt + 1`. After `max_attempts` it becomes `failed` with
  *    `failure.code = "worker_interrupted"`. It never becomes `complete` without results.
+ *  - Cancelling: a waiting job ends at once. A running one is stopped first, and is `running` until
+ *    it has. Either way it ends as `failed` with `failure.code = "cancelled"` and no results. A job
+ *    that is over stays as it ended.
  *  - A `failed` job carries no pass. Skipped, unsupported and error outcomes are never
  *    passes either, and each must say why in `reason`.
  *  - Source review can only say `flagged` or `nothing_flagged`. Only an assertion can
@@ -74,6 +77,7 @@ export const FAILURE_CODES = [
   'snapshot_invalid',
   'runtime_unavailable',
   'timeout',
+  'cancelled',
   'internal',
 ] as const;
 export type FailureCode = (typeof FAILURE_CODES)[number];
@@ -353,6 +357,7 @@ export const jobFailureSchema = z.strictObject({
   message: z.string().max(1000),
 });
 export type JobFailureInfo = z.infer<typeof jobFailureSchema>;
+export const CANCELLED_MESSAGE = 'The review was cancelled before it finished, so it has no results.';
 
 export const jobStatusSchema = z
   .strictObject({
@@ -384,6 +389,11 @@ export const jobStatusSchema = z
      * its counts, or the worker is from before this field existed.
      */
     model_usage: modelUsageListSchema.optional(),
+    /**
+     * How many jobs come before this one, the running one included. Only while it is queued, and
+     * absent from a worker from before this field existed.
+     */
+    jobs_ahead: z.number().int().min(0).optional(),
   })
   .superRefine((status, ctx) => {
     if (status.state === 'complete') {
@@ -411,7 +421,7 @@ export type JobStatusV1 = z.infer<typeof jobStatusSchema>;
  */
 export const RESULT_FIELDS_HEADER = 'x-lab-result-fields';
 export const ADDED_RESULT_FIELDS = ['coverage'] as const satisfies ReadonlyArray<keyof CheckResultV1>;
-export const ADDED_STATUS_FIELDS = ['model_usage'] as const satisfies ReadonlyArray<keyof JobStatusV1>;
+export const ADDED_STATUS_FIELDS = ['model_usage', 'jobs_ahead'] as const satisfies ReadonlyArray<keyof JobStatusV1>;
 /** The header's value: every added field this version can read. */
 export const READABLE_ADDED_FIELDS = [...ADDED_RESULT_FIELDS, ...ADDED_STATUS_FIELDS].join(',');
 
@@ -420,6 +430,8 @@ export function statusForReader(status: JobStatusV1, accepted: unknown): JobStat
   const readable = new Set(typeof accepted === 'string' ? accepted.split(',').map((name) => name.trim().toLowerCase()) : []);
   const answer = { ...status };
   for (const field of ADDED_STATUS_FIELDS) if (!readable.has(field)) delete answer[field];
+  // The failure code `cancelled` came with `jobs_ahead`. A website from before it would refuse the status.
+  if (!readable.has('jobs_ahead') && answer.failure?.code === 'cancelled') answer.failure = { ...answer.failure, code: 'internal' };
   const withheld = ADDED_RESULT_FIELDS.filter((field) => !readable.has(field));
   if (!status.results || withheld.length === 0) return answer;
   answer.results = status.results.map((result) => {
@@ -491,8 +503,10 @@ export type LabModelsV1 = z.infer<typeof labModelsSchema>;
  *   GET  /v1/models            -> 200 LabModelsV1
  *   POST /v1/jobs              -> 202 JobAcceptedV1 (new) or 200 JobAcceptedV1 (duplicate)
  *   GET  /v1/jobs/:job_id      -> 200 JobStatusV1 | 404 LabErrorBody
+ *   POST /v1/jobs/:job_id/cancel -> 200 JobStatusV1 | 404 LabErrorBody (also from a worker from before
+ *                                 this route existed). No body. Safe to repeat.
  * Every request carries `Authorization: Bearer <shared secret>`. Errors use LabErrorBody.
- * A status request may carry RESULT_FIELDS_HEADER; without it the status holds only the
+ * A request that is answered with a status may carry RESULT_FIELDS_HEADER; without it the status holds only the
  * fields version 1 started with.
  */
 export const LAB_ROUTES = {
@@ -500,4 +514,5 @@ export const LAB_ROUTES = {
   models: '/v1/models',
   jobs: '/v1/jobs',
   job: (jobId: string) => `/v1/jobs/${encodeURIComponent(jobId)}`,
+  cancel: (jobId: string) => `/v1/jobs/${encodeURIComponent(jobId)}/cancel`,
 } as const;

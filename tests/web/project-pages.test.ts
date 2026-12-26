@@ -53,6 +53,8 @@ function addRuns(world: World, userId: string, projectId: string, count: number)
       snapshotId: 'a'.repeat(64),
       commitRelations: {},
     });
+    // Over, as in a real history: more than a few reviews of one user never wait or run together.
+    world.services.store.updateRun(run.id, { state: 'complete', reconciled: true });
     ids.push(run.id);
   }
   return ids; // oldest first

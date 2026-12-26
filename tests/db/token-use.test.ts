@@ -100,10 +100,10 @@ describe("model use of a user's reviews", () => {
     add({ state: 'failed', failure: { code: 'timeout', message: 'Too slow.' }, finishedAt: '2026-12-19T12:09:00.000Z', modelUsage: null });
     add({ state: 'complete', modelUsage: [usage({ totalTokens: 999_999 })] }, w.bobProject);
 
-    const common = { state: 'complete', attempt: 1, failureCode: null, checksRequested };
+    const common = { state: 'complete', attempt: 1, failureCode: null, started: false, checksRequested };
     expect(w.store.listReviewModelUse(w.alice.id, 'fixture')).toEqual([
-      { ...common, at: '2026-12-19T12:05:00.000Z', usage: [usage()] },
-      { ...common, at: '2026-12-19T12:07:00.000Z', state: 'running', attempt: 2, usage: [usage({ calls: 1, inputTokens: 5, outputTokens: 5, totalTokens: 10 })] },
+      { ...common, at: '2026-12-19T12:05:00.000Z', started: true, usage: [usage()] },
+      { ...common, at: '2026-12-19T12:07:00.000Z', started: true, state: 'running', attempt: 2, usage: [usage({ calls: 1, inputTokens: 5, outputTokens: 5, totalTokens: 10 })] },
       { ...common, at: '2026-12-19T12:08:00.000Z', usage: [] },
       { ...common, at: '2026-12-19T12:09:00.000Z', state: 'failed', failureCode: 'timeout', usage: null },
     ]);
