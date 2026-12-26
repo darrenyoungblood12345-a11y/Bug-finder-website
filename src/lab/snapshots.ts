@@ -3,6 +3,7 @@ import { constants as fsConstants } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, readlink, realpath } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import path from 'node:path';
+import type { Readable } from 'node:stream';
 import { entries } from 'tar';
 import { JobFailure } from './ports.ts';
 import type { SourceFile } from './ports.ts';
@@ -282,6 +283,113 @@ async function writeFully(out: FileHandle, chunk: Uint8Array): Promise<number> {
   return offset;
 }
 
+export interface ArchiveOptions {
+  maxEntries: number;
+  /** The most the files of the archive may take together, unpacked. */
+  maxTotalBytes: number;
+  signal?: AbortSignal;
+  /** What the archive is, for messages. */
+  what: string;
+  /** Where below the root its files go. Nothing is written outside. Default: the root itself. */
+  below?: readonly string[];
+}
+
+/**
+ * Unpacks a tar archive somebody else made, without its top-level directory, below `root`: a real
+ * path, in which nobody but the lab has made anything, so no symbolic link. Only regular files and
+ * directories are written, all with fixed modes, and nothing is run. Throws a JobFailure
+ * `snapshot_invalid` when the archive is at fault, `internal` when the lab's disk is.
+ */
+export async function extractArchive(input: Readable, root: string, options: ArchiveOptions): Promise<ExtractSummary> {
+  const { maxEntries, maxTotalBytes, signal, what, below = [] } = options;
+  const base = path.join(root, ...below);
+  const summary: ExtractSummary = { entries: 0, files: 0, directories: 0, skipped: 0, bytes: 0, omitted: [] };
+  /** Links left out, judged at the end: what they lead to may come after them in the archive. */
+  const links: Array<{ omitted: SourceReadResult['omitted'][number]; target: string }> = [];
+  const skip = (entry: { path: string; type: string; linkpath?: string }) => {
+    summary.skipped++;
+    const parts = safeParts(entry.path) ?? [entry.path];
+    // The reader never looks inside these directories either.
+    if (parts.slice(0, -1).some((part) => SKIPPED_DIRS.has(part))) return;
+    const omitted = { path: parts.join('/'), reason: entry.type === 'SymbolicLink' ? REASON_LINK : REASON_NOT_A_FILE };
+    summary.omitted.push(omitted);
+    if (entry.type === 'SymbolicLink' && entry.linkpath) links.push({ omitted, target: entry.linkpath });
+  };
+  const madeDirs = new Set<string>([root]);
+  const ensureDir = async (dir: string) => {
+    await mkdir(dir, { recursive: true, mode: DIR_MODE });
+    for (let d = dir; d.startsWith(root + path.sep) && !madeDirs.has(d); d = path.dirname(d)) madeDirs.add(d);
+  };
+  try {
+    for await (const entry of entries(input, { strict: true })) {
+      throwIfAborted(signal);
+      summary.entries++;
+      if (summary.entries > maxEntries) throw invalid(`The ${what} has more than ${maxEntries} entries.`);
+      const isFile = FILE_TYPES.has(entry.type);
+      const isDir = entry.type === 'Directory';
+      const parts = isFile || isDir ? safeParts(entry.path) : null;
+      if (!parts) {
+        // The archive's own top-level directory has no name left, and a directory holds no text itself.
+        if (isDir) summary.skipped++;
+        else skip(entry);
+        continue;
+      }
+      const target = path.join(base, ...parts);
+      if (!target.startsWith(base + path.sep)) {
+        skip(entry);
+        continue;
+      }
+      if (isDir) {
+        await ensureDir(target);
+        summary.directories++;
+        continue;
+      }
+      if (summary.bytes + entry.size > maxTotalBytes) throw invalid(`The ${what} holds more than ${maxTotalBytes} bytes.`);
+      await ensureDir(path.dirname(target));
+      const existing = await lstat(target).catch(() => null);
+      if (existing && !existing.isFile()) {
+        skip(entry);
+        continue;
+      }
+      const out = await open(target, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | fsConstants.O_NOFOLLOW, FILE_MODE);
+      try {
+        let written = 0;
+        for await (const chunk of entry.body) {
+          throwIfAborted(signal);
+          if (summary.bytes + written + chunk.length > maxTotalBytes) throw invalid(`The ${what} holds more than ${maxTotalBytes} bytes.`);
+          written += await writeFully(out, chunk);
+        }
+        // The archive's header says how long the file is; anything else is a truncated copy.
+        const onDisk = (await out.stat()).size;
+        if (written !== entry.size || onDisk !== entry.size) {
+          throw diskWriteFailed(`The lab wrote ${onDisk} of ${entry.size} bytes of a ${what} file, so the extracted copy is not used.`);
+        }
+        summary.bytes += written;
+        await out.chmod(FILE_MODE);
+      } finally {
+        await out.close();
+      }
+      summary.files++;
+    }
+  } catch (err) {
+    if (err instanceof JobFailure) throw err;
+    if (signal?.aborted) throw abortReason(signal);
+    throw invalid(`The ${what} could not be read as a tar archive.`, err);
+  } finally {
+    input.destroy();
+  }
+  for (const link of links) {
+    throwIfAborted(signal);
+    if (await leadsToFile(base, link.omitted.path, link.target)) link.omitted.reason = LINK_TO_FILE;
+  }
+  // Explicit modes, so the umask cannot hide the tree from the unprivileged container user.
+  for (const dir of madeDirs) {
+    throwIfAborted(signal);
+    await chmod(dir, DIR_MODE);
+  }
+  return summary;
+}
+
 /**
  * Verifies and extracts `<snapshotDir>/<snapshotId>.tar.gz` into `destDir` (created if
  * missing; it must be empty). Only regular files and directories are written. Rejects as soon
@@ -322,93 +430,7 @@ async function extractSnapshotUnguarded(options: ExtractOptions): Promise<Extrac
     await mkdir(destDir, { recursive: true, mode: DIR_MODE });
     const root = await realpath(destDir);
     if ((await readdir(root)).length > 0) throw new Error('extraction directory is not empty');
-
-    const summary: ExtractSummary = { entries: 0, files: 0, directories: 0, skipped: 0, bytes: 0, omitted: [] };
-    /** Links left out, judged at the end: what they lead to may come after them in the archive. */
-    const links: Array<{ omitted: SourceReadResult['omitted'][number]; target: string }> = [];
-    const skip = (entry: { path: string; type: string; linkpath?: string }) => {
-      summary.skipped++;
-      const parts = safeParts(entry.path) ?? [entry.path];
-      // The reader never looks inside these directories either.
-      if (parts.slice(0, -1).some((part) => SKIPPED_DIRS.has(part))) return;
-      const omitted = { path: parts.join('/'), reason: entry.type === 'SymbolicLink' ? REASON_LINK : REASON_NOT_A_FILE };
-      summary.omitted.push(omitted);
-      if (entry.type === 'SymbolicLink' && entry.linkpath) links.push({ omitted, target: entry.linkpath });
-    };
-    const madeDirs = new Set<string>([root]);
-    const ensureDir = async (dir: string) => {
-      await mkdir(dir, { recursive: true, mode: DIR_MODE });
-      for (let d = dir; d.startsWith(root + path.sep) && !madeDirs.has(d); d = path.dirname(d)) madeDirs.add(d);
-    };
-    const input = handle.createReadStream({ start: 0, autoClose: false });
-    try {
-      for await (const entry of entries(input, { strict: true })) {
-        throwIfAborted(signal);
-        summary.entries++;
-        if (summary.entries > maxEntries) throw invalid(`The snapshot has more than ${maxEntries} entries.`);
-        const isFile = FILE_TYPES.has(entry.type);
-        const isDir = entry.type === 'Directory';
-        const parts = isFile || isDir ? safeParts(entry.path) : null;
-        if (!parts) {
-          // The archive's own top-level directory has no name left, and a directory holds no text itself.
-          if (isDir) summary.skipped++;
-          else skip(entry);
-          continue;
-        }
-        const target = path.join(root, ...parts);
-        if (!target.startsWith(root + path.sep)) {
-          skip(entry);
-          continue;
-        }
-        if (isDir) {
-          await ensureDir(target);
-          summary.directories++;
-          continue;
-        }
-        if (summary.bytes + entry.size > maxTotalBytes) throw invalid(`The snapshot holds more than ${maxTotalBytes} bytes.`);
-        await ensureDir(path.dirname(target));
-        const existing = await lstat(target).catch(() => null);
-        if (existing && !existing.isFile()) {
-          skip(entry);
-          continue;
-        }
-        const out = await open(target, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | fsConstants.O_NOFOLLOW, FILE_MODE);
-        try {
-          let written = 0;
-          for await (const chunk of entry.body) {
-            throwIfAborted(signal);
-            if (summary.bytes + written + chunk.length > maxTotalBytes) throw invalid(`The snapshot holds more than ${maxTotalBytes} bytes.`);
-            written += await writeFully(out, chunk);
-          }
-          // The archive's header says how long the file is; anything else is a truncated copy.
-          const onDisk = (await out.stat()).size;
-          if (written !== entry.size || onDisk !== entry.size) {
-            throw diskWriteFailed(`The lab wrote ${onDisk} of ${entry.size} bytes of a snapshot file, so the extracted copy is not used.`);
-          }
-          summary.bytes += written;
-          await out.chmod(FILE_MODE);
-        } finally {
-          await out.close();
-        }
-        summary.files++;
-      }
-    } catch (err) {
-      if (err instanceof JobFailure) throw err;
-      if (signal?.aborted) throw abortReason(signal);
-      throw invalid('The snapshot could not be read as a tar archive.', err);
-    } finally {
-      input.destroy();
-    }
-    for (const link of links) {
-      throwIfAborted(signal);
-      if (await leadsToFile(root, link.omitted.path, link.target)) link.omitted.reason = LINK_TO_FILE;
-    }
-    // Explicit modes, so the umask cannot hide the tree from the unprivileged container user.
-    for (const dir of madeDirs) {
-      throwIfAborted(signal);
-      await chmod(dir, DIR_MODE);
-    }
-    return summary;
+    return await extractArchive(handle.createReadStream({ start: 0, autoClose: false }), root, { maxEntries, maxTotalBytes, signal, what: 'snapshot' });
   } finally {
     await handle.close();
   }
