@@ -536,7 +536,7 @@ describe('docker executor: stale scratch directories', () => {
   it('names job scratch directories with the owner, and removes them after the job', async () => {
     let seen: string[] = [];
     const docker = stateDocker((args) => {
-      if (args[0] === 'run' && args.includes('-d')) seen = readdirSync(path.dirname(path.dirname(mountedAt(args, '/app'))));
+      if (args[0] === 'run' && args.includes('-d')) seen = readdirSync(path.dirname(path.dirname(mountedAt(args, '/src'))));
       return undefined;
     });
     const { executor, job, workDir } = await setup(docker.run);
@@ -559,6 +559,6 @@ describe('docker executor: stale scratch directories', () => {
     // What Docker does with a source that does not exist: `-v` makes it, as root; `--mount` refuses the container.
     for (const [i, flag] of late.entries()) if (flag === '-v' || flag === '--volume') mkdirSync(late[i + 1]!.split(':')[0]!, { recursive: true });
     expect(readdirSync(workDir)).toEqual([]);
-    expect(late[late.indexOf('--mount') + 1]).toMatch(/^type=bind,"source=.*\/src",target=\/app,readonly$/);
+    expect(late[late.indexOf('--mount') + 1]).toMatch(/^type=bind,"source=.*\/src",target=\/src,readonly$/);
   });
 });

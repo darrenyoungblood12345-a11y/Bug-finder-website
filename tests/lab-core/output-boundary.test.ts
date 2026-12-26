@@ -221,7 +221,9 @@ describe('docker executor: the same boundary', () => {
     const { outcome, calls } = await runDocker(() => undefined);
     expect(outcome).toBe('pass');
     const app = calls.find((args) => args[0] === 'run' && args.includes('-d'))!;
-    expect(app.slice(-4)).toEqual(['node', ...CONTAINER_DRAIN_NODE_ARGS, 'server.js']);
+    // The shell that copies the source is replaced by the app, so the signal reaches the app.
+    expect(app.at(-5)).toMatch(/&& exec node "\$@"$/);
+    expect(app.slice(-3)).toEqual([...CONTAINER_DRAIN_NODE_ARGS, 'server.js']);
     const order = calls.map((args) => args[0]!).filter((cmd) => ['kill', 'wait', 'logs'].includes(cmd));
     expect(order).toEqual(['logs', 'logs', 'kill', 'wait', 'logs']);
   });

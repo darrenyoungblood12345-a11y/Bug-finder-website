@@ -520,6 +520,18 @@ Supported stack for the assertions: `node-server-js@1`, a `server.js` at the rep
 An app with dependencies, such as an Express app, also needs a `package-lock.json` (see below).
 Anything else is reported as unsupported.
 
+### What an app may write
+
+The lab starts an app in a copy of its source, so it can create a small database, or files in a
+`data` or `uploads` folder, next to its code. The copy is in the container's memory: 96 MB with the
+source in it, counted towards `LAB_APP_MEMORY`. Each check starts from a fresh one, and nothing
+written there reaches the lab machine, the source reviews or a report. `node_modules` stays
+read-only, also a committed one.
+
+An app whose own source is larger than 32 MB or 5,000 files, or holds a native program or module
+outside `node_modules`, is not copied. It starts from its read-only source, and works when it writes
+to `/tmp` only.
+
 ### Apps with dependencies
 
 The lab worker installs the packages of an app itself. It never runs npm, git or a script of the
@@ -909,7 +921,7 @@ Every value in `.env.example` is a placeholder.
 | `LAB_MAX_ATTEMPTS` | worker | How often a job may be started in all, when the worker keeps being stopped in the middle of it. Default 2 |
 | `LAB_JOB_TIMEOUT_MS` | worker | Time limit of a whole job, shared by its checks. Default 900,000 (15 minutes). Much less than that leaves slow models or apps without a verdict |
 | `LAB_INSTALL_DEPENDENCIES` | worker | Whether apps with dependencies are started, with packages the worker downloads from the npm registry. Default `true`; see "Apps with dependencies" |
-| `LAB_DOCKER_BIN`, `LAB_RUNTIME_IMAGE` | worker | Docker command and the image apps run in |
+| `LAB_DOCKER_BIN`, `LAB_RUNTIME_IMAGE` | worker | Docker command and the image apps run in, which needs `node` and `sh` |
 | `LAB_APP_MEMORY`, `LAB_APP_CPUS`, `LAB_APP_PIDS`, `LAB_APP_STARTUP_TIMEOUT_MS` | worker | Limits for the app under test |
 | `MODEL_BASE_URL`, `MODEL_API_KEY`, `MODEL_NAME` | both | Optional local model, OpenAI-compatible, ending in `/v1` |
 | `TRAFFIC_MODELS` | both | Comma-separated names of up to 6 models on the `MODEL_BASE_URL` server that write the input for the input-logging check. Set it on the worker in live mode and on the website in fixture mode. Empty means that check is skipped |
@@ -948,8 +960,8 @@ Every value in `.env.example` is a placeholder.
   its next request.
 - GitHub client secrets and tokens are only sent over `https://` (or to a loopback address).
 - State-changing requests need a per-session CSRF token. Sessions are `HttpOnly` cookies.
-- The app under test runs in a container with no outside network, a read-only file system,
-  dropped capabilities, and memory, CPU and process limits. Its network is an internal Docker
+- The app under test runs in a container with no outside network, a read-only file system apart
+  from `/tmp` and its own folder (a copy in memory, see "What an app may write"), dropped capabilities, and memory, CPU and process limits. Its network is an internal Docker
   bridge created with gateway mode `isolated`, which gives the bridge no address on the Docker
   host, so the app can reach the probe container and nothing else: not the Internet and not
   services listening on the lab machine. This needs Docker Engine 28.0 or later; on an older
