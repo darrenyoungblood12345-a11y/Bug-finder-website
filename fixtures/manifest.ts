@@ -78,6 +78,20 @@ export const FIXTURE_REPOS: readonly FixtureRepo[] = [
         committedAt: '2026-12-02T10:00:00.000Z',
         revisionDir: 'demo-notes/rev-1-python',
       },
+      {
+        sha: '3b9d1f5a7c0e2b4d6f8a1c3e5a7b9d0f2c4e6a8b',
+        summary: 'Ask for a password before the notes are exported',
+        authorName: 'Fixture Author',
+        committedAt: '2026-12-04T10:00:00.000Z',
+        revisionDir: 'demo-notes/rev-2-export-password',
+      },
+      {
+        sha: '7e1a3c5d9f0b2d4e6a8c0f1b3d5e7a9c2f4b6d8e',
+        summary: 'Read the export password from the environment',
+        authorName: 'Fixture Author',
+        committedAt: '2026-12-06T10:00:00.000Z',
+        revisionDir: 'demo-notes/rev-3-password-from-environment',
+      },
     ],
   },
   {

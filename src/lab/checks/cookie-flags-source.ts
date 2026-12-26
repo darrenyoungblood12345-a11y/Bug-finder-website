@@ -438,8 +438,8 @@ function shortHash(text: string, length: number): string {
   return createHash('sha256').update(text).digest('hex').slice(0, length);
 }
 
-/** `<path>:<rule>:<hash of the normalized line>`, inside the key charset and length of the contract. */
-export function observationKey(filePath: string, rule: CookieRule, lineText: string): string {
+/** `<path>:<rule>:<hash of the normalized line, or of another text that tells it from others>`, inside the key charset and length of the contract. */
+export function observationKey(filePath: string, rule: string, lineText: string): string {
   const lineHash = shortHash(lineText.replace(/\s+/g, ' ').trim(), 12);
   const suffix = `:${rule}:${lineHash}`;
   const safePath = filePath.replace(/[^A-Za-z0-9_./-]/g, '_') || '_';

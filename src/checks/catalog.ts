@@ -9,6 +9,7 @@ import type { CatalogEntry } from '../core/ports.ts';
 
 export const CHECK_SESSION_COOKIE_HTTPONLY: CheckRef = { id: 'session-cookie-httponly', version: '1' };
 export const CHECK_COOKIE_FLAGS_SOURCE: CheckRef = { id: 'cookie-flags-source', version: '1' };
+export const CHECK_COMMITTED_SECRETS: CheckRef = { id: 'committed-secrets', version: '1' };
 export const CHECK_MODEL_SOURCE_REVIEW: CheckRef = { id: 'model-source-review', version: '1' };
 export const CHECK_INPUT_NOT_LOGGED: CheckRef = { id: 'input-not-logged', version: '4' };
 
@@ -70,6 +71,17 @@ export const CHECK_CATALOG: readonly CatalogEntry[] = [
     notTested:
       'A flag is a suspicion from reading source, not an observed failure. Cookies built in unusual ways, or set by a framework default, can be missed.',
     supportedStacks: 'JavaScript and TypeScript source files.',
+    needsModel: false,
+  },
+  {
+    ref: CHECK_COMMITTED_SECRETS,
+    title: 'Committed secrets',
+    kind: 'source_review',
+    description:
+      'Reads every text file at the selected commit, in any language, and flags passwords, keys and tokens that are written into it: keys in the format of a known service, private keys, and values given to names such as DB_PASSWORD or jwtSecret. Rule based and repeatable. The value itself is never stored, shown or tried.',
+    notTested:
+      'Only the files of this commit are read, not the history of the repository: a secret that was taken out earlier is still in it, and works until it is revoked. Lock files, binary files and files over 256 KB are not read. A secret in an unknown format under an ordinary name, or one that looks like a placeholder, can be missed. In tests, examples and documents only keys in a known format are flagged. A flag is a suspicion: whether the value works is not known.',
+    supportedStacks: 'Text files in any language.',
     needsModel: false,
   },
   {

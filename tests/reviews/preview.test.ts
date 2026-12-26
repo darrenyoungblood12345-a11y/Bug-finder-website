@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { FIXTURE_REPOS, FIXTURE_REPOS_DIR } from '../../fixtures/manifest.ts';
-import { CHECK_CATALOG, CHECK_COOKIE_FLAGS_SOURCE, CHECK_INPUT_NOT_LOGGED, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../../src/checks/catalog.ts';
+import { CHECK_CATALOG, CHECK_COMMITTED_SECRETS, CHECK_COOKIE_FLAGS_SOURCE, CHECK_INPUT_NOT_LOGGED, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../../src/checks/catalog.ts';
 import type { CommitContents } from '../../src/core/ports.ts';
 import { createFixtureGitHubProvider } from '../../src/github/fixture.ts';
 import { readInputManifest } from '../../src/lab/checks/input-manifest.ts';
@@ -20,6 +20,7 @@ function commit(root: Record<string, Entry>, options: { files?: string[]; comple
 const SESSION = CHECK_SESSION_COOKIE_HTTPONLY.id;
 const INPUT = CHECK_INPUT_NOT_LOGGED.id;
 const COOKIES = CHECK_COOKIE_FLAGS_SOURCE.id;
+const SECRETS = CHECK_COMMITTED_SECRETS.id;
 const MODEL = CHECK_MODEL_SOURCE_REVIEW.id;
 const forecast = async (contents: CommitContents) => Object.fromEntries(await forecastCommit(CHECK_CATALOG, contents));
 const READY = { state: 'ready', note: null };
@@ -32,14 +33,14 @@ const lockFile = (resolved = `${REGISTRY_ORIGIN}/express/-/express-5.0.0.tgz`) =
 describe('what a commit means for each check', () => {
   it('has nothing against a commit that holds all a check needs', async () => {
     const all = await forecast(commit({ 'server.js': '', 'package.json': '{}', 'bugfinder.json': manifest({ status: 303, location: '/notes' }) }));
-    expect(all).toEqual({ [SESSION]: READY, [INPUT]: READY, [COOKIES]: READY, [MODEL]: READY });
+    expect(all).toEqual({ [SESSION]: READY, [INPUT]: READY, [COOKIES]: READY, [SECRETS]: READY, [MODEL]: READY });
   });
 
   it('reads the lock file of an app with dependencies by the rules of the lab, for both checks that start it', async () => {
     const accepted = manifest({ status: 303, location: '/notes' });
     const needs = { state: 'ready', note: null, dependencies: 1 };
     for (const name of ['package-lock.json', 'npm-shrinkwrap.json']) {
-      expect(await forecast(commit({ ...express, 'bugfinder.json': accepted, [name]: lockFile() }))).toEqual({ [SESSION]: needs, [INPUT]: needs, [COOKIES]: READY, [MODEL]: READY });
+      expect(await forecast(commit({ ...express, 'bugfinder.json': accepted, [name]: lockFile() }))).toEqual({ [SESSION]: needs, [INPUT]: needs, [COOKIES]: READY, [SECRETS]: READY, [MODEL]: READY });
     }
     const noLock = await forecast(commit({ ...express, 'bugfinder.json': accepted }));
     expect(noLock[SESSION]).toMatchObject({ state: 'blocked', note: expect.stringContaining('no package-lock.json at the repository root') });
@@ -55,10 +56,11 @@ describe('what a commit means for each check', () => {
     expect((await forecast(commit({ ...express, 'package-lock.json': { mayBeLeftOut: true } })))[SESSION]).toMatchObject({ state: 'unknown' });
   });
 
-  it('says what is missing in a repository of another language, which the model can still read', async () => {
+  it('says what is missing in a repository of another language, which the model and the check for secrets can still read', async () => {
     const all = await forecast(commit({ 'app.py': '' }, { files: ['node_modules/left-pad/index.js'] }));
     expect(all[SESSION]).toEqual({ state: 'blocked', note: 'There is no server.js at the repository root.' });
     expect(all[COOKIES]).toEqual({ state: 'blocked', note: 'This commit has no JavaScript or TypeScript files.' });
+    expect(all[SECRETS]).toEqual(READY);
     expect(all[MODEL]).toEqual(READY);
   });
 
@@ -129,7 +131,7 @@ describe('whether a check can run', () => {
   });
 
   it('is not known without word of the lab or of GitHub, but a certain obstacle still counts', async () => {
-    expect(await answers(commit({ 'server.js': '' }), null)).toEqual({ [SESSION]: 'yes', [INPUT]: 'no', [COOKIES]: 'yes', [MODEL]: 'unknown' });
-    expect(await answers(null, lab('unavailable'))).toEqual({ [SESSION]: 'unknown', [INPUT]: 'unknown', [COOKIES]: 'unknown', [MODEL]: 'no' });
+    expect(await answers(commit({ 'server.js': '' }), null)).toEqual({ [SESSION]: 'yes', [INPUT]: 'no', [COOKIES]: 'yes', [SECRETS]: 'yes', [MODEL]: 'unknown' });
+    expect(await answers(null, lab('unavailable'))).toEqual({ [SESSION]: 'unknown', [INPUT]: 'unknown', [COOKIES]: 'unknown', [SECRETS]: 'unknown', [MODEL]: 'no' });
   });
 });

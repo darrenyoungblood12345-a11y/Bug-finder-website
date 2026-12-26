@@ -58,11 +58,11 @@ function extensionOf(filePath: string): string {
   return dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
 }
 
-function inReviewScope(filePath: string): boolean {
+export function inReviewScope(filePath: string): boolean {
   return !ASSET_EXTENSIONS.has(extensionOf(filePath));
 }
 
-function isSourceFileName(filePath: string): boolean {
+export function isSourceFileName(filePath: string): boolean {
   return SOURCE_EXTENSIONS.has(extensionOf(filePath));
 }
 

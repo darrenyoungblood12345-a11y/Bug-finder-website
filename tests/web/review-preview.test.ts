@@ -10,6 +10,7 @@ const TEAM_NOTES = FIXTURE_REPOS.find((r) => r.fullName === 'fixture-lab/team-no
 const SESSION = 'session-cookie-httponly';
 const INPUT = 'input-not-logged';
 const COOKIES = 'cookie-flags-source';
+const SECRETS = 'committed-secrets';
 const MODEL = 'model-source-review';
 
 /** A project page whose lab says this of its models. Null: it cannot tell, as an older worker. */
@@ -41,14 +42,14 @@ describe('the warning before a review', () => {
     const { alex, url } = await projectWith(TEAM_NOTES.id, 'available');
     const page = (await alex.get(url)).body;
     expect(Object.values(checksOf(page))).toEqual(CHECK_CATALOG.map(() => ({ ticked: true, badge: 'Can run', warnings: [] })));
-    expect(summaryOf(page)).toMatch(/^4 of 4 checks can run on commit 0a7c9e1\. {1,2}A check that can run may still end without a verdict/);
+    expect(summaryOf(page)).toMatch(/^5 of 5 checks can run on commit 0a7c9e1\. {1,2}A check that can run may still end without a verdict/);
   });
 
   it('says that the model is down, and leaves its checks unticked', async () => {
     const { alex, url } = await projectWith(TEAM_NOTES.id, 'unavailable');
     const page = (await alex.get(url)).body;
     const checks = checksOf(page);
-    expect(summaryOf(page)).toContain('2 of 4 checks can run on commit 0a7c9e1.');
+    expect(summaryOf(page)).toContain('3 of 5 checks can run on commit 0a7c9e1.');
     expect(checks[MODEL]).toEqual({ ticked: false, badge: 'Model not answering', warnings: ['The local model did not answer just now. While it is down, this check ends without a verdict.'] });
     expect(checks[INPUT]).toMatchObject({ ticked: false, badge: 'Model not answering' });
     expect(checks[SESSION]).toMatchObject({ ticked: true, badge: 'Can run' });
@@ -67,8 +68,9 @@ describe('the warning before a review', () => {
   it('says what a repository in another language lacks, and what the demo has no model for', async () => {
     const { alex, url } = await projectWith(NOTES.id);
     const page = (await alex.get(url)).body;
-    expect(summaryOf(page)).toContain('None of the checks can run on commit d4c6b8a, so a review would give no verdict.');
+    expect(summaryOf(page)).toContain('1 of 5 checks can run on commit 7e1a3c5.');
     const checks = checksOf(page);
+    expect(checks[SECRETS]).toEqual({ ticked: true, badge: 'Can run', warnings: [] });
     expect(checks[SESSION]).toEqual({ ticked: false, badge: 'Cannot run on this commit', warnings: ['There is no server.js at the repository root.'] });
     expect(checks[COOKIES]!.warnings).toEqual(['This commit has no JavaScript or TypeScript files.']);
     expect(checks[MODEL]).toMatchObject({ ticked: false, badge: 'No model set up' });
@@ -76,11 +78,22 @@ describe('the warning before a review', () => {
     expect(page).toContain('<button type="submit" class="button button--primary">Start review');
   });
 
+  it('says that a review would give no verdict when the one check that could run is not on the lab yet', async () => {
+    const { world, alex, url } = await projectWith(NOTES.id);
+    const { lab } = world.services;
+    const health = lab.health.bind(lab);
+    lab.health = async () => {
+      const now = await health();
+      return now.online ? { ...now, health: { ...now.health, checks: now.health.checks.filter((c) => c.id !== SECRETS) } } : now;
+    };
+    expect(summaryOf((await alex.get(url)).body)).toContain('None of the checks can run on commit 7e1a3c5, so a review would give no verdict.');
+  });
+
   it('claims nothing about the model when the lab is too old to say', async () => {
     const { alex, url } = await projectWith(TEAM_NOTES.id, null);
     const page = (await alex.get(url)).body;
     expect(checksOf(page)[MODEL]).toEqual({ ticked: true, badge: 'Not known if it can run', warnings: ['The lab did not say whether its local model is there.'] });
-    expect(summaryOf(page)).toContain('2 of 4 checks can run on commit 0a7c9e1. For 2 it is not known.');
+    expect(summaryOf(page)).toContain('3 of 5 checks can run on commit 0a7c9e1. For 2 it is not known.');
   });
 
   it('claims nothing about the commit when GitHub does not answer, and the form works as before', async () => {

@@ -104,6 +104,7 @@ describe('a run stored before an upgrade that replaced a check version', () => {
       ['session-cookie-httponly', '1', 'assertion'],
       ['cookie-flags-source', '1', 'source_review'],
       ['model-source-review', '1', 'source_review'],
+      ['committed-secrets', '1', 'source_review'],
       ['input-not-logged', '1', 'assertion'],
       ['input-not-logged', '2', 'assertion'],
       ['input-not-logged', '3', 'assertion'],
