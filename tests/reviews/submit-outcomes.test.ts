@@ -46,6 +46,7 @@ function laterRefusingLab(engine: LabEngine) {
   const lab: LabAdapter = {
     health: () => inner.health(),
     status: (jobId) => inner.status(jobId),
+    cancel: (jobId) => inner.cancel(jobId),
     async submit(request) {
       state.submits += 1;
       if (state.refusal) throw state.refusal;

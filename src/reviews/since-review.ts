@@ -1,6 +1,7 @@
 import { CHECK_CATALOG } from '../checks/catalog.ts';
 import type { CatalogEntry, CommitDistance, CommitInfo } from '../core/ports.ts';
 import type { Run } from '../core/types.ts';
+import { isCancelling } from './cancelled.ts';
 
 /** How many of a project's newest runs are looked through for the last review. */
 export const RUNS_SCANNED_FOR_LAST_REVIEW = 200;
@@ -14,7 +15,7 @@ export interface SinceReview {
   checks: CatalogEntry[];
   /** Whether a newer run exists that had only some of these checks, such as one made with "Check the fix". */
   partialSince: boolean;
-  /** The runs of the newest commit that did not fail, newest first. */
+  /** The runs of the newest commit that did not fail and are not being cancelled, newest first. */
   onNewest: Run[];
   /** Whether those runs had every one of these checks. */
   reviewed: boolean;
@@ -43,8 +44,8 @@ function lastReviewOf(runs: Run[]): Run | null {
 
 /** Null when there is nothing to compare: no commit, or no review that did not fail. `runs`: newest first. */
 export function sinceReview(runs: Run[], newest: CommitInfo | undefined): SinceReview | null {
-  // A failed run looked at nothing that counts.
-  const usable = runs.filter((run) => run.state !== 'failed');
+  // A failed run looked at nothing that counts, and one that is being cancelled will not.
+  const usable = runs.filter((run) => run.state !== 'failed' && !isCancelling(run));
   const review = lastReviewOf(usable);
   if (review === null || newest === undefined) return null;
   const ids = checkIds([review]);

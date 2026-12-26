@@ -687,6 +687,13 @@ export const MIGRATIONS: readonly string[] = [
         AND seen_on <> (SELECT commit_sha FROM runs WHERE id = NEW.run_id);
   END;
   `,
+
+  // cancel_requested_at: when the user cancelled the review. jobs_ahead: how many jobs the lab does
+  // before this one, as it last said. Both NULL for most runs.
+  `
+  ALTER TABLE runs ADD COLUMN cancel_requested_at TEXT;
+  ALTER TABLE runs ADD COLUMN jobs_ahead INTEGER;
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

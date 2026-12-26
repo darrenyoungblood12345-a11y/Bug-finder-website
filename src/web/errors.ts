@@ -11,6 +11,7 @@ import {
   LabUnavailableError,
   NotFoundError,
   RepoNotApprovedError,
+  ReviewLimitError,
   ValidationError,
 } from '../core/errors.ts';
 import { CsrfError, isApiRequest, pageContext, sendHtml } from './context.ts';
@@ -34,6 +35,7 @@ function mapError(error: unknown): Mapped | null {
   if (error instanceof GitHubAuthRequiredError) return { status: 401, code: error.code, message: 'Your GitHub sign-in has expired or was revoked. Sign in with GitHub again.' };
   if (error instanceof AccessRevokedError) return { status: 409, code: error.code, message: 'Access to this repository was revoked. Reconnect the repository through the GitHub App, then recheck access.' };
   if (error instanceof RepoNotApprovedError) return { status: 403, code: error.code, message: "This repository is not on the operator's approved list." };
+  if (error instanceof ReviewLimitError) return { status: 429, code: error.code, message: error.message };
   if (error instanceof LabUnavailableError) return { status: 503, code: error.code, message: 'The lab is offline. Nothing was recorded as a run.' };
   if (error instanceof LabRejectedError) return { status: 502, code: error.code, message: `The lab refused the job (${error.labCode}), so the review did not run. It is recorded as incomplete.` };
   if (error instanceof InferenceUnavailableError) return { status: 503, code: error.code, message: 'The local model is unavailable. Reports are unaffected.' };

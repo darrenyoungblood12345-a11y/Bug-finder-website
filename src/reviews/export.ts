@@ -29,6 +29,7 @@ import type {
 } from '../core/types.ts';
 import { checkRefKey } from '../lab/contract.ts';
 import {
+  CANCELLED_LABEL,
   CHECK_KIND_LABELS,
   FINDING_KIND_LABELS,
   FINDING_STATUS_LABELS,
@@ -43,8 +44,10 @@ import {
   formatDuration,
   formatShare,
   formatTime,
+  runStateLabel,
   shortSha,
 } from '../web/labels.ts';
+import { wasCancelled } from './cancelled.ts';
 import { AMBIGUOUS_RESULT_NOTE, WEAK_RESULT_NOTE, dispositionOf, resolverOf, restsOnWeakResult, weakResultForEvent } from './disposition.ts';
 import { RESOLVED_EVENTS } from './reconcile.ts';
 import { resultReliability } from './reliability.ts';
@@ -546,12 +549,13 @@ function commitText(run: Run): string {
 
 /** `verdicts`: of the run, when its results are at hand. */
 function runState(run: Run, verdicts: VerdictCount | null): string {
+  if (wasCancelled(run)) return `${CANCELLED_LABEL}, so it has no results`;
   if (run.state === 'failed') {
     return `${INCOMPLETE_LABEL}. ${run.failure ? `${code(run.failure.code)}: ${inline(run.failure.message)}` : 'No reason was recorded.'}`;
   }
   if (!isActive(run)) return `${RUN_STATE_LABELS[run.state]}${verdicts ? `. ${verdictWords(verdicts)}` : ''}`;
   const progress = run.progress ? ` (${inline(run.progress.phase)}, ${run.progress.checks_done} of ${run.progress.checks_total} checks done)` : '';
-  return `${RUN_STATE_LABELS[run.state]}${progress}. This review is not finished: the results of its ${plural(run.checksRequested.length, 'check')} and any change to findings are missing from this report`;
+  return `${runStateLabel(run)}${progress}. This review is not finished: the results of its ${plural(run.checksRequested.length, 'check')} and any change to findings are missing from this report`;
 }
 
 /** Said at the top when the lab could not be asked: what follows may be behind what the lab knows. */

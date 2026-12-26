@@ -10,6 +10,7 @@ import {
   LabUnavailableError,
   NotFoundError,
   RepoNotApprovedError,
+  ReviewLimitError,
   ValidationError,
 } from '../../core/errors.ts';
 import { CHAT_LIST_LIMIT, NEW_CHAT, chatOfOldPage, searchText } from '../../chats/index.ts';
@@ -99,6 +100,7 @@ export function reviewErrorMessage(err: unknown, listed = 'below'): { status: nu
   if (err instanceof ValidationError) return { status: 400, text: err.message };
   if (err instanceof AccessRevokedError) return { status: 409, text: 'Access to this repository was revoked, so the review was not started. Recheck access once the GitHub App can read the repository again.' };
   if (err instanceof RepoNotApprovedError) return { status: 403, text: "This repository is not on the operator's approved list, so the review was not started." };
+  if (err instanceof ReviewLimitError) return { status: 429, text: err.message };
   if (err instanceof LabUnavailableError) return { status: 503, text: 'The lab is offline, so the review was not started and nothing was recorded. Reports stay readable.' };
   // Only a review that is already recorded reaches the lab.
   if (err instanceof LabRejectedError) return { status: 502, text: `The lab refused this review (${err.labCode}), so it did not run. It is listed ${listed} as incomplete.` };
@@ -230,6 +232,7 @@ async function projectView(services: Services, user: User, stored: Project, mess
   }
   const runsBefore = history.before;
   const page = services.store.listRunsPage(user.id, project.id, { before: runsBefore });
+  const active = services.reviews.activeReviews(user.id);
   const { latestRun, latestFinished } = reviewStanding(services.store, user.id, project.id);
   const shown = [...page.runs, latestRun, since?.onNewest[0]].filter((run) => run !== null && run !== undefined);
   return {
@@ -242,6 +245,7 @@ async function projectView(services: Services, user: User, stored: Project, mess
     latestRun,
     verdicts: verdictsOf(services.store, user.id, shown),
     latestFinished,
+    active: { reviews: active.runs.map((run) => ({ run, repoFullName: services.store.getProject(user.id, run.projectId)?.repoFullName ?? '' })), limit: active.limit },
     findings: services.store.listFindings(user.id, project.id),
     commits,
     since,
@@ -570,6 +574,13 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
 
     const previousRunId = store.getPreviousRun(user.id, runId)?.id ?? null;
     return sendHtml(reply, renderRun(pageContext(services, request), { report, syncFailed, events, previousRunId }));
+  });
+
+  app.post('/runs/:runId/cancel', async (request, reply) => {
+    const { user } = requirePost(services, request);
+    const run = await services.reviews.cancelReview(user.id, idParam(params(request)['runId'], 'run'));
+    if (!run) throw new NotFoundError();
+    return reply.redirect(`/runs/${run.id}`, 303);
   });
 
   app.get('/runs/:runId/export', async (request, reply) => {

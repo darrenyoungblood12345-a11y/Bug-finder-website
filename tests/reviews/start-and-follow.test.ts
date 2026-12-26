@@ -187,6 +187,7 @@ describe('accepted-review-can-lose-its-job-link: the run is recorded before the 
     const lab: LabAdapter = {
       health: () => inner.health(),
       status: (jobId) => inner.status(jobId),
+      cancel: (jobId) => inner.cancel(jobId),
       async submit(request) {
         state.requests.push(request);
         const accepted = await inner.submit(request);

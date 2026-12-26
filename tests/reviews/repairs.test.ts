@@ -277,7 +277,7 @@ describe('3. verified fixed must be ahead of every commit where the problem was 
     await run(ctx, C1, [cookieResult('fail')]);
     for (let i = 0; i < 25; i += 1) {
       ctx.w.clock.advance(1000);
-      ctx.w.store.createRun({
+      const filler = ctx.w.store.createRun({
         projectId: ctx.w.shop.id,
         userId: ctx.w.alex.id,
         mode: 'fixture',
@@ -289,6 +289,7 @@ describe('3. verified fixed must be ahead of every commit where the problem was 
         snapshotId: 'e'.repeat(64),
         commitRelations: {},
       });
+      ctx.w.store.updateRun(filler.id, { state: 'complete' });
     }
     const head = await run(ctx, C2, [cookieResult('pass')]);
     expect(Object.keys(head.commitRelations)).toHaveLength(21);

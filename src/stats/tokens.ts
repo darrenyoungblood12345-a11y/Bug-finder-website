@@ -47,7 +47,8 @@ function gapOf(review: ReviewModelUse): keyof ReviewGaps | null {
   // Of a check that this version does not know, nobody can say here that it asks no model.
   if (!review.checksRequested.some((check) => findCatalogEntry(check)?.needsModel ?? true)) return null;
   if (review.usage === 'unreadable') return 'unreadable';
-  const ran = review.state !== 'queued' && !DID_NOT_RUN.has(review.failureCode);
+  const cancelledInLine = review.failureCode === 'cancelled' && !review.started;
+  const ran = review.state !== 'queued' && !DID_NOT_RUN.has(review.failureCode) && !cancelledInLine;
   if (review.usage === null && ran) return 'notReported';
   return review.attempt > 1 ? 'earlierAttemptsLost' : null;
 }

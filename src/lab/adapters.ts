@@ -85,14 +85,16 @@ export function createInProcessLabAdapter(engine: LabEngine): LabAdapter {
       return parsed.data;
     },
 
-    async status(jobId: string): Promise<JobStatusV1 | null> {
-      const status = call(() => engine.status(jobId));
-      if (status === null) return null;
-      const parsed = jobStatusSchema.safeParse(status);
-      if (!parsed.success || parsed.data.job_id !== jobId) throw invalidResponse('job status');
-      return parsed.data;
-    },
+    status: async (jobId) => read(jobId, call(() => engine.status(jobId))),
+    cancel: async (jobId) => read(jobId, call(() => engine.cancel(jobId))),
   };
+
+  function read(jobId: string, status: JobStatusV1 | null): JobStatusV1 | null {
+    if (status === null) return null;
+    const parsed = jobStatusSchema.safeParse(status);
+    if (!parsed.success || parsed.data.job_id !== jobId) throw invalidResponse('job status');
+    return parsed.data;
+  }
 }
 
 export interface HttpLabAdapterOptions {
@@ -177,6 +179,20 @@ export function createHttpLabAdapter(options: HttpLabAdapterOptions): LabAdapter
     return new LabRejectedError('invalid_response', `The lab answered with status ${res.status} and no valid error body.`);
   }
 
+  /** Null when the worker does not know the job, or (for a cancellation) not the route. */
+  async function jobStatus(method: 'GET' | 'POST', route: string, jobId: string): Promise<JobStatusV1 | null> {
+    const res = await request(method, route);
+    if (res.status === 404) {
+      const parsed = labErrorSchema.safeParse(res.body);
+      if (parsed.success && parsed.data.error.code === 'not_found') return null;
+      throw rejectionFor(res);
+    }
+    if (res.status !== 200) throw rejectionFor(res);
+    const parsed = jobStatusSchema.safeParse(res.body);
+    if (!parsed.success || parsed.data.job_id !== jobId) throw invalidResponse('job status');
+    return parsed.data;
+  }
+
   return {
     async health(): Promise<HealthResult> {
       try {
@@ -214,17 +230,11 @@ export function createHttpLabAdapter(options: HttpLabAdapterOptions): LabAdapter
     },
 
     async status(jobId: string): Promise<JobStatusV1 | null> {
-      if (!JOB_ID_PATTERN.test(jobId)) return null;
-      const res = await request('GET', LAB_ROUTES.job(jobId));
-      if (res.status === 404) {
-        const parsed = labErrorSchema.safeParse(res.body);
-        if (parsed.success && parsed.data.error.code === 'not_found') return null;
-        throw rejectionFor(res);
-      }
-      if (res.status !== 200) throw rejectionFor(res);
-      const parsed = jobStatusSchema.safeParse(res.body);
-      if (!parsed.success || parsed.data.job_id !== jobId) throw invalidResponse('job status');
-      return parsed.data;
+      return JOB_ID_PATTERN.test(jobId) ? jobStatus('GET', LAB_ROUTES.job(jobId), jobId) : null;
+    },
+
+    async cancel(jobId: string): Promise<JobStatusV1 | null> {
+      return JOB_ID_PATTERN.test(jobId) ? jobStatus('POST', LAB_ROUTES.cancel(jobId), jobId) : null;
     },
   };
 }

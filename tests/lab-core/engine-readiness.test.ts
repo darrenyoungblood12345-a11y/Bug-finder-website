@@ -44,6 +44,7 @@ function switchableStore(inner: JobStore, failing: (job: StoredJob) => boolean):
     list: inner.list,
     get: inner.get,
     getByIdempotencyKey: inner.getByIdempotencyKey,
+    countQueuedBefore: inner.countQueuedBefore,
     nextSeq: inner.nextSeq,
     save(job: StoredJob) {
       if (job.state === 'complete' || job.state === 'failed') store.attempts++;

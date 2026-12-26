@@ -59,6 +59,10 @@ export interface AppConfig {
     /** How often the website polls the lab for active runs. */
     pollIntervalMs: number;
   };
+  reviews: {
+    /** How many reviews one user may have waiting or running at a time, over all of their projects. */
+    maxActivePerUser: number;
+  };
   model: ModelConfig;
   traffic: TrafficConfig;
   hermes: HermesConfig;
@@ -443,6 +447,9 @@ function labSharedSecret(env: Env, why: string): string {
 /** The full context window of the first model the project uses (1,048,576 tokens). */
 export const DEFAULT_MODEL_CONTEXT_TOKENS = 1_048_576;
 
+/** One review runs at a time on the whole site, so this is also how long one user can hold up the others. */
+export const DEFAULT_MAX_ACTIVE_REVIEWS = 3;
+
 export function loadModelConfig(env: Env): ModelConfig {
   return {
     baseUrl: httpUrl(env, 'MODEL_BASE_URL'),
@@ -569,6 +576,7 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
       requestTimeoutMs: int(env, 'LAB_REQUEST_TIMEOUT_MS', 10_000, 100, 120_000),
       pollIntervalMs: int(env, 'LAB_POLL_INTERVAL_MS', 2000, 50, 60_000),
     },
+    reviews: { maxActivePerUser: int(env, 'MAX_ACTIVE_REVIEWS_PER_USER', DEFAULT_MAX_ACTIVE_REVIEWS, 1, 100) },
     model,
     traffic: loadTrafficConfig(env, model),
     hermes: loadHermesConfig(env, live),

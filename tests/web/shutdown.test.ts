@@ -209,6 +209,7 @@ describe('stopping the services', () => {
       throw new Error('not used');
     },
     status: async () => null,
+    cancel: async () => null,
   };
   const model: ModelClient = {
     describe: () => ({ configured: true, model: 'stand-in', contextTokens: 1_048_576, maxOutputTokens: 4096, replyReserveTokens: 4096 }),

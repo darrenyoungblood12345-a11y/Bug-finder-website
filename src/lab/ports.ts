@@ -41,7 +41,7 @@ export class LabContractError extends Error {
 }
 
 export interface ExecutionContext {
-  /** Aborted when the engine stops or the job times out. Executors must clean up and reject. */
+  /** Aborted when the engine stops, or the job times out or is cancelled. Executors must clean up and reject. */
   signal: AbortSignal;
   onProgress(progress: JobProgress): void;
   /** Milliseconds until the engine ends the job. Absent: no limit is known. */
@@ -93,6 +93,11 @@ export interface LabEngine {
   /** Validates and accepts a job. Throws LabContractError. */
   submit(body: unknown): JobAcceptedV1;
   status(jobId: string): JobStatusV1 | null;
+  /**
+   * Ends a queued job at once, or tells a running one to stop, and returns its status: `running`
+   * until it has stopped. Changes nothing about a job that is over. Null for an unknown job.
+   */
+  cancel(jobId: string): JobStatusV1 | null;
   /** Resolves when nothing is queued or running. For tests. */
   idle(): Promise<void>;
 }
