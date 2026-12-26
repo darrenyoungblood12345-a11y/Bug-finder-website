@@ -353,6 +353,28 @@ runs the app has no line: its page names the step of the test and links to the c
   the source again; the code around the line is behind the link.
 - Demo repositories are not on GitHub, so fixture mode shows no link.
 
+## Marking a finding as not a problem
+
+An open finding, or one that requires verification, can be set aside on its own page with a
+reason and an optional note of up to 500 characters:
+
+| Reason | For | When a later review reports it again |
+|---|---|---|
+| The finding is wrong | The check misread the code or the app | It stays marked |
+| It no longer applies | What was flagged is gone, but no review can close the finding | It is open again, unless the review was of the commit it was last seen on |
+| It is true, but fine here | Demo code, or something the app does on purpose | It stays marked |
+
+- The mark is the owner's judgement and not a result. The finding keeps the status the evidence
+  gives it, reviews go on recording what they see of it, and one can still resolve it. Nothing
+  calls a marked finding fixed.
+- Marked findings have a list of their own on the project page and are not counted as open there,
+  in exports or by the assistants. An export has them after the open ones, with the reason and the
+  note, so do not write anything into a note that a reader of the export should not see.
+- "Bring it back" on the finding's page takes the mark off. The history on that page shows
+  every mark, why it was set and what ended it.
+- A mark is on one finding: one item of one check. When a check finds the same problem in another
+  place, that is another finding.
+
 ## Exporting a report
 
 "Export report" on a run page, and "Export all findings" on a project page, give the whole
@@ -379,7 +401,7 @@ report as one block of Markdown to paste into a chat, an issue or a document.
   with its date and the state now. One whose evidence turned out not to show a fix stands under
   "Withdrawn verification history". The run page follows the same rule.
 - Addresses in the text begin with `PUBLIC_BASE_URL`, so they work outside the site.
-- A project export has every finding, open ones first, with the evidence of the review that last
+- A project export has every finding, open ones first, then those marked as not a problem, with the evidence of the review that last
   saw it, and the limits of the latest finished review.
 - The excerpts are the stored evidence, which was redacted before it was stored (see the limits
   of that under Security notes). The export never reads the source again.
@@ -403,10 +425,11 @@ Only an assertion can pass or fail. A source review can only flag or not flag.
 
 **After a fix:** there are two ways to review the newest commit without choosing it by hand.
 
-- An unresolved finding's page has a **Check the fix** button. It runs only the check that found the
-  problem, on the newest commit of the default branch, and opens that review. The finding closes under
-  the same rule as with any other review. The button starts nothing while the newest commit is one the
-  problem was seen on, and opens the review that is already under way when there is one.
+- An unresolved finding's page has a **Check the fix** button, unless you marked the finding as not
+  a problem. It runs only the check that found the problem, on the newest commit of the default
+  branch, and opens that review. The finding closes under the same rule as with any other review.
+  The button starts nothing while the newest commit is one the problem was seen on, and opens the
+  review that is already under way when there is one.
 - The project page says how many commits came **since your last review** and offers to repeat that
   review, with the same checks, on the newest one. A review that did not finish does not count, and a
   review with fewer checks does not hide that the other checks have not seen the newest commit. GitHub

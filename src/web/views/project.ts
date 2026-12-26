@@ -9,6 +9,7 @@ import type { VerdictCount } from '../../reviews/verdicts.ts';
 import { FINDING_KIND_LABELS, findingStatusBadge, formatTime, runResultBadge, shortSha } from '../labels.ts';
 import { csrfField, layout, notice } from '../layout.ts';
 import type { PageContext } from '../layout.ts';
+import { setAsideSection } from './dismissal.ts';
 import type { SinceReviewWithDistance } from '../../reviews/since-review.ts';
 import { sinceReviewNotice } from './since-review.ts';
 
@@ -196,8 +197,8 @@ function reviewForm(ctx: PageContext, view: ProjectView): SafeHtml {
 
 export function renderProject(ctx: PageContext, view: ProjectView): string {
   const { project, runs } = view;
-  const open = view.findings.filter((f) => f.status === 'open');
-  const needsVerification = view.findings.filter((f) => f.status === 'verification_required');
+  const open = view.findings.filter((f) => f.status === 'open' && !f.dismissal);
+  const needsVerification = view.findings.filter((f) => f.status === 'verification_required' && !f.dismissal);
   const resolved = view.findings.filter((f) => f.status === 'verified_fixed' || f.status === 'no_longer_flagged');
   const last = view.latestRun;
   const caveat = noFindingsCaveat(view.latestFinished);
@@ -233,6 +234,7 @@ export function renderProject(ctx: PageContext, view: ProjectView): string {
         <h2>Open findings</h2>
         ${open.length ? findingRows(open) : html`<p class="muted">No open findings.${caveat ? ` ${caveat}` : ''}</p>`}
       </section>
+      ${setAsideSection(view.findings)}
       <section class="card">
         <h2>Resolved findings</h2>
         ${resolved.length ? findingRows(resolved) : html`<p class="muted">No resolved findings.</p>`}
