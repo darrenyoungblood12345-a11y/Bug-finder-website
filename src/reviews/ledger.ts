@@ -98,7 +98,7 @@ function settledByModelReview(result: Pick<CheckResultRecord, 'coverage'>, key: 
 }
 
 /** An item's own observation, as the ledger's samples carry it or as a whole stored result does. */
-type OwnObservation = Pick<ItemObservation, 'key' | 'status' | 'sessionCheck' | 'testEntries'> | Pick<ObservationWithEvidence, 'key' | 'status' | 'evidence'>;
+export type OwnObservation = Pick<ItemObservation, 'key' | 'status' | 'sessionCheck' | 'testEntries'> | Pick<ObservationWithEvidence, 'key' | 'status' | 'evidence'>;
 
 /** What the evidence of an observation says about how the sign-in was confirmed. The query of listItemObservations takes the same one. */
 export function sessionCheckOf(evidence: ReadonlyArray<Pick<EvidenceRecord, 'data'>>): JsonValue {

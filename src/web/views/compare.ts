@@ -2,9 +2,10 @@ import type { RunComparison } from '../../core/ports.ts';
 import type { ObservationWithEvidence, Run } from '../../core/types.ts';
 import { html } from '../html.ts';
 import type { SafeHtml } from '../html.ts';
-import { SIDE_STATE_LABELS, changeBadge, findingStatusBadge, outcomeBadge, relationSentence, shortSha } from '../labels.ts';
+import { SIDE_STATE_LABELS, changeBadge, outcomeBadge, relationSentence, shortSha } from '../labels.ts';
 import { layout } from '../layout.ts';
 import type { PageContext } from '../layout.ts';
+import { findingState } from './dismissal.ts';
 
 function runHeader(label: string, run: Run): SafeHtml {
   return html`<div class="compare__side">
@@ -60,7 +61,7 @@ export function renderCompare(ctx: PageContext, projectId: string, repoFullName:
               <h4>${o.title} ${changeBadge(o.change)}</h4>
               <p>${o.explanation}</p>
               <div class="compare">${side('Base', o.base)}${side('Head', o.head)}</div>
-              ${o.findingId ? html`<p>${o.findingStatus ? html`Finding status now: ${findingStatusBadge(o.findingStatus)} ` : ''}<a href="/findings/${o.findingId}">View the finding</a></p>` : ''}
+              ${o.findingId ? html`<p>${o.findingStatus ? html`Finding status now: ${findingState({ status: o.findingStatus, dismissal: o.findingDismissal })} ` : ''}<a href="/findings/${o.findingId}">View the finding</a></p>` : ''}
             </div>`,
           )}
         </section>`,

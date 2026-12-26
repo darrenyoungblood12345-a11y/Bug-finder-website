@@ -22,7 +22,8 @@ function writtenOut(ch: string): string {
   return `\\u{${(ch.codePointAt(0) as number).toString(16).padStart(4, '0')}}`;
 }
 
-function showHidden(text: string): string {
+/** Text with every character a reader cannot see written out. */
+export function showHidden(text: string): string {
   return text.replace(HIDDEN, writtenOut);
 }
 

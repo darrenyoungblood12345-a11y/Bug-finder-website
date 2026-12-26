@@ -1,4 +1,4 @@
-import { ASKED_ID, MAX_HISTORY_MESSAGES, PROMPT_MARGIN_TOKENS, RECORD_RULES, findingRecords, runRecord, safeJson } from '../assistant/prompt.ts';
+import { ASKED_ID, MAX_HISTORY_MESSAGES, PROMPT_MARGIN_TOKENS, RECORD_RULES, findingRecords, needsAttention, runRecord, safeJson } from '../assistant/prompt.ts';
 import type { FindingRecord } from '../assistant/prompt.ts';
 import type { SummaryLine } from '../assistant/summary.ts';
 import type { ModelClient, Store } from '../core/ports.ts';
@@ -73,6 +73,7 @@ const LEFT_OUT = {
   verificationRequiredFindings: ['finding requiring verification', 'findings requiring verification'],
   changeSummaryLines: ['line of the change summaries', 'lines of the change summaries'],
   olderRuns: ['older run', 'older runs'],
+  markedNotAProblemFindings: ['finding marked as not a problem', 'findings marked as not a problem'],
   resolvedFindings: ['resolved finding', 'resolved findings'],
   notes: ['older note', 'older notes'],
 } as const;
@@ -138,14 +139,16 @@ export function buildPersonalPrompt(input: PersonalPromptInput, client: ModelCli
     const s = sources[p]!;
     const has = kept[p]!;
     const findings = s.findings.filter((_, i) => !has.findings.has(i));
-    const open = findings.filter((f) => f.status === 'open').length;
-    const required = findings.filter((f) => f.status === 'verification_required').length;
+    const marked = findings.filter((f) => f.markedNotAProblem).length;
+    const open = findings.filter((f) => f.status === 'open' && !f.markedNotAProblem).length;
+    const required = findings.filter((f) => f.status === 'verification_required' && !f.markedNotAProblem).length;
     return {
       latestRun: s.runs.length > 0 && !has.runs.has(0) ? 1 : 0,
       olderRuns: s.runs.filter((_, i) => i > 0 && !has.runs.has(i)).length,
       openFindings: open,
       verificationRequiredFindings: required,
-      resolvedFindings: findings.length - open - required,
+      markedNotAProblemFindings: marked,
+      resolvedFindings: findings.length - open - required - marked,
       changeSummaryLines: s.changes.length - has.changes.size,
       notes: s.notes.length - has.notes.size,
     };
@@ -210,7 +213,7 @@ export function buildPersonalPrompt(input: PersonalPromptInput, client: ModelCli
     return { project, section, index, cost: client.estimateTokens(`${json},\n`.replace(/\n/g, `\n${RECORD_INDENT}`)) };
   };
   const each = (p: number, section: Section, when: (index: number) => boolean) => sources[p]![section].flatMap((_, i) => (when(i) ? [item(p, section, i)] : []));
-  const isOpen = (p: number, i: number) => ['open', 'verification_required'].includes(sources[p]!.findings[i]!.status);
+  const isOpen = (p: number, i: number) => needsAttention(sources[p]!.findings[i]!);
   const isAsked = (p: number, section: Section, i: number) => (section === 'runs' || section === 'findings') && asked.has(sources[p]![section][i]!.id);
   const currentState = (p: number) => [...each(p, 'runs', (i) => i === 0), ...each(p, 'findings', (i) => isOpen(p, i)), ...each(p, 'changes', () => true)];
 

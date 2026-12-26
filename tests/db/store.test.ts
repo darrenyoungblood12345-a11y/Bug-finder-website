@@ -493,7 +493,7 @@ describe('findings', () => {
       type: 'reopened',
       detail: 'Seen again',
     });
-    expect(w.store.getFinding(w.alice.id, finding.id)).toEqual({ finding: reopened, events: [event, event2] });
+    expect(w.store.getFinding(w.alice.id, finding.id)).toEqual({ finding: reopened, events: [event, event2], dismissals: [] });
     expect(w.store.listFindingEventsForRun(w.alice.id, run2.id)).toEqual([event2]);
     expect(() => w.store.updateFinding('fnd_missing000000', { title: 'x' })).toThrow(NotFoundError);
   });
