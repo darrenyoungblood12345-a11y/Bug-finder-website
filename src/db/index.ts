@@ -9,7 +9,7 @@ import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
 import { AccountNotConfirmedError, INSTANCE_CORRECTED_MESSAGE, NotFoundError, ValidationError } from '../core/errors.ts';
 import { newId } from '../core/ids.ts';
-import type { AgentRun, ArchiveFileRecord, ArchiveFileState, ChatOutline, FindingPatch, ItemObservation, MessageOutline, NewFinding, NewFindingEvent, NewProject, NewRun, ReviewModelUse, RunPatch, Store, StoredCommitRelation } from '../core/ports.ts';
+import type { AgentRun, ArchiveFileRecord, ArchiveFileState, ChatOutline, FindingPatch, ItemObservation, MessageOutline, NewFinding, NewFindingEvent, NewProject, NewRun, ReviewModelUse, RunOutcome, RunPatch, Store, StoredCommitRelation } from '../core/ports.ts';
 import type {
   CheckResultRecord,
   CheckResultWithObservations,
@@ -320,6 +320,27 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
        JOIN runs c ON c.id = ? AND c.user_id = ? AND c.project_id = r.project_id AND c.user_id = r.user_id
        WHERE r.created_at < c.created_at OR (r.created_at = c.created_at AND r.rowid < c.rowid)
        ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1`,
+    ),
+    latestFinishedRun: db.prepare(
+      `SELECT r.* FROM runs r JOIN projects p ON p.id = r.project_id AND p.user_id = r.user_id
+       WHERE r.project_id = ? AND r.user_id = ? AND r.state = 'complete'
+       ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1`,
+    ),
+    outcomesForRuns: db.prepare(
+      `SELECT c.run_id, c.check_id, c.check_version, c.outcome,
+              CASE WHEN c.check_id = '${CHECK_SESSION_COOKIE_HTTPONLY.id}' AND c.outcome = 'pass' THEN (
+                SELECT json_group_array(json_object('key', o.key, 'status', o.status, 'sessionCheck', json((
+                  SELECT json_extract(e.data, '$.session_check') FROM evidence e
+                  WHERE e.observation_id = o.id AND json_type(e.data, '$.session_check') = 'object'
+                  ORDER BY e.position, e.rowid LIMIT 1
+                )), 'testEntries', json('[]')))
+                FROM observations o WHERE o.check_result_id = c.id
+              ) END AS observations
+       FROM json_each(?) wanted
+       JOIN runs r ON r.id = wanted.value AND r.user_id = ?
+       JOIN projects p ON p.id = r.project_id AND p.user_id = r.user_id
+       JOIN check_results c ON c.run_id = r.id
+       ORDER BY c.run_id, c.position, c.rowid`,
     ),
     listActiveRuns: db.prepare(`SELECT * FROM runs WHERE state IN ('queued', 'running') ORDER BY created_at, rowid`),
     updateRun: db.prepare(
@@ -944,6 +965,28 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
       ) as RunRow[];
       const runs = rows.slice(0, limit).map(toRun);
       return { runs, nextBefore: rows.length > limit ? (runs.at(-1)?.id ?? null) : null };
+    },
+
+    getLatestFinishedRun(userId, projectId) {
+      const row = q.latestFinishedRun.get(projectId, userId) as RunRow | undefined;
+      return row ? toRun(row) : null;
+    },
+
+    listRunOutcomes(userId, runIds) {
+      const byRun = new Map<string, RunOutcome[]>();
+      const rows = q.outcomesForRuns.all(JSON.stringify([...new Set(runIds)]), userId) as Array<Pick<CheckResultRow, 'run_id' | 'check_id' | 'check_version' | 'outcome'> & { observations: string | null }>;
+      for (const row of rows) {
+        const outcome: RunOutcome = {
+          checkId: row.check_id,
+          checkVersion: row.check_version,
+          outcome: row.outcome as RunOutcome['outcome'],
+          observations: row.observations === null ? [] : (JSON.parse(row.observations) as RunOutcome['observations']),
+        };
+        const known = byRun.get(row.run_id);
+        if (known) known.push(outcome);
+        else byRun.set(row.run_id, [outcome]);
+      }
+      return byRun;
     },
 
     getPreviousRun(userId, runId) {

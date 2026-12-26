@@ -431,7 +431,7 @@ describe('personal agent: who answers', () => {
 });
 
 function listed(repoFullName: string, latestRun: Partial<Run> | null = null, openFindings = 0, verificationRequired = 0): PersonalAgentProject {
-  return { project: { id: 'prj_00000000eeee', repoFullName } as Project, latestRun: latestRun as Run | null, openFindings, verificationRequired };
+  return { project: { id: 'prj_00000000eeee', repoFullName } as Project, latestRun: latestRun as Run | null, latestRunVerdicts: null, latestFinished: null, openFindings, verificationRequired };
 }
 
 describe('personal agent: the projects it can see', () => {
@@ -445,7 +445,7 @@ describe('personal agent: the projects it can see', () => {
     expect(body).toContain(`<a href="/runs/${RUN_ID}">${C1.slice(0, 7)}</a> <span class="badge badge--error">Incomplete</span>`);
     expect(body).toContain('1 open finding, 2 verification required');
     expect(body).toContain('no runs yet');
-    expect(body).toContain('0 open findings, 1 verification required');
+    expect(body).toContain('0 open findings (no finished review), 1 verification required');
   });
 
   it('points to the projects page when there are none', async () => {

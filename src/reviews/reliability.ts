@@ -3,8 +3,9 @@ import { whyVersionUnproven } from '../checks/input-evidence.ts';
 import type { ObservationWithEvidence } from '../core/types.ts';
 import { CHECK_SESSION_COOKIE_HTTPONLY } from '../checks/catalog.ts';
 import { isUnconfirmedSession } from './ledger.ts';
+import type { OwnObservation } from './ledger.ts';
 
-type ResultIdentity = { checkId: string; checkVersion: string; outcome: string; observations?: ObservationWithEvidence[] };
+type ResultIdentity = { checkId: string; checkVersion: string; outcome: string; observations?: readonly OwnObservation[] };
 
 export const UNCONFIRMED_SESSION_WARNING = 'The sign-in was not confirmed for this session-cookie result. Satisfied observations and passes without confirmation are not reliable evidence of a fix; observed violations remain valid.';
 

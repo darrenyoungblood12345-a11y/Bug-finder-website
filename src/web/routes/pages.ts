@@ -23,6 +23,7 @@ import { labWaitNotes } from '../../reviews/lab-wait.ts';
 import { AMBIGUOUS_RESULT_NOTE, WEAK_RESULT_NOTE, dispositionOf, resolverOf, weakResultForEvent } from '../../reviews/disposition.ts';
 import { RESOLVED_EVENTS } from '../../reviews/history.ts';
 import { UNCONFIRMED_SESSION_WARNING } from '../../reviews/reliability.ts';
+import { reviewStanding, verdictsOf } from '../../reviews/verdicts.ts';
 import { RUNS_SCANNED_FOR_LAST_REVIEW, sinceReview } from '../../reviews/since-review.ts';
 import type { SinceReviewWithDistance } from '../../reviews/since-review.ts';
 import { collectProjectExport, collectRunExport, exportFileName, problemOf, projectExportMarkdown, runExportMarkdown } from '../../reviews/export.ts';
@@ -132,7 +133,7 @@ async function projectsView(services: Services, user: User, message: Message | n
     const project = repo ? refreshProjectRepo(services, user, stored, repo) : stored;
     return {
       project,
-      lastRun: services.store.listRuns(user.id, project.id, { limit: 1 })[0] ?? null,
+      ...reviewStanding(services.store, user.id, project.id),
       openFindings: services.store.listFindings(user.id, project.id, { status: 'open' }).length,
       verificationRequired: services.store.listFindings(user.id, project.id, { status: 'verification_required' }).length,
     };
@@ -212,6 +213,8 @@ async function projectView(services: Services, user: User, stored: Project, mess
   }
   const runsBefore = history.before;
   const page = services.store.listRunsPage(user.id, project.id, { before: runsBefore });
+  const { latestRun, latestFinished } = reviewStanding(services.store, user.id, project.id);
+  const shown = [...page.runs, latestRun, since?.onNewest[0]].filter((run) => run !== null && run !== undefined);
   return {
     project,
     lab,
@@ -219,7 +222,9 @@ async function projectView(services: Services, user: User, stored: Project, mess
     runsBefore: runsBefore ?? null,
     nextRunsBefore: page.nextBefore,
     compareBase: history.compareBase ?? null,
-    latestRun: runsBefore === undefined ? (page.runs[0] ?? null) : (services.store.listRuns(user.id, project.id, { limit: 1 })[0] ?? null),
+    latestRun,
+    verdicts: verdictsOf(services.store, user.id, shown),
+    latestFinished,
     findings: services.store.listFindings(user.id, project.id),
     commits,
     since,
