@@ -304,7 +304,7 @@ describe('cookie-flags-source never hides code silently (regression)', () => {
     } finally {
       clearInterval(timer);
     }
-    expect(longest).toBeLessThan(250);
+    expect(longest).toBeLessThan(withinMs(250));
   });
 
   it('a real call after many matches on the same line is found', () => {
