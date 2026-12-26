@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
@@ -55,7 +55,10 @@ function fakeRegistry() {
   };
 }
 
-/** An app in a directory of its own. By default its lock file matches its package.json. */
+/**
+ * An app in a directory of its own. By default its lock file matches its package.json. It gets the
+ * modes a snapshot is extracted with, whatever the umask of the tests is.
+ */
 function writeApp(dependencies: Record<string, string>, packages: Record<string, LockEntry>, options: { lock?: unknown; files?: Record<string, string> } = {}): string {
   const dir = temps.make();
   writeFileSync(path.join(dir, 'server.js'), '// the app\n');
@@ -65,6 +68,9 @@ function writeApp(dependencies: Record<string, string>, packages: Record<string,
   for (const [name, text] of Object.entries(options.files ?? {})) {
     mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
     writeFileSync(path.join(dir, name), text);
+  }
+  for (const entry of readdirSync(dir, { recursive: true, withFileTypes: true })) {
+    chmodSync(path.join(entry.parentPath, entry.name), entry.isDirectory() ? 0o755 : 0o644);
   }
   return dir;
 }
