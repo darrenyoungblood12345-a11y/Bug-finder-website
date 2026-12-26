@@ -26,7 +26,7 @@ import { createModelMeter } from '../model-meter.ts';
 import type { ModelMeter } from '../model-meter.ts';
 import { meteredWriters, trafficDeadlineMs } from '../traffic.ts';
 import type { TrafficWriter } from '../traffic.ts';
-import { ALL_LAB_CHECKS, CONTAINER_DRAIN_NODE_ARGS, DRAINED_EXIT_CODE, DRAIN_SIGNAL, DRAIN_WAIT_MS, OUTPUT_WAIT_MAX_MS, abortError, readWhenQuiet, runChecksInOrder, untilAborted, waitAtMost } from './common.ts';
+import { ALL_LAB_CHECKS, CONTAINER_DRAIN_NODE_ARGS, DRAINED_EXIT_CODE, DRAIN_SIGNAL, DRAIN_WAIT_MS, OUTPUT_WAIT_MAX_MS, abortError, modelStates, readWhenQuiet, runChecksInOrder, untilAborted, waitAtMost } from './common.ts';
 import type { CheckHandler } from './common.ts';
 
 export interface DockerRunResult {
@@ -1099,6 +1099,8 @@ export function createDockerExecutor(options: DockerExecutorOptions): DockerExec
     runner: 'docker',
     modes: ['live'],
     supportedChecks: (): CheckRef[] => ALL_LAB_CHECKS.map((check) => ({ ...check })),
+    modelStates: () => modelStates(trafficWriters, sourceReviewer),
+    installsPackages: fetchPackage !== null,
 
     readiness() {
       if (pending.size === 0 && scratchLeft.size === 0) return { ok: true, detail: null };

@@ -8,10 +8,11 @@
  * a package that runs is what the app itself loads, inside its container without a network.
  */
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { constants as fsConstants } from 'node:fs';
-import { chmod, cp, lstat, mkdir, open, realpath, rm } from 'node:fs/promises';
+import { chmod, cp, mkdir, realpath, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
+import { rootFilesIn } from './checks/root-files.ts';
+import type { RootFiles } from './checks/root-files.ts';
 import { detectStack } from './checks/stack.ts';
 import { JobFailure } from './ports.ts';
 import { extractArchive } from './snapshots.ts';
@@ -41,7 +42,7 @@ const DOWNLOAD_ATTEMPTS = 2;
 const DOWNLOAD_TIMEOUT_MS = 60_000;
 const MAX_LOCK_BYTES = 10 * 1024 * 1024;
 /** npm prefers the first one. They have the same format. */
-const LOCK_FILES = ['npm-shrinkwrap.json', 'package-lock.json'] as const;
+export const LOCK_FILES = ['npm-shrinkwrap.json', 'package-lock.json'] as const;
 
 /** The dependencies cannot be installed. `outcome` says whether that is so by the lab's rules or because something went wrong. */
 export class DependencyError extends Error {
@@ -87,20 +88,17 @@ function isObject(value: unknown): value is JsonObject {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-async function readJson(dir: string, name: string): Promise<JsonObject | null> {
-  const file = path.join(dir, name);
-  const info = await lstat(file).catch(() => null);
+async function readJson(files: RootFiles, name: string): Promise<JsonObject | null> {
+  const info = await files.stat(name);
   if (!info) return null;
-  if (!info.isFile()) throw refuse(`${name} is not a regular file.`);
+  if (!info.regular) throw refuse(`${name} is not a regular file.`);
   if (info.size > MAX_LOCK_BYTES) throw refuse(`${name} is too large to read.`);
-  const handle = await open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  const text = await files.read(name);
   let parsed: unknown;
   try {
-    parsed = JSON.parse(await handle.readFile('utf8'));
+    parsed = JSON.parse(text);
   } catch {
     throw refuse(`${name} could not be read as JSON.`);
-  } finally {
-    await handle.close();
   }
   if (!isObject(parsed)) throw refuse(`${name} is not a JSON object.`);
   return parsed;
@@ -169,21 +167,22 @@ function requiredOf(pkg: JsonObject): Map<string, unknown> {
 }
 
 /**
- * What to install for the app in `dir`, from its lock file. Only what npm would install for
- * production on the lab's platform. Throws a DependencyError when the lab's rules do not cover it.
+ * What to install for the app in a directory, or with these root files, from its lock file. Only
+ * what npm would install for production on the lab's platform. Throws a DependencyError when the lab's rules do not cover it.
  * `arch` is that of the containers, which run on this machine.
  */
-export async function readInstallPlan(dir: string, limits: InstallLimits = INSTALL_LIMITS, arch: string = process.arch): Promise<InstallPlan> {
+export async function readInstallPlan(source: string | RootFiles, limits: InstallLimits = INSTALL_LIMITS, arch: string = process.arch): Promise<InstallPlan> {
+  const files = typeof source === 'string' ? rootFilesIn(source) : source;
   let lock: JsonObject | null = null;
   let lockName = '';
-  for (lockName of LOCK_FILES) if ((lock = await readJson(dir, lockName))) break;
+  for (lockName of LOCK_FILES) if ((lock = await readJson(files, lockName))) break;
   if (!lock) {
     throw refuse('The app has dependencies but no package-lock.json at the repository root, so nothing says which versions to install. Run "npm install" and commit package-lock.json. The lock files of yarn, pnpm and bun are not supported.');
   }
   if (!isObject(lock.packages)) throw refuse(`${lockName} has the format of an old npm. Run "npm install" with npm 7 or later and commit the file again.`);
   const locked = lock.packages;
 
-  const wanted = requiredOf((await readJson(dir, 'package.json')) ?? {});
+  const wanted = requiredOf((await readJson(files, 'package.json')) ?? {});
   const known = requiredOf(isObject(locked['']) ? locked[''] : {});
   const outdated = wanted.size !== known.size || [...wanted].some(([name, version]) => known.get(name) !== version || !Object.hasOwn(locked, `node_modules/${name}`));
   if (outdated) throw refuse(`${lockName} does not match the dependencies in package.json. Run "npm install" and commit ${lockName} again.`);
@@ -326,12 +325,17 @@ export function unsupportedStack(reason: string): PreparedApp & { ready: false }
   return { ready: false, outcome: 'unsupported', summary: 'The app was not started because its stack is not supported.', reason };
 }
 
+/** Why an app with this many dependencies is not started by a lab that is told to install none. */
+export function installsNothing(dependencies: number): string {
+  return `package.json lists ${dependencies} dependenc${dependencies === 1 ? 'y' : 'ies'}, and this lab does not install packages.`;
+}
+
 /** Decides whether the lab can start the app, and installs its packages when it has any. */
 export async function prepareApp({ sourceDir, runDir, fetchPackage, signal }: PrepareOptions): Promise<PreparedApp> {
   const stack = await detectStack(sourceDir);
   if (!stack.supported) return unsupportedStack(stack.reason);
   if (stack.dependencies === 0) return { ready: true, dir: sourceDir, scriptsNotRun: [] };
-  if (!fetchPackage) return unsupportedStack(`package.json lists ${stack.dependencies} dependenc${stack.dependencies === 1 ? 'y' : 'ies'}, and this lab does not install packages.`);
+  if (!fetchPackage) return unsupportedStack(installsNothing(stack.dependencies));
   try {
     const plan = await readInstallPlan(sourceDir);
     await copyWithoutPackages(sourceDir, runDir, signal);

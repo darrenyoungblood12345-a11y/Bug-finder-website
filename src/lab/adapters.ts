@@ -1,5 +1,5 @@
-import { LAB_ROUTES, READABLE_ADDED_FIELDS, RESULT_FIELDS_HEADER, jobAcceptedSchema, jobStatusSchema, labErrorSchema, labHealthSchema } from './contract.ts';
-import type { JobAcceptedV1, JobRequestV1, JobStatusV1, LabHealthV1 } from './contract.ts';
+import { LAB_ROUTES, READABLE_ADDED_FIELDS, RESULT_FIELDS_HEADER, jobAcceptedSchema, jobStatusSchema, labErrorSchema, labHealthSchema, labModelsSchema } from './contract.ts';
+import type { JobAcceptedV1, JobRequestV1, JobStatusV1, LabHealthV1, LabModelsV1 } from './contract.ts';
 import { LabContractError } from './ports.ts';
 import type { LabEngine } from './ports.ts';
 import type { LabAdapter } from '../core/ports.ts';
@@ -67,6 +67,14 @@ export function createInProcessLabAdapter(engine: LabEngine): LabAdapter {
         return { online: true, health: parsed.data };
       } catch {
         return { online: false, detail: 'The in-process lab failed.' };
+      }
+    },
+
+    async models(): Promise<LabModelsV1 | null> {
+      try {
+        return labModelsSchema.safeParse(await engine.models()).data ?? null;
+      } catch {
+        return null;
       }
     },
 
@@ -184,6 +192,15 @@ export function createHttpLabAdapter(options: HttpLabAdapterOptions): LabAdapter
         if (err instanceof LabUnavailableError) return { online: false, detail: err.message };
         if (err instanceof LabRejectedError) return { online: false, detail: err.message };
         return { online: false, detail: 'The lab health check failed.' };
+      }
+    },
+
+    async models(): Promise<LabModelsV1 | null> {
+      try {
+        const res = await request('GET', LAB_ROUTES.models);
+        return res.status === 200 ? (labModelsSchema.safeParse(res.body).data ?? null) : null;
+      } catch {
+        return null;
       }
     },
 

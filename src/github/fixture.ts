@@ -1,7 +1,9 @@
-import { FIXTURE_REPOS, findFixtureRepo, fixtureSnapshotId } from '../../fixtures/manifest.ts';
+import { readFile, readdir, stat } from 'node:fs/promises';
+import path from 'node:path';
+import { FIXTURE_REPOS, FIXTURE_REPOS_DIR, findFixtureRepo, fixtureSnapshotId } from '../../fixtures/manifest.ts';
 import type { FixtureRepo } from '../../fixtures/manifest.ts';
 import { ValidationError } from '../core/errors.ts';
-import type { AuthorizedRepos, CommitInfo, GitHubProvider, RepoRef } from '../core/ports.ts';
+import type { AuthorizedRepos, CommitContents, CommitInfo, GitHubProvider, RepoRef } from '../core/ports.ts';
 import type { CommitRelation } from '../core/types.ts';
 
 export type FixtureGitHubProvider = GitHubProvider & { setAccess(userId: string, repoId: number, allowed: boolean): void };
@@ -77,6 +79,21 @@ export function createFixtureGitHubProvider(): FixtureGitHubProvider {
     async commitsSince(_userId, ref, baseSha, headSha) {
       const steps = stepsBetween(ref, baseSha, headSha);
       return { relation: relationOf(steps), count: steps === null ? null : Math.max(0, steps) };
+    },
+
+    async commitContents(_userId, ref, sha, names): Promise<CommitContents> {
+      const commit = repoFor(ref)?.commits.find((c) => c.sha === sha);
+      if (!commit) throw new ValidationError('Unknown commit');
+      const dir = path.join(FIXTURE_REPOS_DIR, commit.revisionDir);
+      const entries = await readdir(dir, { recursive: true, withFileTypes: true });
+      const root: Map<string, { regular: boolean; size: number; text?: string }> = new Map();
+      for (const entry of entries.filter((e) => e.parentPath === dir)) {
+        const file = path.join(dir, entry.name);
+        const text = entry.isFile() && names.includes(entry.name) ? { text: await readFile(file, 'utf8') } : {};
+        root.set(entry.name, { regular: entry.isFile(), size: (await stat(file)).size, ...text });
+      }
+      const files = entries.filter((e) => e.isFile()).map((e) => path.relative(dir, path.join(e.parentPath, e.name)).split(path.sep).join('/'));
+      return { files, complete: true, root };
     },
 
     async prepareSnapshot(_userId, ref, sha) {

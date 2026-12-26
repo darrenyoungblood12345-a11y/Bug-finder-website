@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { CHECK_CATALOG, CHECK_INPUT_NOT_LOGGED } from '../../src/checks/catalog.ts';
 import type { CheckRef } from '../../src/lab/contract.ts';
+import { FIXTURE_REPOS } from '../../fixtures/manifest.ts';
 import { C1, SHOP, addProject, closeWorlds, makeWorld, reviewForm, signIn } from './helpers.ts';
 
 afterEach(closeWorlds);
@@ -11,16 +12,18 @@ const MODEL: CheckRef = { id: 'model-source-review', version: '1' };
 /** What a worker from before input logging version 3 accepts. */
 const OLDER_WORKER = [COOKIE, SOURCE, MODEL, { id: 'input-not-logged', version: '2' }];
 
-async function projectWithLab(checks: CheckRef[]) {
+async function projectWithLab(checks: CheckRef[], repoId = SHOP.id) {
   const world = makeWorld();
   const { lab } = world.services;
   const health = lab.health.bind(lab);
+  // What is ticked also depends on what can run (see review-preview.test.ts): here the models are there.
+  lab.models = async () => ({ contract_version: '1', checks: CHECK_CATALOG.filter((c) => c.needsModel).map((c) => ({ check: c.ref, state: 'available' as const })) });
   lab.health = async () => {
     const answer = await health();
     return answer.online ? { online: true, health: { ...answer.health, checks } } : answer;
   };
   const alex = await signIn(world.app);
-  return { alex, projectId: await addProject(alex, SHOP.id) };
+  return { alex, projectId: await addProject(alex, repoId) };
 }
 
 /** Every check box of the page: its value, and whether it is checked and disabled. */
@@ -76,7 +79,7 @@ describe('the review form with a worker on another release', () => {
   });
 
   it('with a worker on the same release everything is offered and preselected', async () => {
-    const { alex, projectId } = await projectWithLab(CHECK_CATALOG.map((c) => c.ref));
+    const { alex, projectId } = await projectWithLab(CHECK_CATALOG.map((c) => c.ref), FIXTURE_REPOS.find((r) => r.fullName === 'fixture-lab/team-notes')!.id);
     const page = (await alex.get(`/projects/${projectId}`)).body;
     expect(boxes(page).every((b) => b.checked && !b.disabled)).toBe(true);
     expect(page).not.toContain('Not available:');

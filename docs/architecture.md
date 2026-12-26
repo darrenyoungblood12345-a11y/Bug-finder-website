@@ -24,7 +24,7 @@ personal agent, answers questions about all of the user's projects together.
 | GitHub | `src/github/` | Read-only: repositories, commits, snapshots, access rechecks. Implements `GitHubProvider`. |
 | Lab engine | `src/lab/` (engine, job store, adapters, worker server) | Job states, duplicates, restart recovery, HTTP binding of the contract. Implements `LabEngine` and `LabAdapter`. |
 | Lab checks | `src/lab/checks/`, `src/lab/executors/`, `src/lab/traffic.ts`, `lab-probe/`, `fixtures/repos/` | The checks themselves and the two ways to run them (fixture, Docker), plus the traffic models that write input for the input-logging check. Implements `JobExecutor`. |
-| Reviews | `src/reviews/` | Start a review, sync results, finding lifecycle, run comparison. Implements `ReviewService`. |
+| Reviews | `src/reviews/` | Say before a review which checks can run, start a review, sync results, finding lifecycle, run comparison. Implements `ReviewService`. |
 | Assistant | `src/assistant/`, `src/model/` | Record-based summaries, local model client, citations, notes. Implements `AssistantService`, `ModelClient`, `SourceReviewer`. |
 | Personal agent section | `src/personal-agent/` | One conversation per user about all of their projects, answered by the user's personal agent or from the records. Implements `PersonalAgentService`. |
 | Hermes agents | `src/hermes/`, `deploy/hermes/` | Optional. One project agent per user and project, behind the per-project assistant, and one personal agent per user: naming, the gateway client, and the agent manager that creates homes. Implements `AgentDirectory`. |
