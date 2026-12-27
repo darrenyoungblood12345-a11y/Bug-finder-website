@@ -107,6 +107,17 @@ it('keeps the lists with the longer state inside a narrow screen: they scroll in
   expect((await client.get(`/projects/${projectId}`)).body).toContain('<div class="table-scroll" role="region" aria-label="Runs" tabindex="0"><table class="table">');
 });
 
+it('keeps every list of findings on a project inside a narrow screen too', async () => {
+  const { world, client, projectId } = await shopWorld();
+  await finishRun(world, client, await startReview(client, projectId, C1));
+  const page = (await client.get(`/projects/${projectId}`)).body;
+  expect(page).toContain('<div class="table-scroll" role="region" aria-label="Open findings" tabindex="0"><table class="table">');
+  // The choices of runs to compare hold commit titles of any length.
+  expect((await client.get('/static/style.css')).body).toMatch(/\.form-row select \{ max-width: 100%; \}/);
+  // No table stands outside a box that scrolls.
+  expect(page.match(/<table/g)!.length).toBe(page.match(/<div class="table-scroll"[^>]*>\s*<table/g)!.length);
+});
+
 describe('a review in which some checks gave a verdict', () => {
   it('counts them and names the others', async () => {
     const { world, client, projectId } = await shopWorld();
