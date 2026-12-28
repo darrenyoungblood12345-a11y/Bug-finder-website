@@ -27,6 +27,11 @@ export interface VerifiableFinding {
   title?: string;
   firstRunId?: string;
   lastSeenRunId?: string;
+  /**
+   * Set while the finding is unresolved and its owner has marked it as not a problem. Two things are
+   * so then: no check shows it fixed, and nobody counts it as open. So "is open" is not all of it.
+   */
+  markedNotAProblem?: unknown;
   /** Its whole history, oldest first. Without it nothing is known of what the finding was before. */
   events?: ReadonlyArray<{ type: string; runId: string; invalidated?: boolean }>;
 }
@@ -73,6 +78,8 @@ type Predicate =
   | 'resolved'
   | 'first_seen'
   | 'last_seen'
+  /** "Marked as not a problem". */
+  | 'set_aside'
   /** A text the cited record itself stores, word for word. */
   | 'recorded';
 
@@ -107,6 +114,7 @@ const PHRASES: readonly Phrase[] = [
   phrase('first_seen', `(?:${BE} )?first (?:seen|reported|flagged)|(?:${BE} )?opened`),
   phrase('last_seen', `(?:${BE} )?last seen`),
   phrase('never_resolved', `(?:is|are) not yet (?:fixed|resolved|closed)|(?:is|are) not (?:fixed|resolved|closed) yet|(?:has|have) not (?:yet )?been (?:fixed|resolved|closed)(?: yet)?`),
+  phrase('set_aside', `(?:${BE} |${HAVE} been )?(?:marked|set aside)(?: by (?:you|the user))? as not a problem(?: by (?:you|the user))?`),
   phrase('open', `(?:is|are) not (?:fixed|resolved|closed)`),
   phrase('open', `(?:(?:is|are) )?(?:unresolved|unfixed)|(?:(?:is|are) (?:still )?|remains? |still )?open`),
   phrase('was_open', '(?:was|were) open'),
@@ -288,8 +296,16 @@ export function createVerifier(reports: readonly RunReport[], findingList: reado
     return out;
   };
 
-  /** Whether the finding's record shows this. Null when it settles neither yes nor no. */
-  const ofFinding = (f: VerifiableFinding, p: Parsed, inRuns: readonly string[]): boolean | null => {
+  /** Said of how a finding stands, without a word that is only about a fix. */
+  const saysOnlyOpen = (p: Parsed) => ['open', 'never_resolved'].includes(p.says!) && !/fixed/.test(p.said);
+
+  /** Whether the finding's record shows this. Null when it settles neither yes nor no. `setAsideToo`: the same sentence says that these are marked as not a problem. */
+  const ofFinding = (f: VerifiableFinding, p: Parsed, inRuns: readonly string[], setAsideToo: ReadonlySet<string> | 'all'): boolean | null => {
+    if (f.markedNotAProblem) {
+      // "Still open" alone reads as something left to do, and "not open any more" as a fix.
+      if (saysOnlyOpen(p) && setAsideToo !== 'all' && !setAsideToo.has(f.id)) return null;
+      if (p.says === 'resolved' && /open/.test(p.said)) return null;
+    }
     /** Not so now. That it never was is another matter, which the past tense and a named run ask about. */
     const notNow = () => ((inRuns.length === 0 && /^(?:is|are) /.test(p.said)) || everResolved(f, inRuns) === false ? false : null);
     const everyRunIs = (...ids: Array<string | null | undefined>) => inRuns.every((id) => ids.includes(id));
@@ -312,6 +328,9 @@ export function createVerifier(reports: readonly RunReport[], findingList: reado
         return inRuns.length === 1 ? (everyRunIs(f.firstRunId) ? true : null) : null;
       case 'last_seen':
         return inRuns.length === 1 ? (everyRunIs(f.lastSeenRunId) ? true : null) : null;
+      case 'set_aside':
+        // The owner marks a finding, not a run. One that is resolved can have been marked before.
+        return inRuns.length > 0 ? null : f.markedNotAProblem ? true : f.status === 'open' || f.status === 'verification_required' ? false : null;
       default:
         return null;
     }
@@ -377,7 +396,7 @@ export function createVerifier(reports: readonly RunReport[], findingList: reado
   };
 
   /** Decides a parsed clause, given what the sentence said before it and the runs it cites. */
-  const decide = (p: Parsed, before: Before | null, sentenceRuns: readonly string[], scope: readonly string[]): { truth: boolean; restsOn: string[]; next: Before } | null => {
+  const decide = (p: Parsed, before: Before | null, sentenceRuns: readonly string[], scope: readonly string[], setAsideToo: ReadonlySet<string> | 'all' = new Set()): { truth: boolean; restsOn: string[]; next: Before } | null => {
     const known = p.runs.every((id) => runs.has(id)) && p.findings.every((id) => findings.has(id));
     if (!known) return null;
     let { findings: about, check, every } = p;
@@ -386,7 +405,7 @@ export function createVerifier(reports: readonly RunReport[], findingList: reado
     if (p.shape === 'FT' || p.shape === 'F:T') {
       // The finding's own title, which says of a resolved one what no longer is so.
       const f = findings.get(p.findings[0]!)!;
-      if (p.findings.length !== 1 || f.status !== 'open' || f.title?.toLowerCase() !== p.title) return null;
+      if (p.findings.length !== 1 || f.status !== 'open' || f.markedNotAProblem || f.title?.toLowerCase() !== p.title) return null;
       return { truth: true, restsOn: [f.id], next: { subject: { findings: [f.id], check: null, every: null, ofRun: false }, says: p.says, checkId: null } };
     }
     if (p.says === null) return null;
@@ -408,7 +427,7 @@ export function createVerifier(reports: readonly RunReport[], findingList: reado
       if (p.shape === 'RVF' && !/^(?:has |have )?(?:fixed|resolved)$/.test(p.said)) return null;
       const inRuns = p.runs.length > 0 ? p.runs : scope;
       if (inRuns.some((id) => !runs.has(id))) return null;
-      const truth = together(about.map((id) => ofFinding(findings.get(id)!, p, inRuns)));
+      const truth = together(about.map((id) => ofFinding(findings.get(id)!, p, inRuns, setAsideToo)));
       return truth === null ? null : { truth, restsOn: [...about, ...p.runs], next: { subject: { findings: about, check: null, every: null, ofRun: false }, says: p.says, checkId: null } };
     }
 
@@ -491,23 +510,29 @@ export function createVerifier(reports: readonly RunReport[], findingList: reado
         return question !== undefined && answer(question, opening[1]!.toLowerCase() === 'yes') ? parse(text.slice(opening[0].length)) : null;
       });
       const sentenceRuns = [...new Set(clauses.flatMap((c) => c.text.match(/(?<![A-Za-z0-9_])run_[0-9a-z]{8,40}(?![A-Za-z0-9_])/g) ?? []))];
-      let before: Before | null = null;
-      let scope: string[] = [];
-      return clauses.map(({ text, joinedBy }, i): Verified | null => {
-        if (i > 0 && BECAUSE.test(joinedBy)) {
-          const of: string | null = before?.checkId ?? null;
-          before = null;
-          return of !== null && recorded(text, sentenceRuns, of) ? { claim: 'recorded', restsOn: sentenceRuns } : null;
-        }
-        const p = parsed[i];
-        const decided = p && (i === 0 || JOINS.test(joinedBy)) ? decide(p, before, sentenceRuns, scope) : null;
-        before = decided?.next ?? null;
-        // "In [run_...], X failed and Y was fixed": both are said of that run.
-        if (p && /^(?:L|R:)/.test(p.shape)) scope = p.runs;
-        if (decided?.truth) return { claim: p!.says ?? 'recorded', restsOn: decided.restsOn };
-        const repeated = clauses.length === 1 ? recordedIn(text) : null;
-        return repeated ? { claim: 'recorded', restsOn: repeated } : null;
-      });
+      const read = (setAsideToo: ReadonlySet<string> | 'all'): Array<Verified | null> => {
+        let before: Before | null = null;
+        let scope: string[] = [];
+        return clauses.map(({ text, joinedBy }, i): Verified | null => {
+          if (i > 0 && BECAUSE.test(joinedBy)) {
+            const of: string | null = before?.checkId ?? null;
+            before = null;
+            return of !== null && recorded(text, sentenceRuns, of) ? { claim: 'recorded', restsOn: sentenceRuns } : null;
+          }
+          const p = parsed[i];
+          const decided = p && (i === 0 || JOINS.test(joinedBy)) ? decide(p, before, sentenceRuns, scope, setAsideToo) : null;
+          before = decided?.next ?? null;
+          // "In [run_...], X failed and Y was fixed": both are said of that run.
+          if (p && /^(?:L|R:)/.test(p.shape)) scope = p.runs;
+          if (decided?.truth) return { claim: p!.says ?? 'recorded', restsOn: decided.restsOn };
+          const repeated = clauses.length === 1 ? recordedIn(text) : null;
+          return repeated ? { claim: 'recorded', restsOn: repeated } : null;
+        });
+      };
+      // "[fnd_...] is open, but marked as not a problem": the second part says what the first leaves out.
+      if (!parsed.some((p) => p?.says === 'set_aside')) return read(new Set());
+      const setAside = read('all').flatMap((v) => (v?.claim === 'set_aside' ? v.restsOn : []));
+      return read(new Set(setAside));
     },
   };
 }

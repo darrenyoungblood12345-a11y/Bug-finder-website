@@ -16,7 +16,7 @@ export const RECORD_RULES = [
   "- Only the lab's checks decide pass or fail. Never declare anything passed, fixed or secure beyond what the records state.",
   '- A source-review flag is a suspicion, not an observed failure.',
   '- verification_required is unresolved: an earlier verification was withdrawn, not a new failure. Never claim that withdrawn verification established a fix, even if later evidence resolves the finding. Events marked invalidated are historical, unsupported claims.',
-  '- A finding with "markedNotAProblem" was set aside by the user. That is their judgement, not a result: do not count it as open, and never call it fixed or passed because of it.',
+  '- A finding with "markedNotAProblem" was set aside by the user. That is their judgement, not a result: do not count it as open or call it open without saying in the same sentence that it is marked as not a problem, and never call it fixed, resolved or passed because of it.',
   '- skipped, unsupported, error, unconfirmed and failed runs are not passes.',
   '- Input-not-logged versions 1 and 2 could miss input in output, and version 3 could count a test entry that the app had rejected. Their historical passes and satisfied observations are unreliable, including in failed results; they do not establish success. Only what version 3 says of the sign-in password stands. Report the rest only with that limitation; retain violations.',
   '- A session-cookie satisfied observation without a confirmed session does not establish a fix. Report historical weak resolutions only with their specific warning, including when citing the finding alone.',
