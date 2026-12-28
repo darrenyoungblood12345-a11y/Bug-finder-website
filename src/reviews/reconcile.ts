@@ -252,7 +252,7 @@ function reconcileVerdict(records: Records, run: Run, result: CheckResultWithObs
     if (finding.kind === 'source_suspicion' && result.outcome !== 'flagged' && result.outcome !== 'nothing_flagged') continue;
 
     const { samples, projection } = records.projectionOf(finding);
-    const head = samples.find((s) => s.result.id === result.id) ?? { key: finding.key, run, result, observation: own ? { ...own, path: observationPath(own), sessionCheck: sessionCheckOf(own.evidence), testEntries: entriesOf(own.evidence) } : null };
+    const head = samples.find((s) => s.result.id === result.id) ?? { key: finding.key, run, result, observation: own ? { ...own, path: observationPath(own), sessionCheck: sessionCheckOf(own.evidence), testEntries: entriesOf(own.evidence), flagged: null, block: null } : null };
     const base = { findingId: finding.id, projectId: run.projectId, runId: run.id, observationId: satisfied?.id ?? null };
     if (projection.resolver?.run.id === run.id) {
       recordResolver(records, finding, projection.resolver, projection);
@@ -266,7 +266,7 @@ function reconcileVerdict(records: Records, run: Run, result: CheckResultWithObs
       store.addFindingEvent({
         ...base,
         type: 'not_evaluated',
-        detail: `The check "${title}" did not flag this on commit ${short}, but ${unreadWords(store, head, blocker.uncoveredPath)}, so this finding was not evaluated and ${unresolvedWords(finding)}.`,
+        detail: `The check "${title}" did not flag this on commit ${short}, but ${blocker.doubt?.why ?? unreadWords(store, head, blocker.uncoveredPath)}, so this finding was not evaluated and ${unresolvedWords(finding)}.`,
       });
     } else if (blocker.relation === 'identical') {
       store.addFindingEvent({
@@ -378,7 +378,7 @@ function whyNoFix({ store, relation }: Records, finding: Finding, title: string,
   if (finding.kind === 'failed_assertion' && reported !== 'satisfied') return 'its result says nothing about this item';
   const blocker = blockerFor(projection, by, relation);
   if (blocker === null) return 'its result does not count for this item';
-  if (blocker.uncoveredPath !== null) return `the review did not flag it, but ${unreadWords(store, by, blocker.uncoveredPath)}`;
+  if (blocker.uncoveredPath !== null) return `the review did not flag it, but ${blocker.doubt?.why ?? unreadWords(store, by, blocker.uncoveredPath)}`;
   return blocker.relation === 'identical'
     ? 'the problem was seen on that same commit'
     : `the problem was seen on commit ${shortSha(blocker.sha)}, and that commit is not a known descendant of it (${blocker.relation})`;

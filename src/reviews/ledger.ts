@@ -1,7 +1,8 @@
 import { NON_VERDICT_OUTCOMES, checkRefKey } from '../lab/contract.ts';
-import type { EarlierAnswerV1, JsonValue, SourceCoverageV1 } from '../lab/contract.ts';
-import { CHECK_INPUT_NOT_LOGGED, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../checks/catalog.ts';
+import type { EarlierAnswerV1, FlaggedLineV1, JsonValue, SourceCoverageV1 } from '../lab/contract.ts';
+import { CHECK_COMMITTED_SECRETS, CHECK_INPUT_NOT_LOGGED, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../checks/catalog.ts';
 import { entriesOf, whyInputUnproven } from '../checks/input-evidence.ts';
+import { sameSetting } from '../checks/secret-keys.ts';
 import type { ItemObservation, StoredCheckResult, Store } from '../core/ports.ts';
 import type { CheckResultRecord, CheckResultWithObservations, CommitRelation, EvidenceRecord, Finding, ObservationRecord, ObservationWithEvidence, Run } from '../core/types.ts';
 import { SEEN_EVENTS } from './history.ts';
@@ -16,7 +17,8 @@ import { SEEN_EVENTS } from './history.ts';
  * own satisfied observation for an assertion: a pass that did not report the item says nothing
  * about it; for a source review, satisfied, or not
  * flagged with coverage showing the flagged file was reviewed, and for the review of a model also
- * that the flagged line is gone or what takes care of it: see settledByModelReview) on a commit that is a proven
+ * that the flagged line is gone or what takes care of it: see settledByModelReview; and it must be
+ * clear that it was this very item it did not flag: see doubtAbout) on a commit that is a proven
  * descendant of every commit on which the problem was observed, by the observations on record and
  * by the finding's own history (proven by a relation GitHub
  * confirmed, or by a chain of them: see relationLookup). A result on one of those commits, or
@@ -34,7 +36,7 @@ import { SEEN_EVENTS } from './history.ts';
  * The version of this rule. Raise it whenever a change here can give a stored finding another
  * status, resolving run or resolving event: every project is then settled again when the site starts.
  */
-export const FINDING_RULE = 3;
+export const FINDING_RULE = 4;
 
 /** One stored result of a requested check, with its observation of one item (if any). */
 export interface Sample {
@@ -43,6 +45,10 @@ export interface Sample {
   run: StoredCheckResult['run'];
   result: CheckResultRecord;
   observation: ItemObservation | null;
+  /** The lines of the item that a model source review was asked about, by the request of its run. */
+  asked?(): readonly FlaggedLineV1[];
+  /** Everything that the result reports as a problem. */
+  reported?(): readonly ItemObservation[];
 }
 
 export function isProblemObservation<T extends { status: string }>(o: T | null | undefined): o is T {
@@ -173,6 +179,77 @@ export function lookedWithoutReporting(result: CheckResultRecord, own: OwnObserv
 /** As speaksForItem, for a whole stored result (comparison). */
 export function speaksFor(result: CheckResultWithObservations, key: string, path: string | null): boolean {
   return speaksForItem(result, result.observations.find((o) => o.key === key) ?? null, path, key);
+}
+
+/** The line that a problem of the model source review was seen on; null when that is not on record. */
+export function flaggedLineOf(o: ItemObservation | null): FlaggedLineV1 | null {
+  return o?.flagged && o.path !== null ? { path: o.path, ...o.flagged } : null;
+}
+
+/** Whether two reviews flagged the same line, wherever in its file it stood then. */
+export function sameLine(a: FlaggedLineV1, b: FlaggedLineV1): boolean {
+  if (a.path !== b.path) return false;
+  const madeWith = (id: string | undefined): string | undefined => id?.split('.')[0];
+  // Fingerprints that were made with different keys cannot be compared.
+  return a.line_id !== undefined && madeWith(a.line_id) === madeWith(b.line_id) ? a.line_id === b.line_id : a.excerpt === b.excerpt;
+}
+
+/** Why a result that did not report an item is no answer about one of the problems seen under its key. */
+export interface Doubt {
+  problem: Sample;
+  /** A clause for a sentence. */
+  why: string;
+}
+
+/**
+ * Whether it is clear that a source review without an observation of an item looked at that item, and
+ * not at another one. Null when it is, and for every check whose keys leave no doubt.
+ */
+export function doubtAbout(by: Sample, problems: readonly Sample[], relation: Relation): Doubt | null {
+  if (by.observation !== null) return null;
+  if (by.result.checkId === CHECK_MODEL_SOURCE_REVIEW.id) return doubtAboutLine(by, problems, relation);
+  if (by.result.checkId === CHECK_COMMITTED_SECRETS.id) return doubtAboutSecret(by, problems);
+  return null;
+}
+
+/**
+ * What a model source review says of a finding, it says of the lines that its request named. The
+ * finding can have been seen on another line since, by a review that was still running then: that
+ * line may be there all the same. A line that was not named is answered for only when it is an earlier
+ * place of one that was: seen before it, on a commit that is behind.
+ */
+function doubtAboutLine(by: Sample, problems: readonly Sample[], relation: Relation): Doubt | null {
+  if (!settledByModelReview(by.result, by.key)) return null;
+  const asked = by.asked?.() ?? [];
+  // A problem is seen on the same line in most runs, so each line is looked up once.
+  const known = new Map<string, boolean>();
+  const isAsked = (problem: Sample): boolean => {
+    const line = flaggedLineOf(problem.observation);
+    if (line === null) return false;
+    const at = JSON.stringify([line.path, line.line_id, line.excerpt]);
+    let is = known.get(at);
+    if (is === undefined) known.set(at, (is = asked.some((other) => sameLine(line, other))));
+    return is;
+  };
+  const others = problems.filter((problem) => !isAsked(problem));
+  if (others.length === 0) return null;
+  const named = problems.filter(isAsked);
+  const isFollowedBy = (problem: Sample, later: Sample): boolean =>
+    byCreation(problem, later) < 0 && ['ahead', 'identical'].includes(relation(problem.run.commitSha, later.run.commitSha));
+  const problem = others.find((other) => !named.some((later) => isFollowedBy(other, later)));
+  if (!problem) return null;
+  const line = flaggedLineOf(problem.observation);
+  const where = line === null ? '' : ` (${line.path}, line ${line.line})`;
+  return { problem, why: `it was asked about another line than the one that was flagged on commit ${problem.run.commitSha.slice(0, 7)}${where}, so it does not say whether that one is gone` };
+}
+
+/** Of several secrets in a file that only their order tells apart, it is not known which one is gone. */
+function doubtAboutSecret(by: Sample, problems: readonly Sample[]): Doubt | null {
+  const problem = problems.findLast(({ observation }) => observation!.block !== null) ?? problems.at(-1);
+  if (!problem?.observation) return null;
+  const last = problem.observation;
+  const left = (by.reported?.() ?? []).filter((other) => sameSetting(last, other)).length;
+  return left === 0 ? null : { problem, why: `${left === 1 ? 'another secret' : `${left} other secrets`} of this kind and name ${left === 1 ? 'is' : 'are'} still in the file, and which one was taken out cannot be told` };
 }
 
 /**
@@ -311,6 +388,8 @@ function byCreation(a: Sample, b: Sample): number {
 export function evidenceReader(store: Store, projectId: string, current: Pick<Run, 'id'> | null = null) {
   const results = new Map<string, StoredCheckResult[]>();
   const observations = new Map<string, Map<string, Map<string, ItemObservation>>>();
+  const problems = new Map<string, Map<string, ItemObservation[]>>();
+  const asked = new Map<string, Map<string, FlaggedLineV1[]>>();
 
   function resultsOf(checkId: string): StoredCheckResult[] {
     let list = results.get(checkId);
@@ -340,6 +419,34 @@ export function evidenceReader(store: Store, projectId: string, current: Pick<Ru
     return byKey;
   }
 
+  /** The problems that a result of this check reports. */
+  function reportedIn(checkId: string, resultId: string): ItemObservation[] {
+    let byResult = problems.get(checkId);
+    if (!byResult) {
+      problems.set(checkId, (byResult = new Map()));
+      for (const items of observationsOf(checkId).values()) {
+        for (const [id, o] of items) {
+          if (!isProblemObservation(o)) continue;
+          const list = byResult.get(id);
+          if (list) list.push(o);
+          else byResult.set(id, [o]);
+        }
+      }
+    }
+    return byResult.get(resultId) ?? [];
+  }
+
+  /** The lines that the request of a run named, by the key of their finding. */
+  function askedIn(runId: string): Map<string, FlaggedLineV1[]> {
+    let byFinding = asked.get(runId);
+    if (!byFinding) {
+      const named = store.getRunLabRequest(runId)?.earlier_findings ?? [];
+      byFinding = new Map(named.map((finding) => [finding.key, [finding, ...(finding.other_lines ?? [])].map((line) => ({ ...line, path: line.path.replace(/^\.\//, '') }))]));
+      asked.set(runId, byFinding);
+    }
+    return byFinding;
+  }
+
   return {
     /** Every usable stored result of this check, oldest run first. */
     results: resultsOf,
@@ -349,7 +456,14 @@ export function evidenceReader(store: Store, projectId: string, current: Pick<Ru
     samples(checkId: string, key: string): Sample[] {
       const byResult = observationsOf(checkId).get(key);
       return resultsOf(checkId)
-        .map(({ run, result }) => ({ key, run, result, observation: byResult?.get(result.id) ?? null }))
+        .map(({ run, result }) => ({
+          key,
+          run,
+          result,
+          observation: byResult?.get(result.id) ?? null,
+          asked: () => askedIn(run.id).get(key) ?? [],
+          reported: () => reportedIn(checkId, result.id),
+        }))
         .sort(byCreation);
     },
   };
@@ -403,7 +517,7 @@ export function project(samples: Sample[], relation: Relation, recorded: Recorde
   if (!paths.includes(null) && (problems.length === 0 || recorded.runIds.some((id) => !seenIn.has(id)))) paths.push(null);
   const known = { problems, commits, paths, commitsKnown: recorded.known };
   if (commits.length === 0) return { ...known, candidates: [], resolved: false, resolver: null, qualifies: () => false };
-  const candidates = samples.filter((s) => paths.every((path) => speaksForItem(s.result, s.observation, path, s.key)));
+  const candidates = samples.filter((s) => paths.every((path) => speaksForItem(s.result, s.observation, path, s.key)) && doubtAbout(s, problems, relation) === null);
   // Newest problem commit first: an older candidate fails on it at once.
   const shas = [...commits].reverse();
   const verdicts = new Map<string, boolean>();
@@ -449,9 +563,10 @@ export function unmentionedFiles(p: Pick<Projection, 'problems'>, by: Sample): s
 /**
  * Why `head` does not resolve the item: the first problem commit it is not a proven
  * descendant of (and how it relates), or, when it descends from all of them, a problem in a
- * file (`uncoveredPath`) about which its result settles nothing (see whyUnsettled).
+ * file (`uncoveredPath`) about which its result settles nothing (see whyUnsettled), or that it
+ * may not have been about (`doubt`).
  */
-export function blockerFor(p: Projection, head: Sample, relation: Relation): { sha: string; relation: CommitRelation; uncoveredPath: string | null } | null {
+export function blockerFor(p: Projection, head: Sample, relation: Relation): { sha: string; relation: CommitRelation; uncoveredPath: string | null; doubt?: Doubt } | null {
   const headSha = head.run.commitSha;
   if (p.commits.includes(headSha)) return { sha: headSha, relation: 'identical', uncoveredPath: null };
   for (const sha of p.commits) {
@@ -463,6 +578,8 @@ export function blockerFor(p: Projection, head: Sample, relation: Relation): { s
     const seen = p.problems.find((problem) => problem.observation!.path === path);
     return { sha: seen?.run.commitSha ?? p.commits[0]!, relation: 'ahead', uncoveredPath: path ?? '(not tied to a file)' };
   }
+  const doubt = doubtAbout(head, p.problems, relation);
+  if (doubt) return { sha: doubt.problem.run.commitSha, relation: 'ahead', uncoveredPath: doubt.problem.observation?.path ?? '(not tied to a file)', doubt };
   return null;
 }
 

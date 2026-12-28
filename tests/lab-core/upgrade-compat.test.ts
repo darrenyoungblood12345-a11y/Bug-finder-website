@@ -146,6 +146,31 @@ describe('website and worker on different releases: source review coverage', () 
   });
 });
 
+describe('website and worker on different releases: what a request may carry', () => {
+  /** The health schema of a website from before the worker named the request fields it can read. */
+  const oldHealthSchema = z.strictObject({ contract_version: z.literal('1'), ok: z.boolean(), worker_id: z.string(), runner: z.string(), checks: z.array(z.unknown()), queued: z.number(), running: z.number(), detail: z.string().nullable() });
+  const health = async (baseUrl: string, headers: Record<string, string> = {}) => (await fetch(`${baseUrl}/v1/health`, { headers: { authorization: `Bearer ${SECRET}`, ...headers } })).json();
+
+  it('older website, current worker: the health holds only what it can read', async () => {
+    const { baseUrl } = await finishedJob();
+    for (const fields of ['', 'coverage,model_usage,jobs_ahead']) expect(oldHealthSchema.safeParse(await health(baseUrl, { 'x-lab-result-fields': fields })).error?.issues ?? []).toEqual([]);
+  });
+
+  it('current website, current worker: the worker says that it can read earlier findings', async () => {
+    const { baseUrl } = await finishedJob();
+    const answer = await createHttpLabAdapter({ baseUrl, sharedSecret: SECRET, timeoutMs: 2000 }).health();
+    expect(answer).toMatchObject({ online: true, health: { request_fields: ['earlier_findings'] } });
+  });
+
+  it('current website, older worker: a health without the names is read, and says nothing of the kind', async () => {
+    const { baseUrl } = await finishedJob();
+    const older = oldHealthSchema.parse(await health(baseUrl));
+    const answer = await createHttpLabAdapter({ baseUrl: 'http://lab.example.com', sharedSecret: SECRET, timeoutMs: 500, fetch: async () => Response.json(older) }).health();
+    expect(answer.online).toBe(true);
+    expect(answer).not.toHaveProperty('health.request_fields');
+  });
+});
+
 describe('website and worker on different releases: model usage of the job', () => {
   const adapter = (answer: unknown) => createHttpLabAdapter({ baseUrl: 'http://lab.example.com', sharedSecret: SECRET, timeoutMs: 500, fetch: async () => Response.json(answer) });
 

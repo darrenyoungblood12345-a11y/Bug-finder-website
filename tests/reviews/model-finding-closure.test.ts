@@ -28,8 +28,14 @@ function site() {
   const model = fakeModel();
   const review = createModelSourceReviewer({ model, secret: 'the secret of the lab' });
   // The real reviewer with a scripted model, behind the website's real job request.
+  let older = false;
   const lab: LabAdapter = {
     ...scripted,
+    async health() {
+      const answer = await scripted.health();
+      if (older && answer.online) delete answer.health.request_fields;
+      return answer;
+    },
     async submit(request) {
       const parsed = jobRequestSchema.parse(JSON.parse(JSON.stringify(request)));
       const sources = Object.entries(files).map(([path, content]) => ({ path, content }));
@@ -55,6 +61,30 @@ function site() {
       const { run } = await reviews.startReview(w.alex, w.shop.id, { commitSha: sha, checks, requestToken: token() });
       await reviews.syncRun(w.alex.id, run.id);
       return w.store.getRun(w.alex.id, run.id)!;
+    },
+    /** Whether the lab is from before it could read findings in a request. */
+    older: (is: boolean) => void (older = is),
+    /** A review that the lab has and has not finished; the function that is returned lets it finish. */
+    async start(sha: string, source: Files, reply: unknown) {
+      files = source;
+      model.reply = () => JSON.stringify(reply);
+      w.clock.advance(60_000);
+      scripted.nextScript = { kind: 'status', state: 'running' };
+      const submit = scripted.submit;
+      let results: CheckResultV1[] = [];
+      scripted.submit = (request) => {
+        results = scripted.nextResults ?? [];
+        return submit(request);
+      };
+      const { run } = await reviews.startReview(w.alex, w.shop.id, { commitSha: sha, checks: [MODEL], requestToken: token() });
+      scripted.submit = submit;
+      return {
+        run,
+        async finish() {
+          scripted.script.set(w.store.getRun(w.alex.id, run.id)!.labJobId!, { kind: 'complete', results });
+          await reviews.syncRun(w.alex.id, run.id);
+        },
+      };
     },
     findings: (): Finding[] => w.store.listFindings(w.alex.id, w.shop.id),
     last: (finding: Finding) => eventsOf(w.store, w.alex.id, finding.id).at(-1)!,
@@ -335,6 +365,126 @@ describe('a finding of the model source review', () => {
     expect(seen.commitSha).toBe(C1);
     await s.run(C3, { 'src/users.js': FIXED }, { findings: [] });
     expect(s.findings()[0]!.status).toBe('no_longer_flagged');
+  });
+});
+
+describe('a finding that was flagged on more than one line', () => {
+  const line = (value: string): string => `const password = '${value}';`;
+  const flagged = (path: string, value: string) => ({ findings: [claim({ path, line: 1, quote: line(value), title: 'Password in the code' })] });
+  /** Flagged in old/a.js, and then in new/a.js, where the file was moved to. */
+  async function moved() {
+    const s = site();
+    await s.run(C1, { 'old/a.js': line('first-one-9x') }, flagged('old/a.js', 'first-one-9x'));
+    return { s, move: () => s.run(C2, { 'new/a.js': line('first-one-9x') }, flagged('new/a.js', 'first-one-9x')) };
+  }
+
+  it('is not closed by a review that was asked before it was seen on another one', async () => {
+    const { s, move } = await moved();
+    const waiting = await s.start(C3, { 'new/a.js': line('second-one-7y') }, { findings: [] });
+    await move();
+    await waiting.finish();
+    const [finding, ...others] = s.findings();
+    expect(others).toEqual([]);
+    // It answered for the line in old/a.js, and that one is gone.
+    expect(s.w.store.getRunReportUnscoped(waiting.run.id)!.checks[0]!.coverage?.earlier).toEqual([{ key: finding!.key, state: 'line_gone', reason: null }]);
+    expect(finding!.status).toBe('open');
+    expect(s.last(finding!)).toMatchObject({ type: 'not_evaluated' });
+    expect(s.last(finding!).detail).toContain(`it was asked about another line than the one that was flagged on commit ${C2.slice(0, 7)} (new/a.js, line 1), so it does not say whether that one is gone`);
+
+    // The next review is asked about both.
+    await s.run(C3, { 'new/a.js': line('second-one-7y') }, { findings: [] });
+    expect(s.requests.at(-1)!.earlier_findings).toMatchObject([{ path: 'new/a.js', other_lines: [{ path: 'old/a.js' }] }]);
+    expect(s.findings().map((f) => f.status)).toEqual(['open']);
+    await s.run(C3, { 'new/a.js': line('').replace("''", 'process.env.PASSWORD') }, { findings: [] });
+    expect(s.findings().map((f) => f.status)).toEqual(['no_longer_flagged']);
+  });
+
+  it('stays open while the line from before is still there', async () => {
+    const { s, move } = await moved();
+    await move();
+    // Another branch, from before the file was moved.
+    await s.run(C3, { 'old/a.js': line('second-one-7y') }, { findings: [] });
+    expect(s.findings().map((f) => f.status)).toEqual(['open']);
+    // An answer is about the one line that the model was asked about.
+    await s.run(C3, { 'old/a.js': line('second-one-7y'), 'new/a.js': line('first-one-9x'), 'b.js': 'start();' }, { findings: [], earlier: [{ id: 'E1', status: 'resolved', reason: 'It is not used.', path: 'b.js', quote: 'start();' }] });
+    expect(s.findings().map((f) => f.status)).toEqual(['open']);
+    expect(s.prompts().at(-1)).toContain('E1: "new/a.js", line 1');
+    await s.run(C3, { 'new/a.js': line('first-one-9x'), 'b.js': 'start();' }, { findings: [], earlier: [{ id: 'E1', status: 'resolved', reason: 'It is not used.', path: 'b.js', quote: 'start();' }] });
+    expect(s.findings().map((f) => f.status)).toEqual(['no_longer_flagged']);
+  });
+
+  it('is not said to be gone by a comparison with a review that was asked about another line', async () => {
+    const { s, move } = await moved();
+    const waiting = await s.start(C3, { 'new/a.js': line('second-one-7y') }, { findings: [] });
+    const seen = await move();
+    await waiting.finish();
+    const change = (base: string, head: string) => s.reviews.compareRuns(s.w.alex.id, base, head)!.checks[0]!.observations[0]!;
+    expect(change(seen.id, waiting.run.id)).toMatchObject({ change: 'not_evaluated', explanation: expect.stringContaining('it was asked about another line than the one that was flagged') });
+    expect(change(waiting.run.id, seen.id)).toMatchObject({ change: 'not_evaluated', explanation: expect.stringContaining('only showed that another line of this finding was gone') });
+  });
+});
+
+describe('"Check the fix" of a finding of the model source review', () => {
+  const many = Array.from({ length: 225 }, (_, i) => `run(input[${1000 + i}], "unsafe")`);
+
+  it('asks about that finding, however many there are', async () => {
+    const s = site();
+    const all = { 'a.js': many.join('\n') };
+    for (let from = 0; from < many.length; from += 25) await s.run(C1, all, { findings: many.slice(from, from + 25).map((quote) => claim({ path: 'a.js', quote })) });
+    s.reply(() => ({ findings: [] }));
+    for (const finding of s.findings().slice(0, 12)) {
+      const { run } = await s.reviews.checkFix(s.w.alex, finding.id, token());
+      expect(s.requests.at(-1)!.earlier_findings![0]!.key).toBe(finding.key);
+      await s.reviews.syncRun(s.w.alex.id, run.id);
+    }
+  });
+
+  it('starts a review of its own when the one that is running was not asked about it, or not about its last line', async () => {
+    const s = site();
+    await s.run(C1, { 'old/a.js': 'eval(input)' }, { findings: [claim({ path: 'old/a.js', line: 1, quote: 'eval(input)' })] });
+    const waiting = await s.start(C3, { 'b.js': 'x()' }, { findings: [] });
+    const [finding] = s.findings();
+    expect(await s.reviews.checkFix(s.w.alex, finding!.id, token())).toMatchObject({ run: { id: waiting.run.id }, created: false });
+
+    await s.run(C2, { 'new/a.js': 'eval(input)', 'c.js': 'exec(input)' }, { findings: [claim({ path: 'new/a.js', line: 1, quote: 'eval(input)' }), claim({ path: 'c.js', line: 1, quote: 'exec(input)', title: 'Command injection' })] });
+    s.reply(() => ({ findings: [] }));
+    for (const { id, key } of s.findings()) {
+      const { run, created } = await s.reviews.checkFix(s.w.alex, id, token());
+      expect(created).toBe(true);
+      expect(run.id).not.toBe(waiting.run.id);
+      expect(s.requests.at(-1)!.earlier_findings![0]!.key).toBe(key);
+      await s.reviews.syncRun(s.w.alex.id, run.id);
+    }
+  });
+
+  it('starts nothing when the review could not say anything about it', async () => {
+    const s = site();
+    await s.run(C1, { 'src/users.js': SOURCE }, { findings: [claim()] });
+    const [finding] = s.findings();
+    const count = () => s.w.store.listRuns(s.w.alex.id, s.w.shop.id).length;
+    s.older(true);
+    await expect(s.reviews.checkFix(s.w.alex, finding!.id, token())).rejects.toThrow('The connected lab is from an older version and cannot say whether this problem is gone.');
+    s.older(false);
+    const report = s.w.store.getRunReportUnscoped(finding!.lastSeenRunId)!.checks[0]!;
+    s.w.store.saveRunResults(finding!.lastSeenRunId, [{ check: MODEL, kind: 'source_review', outcome: 'flagged', summary: report.summary, reason: null, duration_ms: 1, observations: report.observations.map((o) => ({ key: o.key, title: o.title, status: o.status, severity: o.severity, expected: o.expected, observed: o.observed, location: o.location, remediation: o.remediation, evidence: [] })) }]);
+    await expect(s.reviews.checkFix(s.w.alex, finding!.id, token())).rejects.toThrow('which line was flagged is not on record');
+    expect(count()).toBe(1);
+  });
+});
+
+describe('a lab that cannot be asked about earlier findings', () => {
+  it('gets the review without them, and the findings stay as they are', async () => {
+    const s = site();
+    await s.run(C1, { 'src/users.js': SOURCE }, { findings: [claim()] });
+    s.older(true);
+    const run = await s.run(C2, { 'src/users.js': FIXED }, { findings: [] });
+    expect(run.state).toBe('complete');
+    expect(s.requests.at(-1)!).not.toHaveProperty('earlier_findings');
+    expect(s.findings().map((f) => f.status)).toEqual(['open']);
+    s.older(false);
+    await s.run(C2, { 'src/users.js': FIXED }, { findings: [] });
+    expect(s.requests.at(-1)!.earlier_findings).toHaveLength(1);
+    expect(s.findings().map((f) => f.status)).toEqual(['no_longer_flagged']);
   });
 });
 

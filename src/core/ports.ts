@@ -9,7 +9,7 @@
 import type { ChatPage } from '../chats/exchanges.ts';
 import type { ChatChoice } from '../chats/index.ts';
 import type { ReviewStanding } from '../reviews/verdicts.ts';
-import type { CheckRef, CheckResultV1, JobAcceptedV1, JobRequestV1, JobStatusV1, JsonValue, LabHealthV1, LabModelsV1, ModelState } from '../lab/contract.ts';
+import type { CheckRef, CheckResultV1, FlaggedLineV1, JobAcceptedV1, JobRequestV1, JobStatusV1, JsonValue, LabHealthV1, LabModelsV1, ModelState } from '../lab/contract.ts';
 import type {
   AccessState,
   AssistantMessage,
@@ -104,8 +104,18 @@ export interface StoredCheckResult {
  * `testEntries`: what its evidence says about each test entry of a satisfied item of the
  * input-logging check (see src/checks/input-evidence.ts), with only the start of its text; empty for
  * every other observation.
+ * `flagged`: the line that the model source review flagged; null when it is not on record, and for
+ * every other check.
+ * `block`: in which block of its file a committed secret stands (see src/checks/secret-keys.ts);
+ * null when that is not on record, and for every other check.
  */
-export type ItemObservation = Pick<import('./types.ts').ObservationRecord, 'id' | 'checkResultId' | 'key' | 'status'> & { path: string | null; sessionCheck: JsonValue; testEntries: Array<Record<string, JsonValue>> };
+export type ItemObservation = Pick<import('./types.ts').ObservationRecord, 'id' | 'checkResultId' | 'key' | 'status'> & {
+  path: string | null;
+  sessionCheck: JsonValue;
+  testEntries: Array<Record<string, JsonValue>>;
+  flagged: Omit<FlaggedLineV1, 'path'> | null;
+  block: string | null;
+};
 
 /**
  * What a check of a run came to. `observations` is filled only where the outcome alone does not say
@@ -270,6 +280,8 @@ export interface Store {
   getRunUnscoped(runId: string): Run | null;
   /** System use: the job request recorded with the run, or null for runs recorded before requests were kept. */
   getRunLabRequest(runId: string): JobRequestV1 | null;
+  /** Only for when the lab took the job in another form than the one recorded. */
+  setRunLabRequest(runId: string, request: JobRequestV1): void;
   /**
    * System use: the names this project's repository is known to have or to have had, the present
    * one included, the most likely ones for an old request first.

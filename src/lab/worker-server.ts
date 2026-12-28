@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import Fastify from 'fastify';
 import type { FastifyInstance, FastifyReply } from 'fastify';
-import { LAB_ROUTES, RESULT_FIELDS_HEADER, statusForReader } from './contract.ts';
+import { LAB_ROUTES, RESULT_FIELDS_HEADER, healthForReader, statusForReader } from './contract.ts';
 import type { LabErrorBody, LabErrorCode } from './contract.ts';
 import { LabContractError } from './ports.ts';
 import type { LabEngine } from './ports.ts';
@@ -81,7 +81,7 @@ export function createWorkerServer(options: WorkerServerOptions): FastifyInstanc
     return sendError(reply, 500, 'internal', 'Internal error.');
   });
 
-  app.get(LAB_ROUTES.health, async () => engine.health());
+  app.get(LAB_ROUTES.health, async (request) => healthForReader(engine.health(), request.headers[RESULT_FIELDS_HEADER]));
 
   app.get(LAB_ROUTES.models, async () => engine.models());
 

@@ -97,16 +97,8 @@ export const MAX_EARLIER_FINDINGS = 200;
 /** The key of a finding within its check: see observationSchema. */
 const findingKeySchema = z.string().regex(/^[A-Za-z0-9_.:\/-]{1,120}$/);
 
-/**
- * A finding of the model source review that an earlier run stored. A model that does not mention a
- * problem has not said that it is gone, so the website names the findings it knows and the lab
- * answers for each of them (`earlier` in the coverage). All of it was stored from an earlier result,
- * so the text has been through the redactor.
- */
-export const earlierFindingSchema = z.strictObject({
-  key: findingKeySchema,
-  title: z.string().min(1).max(200),
-  severity: z.enum(SEVERITIES),
+/** A line as a review flagged it. Stored from its result, so the text has been through the redactor. */
+export const flaggedLineSchema = z.strictObject({
   path: z.string().min(1).max(400),
   line: z.number().int().min(1),
   /** The flagged line as stored: with markers where something was removed, and "..." at the end when it was cut. */
@@ -117,6 +109,26 @@ export const earlierFindingSchema = z.strictObject({
   copies: z.number().int().min(1).optional(),
   /** Present when the line had a secret in it: with another secret it is still the line that was flagged. */
   secret: z.literal(true).optional(),
+});
+export type FlaggedLineV1 = z.infer<typeof flaggedLineSchema>;
+
+/** At most this many other lines are named for one finding. */
+export const MAX_OTHER_LINES = 8;
+
+/**
+ * A finding of the model source review that an earlier run stored. A model that does not mention a
+ * problem has not said that it is gone, so the website names the findings it knows and the lab
+ * answers for each of them (`earlier` in the coverage).
+ */
+export const earlierFindingSchema = flaggedLineSchema.extend({
+  key: findingKeySchema,
+  title: z.string().min(1).max(200),
+  severity: z.enum(SEVERITIES),
+  /**
+   * The other lines that reviews flagged this finding on, newest first: it was moved, or it is another
+   * line on another branch. An answer that the problem is gone is about all of them.
+   */
+  other_lines: z.array(flaggedLineSchema).min(1).max(MAX_OTHER_LINES).optional(),
   /** The stored suggestion, perhaps shortened, to be repeated when the model says that the problem is still there. */
   remediation: z.string().min(1).max(300).optional(),
   /** Present when the finding is resolved: the model is not asked about it, but a report of the same problem is this finding again. */
@@ -148,7 +160,8 @@ export const jobRequestSchema = z.strictObject({
     .refine((list) => new Set(list.map(checkRefKey)).size === list.length, 'checks must be unique'),
   /**
    * For the model source review: the findings it should answer for. Absent when there are none, or that
-   * check is not requested. A worker from before this field refuses a request that carries it.
+   * check is not requested. A worker from before this field refuses a request that carries it, so it
+   * is only sent to one that says it can read it (see ADDED_REQUEST_FIELDS).
    */
   earlier_findings: z.array(earlierFindingSchema).min(1).max(MAX_EARLIER_FINDINGS).optional(),
   submitted_at: isoDate,
@@ -411,23 +424,26 @@ export const jobStatusSchema = z
 export type JobStatusV1 = z.infer<typeof jobStatusSchema>;
 
 /**
- * Status and result fields added after version 1 was first deployed. Every schema here is strict, so a
+ * Status, result and health fields added after version 1 was first deployed. Every schema here is strict, so a
  * website from before a field existed refuses the whole status that carries it. The website
  * therefore names the added fields it can read in this request header, and the worker leaves
  * out the ones it was not told about. An older worker ignores the header, so a reader must
  * also accept an answer without them. A new optional field belongs in one of these lists: the
- * first for a field of a check result, the second for a field of the status itself. The header
- * names both kinds together, so a name must not be in both.
+ * first for a field of a check result, the second for a field of the status itself, and
+ * ADDED_HEALTH_FIELDS for one of the health. The header names all kinds together, so a name must
+ * be in one list only.
  */
 export const RESULT_FIELDS_HEADER = 'x-lab-result-fields';
 export const ADDED_RESULT_FIELDS = ['coverage'] as const satisfies ReadonlyArray<keyof CheckResultV1>;
 export const ADDED_STATUS_FIELDS = ['model_usage', 'jobs_ahead'] as const satisfies ReadonlyArray<keyof JobStatusV1>;
-/** The header's value: every added field this version can read. */
-export const READABLE_ADDED_FIELDS = [...ADDED_RESULT_FIELDS, ...ADDED_STATUS_FIELDS].join(',');
+
+function namedFields(accepted: unknown): Set<string> {
+  return new Set(typeof accepted === 'string' ? accepted.split(',').map((name) => name.trim().toLowerCase()) : []);
+}
 
 /** The status as the reader that sent `accepted` (the header's value, if any) can parse it. */
 export function statusForReader(status: JobStatusV1, accepted: unknown): JobStatusV1 {
-  const readable = new Set(typeof accepted === 'string' ? accepted.split(',').map((name) => name.trim().toLowerCase()) : []);
+  const readable = namedFields(accepted);
   const answer = { ...status };
   for (const field of ADDED_STATUS_FIELDS) if (!readable.has(field)) delete answer[field];
   // The failure code `cancelled` came with `jobs_ahead`. A website from before it would refuse the status.
@@ -441,6 +457,14 @@ export function statusForReader(status: JobStatusV1, accepted: unknown): JobStat
   });
   return answer;
 }
+
+/**
+ * Request fields added after version 1 was first deployed, for the other direction: the worker
+ * names the ones it can read in its health (`request_fields`), and the website leaves out any that
+ * is not named there. A worker from before that names none.
+ */
+export const ADDED_REQUEST_FIELDS = ['earlier_findings'] as const satisfies ReadonlyArray<keyof JobRequestV1>;
+export type AddedRequestField = (typeof ADDED_REQUEST_FIELDS)[number];
 
 /** Error body the lab returns with a 4xx/5xx status. */
 export const LAB_ERROR_CODES = [
@@ -474,8 +498,22 @@ export const labHealthSchema = z.strictObject({
   queued: z.number().int().min(0),
   running: z.number().int().min(0),
   detail: z.string().max(500).nullable(),
+  /** The added request fields this lab can read (see ADDED_REQUEST_FIELDS). Absent from a worker from before this field existed. */
+  request_fields: z.array(z.string().max(100)).max(50).optional(),
 });
 export type LabHealthV1 = z.infer<typeof labHealthSchema>;
+
+export const ADDED_HEALTH_FIELDS = ['request_fields'] as const satisfies ReadonlyArray<keyof LabHealthV1>;
+/** The value of RESULT_FIELDS_HEADER: every added field this version can read. */
+export const READABLE_ADDED_FIELDS = [...ADDED_RESULT_FIELDS, ...ADDED_STATUS_FIELDS, ...ADDED_HEALTH_FIELDS].join(',');
+
+/** The health as the reader that sent `accepted` (the value of RESULT_FIELDS_HEADER, if any) can parse it. */
+export function healthForReader(health: LabHealthV1, accepted: unknown): LabHealthV1 {
+  const readable = namedFields(accepted);
+  const answer = { ...health };
+  for (const field of ADDED_HEALTH_FIELDS) if (!readable.has(field)) delete answer[field];
+  return answer;
+}
 
 /**
  * GET /v1/models: for each check that needs a local model, whether that model could be asked just now.
@@ -506,8 +544,8 @@ export type LabModelsV1 = z.infer<typeof labModelsSchema>;
  *   POST /v1/jobs/:job_id/cancel -> 200 JobStatusV1 | 404 LabErrorBody (also from a worker from before
  *                                 this route existed). No body. Safe to repeat.
  * Every request carries `Authorization: Bearer <shared secret>`. Errors use LabErrorBody.
- * A request that is answered with a status may carry RESULT_FIELDS_HEADER; without it the status holds only the
- * fields version 1 started with.
+ * A request that is answered with a status or the health may carry RESULT_FIELDS_HEADER; without it the
+ * answer holds only the fields version 1 started with.
  */
 export const LAB_ROUTES = {
   health: '/v1/health',

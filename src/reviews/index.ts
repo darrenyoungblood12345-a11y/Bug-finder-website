@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import { DEFAULT_MAX_ACTIVE_REVIEWS } from '../config.ts';
 import { CANCELLED_MESSAGE, CONTRACT_VERSION, checkRefKey } from '../lab/contract.ts';
-import type { CheckRef, JobAcceptedV1, JobRequestV1, JobStatusV1, LabErrorCode } from '../lab/contract.ts';
-import { CHECK_CATALOG, catalogTitle, findCatalogEntry } from '../checks/catalog.ts';
+import type { AddedRequestField, CheckRef, JobAcceptedV1, JobRequestV1, JobStatusV1, LabErrorCode } from '../lab/contract.ts';
+import { CHECK_CATALOG, CHECK_MODEL_SOURCE_REVIEW, catalogTitle, findCatalogEntry } from '../checks/catalog.ts';
 import { systemClock } from '../core/clock.ts';
 import type { Clock } from '../core/clock.ts';
 import {
@@ -17,16 +17,17 @@ import {
   ValidationError,
 } from '../core/errors.ts';
 import type { AccessRecheck, CatalogEntry, GitHubProvider, LabAdapter, NewRun, RepoRef, ReviewPreview, ReviewService, RunPatch, StartedReview, StartReviewInput, Store } from '../core/ports.ts';
-import type { CommitRelation, Mode, ModelUsage, Project, Run, User } from '../core/types.ts';
+import type { CommitRelation, Finding, Mode, ModelUsage, Project, Run, User } from '../core/types.ts';
 import { isCancelling } from './cancelled.ts';
 import { compareReports } from './compare.ts';
-import { earlierFindings } from './earlier.ts';
+import { asksAbout, canBeAskedAbout, earlierFindings } from './earlier.ts';
 import { LOST_JOB_WAIT_HOURS } from './lab-wait.ts';
 import { FINDING_RULE } from './ledger.ts';
 import { PREVIEW_FILES, forecastChecks, forecastCommit } from './preview.ts';
 import type { CommitForecasts } from './preview.ts';
 import { createRelationResolver } from './relations.ts';
 import { observedCommitsSinceResolved, reconcileCompletedRun, reconcileFailedRun, settleProject } from './reconcile.ts';
+import { withKnownSecrets } from './secret-identity.ts';
 import { shortSha } from './text.ts';
 
 export interface ReviewLogger {
@@ -356,7 +357,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     return { run, created: false };
   }
 
-  async function startReview(user: User, projectId: string, input: StartReviewInput): Promise<StartedReview> {
+  async function startReview(user: User, projectId: string, input: StartReviewInput, about: Finding | null = null): Promise<StartedReview> {
     const project = store.getProject(user.id, projectId);
     if (!project || project.mode !== mode) throw new NotFoundError('Project not found');
 
@@ -383,7 +384,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     // Nothing is awaited between this and the reservation, so requests sent at once cannot pass it together.
     checkLimit(user.id, [...unrecorded.values()].filter((id) => id === user.id).length);
     unrecorded.set(idempotencyKey, user.id);
-    const started = submitReview(user, project, commitSha, checks, idempotencyKey);
+    const started = submitReview(user, project, commitSha, checks, idempotencyKey, about);
     inFlight.set(idempotencyKey, { commitSha, checks: checksKey(checks), started });
     try {
       return await started;
@@ -414,6 +415,8 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     if (typeof requestToken !== 'string' || !REQUEST_TOKEN_PATTERN.test(requestToken)) throw new ValidationError('The request token is missing or invalid');
     const check = CHECK_CATALOG.find((entry) => entry.ref.id === finding.checkId)?.ref;
     if (!check) throw new ValidationError('The check that found this can no longer be run.');
+    // A review of the model says something only about the findings that its request names (see earlier.ts).
+    const byModel = checkRefKey(check) === checkRefKey(CHECK_MODEL_SOURCE_REVIEW);
 
     // The same form sent again names its run, also when a newer commit or that run's own result came in between.
     const earlier = store.getRunByIdempotencyKey(idempotencyKeyFor(user.id, project.id, requestToken));
@@ -429,12 +432,16 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     }
     const active = store
       .listRuns(user.id, project.id, { limit: RUNS_SCANNED_FOR_RELATIONS })
-      .find((run) => !isTerminal(run) && !isCancelling(run) && run.commitSha === newest.sha && run.checksRequested.some((ref) => checkRefKey(ref) === checkRefKey(check)));
+      .find((run) => !isTerminal(run) && !isCancelling(run) && run.commitSha === newest.sha && run.checksRequested.some((ref) => checkRefKey(ref) === checkRefKey(check)) && (!byModel || asksAbout(store, run.id, finding)));
     if (active) return { run: active, created: false };
-    return startReview(user, project.id, { commitSha: newest.sha, checks: [check], requestToken });
+    if (byModel && !canBeAskedAbout(store, finding)) {
+      throw new ValidationError('A new review cannot say whether this problem is gone: which line was flagged is not on record. If it is fixed, mark it as "It no longer applies" below.');
+    }
+    return startReview(user, project.id, { commitSha: newest.sha, checks: [check], requestToken }, byModel ? finding : null);
   }
 
-  async function submitReview(user: User, project: Project, commitSha: string, checks: CheckRef[], idempotencyKey: string): Promise<StartedReview> {
+  /** `about`: the finding that the review has to answer for, one of the model source review. */
+  async function submitReview(user: User, project: Project, commitSha: string, checks: CheckRef[], idempotencyKey: string, about: Finding | null): Promise<StartedReview> {
     const repo = await confirmedRepo(user, project);
     project = store.getProject(user.id, project.id) ?? project;
 
@@ -454,6 +461,10 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       const names = missing.map((ref) => `"${catalogTitle(ref.id)}" (version ${ref.version})`).join(', ');
       throw new ValidationError(`The connected lab does not offer ${names}. The review was not started and nothing was recorded. Choose only checks the lab offers, or ask the operator to update the lab.`);
     }
+    // A worker that does not name this field refuses a request with it. Without it the review runs,
+    // and leaves the findings of earlier reviews as they are: nothing in its result speaks for them.
+    const canFollowUp = health.health.request_fields?.includes('earlier_findings' satisfies AddedRequestField) ?? false;
+    if (about && !canFollowUp) throw new ValidationError('The connected lab is from an older version and cannot say whether this problem is gone. The review was not started. Ask the operator to update the lab.');
 
     // The run row, with the exact request, exists before the lab hears of the job: whatever
     // happens to the answer, the row keeps the snapshot and lets syncing submit it again.
@@ -465,7 +476,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     let recordError: unknown = null;
     try {
       ({ snapshotId } = await github.prepareSnapshot(user.id, repo, commitSha));
-      const earlier = earlierFindings(store, project.id, checks, idempotencyKey);
+      const earlier = canFollowUp ? earlierFindings(store, project.id, checks, idempotencyKey, about) : [];
       request = {
         contract_version: CONTRACT_VERSION,
         idempotency_key: idempotencyKey,
@@ -631,18 +642,29 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
    * under the key, for a request that differs. For a rebuilt one that is the repository's name, so
    * the other names are tried until the lab recognises its job. That cannot start a second one:
    * under this key the lab takes nothing else.
+   *
+   * The worker may have gone back to an earlier release since. One that cannot read the findings of
+   * earlier reviews refuses the request with them, and has the job, if it does, without them: so
+   * that is tried too. The review then says nothing about those findings.
    */
-  async function submitAgain(request: JobRequestV1, otherNames: string[]): Promise<JobAcceptedV1> {
-    const names = [...otherNames];
-    for (;;) {
-      try {
-        return await lab.submit(request);
-      } catch (err) {
-        const name = err instanceof LabRejectedError && err.labCode === 'idempotency_conflict' ? names.shift() : undefined;
-        if (name === undefined) throw err;
-        request = { ...request, source: { ...request.source, repository: name } };
+  async function submitAgain(request: JobRequestV1, otherNames: string[]): Promise<{ accepted: JobAcceptedV1; taken: JobRequestV1 }> {
+    const { earlier_findings, ...plain } = request;
+    let refusal: unknown;
+    for (const form of earlier_findings ? [request, plain] : [request]) {
+      for (const repository of [form.source.repository, ...otherNames]) {
+        const taken = { ...form, source: { ...form.source, repository } };
+        try {
+          return { accepted: await lab.submit(taken), taken };
+        } catch (err) {
+          if (!(err instanceof LabRejectedError)) throw err;
+          refusal = err;
+          if (err.labCode === 'idempotency_conflict') continue;
+          if (err.labCode === 'invalid_request') break;
+          throw err;
+        }
       }
     }
+    throw refusal;
   }
 
   /**
@@ -664,7 +686,10 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     const { run, submission } = beginResubmission(stored);
     let accepted: JobAcceptedV1;
     try {
-      accepted = await submitAgain(request, otherNames);
+      const answer = await submitAgain(request, otherNames);
+      accepted = answer.accepted;
+      // On record is what the lab was asked: later reviews go by it.
+      if (request.earlier_findings && !answer.taken.earlier_findings) store.setRunLabRequest(run.id, answer.taken);
     } catch (err) {
       if (err instanceof LabRejectedError && submitErrorKind(err) === 'refused') {
         // The lab has the job, and names it only to the request it was first sent with: nothing on
@@ -790,7 +815,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     return store.transaction(() => {
       const current = store.getRunUnscoped(run.id);
       if (!current || current.state === 'complete' || current.state === 'failed' || current.reconciled) return null;
-      store.saveRunResults(run.id, status.results ?? []);
+      store.saveRunResults(run.id, withKnownSecrets(store, current.projectId, status.results ?? []));
       reconcileCompletedRun(store, current, warn);
       return store.updateRun(run.id, {
         state: 'complete',
@@ -890,7 +915,9 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       return updated ?? patchActive(run.id, { labUnreachableSince: null, labJobMissingSince: null }) ?? store.getRunUnscoped(run.id) ?? run;
     } else if (status.state === 'failed') {
       const failure = status.failure ?? { code: 'internal', message: 'The lab reported a failure without details.' };
-      finished = failRun(run, { code: failure.code, message: failure.message }, status.finished_at ?? now(), status);
+      // A worker from before cancelling, which this one was changed back to, has no code for it.
+      const cancelled = !!run.cancelRequestedAt && failure.message === CANCELLED_MESSAGE;
+      finished = failRun(run, cancelled ? CANCELLED_FAILURE : { code: failure.code, message: failure.message }, status.finished_at ?? now(), status);
     } else {
       // The relations the reconciliation needs are fetched outside its transaction.
       const complete = status;

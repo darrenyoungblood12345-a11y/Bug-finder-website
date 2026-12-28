@@ -7,6 +7,7 @@ import { observationKey } from './cookie-flags-source.ts';
 import { inReviewScope, isSourceFileName } from './model-source-review.ts';
 import { findSecrets, isExamplePath } from './secret-rules.ts';
 import type { SecretHit } from './secret-rules.ts';
+import { blocksAround } from './setting-block.ts';
 
 const KIND = 'source_review' as const;
 /** The most a result may hold (see the job contract). The most serious are reported first. */
@@ -41,6 +42,8 @@ export interface CommittedSecretsOptions {
 interface PlacedHit extends SecretHit {
   path: string;
   excerpt: string;
+  /** See setting-block.ts. */
+  block: string;
 }
 
 /**
@@ -80,7 +83,7 @@ function toObservation(hit: PlacedHit, key: string): ObservationV1 {
       {
         type: 'source_excerpt',
         summary: clipText(`${filePath}, line ${hit.line}`, 500),
-        data: { path: clipText(filePath, 400), line: hit.line, text: hit.excerpt },
+        data: { path: clipText(filePath, 400), line: hit.line, text: hit.excerpt, block: hit.block },
         redactions: ['the suspected secret and what follows it on the line'],
       },
     ],
@@ -95,7 +98,9 @@ function pause(): Promise<void> {
  * Looks for passwords, keys and tokens in every text file of the snapshot. The value itself goes
  * nowhere: not into the result, and no digest of it either, because a digest confirms a guessed
  * password. So a finding is known by its file, its rule and the name of the setting, and a secret
- * that was replaced by another one in the same place is still the same finding.
+ * that was replaced by another one in the same place is still the same finding. Two that have all of
+ * that in common are told apart by the names of the blocks around them (`block` in the evidence): the
+ * website, which knows what was found before, goes by it (see src/checks/secret-keys.ts).
  */
 export async function committedSecretsResult(files: readonly SourceFile[], options: CommittedSecretsOptions = {}): Promise<CheckResultV1> {
   const started = performance.now();
@@ -136,8 +141,10 @@ export async function committedSecretsResult(files: readonly SourceFile[], optio
       break;
     }
     let lastLine = 0;
-    for (const hit of findSecrets(file, MAX_HITS - hits.length)) {
-      hits.push({ ...hit, path: file.path, excerpt: excerptOf(file, hit, hit.line !== lastLine) });
+    const found = findSecrets(file, MAX_HITS - hits.length);
+    const blocks = blocksAround(file, found);
+    for (const [i, hit] of found.entries()) {
+      hits.push({ ...hit, path: file.path, excerpt: excerptOf(file, hit, hit.line !== lastLine), block: blocks[i]! });
       lastLine = hit.line;
     }
     sincePause += file.content.length;

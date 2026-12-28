@@ -4,6 +4,7 @@ import type { AuthorizedRepos, CommitInfo, GitHubProvider, LabAdapter, RepoRef, 
 import type { CommitRelation, FindingEvent, Project, User } from '../../src/core/types.ts';
 import { openStore } from '../../src/db/index.ts';
 import type { CheckRef, CheckResultV1, JobAcceptedV1, JobFailureInfo, JobRequestV1, JobStatusV1, LabHealthV1 } from '../../src/lab/contract.ts';
+import { ADDED_REQUEST_FIELDS } from '../../src/lab/contract.ts';
 import { FIXTURE_REPOS, findFixtureRepo, fixtureSnapshotId } from '../../fixtures/manifest.ts';
 import { CHECK_CATALOG, CHECK_COOKIE_FLAGS_SOURCE, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../../src/checks/catalog.ts';
 import { createReviewService } from '../../src/reviews/index.ts';
@@ -126,7 +127,7 @@ export function scriptedLab(): ScriptedLab {
     nextScript: null,
     async health() {
       if (lab.offline) return { online: false, detail: 'The lab cannot be reached.' };
-      const health: LabHealthV1 = { contract_version: '1', ok: true, worker_id: 'scripted', runner: 'fixture', checks: CHECK_CATALOG.map((c) => ({ ...c.ref })), queued: 0, running: 0, detail: null };
+      const health: LabHealthV1 = { contract_version: '1', ok: true, worker_id: 'scripted', runner: 'fixture', checks: CHECK_CATALOG.map((c) => ({ ...c.ref })), queued: 0, running: 0, detail: null, request_fields: [...ADDED_REQUEST_FIELDS] };
       return { online: true, health };
     },
     async submit(request: JobRequestV1): Promise<JobAcceptedV1> {

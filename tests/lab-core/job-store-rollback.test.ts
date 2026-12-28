@@ -3,8 +3,8 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { fixedClock } from '../../src/core/clock.ts';
-import { JOB_STATES, checkResultSchema, jobFailureSchema, jobProgressSchema, jobRequestSchema } from '../../src/lab/contract.ts';
-import type { ModelUsageV1 } from '../../src/lab/contract.ts';
+import { JOB_STATES, checkResultSchema, jobProgressSchema, jobRequestSchema } from '../../src/lab/contract.ts';
+import type { CheckResultV1, EarlierFindingV1, ModelUsageV1 } from '../../src/lab/contract.ts';
 import { createLabEngine } from '../../src/lab/engine.ts';
 import { createFileJobStore } from '../../src/lab/job-store.ts';
 import type { StoredJob } from '../../src/lab/job-store.ts';
@@ -38,11 +38,20 @@ const USAGE: ModelUsageV1 = {
  */
 const timestamp = z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/);
 const shape = checkResultSchema.shape;
+const asked = jobRequestSchema.shape;
 const olderJobFile = z.strictObject({
   format: z.literal(1),
   job_id: z.string().regex(/^job_[0-9a-z]{8,40}$/),
   seq: z.number().int().min(0),
-  request: jobRequestSchema,
+  request: z.strictObject({
+    contract_version: asked.contract_version,
+    idempotency_key: asked.idempotency_key,
+    mode: asked.mode,
+    subject: asked.subject,
+    source: asked.source,
+    checks: asked.checks,
+    submitted_at: asked.submitted_at,
+  }),
   state: z.enum(JOB_STATES),
   attempt: z.number().int().min(1),
   progress: jobProgressSchema,
@@ -56,11 +65,11 @@ const olderJobFile = z.strictObject({
         reason: shape.reason,
         observations: shape.observations,
         duration_ms: shape.duration_ms,
-        coverage: shape.coverage,
+        coverage: z.strictObject({ complete: z.boolean(), unreviewed_paths: z.array(z.string()), indeterminate: z.boolean() }).optional(),
       }),
     )
     .nullable(),
-  failure: jobFailureSchema.nullable(),
+  failure: z.strictObject({ code: z.enum(['worker_interrupted', 'snapshot_missing', 'snapshot_invalid', 'runtime_unavailable', 'timeout', 'internal']), message: z.string().max(1000) }).nullable(),
   accepted_at: timestamp,
   started_at: timestamp.nullable(),
   finished_at: timestamp.nullable(),
@@ -268,5 +277,136 @@ describe('the model use kept next to a job file', () => {
     fs.writeFileSync(usageFile(dir, 'job_rollback0002'), '{}');
     createFileJobStore(dir, { logger: quietLogger });
     expect(fs.readdirSync(dir).sort()).toEqual(['job_rollback0002.json', 'job_rollback0002.model-usage', 'notes.model-usage']);
+  });
+});
+
+const EARLIER: EarlierFindingV1[] = [{ key: 'm:0123456789abcdef', title: 'SQL injection', severity: 'high', path: 'a.js', line: 3, excerpt: 'db.query(sql + input)' }];
+const ANSWERS = [{ key: 'm:0123456789abcdef', state: 'line_gone' as const, reason: null }];
+/** A finished review of the model that was asked about an earlier finding, as this release holds it. */
+const followedUp = (overrides: Partial<StoredJob> = {}): StoredJob => {
+  const request = { ...makeRequest(), earlier_findings: EARLIER };
+  const results: CheckResultV1[] = request.checks.map(passResult);
+  results[1] = { ...results[1]!, coverage: { complete: true, unreviewed_paths: [], indeterminate: false, earlier: ANSWERS } };
+  return finished({ request, results, ...overrides });
+};
+const cancelled = (overrides: Partial<StoredJob> = {}): StoredJob => followedUp({ job_id: 'job_rollback0002', seq: 1, state: 'failed', results: null, failure: { code: 'cancelled', message: 'The review was cancelled.' }, ...overrides });
+const addedFile = (dir: string, jobId = 'job_rollback0001') => path.join(dir, `${jobId}.added`);
+
+describe('going back to a worker from before earlier findings and cancelling', () => {
+  it('it reads every job, and this release still has all of them whole afterwards', () => {
+    const dir = tempDir();
+    const store = createFileJobStore(dir, { logger: quietLogger });
+    const open = { results: null, finished_at: null, model_usage: undefined, progress: { phase: 'x', checks_done: 0, checks_total: 2 } };
+    const jobs = [
+      followedUp(),
+      cancelled(),
+      followedUp({ job_id: 'job_rollback0003', seq: 2, state: 'running', ...open, cancel_requested: true }),
+      followedUp({ job_id: 'job_rollback0004', seq: 3, state: 'queued', ...open, started_at: null }),
+    ].map(({ model_usage, ...job }): StoredJob => (model_usage ? { ...job, model_usage } : job));
+    for (const job of jobs) store.save(job);
+
+    const older = olderWorkerReads(dir);
+    expect(older.map((job) => job.state)).toEqual(['complete', 'failed', 'running', 'queued']);
+    // The website finds its job by the key, with the results or a failure that an older one knows.
+    expect(older[0]!.request.idempotency_key).toBe(jobs[0]!.request.idempotency_key);
+    expect(older[0]!.results?.[1]?.coverage).toEqual({ complete: true, unreviewed_paths: [], indeterminate: false });
+    expect(older[1]!.failure).toEqual({ code: 'internal', message: 'The review was cancelled.' });
+    expect(createFileJobStore(dir, { logger: quietLogger }).list()).toEqual(jobs);
+  });
+
+  it('a submission that is repeated is answered with the job, before and after', async () => {
+    const dir = tempDir();
+    const engine = engineOn(dir, async (job) => job.checks.map(passResult));
+    const request = { ...makeRequest(), earlier_findings: EARLIER };
+    const { job_id } = engine.submit(request);
+    await engine.idle();
+    await engine.stop();
+    expect(olderWorkerReads(dir)).toEqual([expect.objectContaining({ job_id, state: 'complete' })]);
+    expect(engineOn(dir).submit(request)).toMatchObject({ job_id, duplicate: true });
+    expect(() => engineOn(dir).submit({ ...request, earlier_findings: [{ ...EARLIER[0]!, line: 4 }] })).toThrow('idempotency');
+  });
+
+  it('what an older worker wrote about a job is not mixed with what this one knew of another ending', () => {
+    const dir = tempDir();
+    createFileJobStore(dir, { logger: quietLogger }).save(followedUp());
+    const file = path.join(dir, 'job_rollback0001.json');
+    const stored = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>;
+    fs.writeFileSync(file, JSON.stringify({ ...stored, attempt: 2, finished_at: '2026-12-19T13:00:00.000Z' }));
+    const job = createFileJobStore(dir, { logger: quietLogger }).get('job_rollback0001')!;
+    expect(job.request.earlier_findings).toEqual(EARLIER);
+    expect(job.results?.[1]?.coverage).toEqual({ complete: true, unreviewed_paths: [], indeterminate: false });
+    expect(job).not.toHaveProperty('model_usage');
+  });
+});
+
+describe('job files of the releases that kept those inside', () => {
+  it('regression: this release makes them readable for an older worker when it starts, and loses nothing', () => {
+    const dir = tempDir();
+    const jobs = [followedUp(), cancelled()].map(({ model_usage: _usage, ...job }) => job as StoredJob);
+    for (const job of jobs) expect(olderJobFile.safeParse(JSON.parse(fs.readFileSync(writeInside(dir, { ...job }), 'utf8'))).success).toBe(false);
+    for (let start = 0; start < 2; start++) {
+      expect(createFileJobStore(dir, { logger: quietLogger }).list()).toEqual(jobs);
+      expect(olderWorkerReads(dir).map((job) => job.state)).toEqual(['complete', 'failed']);
+    }
+  });
+
+  it('one that cannot be written again stays whole, and is tried at the next start', () => {
+    const dir = tempDir();
+    const file = writeInside(dir, { ...followedUp() });
+    const before = fs.readFileSync(file, 'utf8');
+    for (const refused of ['.added', '.json']) {
+      const rename = fs.renameSync.bind(fs);
+      vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+        if (String(to).endsWith(refused)) throw new Error('simulated full disk');
+        rename(from, to);
+      });
+      const store = createFileJobStore(dir, { logger: quietLogger });
+      vi.restoreAllMocks();
+      expect(store.get('job_rollback0001')).toEqual(followedUp({ request: store.get('job_rollback0001')!.request }));
+      expect(fs.readFileSync(file, 'utf8')).toBe(before);
+    }
+    createFileJobStore(dir, { logger: quietLogger });
+    expect(olderWorkerReads(dir)).toHaveLength(1);
+  });
+});
+
+describe('what is kept next to a job file because older workers cannot read it', () => {
+  it('is written first, and a job whose part cannot be written is not taken', () => {
+    const dir = tempDir();
+    const store = createFileJobStore(dir, { logger: quietLogger });
+    const rename = fs.renameSync.bind(fs);
+    vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (String(to).endsWith('.added')) throw new Error('simulated full disk');
+      rename(from, to);
+    });
+    expect(() => store.save(followedUp())).toThrow('simulated full disk');
+    vi.restoreAllMocks();
+    expect(store.get('job_rollback0001')).toBeNull();
+    expect(createFileJobStore(dir, { logger: quietLogger }).list()).toEqual([]);
+  });
+
+  it('does not cost the job when it is damaged or gone', () => {
+    for (const damage of [null, '{', '{}', JSON.stringify({ format: 2 })]) {
+      const dir = tempDir();
+      createFileJobStore(dir, { logger: quietLogger }).save(followedUp());
+      if (damage === null) fs.rmSync(addedFile(dir));
+      else fs.writeFileSync(addedFile(dir), damage);
+      const job = createFileJobStore(dir, { logger: quietLogger }).get('job_rollback0001')!;
+      expect(job.state).toBe('complete');
+      expect(job.request).not.toHaveProperty('earlier_findings');
+      // Without the answers the review speaks for no earlier finding.
+      expect(job.results?.[1]?.coverage).not.toHaveProperty('earlier');
+    }
+  });
+
+  it('goes when there is nothing in it any more, and with its job', () => {
+    const dir = tempDir();
+    const store = createFileJobStore(dir, { logger: quietLogger });
+    store.save(finished());
+    expect(fs.existsSync(addedFile(dir))).toBe(false);
+    store.save(cancelled());
+    fs.rmSync(path.join(dir, 'job_rollback0002.json'));
+    createFileJobStore(dir, { logger: quietLogger });
+    expect(fs.readdirSync(dir).sort()).toEqual(['job_rollback0001.json', 'job_rollback0001.model-usage']);
   });
 });

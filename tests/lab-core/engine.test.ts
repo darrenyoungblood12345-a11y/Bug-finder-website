@@ -119,6 +119,7 @@ describe('lab engine: happy path', () => {
       queued: 0,
       running: 0,
       detail: null,
+      request_fields: ['earlier_findings'],
     });
   });
 });
