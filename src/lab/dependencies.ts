@@ -74,6 +74,8 @@ interface LockedPackage {
   url: string;
   algorithm: string;
   digest: Buffer;
+  /** The files that it names as its programs, by their path in the package. */
+  programs: ReadonlySet<string>;
 }
 
 export interface InstallPlan {
@@ -160,6 +162,12 @@ function allows(list: unknown, value: string): boolean {
   return allowed.length === 0 || allowed.includes(value) || allowed.includes('any');
 }
 
+/** The files in npm's `bin`: one path, or a path for each command. */
+function programsOf(bin: unknown): Set<string> {
+  const paths = isObject(bin) ? Object.values(bin) : [bin];
+  return new Set(paths.filter((file): file is string => typeof file === 'string').map((file) => path.posix.normalize(file)));
+}
+
 /** Names and versions of the packages an app cannot do without. Also npm copies the optional ones into `dependencies`. */
 function requiredOf(pkg: JsonObject): Map<string, unknown> {
   const optional = isObject(pkg.optionalDependencies) ? pkg.optionalDependencies : {};
@@ -203,7 +211,7 @@ export async function readInstallPlan(source: string | RootFiles, limits: Instal
     const hash = strongestHash(entry.integrity);
     if (!hash) throw refuse(`${lockName} has no SHA-256 or stronger hash for the package "${name}", so the lab could not tell whether it got the right one.`);
     if (packages.length === limits.maxPackages) throw refuse(`The app needs more than ${limits.maxPackages} packages, which is more than the lab installs.`);
-    packages.push({ dir: packagePath, name, url, ...hash });
+    packages.push({ dir: packagePath, name, url, ...hash, programs: programsOf(entry.bin) });
     if (entry.hasInstallScript === true) scriptsNotRun.add(name);
   }
   // A package before those inside its directory.
@@ -289,6 +297,8 @@ export async function installPackages(
         maxTotalBytes: bytesLeft,
         signal,
         what: `package "${pkg.name}"`,
+        // As npm does: a package may start a file of its own, and only the app's container can run it.
+        mayRun: (file, marked) => marked || pkg.programs.has(file),
       }).catch((err: unknown) => {
         if (signal.aborted) throw signal.reason;
         if (!(err instanceof JobFailure) || err.code !== 'snapshot_invalid') throw err;

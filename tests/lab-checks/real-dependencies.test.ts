@@ -139,6 +139,17 @@ if (module.exports !== 'read-only') process.exit(4);`;
     expect(outcomes(await review({ httpOnly: true, logsBodies: false, more, largeFile: true }))[0]).toBe('pass');
   });
 
+  it('lets a package start a program of its own', async () => {
+    const more = `
+const { execFileSync } = require('node:child_process');
+const { statSync } = require('node:fs');
+const esbuild = require('node:path').join(require.resolve('@esbuild/linux-' + process.arch + '/package.json'), '../bin/esbuild');
+if ((statSync(esbuild).mode & 0o7777) !== 0o755) process.exit(3);
+if (!/^\\d/.test(execFileSync(esbuild, ['--version'], { encoding: 'utf8' }))) process.exit(4);
+if (!require('esbuild').transformSync('const a: number = 1', { loader: 'ts' }).code.includes('const a = 1')) process.exit(5);`;
+    expect(outcomes(await review({ httpOnly: true, logsBodies: false, more, packages: ['esbuild'] }))[0]).toBe('pass');
+  });
+
   it('loads a package with a native part that the package brings along', async () => {
     const more = `if (!require('bcryptjs').compareSync('x', require('bcryptjs').hashSync('x', 4))) process.exit(3);
 const { hashSync, compareSync } = require('bcrypt');
