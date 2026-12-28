@@ -61,7 +61,9 @@ personal agent, answers questions about all of the user's projects together.
    another: the website sends the findings it knows with the job (`earlier_findings`), the lab looks
    for their lines in the source and asks the model about those that are still there, and the finding
    closes only when its line is gone or the model pointed to code, found in the source, that takes
-   care of it (`earlier` in the coverage). A line is recognized by a fingerprint that is
+   care of it (`earlier` in the coverage). A finding that was flagged on more than one line, because
+   it was moved or is another line on another branch, is asked about with all of them
+   (`other_lines`), and an answer closes only what was seen on the lines it was asked about. A line is recognized by a fingerprint that is
    made with `LAB_SHARED_SECRET` and the project: a plain hash would confirm a guessed secret, and for
    the same reason no page, export or API answer shows it (`shownEvidence`). Findings from before
    there were fingerprints, or from before that secret was changed, go by their stored excerpt, and

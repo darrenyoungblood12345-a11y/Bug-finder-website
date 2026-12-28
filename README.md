@@ -510,7 +510,10 @@ shows that the item was looked at. These do not, and a comparison calls them "no
   says of the sign-in password still counts;
 - a result that looked only for the markers of an entry and not for its text;
 - a pass of the first releases of `session-cookie-httponly@1`, which did not confirm the sign-in;
-- a source review that does not say which files it read, or that did not read the file.
+- a source review that does not say which files it read, or that did not read the file;
+- a model source review that was asked about another line than the one the problem was flagged on;
+- a review by `committed-secrets` that still found a secret under the same name in the file, when it
+  is not on record which of them was taken out.
 
 When the website starts, the stored findings are brought in line with this once. One that such a
 result had closed is shown as "Verification required": its history keeps the old event, marked as
@@ -554,8 +557,9 @@ repository or of a package:
   SHA-512 hash that the lock file gives.
 - It unpacks them as it unpacks a snapshot (regular files and directories only, nothing outside
   the package's own directory) next to a copy of the source, and mounts that copy read-only in the
-  app's container. Code of a package runs there for the first time, when the app loads it: without
-  a network, and with the same limits as the app.
+  app's container. A program that a package brings stays one: a file that its archive marks as
+  executable, or that the lock file names as a command. Code of a package runs there for the first
+  time, when the app loads it: without a network, and with the same limits as the app.
 
 These end as **Unsupported**, with the reason: no lock file, a lock file that does not match
 `package.json`, a lock file of yarn, pnpm or bun, workspaces, and packages from git, a local
@@ -592,6 +596,11 @@ What to know about it:
 - A finding is known by its file, its rule and the name of the setting. Replacing the secret by another
   one in the same place keeps the finding open; reading it from the environment ends it as "No longer
   flagged".
+- Two secrets that a file has under one name are two findings, told apart by the names of the blocks
+  they stand in (`production:` and `staging:`). When one of them is taken out, that one ends and the
+  other keeps its finding, with its history and its mark. Without such names only their order tells
+  them apart, so it cannot be told which one was taken out: no finding of that name ends then while
+  the file still has a secret under it, and a comparison says why.
 - **"No longer flagged" does not make a leaked secret safe.** Only the files of the chosen commit are
   read. The old value stays in the history of the repository until it is revoked.
 - In tests, examples and documents only known formats are flagged, one step less serious. Lock files,
@@ -713,11 +722,16 @@ Every request carries `Authorization: Bearer <shared secret>`.
   only), and `skipped`, `unsupported` or `error` for either kind, always with a reason and no
   observations.
 - **Different releases**: fields added after the first release (so far `coverage`, how much of
-  the source a source review read, `model_usage`, what the job asked of each model, and `jobs_ahead`,
-  how many jobs come before a waiting one) are only sent to a website that lists them in the
-  `x-lab-result-fields` header of its status request. A website from before a field existed can
-  still read the result, a result without `coverage` counts as unknown coverage, and a status
-  without `model_usage` is shown as not reported.
+  the source a source review read, `model_usage`, what the job asked of each model, `jobs_ahead`,
+  how many jobs come before a waiting one, and `request_fields` of the health) are only sent to a
+  website that lists them in the `x-lab-result-fields` header of its request. A website from before
+  a field existed can still read the result, a result without `coverage` counts as unknown coverage,
+  and a status without `model_usage` is shown as not reported. The other way round, the worker
+  lists in `request_fields` of its health the added fields of a job it can read, and the website
+  leaves out the others. So far that is `earlier_findings`, the known findings that the model source
+  review is asked about. With a worker that does not list it the review runs without them: it
+  reports what it finds and closes no earlier finding, and "Check the fix" on one of its findings
+  says that the lab has to be updated.
 - **Upgrade order**: update the website first, then the worker. The project page offers only the
   check versions the connected worker lists in its health answer, says which
   ones are not available, and refuses any other selection before it downloads anything. The other
@@ -740,16 +754,22 @@ Every request carries `Authorization: Bearer <shared secret>`.
   this release writes: the usage of a finished job is in a file of its own next to it
   (`<job_id>.model-usage`), which the older worker leaves alone. So a finished job that the
   website has not fetched yet, or never linked to its run, is still there after such a rollback.
-  Files of the one release that kept the usage inside the job file are rewritten this way when
-  this release starts.
-  A job that was cancelled is the exception: a worker from before cancelling skips its file with a
-  warning. Nothing is lost by that, because the job has no results.
+  The same goes for everything else that job files did not have at first: the known findings that a
+  job names, what the review answered about them, and that a job is or was to be cancelled are in
+  `<job_id>.added`. An older worker reports a cancelled job as failed, with the same words. Files of
+  the releases that kept these things inside the job file are rewritten this way when this release
+  starts, so start it once before going back from one of those. A job that waits then runs on the
+  older worker without the known findings, and closes none of them. One that was to be cancelled
+  while it ran is not known to be so there: it may run again, and the website repeats the
+  cancellation.
 - **Cancelling**: a waiting job ends at once. A running one is told to stop, stays `running` until it
   has, and only then does the next job start. Both end as `failed` with the code `cancelled` and no
   results. The website records the cancellation before it tells the lab, and repeats it with every
   sync until the job is over, so it also holds while the lab cannot be reached and through a restart
-  of either side. A job that was finished first keeps its results. With a worker from before
-  cancelling, the review goes on and the page keeps saying that it is being cancelled.
+  of either side. The worker has the cancellation on disk before it confirms it: a job that it was
+  stopping when it was restarted is not run again. A job that was finished first keeps its results.
+  With a worker from before cancelling, the review goes on and the page keeps saying that it is being
+  cancelled.
 - **Duplicate submission**: the same `idempotency_key` returns the existing job. The same key
   with a different body is refused as `idempotency_conflict`.
 - **Worker interruption**: jobs are kept on disk. A job that was running when the worker
@@ -1002,9 +1022,10 @@ Every value in `.env.example` is a placeholder.
   versions, the names JavaScript itself reports, and the words the lab submitted. The address that
   an app redirects a post to is cut down in the same way inside the app's own container, and only
   the rest reaches the lab. A private value that is itself one of the listed words still stays, and
-  results stored by an earlier version keep the lines and addresses they have. For lines of source this is pattern based, except for the cookie rules: a
-  secret in an unusual shape can still get through (without quotes, an ordinary word, only digits,
-  or a phrase of plain words), so checks prefer a file and line or a count to raw text.
+  results stored by an earlier version keep the lines and addresses they have. For lines of source
+  this is pattern based, except for the cookie rules: a secret in an unusual shape can still get
+  through (without quotes, an ordinary word, only digits, or a phrase of plain words), so checks
+  prefer a file and line or a count to raw text.
 - A project agent or personal agent is named by the website from ids it has already
   authorized, never from anything a user sent. The agent manager can only create a home with such a name from the
   operator's template; neither the browser nor an agent can choose a path, a command, a
