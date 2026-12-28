@@ -418,6 +418,8 @@ const MAX_FIXED_FIELDS = 10;
 const MAX_VALUE = 1000;
 /** Of a declared "location" and "text", and of a redirect target that is reported. */
 const MAX_LOCATION = 200;
+/** Of such a target as it is reported, with marks in it. */
+const MAX_SHOWN_LOCATION = 400;
 const MAX_ACCEPTED_TEXT = 200;
 
 /**
@@ -638,6 +640,61 @@ export function matchLocations(pattern, targets) {
   return matches.map((stars, own) => stars !== null && stars.every((text, i) => isId(text, matches.flatMap((other, at) => (at === own || other === null ? [] : [other[i]])))));
 }
 
+/**
+ * Words that the paths and queries of many apps have in them. In an address they say nothing of
+ * whom it is about, nor does a single letter. Any other word could be a name or a key that the app put there, in any form.
+ */
+const ROUTE_WORDS = new Set(
+  ('a about access accept accepted account accounts action active add added admin after again alert all an and answer api app apply archive article articles as ask at auth author authors back board book books by cart categories category ' +
+    'change changed check checkout city code comment comments complete completed confirm confirmation confirmed contact content count create created customer customers dashboard data date days delete deleted description detail details done draft drafts ' +
+    'edit email empty en entries entry err error errors event events exists fail failed failure false feedback field file files filter flash for form forms from group groups health help history home hello html id ids in inbox index info inquiry invalid invoice invoices is item items js json ' +
+    'key keys kind lang last latest limit list lists locale login logout mail main manage me member members menu message messages missing mode msg my name new news next no not note notes notice ok on open order orders overview page pages part password path payment phone php place post posts preview prev previous product products profile project projects public ' +
+    'query question questions read received recipe recipes record records ref refused register rejected remove removed reply report reports request requests required reset result results return returned review reviews room rooms save saved search section send sent service services session sessions setting settings share shop show sign signin signout signup size sort start state status step store sub submission submissions submit submitted subscribe success successful support ' +
+    'tab tag tags task tasks team test text thank thanks thankyou the thread threads ticket tickets time title to todo todos token tokens topic topics true type updated update upload uploads user username users v valid validation version view web week welcome with year yes you your').split(' '),
+);
+
+/** Stands in a reported address for a part that is no id and that the lab does not know the words of. */
+export const HIDDEN = '[hidden]';
+
+/** The words of a path, a name or a value, in small letters: `savedNotes`, `saved-notes` and `saved%20notes` have the same two. */
+function wordsOf(text) {
+  return percentDecoded(text).replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^\p{L}\p{M}\p{N}]+/u).filter(Boolean);
+}
+
+/** Every word that the routes of bugfinder.json have in them: the repository's owner wrote those for the lab. */
+function declaredWords(signInPath, submissions) {
+  return new Set([signInPath ?? '', ...submissions.flatMap(({ path, fields, fixed, accepted }) => [path, accepted?.location ?? '', ...Object.keys(fields), ...Object.keys(fixed ?? {})])].flatMap(wordsOf));
+}
+
+/**
+ * Where the answers to the entries of one input led, as far as that may leave the container: with
+ * "*" for an id, as it would be declared, and HIDDEN for a part with a word in it that is neither a
+ * usual one of routes nor in `known`. A part that is an id and in no other answer is one, so "/notes/1" and
+ * "/notes/2" both give "/notes/*". A part that some answers share stays as it is, when its words may:
+ * "?status=0" and "?status=1" may be a refused entry and a taken one.
+ */
+export function shownTargets(targets, known) {
+  const isPlain = (text) => wordsOf(text).every((word) => /^(?:[a-z]|\d{1,2})$/.test(word) || ROUTE_WORDS.has(word) || known.has(word));
+  const split = targets.map((target) => target.split(/([/?&])/));
+  const shown = split.map((parts, own) =>
+    parts
+      .map((part, i) => {
+        // Every second one is a separator.
+        if (i % 2 === 1) return part;
+        const name = part.slice(0, part.indexOf('=') + 1);
+        const value = part.slice(name.length);
+        if (!isPlain(name)) return HIDDEN;
+        const others = split.flatMap((other, at) => (at !== own && other.length === parts.length && other[i].startsWith(name) ? [other[i].slice(name.length)] : []));
+        if (others.length > 0 && !others.includes(value) && isId(value, others)) return `${name}*`;
+        if (isPlain(value)) return part;
+        return `${name}${isId(value, others) ? '*' : HIDDEN}`;
+      })
+      .join(''),
+  );
+  // A line with "*" that would not cover this very answer is no line to declare.
+  return shown.map((text, own) => (text.includes(HIDDEN) || !text.includes('*') || matchLocations(text, targets)[own] ? text : text.replaceAll('*', HIDDEN)));
+}
+
 /** What is reported of a redirect target: only the plain characters of an address, and only a short one. */
 const PLAIN_TARGET = /^\/[A-Za-z0-9/?&=._~%+:,@-]*$/;
 
@@ -663,12 +720,15 @@ function holdsSecret(target, secrets) {
 
 /**
  * What the lab learns of the answers to the submissions: never a text of a page, nor an address with
- * a value of the session in it. They are judged together, since what is an id shows only next to
- * the answers to the other entries of the same input.
+ * a value of the session in it, and of another one only the words that say nothing private (see
+ * shownTargets). The address itself is only compared, here in the container. The answers are judged together,
+ * since what is an id shows only next to the answers to the other entries of the same input.
  */
 function submissionReports(base, signInPath, answers) {
+  const known = declaredWords(signInPath, answers.map(({ submission }) => submission));
+  const mayShow = ({ target, secret }) => target !== null && !secret && target.length <= MAX_LOCATION && PLAIN_TARGET.test(target);
   return answers.map((answer) => {
-    const { submission, status, location, shown, target, secret } = answer;
+    const { submission, status, location, shown, target } = answer;
     if (status === 0) return { status, toSignIn: false };
     const report = { status, toSignIn: redirectsTo(base, submission.path, signInPath, status, location) };
     const declared = submission.accepted;
@@ -676,8 +736,13 @@ function submissionReports(base, signInPath, answers) {
       const same = answers.filter((other) => other.submission.path === submission.path && other.submission.accepted?.location === declared.location);
       const matched = matchLocations(declared.location, same.map((other) => (other.status === declared.status ? other.target : null)));
       report.accepted = matched[same.indexOf(answer)];
+      if (!report.accepted && status === declared.status && target !== null && matchLocation(declared.location, target) !== null) report.wordForStar = true;
     } else if (declared) report.accepted = status === declared.status && (declared.text === undefined || shown);
-    if (target !== null && !secret && target.length <= MAX_LOCATION && PLAIN_TARGET.test(target)) report.location = target;
+    if (mayShow(answer)) {
+      const own = answers.filter((other) => other.submission.path === submission.path && other.status === status && mayShow(other));
+      const text = shownTargets(own.map((other) => other.target), known)[own.indexOf(answer)];
+      if (text.length <= MAX_SHOWN_LOCATION) report.location = text;
+    }
     return report;
   });
 }

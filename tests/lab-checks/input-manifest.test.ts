@@ -113,6 +113,7 @@ describe('"fixed" and "accepted" in bugfinder.json', () => {
     ['a text that is too long', { status: 200, text: 'x'.repeat(201) }, 'inputs.0.accepted.text'],
     ['another host', { status: 303, location: 'https://example.org/notes' }, 'must be a path with its query, such as "/notes?saved=1"'],
     ['another host without a scheme', { status: 303, location: '//example.org/notes' }, 'must be a path with its query'],
+    ['the mark of a line the lab suggests', { status: 303, location: '/thanks/[hidden]' }, 'write that part as the app sends it'],
     ['a fragment', { status: 303, location: '/notes#last' }, 'must be a path with its query'],
     ['dot segments, which no redirect target keeps', { status: 303, location: '/a/../notes' }, 'must be a path with its query'],
     ['a character that no redirect target has unencoded', { status: 303, location: '/notes?q=a b' }, 'percent-encoded'],

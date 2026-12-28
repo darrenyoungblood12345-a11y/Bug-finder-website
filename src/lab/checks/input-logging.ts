@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { CHECK_INPUT_NOT_LOGGED, SCENARIO_DECLARED_INPUT } from '../../checks/catalog.ts';
 import type { CheckResultV1, EvidenceV1, ObservationV1 } from '../contract.ts';
-import { isId, matchLocation, matchLocations, sendsText, wrongPasswordFor, type InputAccepted, type InputAnswer, type InputProbeResult } from '../../../lab-probe/probe.mjs';
+import { HIDDEN, sendsText, wrongPasswordFor, type InputAccepted, type InputAnswer, type InputProbeResult } from '../../../lab-probe/probe.mjs';
 import { DEFAULT_TRAFFIC_DEADLINE_MS, submissionsFrom, writeTraffic, type Submission, type TrafficWriter, type Writing } from '../traffic.ts';
 import { redactClipped, redactText } from '../redact.ts';
 import { clipText, elapsedMs, noVerdictResult, plainText } from './common.ts';
@@ -35,7 +35,9 @@ export const inputProbeResultSchema = z.strictObject({
         status: httpStatus,
         toSignIn: z.boolean().optional(),
         accepted: z.boolean().optional(),
-        location: z.string().max(200).regex(/^\/[A-Za-z0-9/?&=._~%+:,@-]*$/).optional(),
+        // As the probe shows it: with "*" for an id, and a mark for each part that could be private.
+        location: z.string().max(400).regex(/^\/(?:[A-Za-z0-9/?&=._~%+:,@*-]|\[hidden\])*$/).optional(),
+        wordForStar: z.literal(true).optional(),
       }),
     )
     .max(100),
@@ -250,39 +252,10 @@ type Mask = (text: string, max: number) => string;
 /** Longer than any address or text of an answer, also with the redactor's marks in it. */
 const MAX_ANSWER_TEXT = 400;
 
-/**
- * Each target of a redirect as a "location" to declare: with "*" for a part that is an id and in no
- * other answer, so "/notes/1" and "/notes/2" both give "/notes/*". A part that some answers share
- * stays as it is: "?status=0" and "?status=1" may be a refused entry and a taken one.
- */
-function locationsOf(targets: readonly string[]): string[] {
-  const split = targets.map((target) => target.split(/([/?&])/));
-  return split.map((parts, own) =>
-    parts
-      .map((part, i) => {
-        const name = part.slice(0, part.indexOf('=') + 1);
-        const others = split.flatMap((other, at) => (at !== own && other.length === parts.length && other[i]!.startsWith(name) ? [other[i]!.slice(name.length)] : []));
-        const value = part.slice(name.length);
-        return others.length > 0 && !others.includes(value) && isId(value, others) ? `${name}*` : part;
-      })
-      .join(''),
-  );
-}
-
-/** The answers as "accepted" would declare them, each kind once, in the order they came, and masked. */
-function declarationsOf(answers: readonly InputAnswer[], mask: Mask): string[] {
-  const targets = answers.flatMap(({ status, location }) => (status >= 300 && location !== undefined ? [location] : []));
-  const locations = locationsOf(targets);
-  /** With "*" for what the redactor removed, when the line then still tells these answers. */
-  const shown = (target: string): string => {
-    const location = locations[targets.indexOf(target)]!;
-    const masked = mask(location, MAX_ANSWER_TEXT);
-    const starred = masked.replace(/\[[a-z ]+\]/g, '*');
-    const matched = matchLocations(starred, targets);
-    return targets.every((_, i) => locations[i] !== location || matched[i]) ? starred : masked;
-  };
+/** The answers as "accepted" would declare them, each kind once, in the order they came. The probe already wrote an address as it can be declared. */
+function declarationsOf(answers: readonly InputAnswer[]): string[] {
   const all = answers.flatMap(({ status, location }): InputAccepted[] => {
-    if (status >= 300) return location === undefined ? [] : [{ status, location: shown(location) }];
+    if (status >= 300) return location === undefined ? [] : [{ status, location }];
     // The manifest reader refuses this text, so a line that was copied without filling it in is noticed.
     return [status === 200 ? { status, text: '...' } : { status }];
   });
@@ -291,9 +264,10 @@ function declarationsOf(answers: readonly InputAnswer[], mask: Mask): string[] {
 
 /** Why the answers to one declared input do not show that the app took its entries, and what to change in bugfinder.json. */
 function describeUnproven(declared: DeclaredInput, answers: readonly InputAnswer[], submissions: readonly Submission[], mask: Mask): string {
-  const { status, location } = answers[0]!;
+  const { status, location, wordForStar } = answers[0]!;
   const redirected = status >= 300;
-  const where = location === undefined ? 'that names no page of the app, or one whose address the lab does not show here (too long, unusual, or with a value of the session in it)' : `to ${mask(location, MAX_ANSWER_TEXT)}`;
+  const where = location === undefined ? 'that names no page of the app, or one whose address the lab does not show here (too long, unusual, or with a value of the session in it)' : `to ${location}`;
+  const hiddenIn = (text: string): string => (text.includes(HIDDEN) ? ` "${HIDDEN}" stands for a part of the address that the lab does not store, because it could be private: write it as the app sends it.` : '');
   const answered = `POST ${mask(declared.path, MAX_ANSWER_TEXT)} answered HTTP ${status}${redirected ? ` with a redirect ${where}` : ''}`;
   if (declared.accepted) {
     const { accepted: wanted } = declared;
@@ -302,21 +276,19 @@ function describeUnproven(declared: DeclaredInput, answers: readonly InputAnswer
       return `${answered}, but the text of "accepted": ${line} is also in an entry or a "fixed" value the lab sent, and a form shown again may repeat that. Declare a text that nobody would type there, for example with the HTML tag around it.`;
     }
     const textMissing = !redirected && status === wanted.status;
-    const noId = wanted.location !== undefined && location !== undefined && status === wanted.status && matchLocation(wanted.location, location) !== null;
-    return `${answered}${textMissing ? ', without the declared text in what the lab read of the page' : ''}, but bugfinder.json declares "accepted": ${line}. ${noId ? '"*" stands for an id, not for a word such as "new". ' : ''}If the app did take the entry, correct that.`;
+    return `${answered}${textMissing ? ', without the declared text in what the lab read of the page' : ''}, but bugfinder.json declares "accepted": ${line}. ${wordForStar ? '"*" stands for an id, not for a word such as "new". ' : ''}If the app did take the entry, correct that.${hiddenIn(location ?? '')}`;
   }
   // These two ask for the same post at another address, so nobody has read this one yet.
   if (status === 307 || status === 308) return `${answered}, which asks for the same post there: declare that path instead.`;
   if (redirected && location === undefined) {
     return `${answered}. If that is a page of the app and what it answers when it takes an entry, add "accepted": {"status":${status},"location":"..."} with its path and query, and "*" for an id or a part made from the entry, as in "/notes/*". A redirect to another host cannot be declared.`;
   }
-  const declarations = declarationsOf(answers, mask);
+  const declarations = declarationsOf(answers);
   // Whole lines only: a slug of the entry can make each of them long.
   const add = declarations.filter((_, i) => i === 0 || declarations.slice(0, i + 1).join(' or ').length <= 500).join(' or ');
   const text = add.includes('"text"') ? ' (as "text", one that only the page after a taken entry shows)' : '';
-  const hidden = add.includes('[') ? ' The lab removed what looks like a secret from that address: write it as the app sends it.' : '';
-  const each = declarations.length > 2 ? ' If the app answers each entry in another way, only a difference in an id can be declared: "*" stands for it in "location", as in "/notes/*".' : '';
-  return `${answered}: add ${add}${text}${declarations.length === 1 ? ' if that is' : ', whichever is'} what the app answers when it takes an entry.${hidden}${each}`;
+  const each = declarations.length > 2 || add.includes(HIDDEN) ? ' If the app answers each entry in another way, only a difference in an id can be declared: "*" stands for it in "location", as in "/notes/*".' : '';
+  return `${answered}: add ${add}${text}${declarations.length === 1 ? ' if that is' : ', whichever is'} what the app answers when it takes an entry.${hiddenIn(add)}${each}`;
 }
 
 /** `sentences`, one for each input, and then `advice`. Only whole sentences, as many as fit, and how many inputs were left out. */

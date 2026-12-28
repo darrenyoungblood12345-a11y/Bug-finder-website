@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
-import { inputPlanProblem, isId, matchLocation, matchLocations, runInputProbe, sendsText, type InputAccepted, type InputSubmission } from '../../lab-probe/probe.mjs';
+import { inputPlanProblem, isId, matchLocation, matchLocations, runInputProbe, sendsText, shownTargets, type InputAccepted, type InputSubmission } from '../../lab-probe/probe.mjs';
 import { withinMs } from './time-limit.ts';
 
 let server: Server | null = null;
@@ -110,7 +110,7 @@ describe('the probe compares an answer with the declared one', () => {
 
   it('regression: a star does not take the page of the form for a note', async () => {
     const accepted = { status: 303, location: '/notes/*' };
-    expect((await post(leadsTo('/notes/new'), { accepted })).answered).toEqual({ status: 303, toSignIn: false, accepted: false, location: '/notes/new' });
+    expect((await post(leadsTo('/notes/new'), { accepted })).answered).toEqual({ status: 303, toSignIn: false, accepted: false, location: '/notes/new', wordForStar: true });
   });
 
   it('looks for the declared text on the page, also where two parts of it meet, and never reports the page', async () => {
@@ -241,6 +241,61 @@ describe('what a star stands for is an id', () => {
       isId(text, [text.slice(1), text]);
       expect(performance.now() - started).toBeLessThan(withinMs(50));
     }
+  });
+});
+
+describe('what is reported of an address', () => {
+  const shown = (targets: string[], known: string[] = []) => shownTargets(targets, new Set(known));
+
+  it.each([
+    ['the words of routes', '/notes/new?error=email&saved=1', '/notes/new?error=email&saved=1'],
+    ['words that are written together', '/savedNotes/thank-you', '/savedNotes/thank-you'],
+    ['a short number', '/notes/12', '/notes/12'],
+    ['a name in the path', '/customers/jane-doe', '/customers/[hidden]'],
+    ['a name in the query', '/thanks?name=Jane+Doe', '/thanks?name=[hidden]'],
+    ['an email address, encoded or not', '/thanks?email=jane%40example.org&to=jane@example.org', '/thanks?email=[hidden]&to=[hidden]'],
+    ['a name that is a usual word but for its other half', '/thanks/new-jane', '/thanks/[hidden]'],
+    ['a parameter of an unknown name', '/thanks?jane=1', '/thanks?[hidden]'],
+    ['initials', '/thanks?by=jd', '/thanks?by=[hidden]'],
+    ['a phone number', '/thanks?phone=5550123', '/thanks?phone=*'],
+    ['a token', '/thanks?token=q8Zr2LmN5tVx7Yb3', '/thanks?token=*'],
+    ['a token of words', '/reset/correct-horse-battery', '/reset/[hidden]'],
+    ['a name in letters of another alphabet', '/thanks/%D0%B8%D0%B2%D0%B0%D0%BD', '/thanks/[hidden]'],
+    ['a broken escape', '/thanks/%zz', '/thanks/[hidden]'],
+  ])('%s', (_name, target, expected) => {
+    expect(shown([target])).toEqual([expected]);
+  });
+
+  it('shows the words that the repository declared', () => {
+    expect(shown(['/recepten/nieuw'])).toEqual(['/[hidden]/[hidden]']);
+    expect(shown(['/recepten/nieuw'], ['recepten', 'nieuw'])).toEqual(['/recepten/nieuw']);
+  });
+
+  it('puts a star only where it covers the answer', () => {
+    expect(shown(['/notes/1', '/notes/2', '/notes/new'])).toEqual(['/notes/*', '/notes/*', '/notes/new']);
+    expect(shown(['/notes/1?by=7', '/notes/2?by=nobody'])).toEqual(['/notes/*?by=*', '/notes/*?by=[hidden]']);
+    for (const targets of [['/n/aB3dE', '/n/xY7zW'], ['/t?id=101&k=5', '/t?id=102&k=6'], ['/t/0a1b2c3d']]) {
+      const texts = shown(targets);
+      texts.forEach((text, i) => expect(matchLocations(text, targets)[i], text).toBe(true));
+    }
+  });
+
+  it('takes a hostile address in milliseconds', () => {
+    for (const target of [`/${'a'.repeat(199)}`, `/${'%'.repeat(199)}`, `/${'aB'.repeat(99)}`, '/?&'.repeat(66), `/${'1-'.repeat(99)}`]) {
+      const started = performance.now();
+      shown(Array.from({ length: 40 }, () => target));
+      expect(performance.now() - started).toBeLessThan(withinMs(100));
+    }
+  });
+
+  it('regression: the report of a redirect has no private value of the app in it, and still says whether it is the declared answer', async () => {
+    const target = '/thanks/jane-doe?email=jane%40example.org&ref=q8Zr2LmN5tVx7Yb3';
+    const { probe, answered } = await post(leadsTo(target), { accepted: { status: 303, location: '/thanks/jane-doe?email=jane%40example.org&ref=*' } });
+    expect(answered.accepted).toBe(true);
+    const undeclared = await post(leadsTo(target), {});
+    expect(undeclared.answered).toEqual({ status: 303, toSignIn: false, location: '/thanks/[hidden]?email=[hidden]&ref=*' });
+    expect(JSON.stringify([undeclared.probe])).not.toMatch(/jane|doe|example|q8Zr2/i);
+    expect(JSON.stringify(probe)).not.toContain('q8Zr2');
   });
 });
 

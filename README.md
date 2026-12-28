@@ -635,7 +635,9 @@ unsupported.
   entry it refused says nothing about one it takes. So a field passes only when every entry of it was
   answered this way. Without `accepted`, or with another answer, a run without a leak has no verdict,
   and its reason says what the app answered and what to add to `bugfinder.json`. A leak fails the
-  check either way.
+  check either way. An address in that reason keeps only the words that many apps use in addresses
+  and the ones `bugfinder.json` has: `*` stands for an id, and `[hidden]` for any other part, which
+  could be a name, an email address or a token. Write such a part as the app sends it.
   - `status` is a number from 200 to 399.
   - `location` is needed for a redirect (300 to 399): the path and query it leads to, compared
     exactly. A `*` stands for an id, without `/`, `?` or `&` in it: `/notes/*`. An id has a digit in
@@ -987,9 +989,10 @@ Every value in `.env.example` is a placeholder.
   that read as an error are kept. A kept line of output is not searched for what looks private:
   it holds only what is on a list of what may stay, which is a fixed set of ordinary words, error
   codes, places in the app's own files and in Node, names of settings, loopback addresses, times,
-  versions, the names JavaScript itself reports, and the words the lab submitted. A private value
-  that is itself one of those words still stays, and results stored by an earlier version keep the
-  lines they have. For lines of source this is pattern based, except for the cookie rules: a
+  versions, the names JavaScript itself reports, and the words the lab submitted. The address that
+  an app redirects a post to is cut down in the same way inside the app's own container, and only
+  the rest reaches the lab. A private value that is itself one of the listed words still stays, and
+  results stored by an earlier version keep the lines and addresses they have. For lines of source this is pattern based, except for the cookie rules: a
   secret in an unusual shape can still get through (without quotes, an ordinary word, only digits,
   or a phrase of plain words), so checks prefer a file and line or a count to raw text.
 - A project agent or personal agent is named by the website from ids it has already
