@@ -17,6 +17,9 @@ import { DependencyError, LOCK_FILES, installsNothing, readInstallPlan } from '.
 /** The files at the root whose content the rules look at. */
 export const PREVIEW_FILES: readonly string[] = ['package.json', INPUT_MANIFEST_FILE, ...LOCK_FILES];
 
+/** What the rules only look for at the root. */
+export const PREVIEW_NAMES: readonly string[] = ['server.js'];
+
 type CommitRule = (contents: CommitContents) => Promise<CommitForecast>;
 
 const READY: CommitForecast = { state: 'ready', note: null };
@@ -27,6 +30,7 @@ class NotKnown extends Error {}
 function rootFilesOf(contents: CommitContents): RootFiles {
   return {
     async stat(name) {
+      if (!PREVIEW_FILES.includes(name) && !PREVIEW_NAMES.includes(name)) throw new Error(`${name} is not among the files that are looked for`);
       const file = contents.root.get(name);
       if (file?.mayBeLeftOut) throw new NotKnown(`.gitattributes may keep ${name} out of what a review reads.`);
       return file ?? null;

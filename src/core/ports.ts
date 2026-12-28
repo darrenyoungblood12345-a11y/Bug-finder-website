@@ -573,8 +573,8 @@ export interface CommitContents {
   /** False when GitHub cut its list of files short. */
   complete: boolean;
   /**
-   * What is directly at the root. `text` is there for the regular files that were asked for, unless
-   * they are too large to be of use. `mayBeLeftOut`: `.gitattributes` keeps it, or may keep it, out of
+   * What is directly at the root, of what was asked for. `text` is there for the regular files that
+   * were to be read, unless they are too large to be of use. `mayBeLeftOut`: `.gitattributes` keeps it, or may keep it, out of
    * the archive a review reads.
    */
   root: ReadonlyMap<string, { regular: boolean; size: number; text?: string; mayBeLeftOut?: true }>;
@@ -603,10 +603,10 @@ export interface GitHubProvider {
   /** As compareCommits, with the number of commits that `headSha` has and `baseSha` does not. */
   commitsSince(userId: string, repo: RepoRef, baseSha: string, headSha: string): Promise<CommitDistance>;
   /**
-   * Lists the files of a commit and reads those of `names` that are at its root. Only for a
-   * repository whose access was just confirmed. Throws like `getCommit`, also for an unknown commit.
+   * Lists the files of a commit, reads those of `read` that are at its root, and looks up those of
+   * `listed` there. Only for a repository whose access was just confirmed. Throws like `getCommit`, also for an unknown commit.
    */
-  commitContents?(userId: string, repo: RepoRef, sha: string, names: readonly string[]): Promise<CommitContents>;
+  commitContents?(userId: string, repo: RepoRef, sha: string, read: readonly string[], listed?: readonly string[]): Promise<CommitContents>;
   /**
    * Fetches the source at exactly this commit into the snapshot directory the lab reads,
    * and returns its snapshot id (sha256). The token never leaves this module.

@@ -23,7 +23,7 @@ import { compareReports } from './compare.ts';
 import { asksAbout, canBeAskedAbout, earlierFindings } from './earlier.ts';
 import { LOST_JOB_WAIT_HOURS } from './lab-wait.ts';
 import { FINDING_RULE } from './ledger.ts';
-import { PREVIEW_FILES, forecastChecks, forecastCommit } from './preview.ts';
+import { PREVIEW_FILES, PREVIEW_NAMES, forecastChecks, forecastCommit } from './preview.ts';
 import type { CommitForecasts } from './preview.ts';
 import { createRelationResolver } from './relations.ts';
 import { observedCommitsSinceResolved, reconcileCompletedRun, reconcileFailedRun, settleProject } from './reconcile.ts';
@@ -309,7 +309,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     if (!github.commitContents || !SHA_PATTERN.test(commitSha)) return null;
     const key = `${repo.id} ${commitSha}`;
     let forecasts = commitForecasts.get(key);
-    if (!forecasts) forecasts = await forecastCommit(CHECK_CATALOG, await github.commitContents(user.id, repo, commitSha, PREVIEW_FILES));
+    if (!forecasts) forecasts = await forecastCommit(CHECK_CATALOG, await github.commitContents(user.id, repo, commitSha, PREVIEW_FILES, PREVIEW_NAMES));
     commitForecasts.delete(key);
     commitForecasts.set(key, forecasts);
     for (const oldest of commitForecasts.keys()) {

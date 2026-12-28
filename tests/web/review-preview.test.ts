@@ -109,7 +109,7 @@ describe('the warning before a review', () => {
     const { github } = world.services;
     const contents = github.commitContents!.bind(github);
     const asked: string[] = [];
-    github.commitContents = (user, repo, sha, names) => (asked.push(sha), contents(user, repo, sha, names));
+    github.commitContents = (user, repo, sha, ...names) => (asked.push(sha), contents(user, repo, sha, ...names));
     expect(commitOf((await alex.get(url)).body)).toBe(C3);
     const page = (await alex.get(`${url}?commit=${C2}`)).body;
     expect(commitOf(page)).toBe(C2);

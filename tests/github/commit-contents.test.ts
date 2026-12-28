@@ -3,6 +3,7 @@ import { createRealGitHubProvider } from '../../src/github/real.ts';
 import { createTokenVault } from '../../src/github/token-vault.ts';
 import type { RepoRef } from '../../src/core/ports.ts';
 import { fakeFetch, json, memoryStore, testConfig } from './helpers.ts';
+import { withinMs } from '../lab-checks/time-limit.ts';
 
 const SHA = 'a'.repeat(40);
 const REPO: RepoRef = { id: 1, fullName: 'example-org/approved-repo', private: true, defaultBranch: 'main', installationId: 11 };
@@ -33,7 +34,7 @@ function commit(entries: File[], cutTo?: number) {
     return text === undefined ? json({ message: 'Not Found' }, 404) : json({ content: Buffer.from(text).toString('base64'), encoding: 'base64' });
   });
   const provider = createRealGitHubProvider({ config, store, clock, fetch: gh.fetch });
-  return { gh, read: (...names: string[]) => provider.commitContents!(user.id, REPO, SHA, names) };
+  return { gh, read: (...names: string[]) => provider.commitContents!(user.id, REPO, SHA, names), look: (...names: string[]) => provider.commitContents!(user.id, REPO, SHA, [], names) };
 }
 
 describe('what a commit holds, before a review', () => {
@@ -44,11 +45,31 @@ describe('what a commit holds, before a review', () => {
     expect(contents.complete).toBe(true);
     expect(Object.fromEntries(contents.root)).toEqual({
       'package.json': { regular: true, size: 7, text: '{"a":1}' },
-      'server.js': { regular: true, size: 1 },
-      src: { regular: false, size: 0 },
-      sub: { regular: false, size: 0 },
     });
     expect(gh.calls).toHaveLength(2);
+  });
+
+  it('looks up others at the root without reading them, whatever they are', async () => {
+    const { look, gh } = commit([{ path: 'server.js', text: 'x' }, { path: 'src', type: 'tree' }, { path: 'sub', type: 'commit' }, { path: 'other.js' }]);
+    expect(Object.fromEntries((await look('server.js', 'src', 'sub', 'none')).root)).toEqual({ 'server.js': { regular: true, size: 1 }, src: { regular: false, size: 0 }, sub: { regular: false, size: 0 } });
+    expect(gh.calls).toHaveLength(1);
+  });
+
+  it('regression: a root with thousands of files and a full .gitattributes does not keep the website from anything else', async () => {
+    const rules = Array.from({ length: 900 }, (_, i) => `*a*b${i}*c export-ignore`).join('\n').slice(0, 20_000);
+    const { read } = commit([{ path: '.gitattributes', text: rules }, { path: 'package.json', text: '{}' }, ...Array.from({ length: 8_000 }, (_, i) => ({ path: `some-file-of-the-root-${i}.js` }))]);
+    let last = performance.now();
+    let longest = 0;
+    const beat = setInterval(() => {
+      longest = Math.max(longest, performance.now() - last);
+      last = performance.now();
+    }, 1);
+    const { files, root } = await read('package.json', 'server.js');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    clearInterval(beat);
+    expect(files).toHaveLength(8_002);
+    expect([...root.keys()]).toEqual(['package.json']);
+    expect(longest).toBeLessThan(withinMs(400));
   });
 
   it('takes a symbolic link for no file, and does not read a very large one', async () => {
@@ -59,14 +80,21 @@ describe('what a commit holds, before a review', () => {
   });
 
   it('marks what .gitattributes may keep out of the archive', async () => {
-    const { read } = commit([{ path: '.gitattributes', text: 'server.js export-ignore\n' }, { path: 'server.js' }, { path: 'app.js' }]);
-    const { root } = await read();
+    const { look } = commit([{ path: '.gitattributes', text: 'server.js export-ignore\n' }, { path: 'server.js' }, { path: 'app.js' }]);
+    const { root } = await look('server.js', 'app.js');
+    expect(root.size).toBe(2);
     expect([...root].filter(([, file]) => file.mayBeLeftOut).map(([name]) => name)).toEqual(['server.js']);
   });
 
+  it('is not sure of any file when .gitattributes is too large to read', async () => {
+    const { look, gh } = commit([{ path: '.gitattributes', size: 30_000 }, { path: 'server.js' }]);
+    expect((await look('server.js')).root.get('server.js')).toMatchObject({ mayBeLeftOut: true });
+    expect(gh.calls).toHaveLength(1);
+  });
+
   it('asks for the root by itself when the whole list was cut short', async () => {
-    const { read } = commit([{ path: 'a', type: 'tree' }, { path: 'a/b.txt' }, { path: 'server.js' }], 2);
-    const contents = await read();
+    const { look } = commit([{ path: 'a', type: 'tree' }, { path: 'a/b.txt' }, { path: 'server.js' }], 2);
+    const contents = await look('server.js');
     expect(contents.complete).toBe(false);
     expect(contents.root.get('server.js')).toEqual({ regular: true, size: 1 });
   });
