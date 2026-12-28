@@ -1156,38 +1156,130 @@ describe('container manager: two installs on one Docker', () => {
       expect(await next.ensure(ALICE, ALICE_OWN)).toMatchObject({ created: false });
     });
 
-    it('regression: finds its id again by a door with its settings, of a version that did not note the folder', async () => {
+    const confirm = (dataDir: string, id: string) => fs.writeFileSync(path.join(dataDir, 'install-id.confirm'), `${id}\n`);
+    const noted = (dataDir: string) => fs.readFileSync(path.join(dataDir, 'install-id.log'), 'utf8').trim().split('\n');
+
+    it('regression: does not take a folder for its own by nothing but a door with its settings', async () => {
       const { docker, build, dataDir, id, log } = await restored(true);
+      // Another install's backup: files of its users, and no id either.
+      const wrong = folder();
+      const theirs = path.join(wrong, 'homes', `bfu-${'d'.repeat(24)}`);
+      fs.mkdirSync(theirs, { recursive: true });
+      fs.writeFileSync(path.join(theirs, 'hermes'), 'of another install');
+      for (const dir of [wrong, dataDir]) {
+        const before = worldOf(docker, dir);
+        expect(await code(build({ dataDir: dir }).start())).toBe('other_install');
+        // Neither the id in the folder nor the claim to the name in Docker.
+        expect(worldOf(docker, dir)).toEqual(before);
+        expect(before.folder).not.toContain('install-id');
+        expect(docker.volumes.has(CLAIM)).toBe(false);
+        expect(log.at(-1)).toContain(`carries the id ${id}. Its agent door was started with this install's settings and secret. Nothing says which storage folder it was made for. The folder has files of 1 user(s), in ${path.join(dir, 'homes')}.`);
+        expect(log.at(-1)).toContain(`echo ${id} > '${path.join(dir, 'install-id.confirm')}'`);
+      }
+    });
+
+    it('goes on with it once the operator has confirmed it, and keeps a note of that', async () => {
+      const { docker, build, dataDir, id, log, time } = await restored(true);
       const door = docker.containers.get(DOOR);
+      confirm(dataDir, id);
+      const at = new Date(time.t).toISOString();
       const next = build();
       await next.start();
       expect(idIn(dataDir)).toBe(id);
       expect(docker.containers.get(DOOR)).toBe(door);
-      expect(log.filter((line) => line.includes(`its id ${id} is this install's`))).toHaveLength(1);
-      // From now on the claim to the name says which folder it is.
       expect(docker.volumes.get(CLAIM)?.labels).toMatchObject({ 'bugfinder.install': id, 'bugfinder.storage': fs.realpathSync(dataDir) });
       expect(await next.ensure(ALICE, ALICE_OWN)).toMatchObject({ created: false });
       expect(fs.readFileSync(path.join(dataDir, 'homes', ALICE, 'hermes'), 'utf8')).toBe('kept');
+      const note = `${at} The operator confirmed that this folder is the storage of the install ${id} ("bugfinder"). Its agent door was started with this install's settings and secret. Nothing says which storage folder it was made for. The folder had files of 1 user(s), and 0 storage volume(s) of users were in Docker.`;
+      expect(noted(dataDir)).toEqual([note]);
+      expect(fs.statSync(path.join(dataDir, 'install-id.log')).mode & 0o077).toBe(0);
+      expect(log.filter((line) => line.startsWith('WARN') && line.includes(`the operator confirmed that it belongs to the install ${id}`))).toHaveLength(1);
+
+      // It counted once, and the note stays.
+      expect(fs.existsSync(path.join(dataDir, 'install-id.confirm'))).toBe(false);
+      await build().start();
+      expect(noted(dataDir)).toEqual([note]);
+    });
+
+    it('has the note on the disk before it changes anything', async () => {
+      const { docker, build, dataDir, id } = await restored(true);
+      confirm(dataDir, id);
+      const real = docker.run;
+      const seen: string[] = [];
+      docker.run = async (args, options) => {
+        if (args[0] === 'volume' && args[1] === 'create') seen.push(...noted(dataDir), String(fs.existsSync(path.join(dataDir, 'install-id'))));
+        return real(args, options);
+      };
+      await build().start();
+      expect(seen.slice(0, 2)).toEqual([expect.stringContaining(id), 'false']);
+    });
+
+    it('changes nothing when the note cannot be written', async () => {
+      const { docker, build, dataDir, id } = await restored(true);
+      confirm(dataDir, id);
+      fs.mkdirSync(path.join(dataDir, 'install-id.log'));
+      const before = worldOf(docker, dataDir);
+      expect(await code(build().start())).toContain('EISDIR');
+      expect(worldOf(docker, dataDir)).toEqual(before);
+    });
+
+    it('takes no other word for it', async () => {
+      const { docker, build, dataDir, id, log } = await restored(true);
+      for (const word of ['yes', 'f'.repeat(32), `${id}0`]) {
+        confirm(dataDir, word);
+        const before = worldOf(docker, dataDir);
+        expect(await code(build().start())).toBe('other_install');
+        expect(worldOf(docker, dataDir)).toEqual(before);
+      }
+      confirm(dataDir, 'f'.repeat(32));
+      await build().start().catch(() => undefined);
+      expect(log.at(-1)).toContain('The id in install-id.confirm is another one');
+    });
+
+    it('does not let a confirmation outweigh an id of the folder, or storage that is elsewhere', async () => {
+      const { docker, containers, build, dataDir, log } = setup();
+      await containers.start();
+      await containers.ensure(ALICE, ALICE_OWN);
+      remember(dataDir, ALICE);
+      const id = idIn(dataDir);
+      const own = folder();
+      fs.writeFileSync(path.join(own, 'install-id'), `${'e'.repeat(32)}\n`);
+      const empty = folder();
+      for (const dir of [own, empty]) {
+        confirm(dir, id);
+        const before = worldOf(docker, dir);
+        expect(await code(build({ dataDir: dir }).start())).toBe('other_install');
+        expect(worldOf(docker, dir)).toEqual(before);
+      }
+      expect(log.at(-1)).toContain('its storage is in other folders');
+    });
+
+    it('does not note a confirmation that was not needed', async () => {
+      const { build, dataDir, id } = await restored(false);
+      confirm(dataDir, id);
+      await build().start();
+      expect(idIn(dataDir)).toBe(id);
+      expect(fs.readdirSync(dataDir).filter((name) => name.startsWith('install-id'))).toEqual(['install-id']);
     });
 
     it.each([
       ['the door has another secret', { keySecret: 'n'.repeat(48) }, false, "other settings than this install's"],
       ['there is nothing of any user in the folder', {}, true, 'no files of any user'],
-    ])('says how to give it back when %s, and starts then', async (_what, changed, emptied, said) => {
+    ])('says how to confirm it when %s, and starts then', async (_what, changed, emptied, said) => {
       const { docker, build, dataDir, id, log } = await restored(true);
       const home = path.join(dataDir, 'homes', ALICE);
       if (emptied) for (const kept of fs.readdirSync(home)) fs.rmSync(path.join(home, kept), { recursive: true });
       const before = worldOf(docker, dataDir);
       expect(await code(build(changed).start())).toBe('other_install');
       expect(worldOf(docker, dataDir)).toEqual(before);
-      const file = path.join(dataDir, 'install-id');
-      expect(log.at(-1)).toContain(`echo ${id} > '${file}'`);
+      expect(log.at(-1)).toContain(`echo ${id} > '${path.join(dataDir, 'install-id.confirm')}'`);
       expect(log.at(-1)).toContain(said);
 
-      fs.writeFileSync(file, `${id}\n`);
+      confirm(dataDir, id);
       const next = build(changed);
       await next.start();
       expect(await next.ensure(ALICE, ALICE_OWN)).toMatchObject({ created: false });
+      expect(noted(dataDir)).toEqual([expect.stringContaining(id)]);
     });
 
     it('does not take what was made for another folder for its own', async () => {

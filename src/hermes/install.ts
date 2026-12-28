@@ -54,10 +54,38 @@ export function installNames(instance: string): InstallNames {
 export const INSTALL_ID_FILE = 'install-id';
 const INSTALL_ID = /^[0-9a-f]{32}$/;
 
+/** Where the operator writes the id that a storage folder without one is to go on with (see confirmedId). */
+export const CONFIRM_FILE = `${INSTALL_ID_FILE}.confirm`;
+/** What was confirmed that way, when, and what was known then: one line for each time, never taken away. */
+export const CONFIRMED_LOG = `${INSTALL_ID_FILE}.log`;
+
 /** The id kept in a storage folder. Null when there is none, or nothing that could be one. */
-export function readInstallId(dataDir: string): string | null {
+export const readInstallId = (dataDir: string): string | null => idIn(path.join(dataDir, INSTALL_ID_FILE));
+
+/**
+ * The id that the operator says a storage folder without one belongs to. The manager asks for it
+ * when nothing it can see ties the folder to what Docker has. A wrong folder that is taken once
+ * stays the storage of that install.
+ */
+export const confirmedId = (dataDir: string): string | null => idIn(path.join(dataDir, CONFIRM_FILE));
+
+/** On the disk when this returns, before anything is changed because of it. */
+export function logConfirmation(dataDir: string, line: string): void {
+  const handle = fs.openSync(path.join(dataDir, CONFIRMED_LOG), 'a', 0o600);
   try {
-    const id = fs.readFileSync(path.join(dataDir, INSTALL_ID_FILE), 'utf8').trim();
+    fs.writeSync(handle, `${line}\n`);
+    fs.fsyncSync(handle);
+  } finally {
+    fs.closeSync(handle);
+  }
+}
+
+/** It counts once: a folder that loses its id again later is asked about again. */
+export const dropConfirmation = (dataDir: string): void => fs.rmSync(path.join(dataDir, CONFIRM_FILE), { force: true });
+
+function idIn(file: string): string | null {
+  try {
+    const id = fs.readFileSync(file, 'utf8').trim();
     return INSTALL_ID.test(id) ? id : null;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
@@ -126,7 +154,7 @@ export function placeOf(device: string, home: string): VolumePlace {
 // ---- whose the things under this install's name are ---------------------------------------------
 
 export interface Evidence {
-  /** The id in this install's storage folder. */
+  /** The id in this install's storage folder, or the one the operator confirmed for it. */
   ownId: string | null;
   /** Every id found on what Docker has under this install's name. Older versions put none. */
   ids: ReadonlySet<string>;
@@ -142,8 +170,6 @@ export interface Evidence {
   bare: boolean;
   /** An agent manager has kept things in this storage folder before. */
   usedBefore: boolean;
-  /** There is something of a user's in this storage folder. */
-  keptHere: boolean;
 }
 
 /**
@@ -161,12 +187,12 @@ export function judgeOwner(seen: Evidence): { ours: true; id: string | null } | 
     // id. An empty one is no such folder: it may be the place of a drive that is not mounted. It is
     // no matter when Docker has nothing either: then a first start ended before the id was written.
     const [only] = ids;
+    // Something has to tie this folder to what Docker has: a user's volume that leads here, or the
+    // folder's own path. A door with this install's settings and secret does not. It says which
+    // install it is, and nothing about the folder, which may be another install's backup or a wrong
+    // one of this. Then only the operator can say it.
     const madeForHere = seen.madeFor === 'here';
-    // The users' volumes may be gone and the door be of a version that did not note its folder. The
-    // door still tells: only who has this install's secret can have started it with these settings.
-    // The users' files have to be here then, because nothing says any more where else they could be.
-    const knownByDoor = seen.sameDoor && seen.madeFor === null && seen.keptHere;
-    const known = ownId === null && ids.size === 1 && !dataElsewhere && (seen.usedBefore ? dataHere || madeForHere || knownByDoor : madeForHere && seen.bare);
+    const known = ownId === null && ids.size === 1 && !dataElsewhere && (seen.usedBefore ? dataHere || madeForHere : madeForHere && seen.bare);
     return known && only !== undefined ? { ours: true, id: only } : { ours: false };
   }
   if (ids.size > 0 || seen.sameDoor || !seen.containers) return { ours: true, id: ownId };

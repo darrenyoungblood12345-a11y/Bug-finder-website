@@ -24,7 +24,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { lockIsHeld } from '../core/process-lock.ts';
 import { DOOR_KEY_HEADER, DOOR_ROUTES } from './door.ts';
-import { INSTALL_ID_FILE, folderId, holdsData, installNames, judgeOwner, newInstallId, placeOf, readInstallId, sameFolder, writeInstallId } from './install.ts';
+import { CONFIRMED_LOG, CONFIRM_FILE, INSTALL_ID_FILE, confirmedId, dropConfirmation, folderId, holdsData, installNames, judgeOwner, logConfirmation, newInstallId, placeOf, readInstallId, sameFolder, writeInstallId } from './install.ts';
 import type { VolumePlace } from './install.ts';
 import { agentKindOf, containerKeyFor, containerModelTokenFor, doorAccessKeyFor, doorControlKeyFor, isUserContainerName } from './names.ts';
 import { STATS_READ_MS, emptyStats, parseScriptStats, statsAgentNames } from './stats-read.ts';
@@ -498,12 +498,12 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
 
   const homeOf = (container: string) => path.join(homesDir, container);
 
-  /** Whether the storage folder has anything of any user in it. */
-  function usersKept(): boolean {
+  /** How many users the storage folder has files of. */
+  function usersKept(): number {
     try {
-      return fs.readdirSync(homesDir).some((name) => isUserContainerName(name) && holdsData(homeOf(name)));
+      return fs.readdirSync(homesDir).filter((name) => isUserContainerName(name) && holdsData(homeOf(name))).length;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
       throw error;
     }
   }
@@ -520,6 +520,8 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     claimedForHere: boolean;
     /** The id to go on with. Null when nothing has one yet. */
     id: string | null;
+    /** What could be seen when only the operator's word ties the storage folder to that id. Null when it is not needed. */
+    onlyConfirmed: string | null;
   }
 
   const otherInstall = (warning: string, message = 'The containers or volumes under the name of this install belong to another one.') => {
@@ -548,15 +550,18 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     const folders = await volumeFolders(volumes.map((one) => one.name).filter(isUserContainerName));
     for (const [name, device] of folders) places.set(name, { device, place: placeOf(device, homeOf(name)) });
 
-    const ownId = readInstallId(settings.dataDir);
+    const keptId = readInstallId(settings.dataDir);
     const ids = new Set([door?.install, claimed?.install, ...[...agents, ...networks, ...volumes, ...doorNetworks].map((one) => one.install)].filter((id) => typeof id === 'string'));
-    const usedBefore = ownId !== null || fs.existsSync(homesDir);
+    // The word of the operator counts for the very id that Docker has, and only where the folder has none.
+    const confirmation = keptId === null ? confirmedId(settings.dataDir) : null;
+    const ownId = keptId ?? (confirmation !== null && ids.has(confirmation) ? confirmation : null);
+    const homesThere = fs.existsSync(homesDir);
+    const usedBefore = ownId !== null || homesThere;
     const sameDoor = door?.config === doorConfig();
     // The claim is made anew when the storage is moved; what else there is may still name the folder before.
     const madeFor = claimed?.storage ?? door?.storage ?? (doorNetworks.length === 0 ? null : (await labelsSeen('network', DOOR_NETWORK, [STORAGE_LABEL]))?.[0] ?? null);
     const madeForHere = madeFor !== null && sameFolder(madeFor, settings.dataDir);
-    const verdict = judgeOwner({
-      ownId,
+    const evidence = {
       ids,
       containers: door !== null || agents.length > 0,
       sameDoor,
@@ -564,18 +569,20 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
       madeFor: madeFor === null ? null : madeForHere ? 'here' : 'elsewhere',
       bare: door === null && agents.length + networks.length + volumes.length + doorNetworks.length === 0,
       usedBefore,
-      keptHere: usersKept(),
-    });
+    } as const;
+    const verdict = judgeOwner({ ...evidence, ownId });
+    const doorSays = sameDoor ? "Its agent door was started with this install's settings and secret." : door === null ? 'It has no agent door.' : "Its agent door was started with other settings than this install's.";
+    const madeForSays = madeFor === null ? 'Nothing says which storage folder it was made for.' : `It was made for the storage folder ${madeFor}.`;
     const strays = [...places.values()].filter((one) => one.place === 'elsewhere');
     if (!verdict.ours) {
       const idFile = path.join(settings.dataDir, INSTALL_ID_FILE);
       const [only] = ids;
       if (ownId === null && usedBefore && places.size === 0 && ids.size === 1) {
-        // Not enough here tells a folder that was put back from a backup from another install's. The
-        // operator knows. What can be checked for them is said.
-        const doorSays = sameDoor ? "Its agent door was started with exactly this install's settings and secret." : door === null ? 'It has no agent door.' : "Its agent door was started with other settings than this install's.";
+        // Nothing here ties this folder to what Docker has. It may be a backup of this install, an old
+        // one, or another install's. The operator knows. What can be checked for them is said.
+        const kept = usersKept();
         throw otherInstall(
-          `the storage folder ${settings.dataDir} was used before but has no ${INSTALL_ID_FILE}${usersKept() ? '' : ' and no files of any user'}, and what Docker has under the name "${settings.instance}" carries the id ${only}. ${doorSays}${madeFor === null ? '' : ` It was made for the storage folder ${madeFor}.`} Nothing was changed. If you put this folder back from a backup without that file, and no other install uses the name, give it its id again and start once more: echo ${only} > '${idFile}'. If another install uses the name, give this one a name of its own (AGENT_INSTANCE). See "Backups" in deploy/hermes/README.md.`,
+          `the storage folder ${settings.dataDir} was used before but has no ${INSTALL_ID_FILE}, and what Docker has under the name "${settings.instance}" carries the id ${only}. ${doorSays} ${madeForSays} The folder has ${kept === 0 ? 'no files of any user' : `files of ${kept} user(s), in ${homesDir}`}.${confirmation === null ? '' : ` The id in ${CONFIRM_FILE} is another one, so it says nothing about this.`} That does not show that they belong together, and nothing was changed. If you are sure that this folder is the storage of that install, and no other install uses the name, confirm it and start once more: echo ${only} > '${path.join(settings.dataDir, CONFIRM_FILE)}'. If another install uses the name, give this one a name of its own (AGENT_INSTANCE). See "Backups" in deploy/hermes/README.md.`,
         );
       }
       const where = strays[0] !== undefined ? `its storage is in other folders, such as ${strays[0].device}` : madeFor !== null && !madeForHere ? `it was made for the storage folder ${madeFor}` : `it does not carry the id in ${idFile}`;
@@ -593,11 +600,11 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
         'The storage this one was copied from is still in use.',
       );
     }
-    if (counted && ownId === null && verdict.id !== null && madeFor === null && places.size === 0) {
-      log?.info(`the storage folder ${settings.dataDir} had no ${INSTALL_ID_FILE}. The agent door was started with exactly this install's settings and secret, so its id ${verdict.id} is this install's and is written there again.`);
-    }
+    // The operator's word is not needed, and not noted, where what is there says the same.
+    const alone = confirmation !== null && ownId === confirmation && !judgeOwner({ ...evidence, ownId: null, usedBefore: homesThere }).ours;
+    const onlyConfirmed = alone ? `${doorSays} ${madeForSays} The folder had files of ${usersKept()} user(s), and ${places.size} storage volume(s) of users were in Docker.` : null;
     if (counted && strays.length > 0) log?.warn(`${strays.length} user(s) have their storage in another folder, such as ${strays[0]?.device}, and nothing in this one. They get no agent until it is copied to ${homesDir}, or their old volume is removed by hand to start afresh.`);
-    return { door, agents: agents.map((one) => one.name).filter(isUserContainerName), networks: networks.map((one) => one.name), volumes: places, claimed, claimedForHere: claimed !== null && madeForHere, id: verdict.id };
+    return { door, agents: agents.map((one) => one.name).filter(isUserContainerName), networks: networks.map((one) => one.name), volumes: places, claimed, claimedForHere: claimed !== null && madeForHere, id: verdict.id, onlyConfirmed };
   }
 
   const storageLabel = () => ['--label', `${STORAGE_LABEL}=${fs.realpathSync(settings.dataDir)}`];
@@ -610,6 +617,11 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     requireStorage();
     let found = await lookAround();
     const id = found.id ?? newInstallId();
+    if (found.onlyConfirmed !== null) {
+      // On record before anything is changed, in Docker or in the folder.
+      logConfirmation(settings.dataDir, `${new Date(now()).toISOString()} The operator confirmed that this folder is the storage of the install ${id} ("${settings.instance}"). ${found.onlyConfirmed}`);
+      log?.warn(`the storage folder ${settings.dataDir} had no ${INSTALL_ID_FILE}, and the operator confirmed that it belongs to the install ${id}: it goes on as that one. ${found.onlyConfirmed} This is noted in ${CONFIRMED_LOG} in that folder.`);
+    }
     if (found.claimed?.install !== id || !found.claimedForHere) {
       // The labels of a volume cannot be changed: after a move the claim is made anew.
       if (found.claimed?.install === id) await must(['volume', 'rm', names.claim], 'docker_unavailable', 'Renewing the claim to the name of this install');
@@ -628,6 +640,7 @@ export function createContainerProvisioner(options: ContainerProvisionerOptions)
     }
     installId = id;
     if (readInstallId(settings.dataDir) !== id) writeInstallId(settings.dataDir, id);
+    dropConfirmation(settings.dataDir);
     return found;
   }
 
