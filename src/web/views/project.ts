@@ -6,7 +6,7 @@ import type { SafeHtml } from '../html.ts';
 import { checkRefKey } from '../../lab/contract.ts';
 import { isCancelling } from '../../reviews/cancelled.ts';
 import { noFindingsCaveat } from '../../reviews/verdicts.ts';
-import type { VerdictCount } from '../../reviews/verdicts.ts';
+import type { CommitVerdicts, VerdictCount } from '../../reviews/verdicts.ts';
 import { FINDING_KIND_LABELS, findingStatusBadge, formatTime, placeInLine, runResultBadge, runStateBadge, shortSha } from '../labels.ts';
 import { cancelReviewForm, csrfField, layout, notice } from '../layout.ts';
 import type { PageContext } from '../layout.ts';
@@ -41,10 +41,10 @@ export interface ProjectView {
   latestRun: Run | null;
   /** The user's reviews that wait or run, over all of their projects, oldest first, and how many they may have. */
   active: { reviews: Array<{ run: Run; repoFullName: string }>; limit: number };
-  /** How many checks gave a verdict, for the finished ones of `runs`, `latestRun` and the newest run of `since`, by run id. */
+  /** How many checks gave a verdict, for the finished ones of `runs` and `latestRun`, by run id. */
   verdicts: ReadonlyMap<string, VerdictCount>;
-  /** The same for the newest run that finished, which can be on another page. Null when none has. */
-  latestFinished: VerdictCount | null;
+  /** The same over all finished runs of the commit of the newest one, which can be on another page. Null when none has finished. */
+  latestFinished: CommitVerdicts | null;
   findings: Finding[];
   commits: CommitListState;
   /** What is new since the last review; null when there was none or the commits could not be loaded. */
@@ -225,13 +225,14 @@ function reviewForm(ctx: PageContext, view: ProjectView): SafeHtml {
     <p id="review-preview-status" class="muted" role="status"></p>
     <fieldset class="checks" id="review-checks" data-commit="${view.preview?.commitSha ?? ''}">
       <legend>Checks</legend>
+      <input type="hidden" name="checksFor" value="${view.preview?.commitSha ?? ''}">
       ${reviewWarning(view.preview, view.checks, view.lab.checks)}
       ${view.checks.map((check) => checkOption(view, check))}
     </fieldset>
     ${view.active.reviews.length >= view.active.limit
       ? html`<p class="notice notice--warning">You have as many reviews in progress as you can have at a time (${view.active.limit}). Wait until one is finished, or cancel one above, before you start another.</p>`
       : ''}
-    <button type="submit" class="button button--primary"${canSubmit ? '' : html` disabled`}>Start review</button>
+    <button type="submit" class="button button--primary" id="review-start"${canSubmit ? html` data-can-start` : html` disabled`}>Start review</button>
   </form>`;
 }
 
@@ -264,7 +265,7 @@ export function renderProject(ctx: PageContext, view: ProjectView): string {
       ${activeReviews(ctx, view)}
       <section class="card">
         <h2>Start a review</h2>
-        ${view.since ? sinceReviewNotice(ctx, { since: view.since, projectId: project.id, branch: project.defaultBranch, lab: view.lab, requestToken: view.repeatToken, newestVerdicts: view.verdicts.get(view.since.onNewest[0]?.id ?? '') ?? null }) : ''}
+        ${view.since ? sinceReviewNotice(ctx, { since: view.since, projectId: project.id, branch: project.defaultBranch, lab: view.lab, requestToken: view.repeatToken }) : ''}
         ${reviewForm(ctx, view)}
       </section>
       <section class="card">

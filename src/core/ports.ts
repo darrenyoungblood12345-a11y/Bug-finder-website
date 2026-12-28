@@ -265,6 +265,8 @@ export interface Store {
   listRunsPage(userId: string, projectId: string, options?: { limit?: number; before?: string }): { runs: Run[]; nextBefore: string | null };
   /** The newest run of the project that finished with its results stored, or null. */
   getLatestFinishedRun(userId: string, projectId: string): Run | null;
+  /** The runs of one commit that finished with their results stored, newest first: the 100 newest of them. */
+  listFinishedRunsOf(userId: string, projectId: string, commitSha: string): Run[];
   /**
    * The outcomes of these runs' checks, by run id, without what the checks observed: enough to say
    * which of them gave a verdict. Runs without a result, and runs that are not the user's, are not in it.

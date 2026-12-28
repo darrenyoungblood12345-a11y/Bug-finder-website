@@ -342,6 +342,11 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
        WHERE r.project_id = ? AND r.user_id = ? AND r.state = 'complete'
        ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1`,
     ),
+    finishedRunsOfCommit: db.prepare(
+      `SELECT r.* FROM runs r JOIN projects p ON p.id = r.project_id AND p.user_id = r.user_id
+       WHERE r.project_id = ? AND r.user_id = ? AND r.commit_sha = ? AND r.state = 'complete'
+       ORDER BY r.created_at DESC, r.rowid DESC LIMIT 100`,
+    ),
     outcomesForRuns: db.prepare(
       `SELECT c.run_id, c.check_id, c.check_version, c.outcome,
               CASE WHEN c.check_id = '${CHECK_SESSION_COOKIE_HTTPONLY.id}' AND c.outcome = 'pass' THEN (
@@ -1005,6 +1010,10 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
     getLatestFinishedRun(userId, projectId) {
       const row = q.latestFinishedRun.get(projectId, userId) as RunRow | undefined;
       return row ? toRun(row) : null;
+    },
+
+    listFinishedRunsOf(userId, projectId, commitSha) {
+      return (q.finishedRunsOfCommit.all(projectId, userId, commitSha) as RunRow[]).map(toRun);
     },
 
     listRunOutcomes(userId, runIds) {

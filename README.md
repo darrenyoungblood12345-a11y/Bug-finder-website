@@ -225,11 +225,16 @@ this is a warning, and it changes nothing about how a review runs.
   say, the form says that it is not known, and the check stays ticked.
 - "Can run" is not a promise of a verdict. The app can still fail to start, or answer the sign-in in
   a way the check cannot read.
-- The two buttons that review the newest commit without choosing it (see "After a fix") start at once
+- The buttons that review the newest commit without choosing it (see "After a fix") start at once
   with the checks they name. The warning is not shown on them, only in the form.
 - When another commit is chosen, `public/review-preview.js` fetches the list of checks again. Without
   scripts a button does the same. `/projects/<id>?commit=<full commit id>` opens the form with that
   commit chosen, when it is among the commits listed.
+- The boxes that start ticked belong to one commit, so a review of another one does not start with
+  them. The form names the commit its list is for (`checksFor`), and **Start review** waits until the
+  list of the chosen commit is there. When the list cannot be loaded, the page says so and offers to
+  try again. A form that is sent all the same, for example without scripts, starts nothing: the page
+  comes back with the checks for the chosen commit.
 
 ## Waiting, cancelling and the limit
 
@@ -256,8 +261,13 @@ run. So a finished review is never shown as "Finished" alone:
   those reported, and why each of the others gave none.
 - The lists of runs and of projects, the "Personal agent" page and the exports show the same count.
   A review in which no check gave a verdict has the state "Finished, no verdict".
-- "No open findings" says so when the newest finished review had checks without a verdict, or when no
-  review has finished yet.
+- "No open findings" says so when checks gave no verdict on the commit that was reviewed last, or when
+  no review has finished yet.
+- **Several reviews of one commit** count together, check by check: a review with one check, such as
+  "Check the fix", says nothing about the checks it did not have. So the project page keeps saying
+  that the newest commit has checks without a verdict until each of them gave one, in whichever
+  review. A verdict is not taken back by a later review that could not tell. The page also has a
+  button that runs only the checks that are still without a verdict.
 
 Passed, Failed, Flagged and Nothing flagged are verdicts. Skipped, Unsupported and Error are not, and
 neither is a stored pass of an earlier check version that could pass without proving it. The count

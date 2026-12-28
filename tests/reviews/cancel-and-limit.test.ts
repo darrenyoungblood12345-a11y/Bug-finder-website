@@ -61,7 +61,7 @@ describe('cancelling a review', () => {
     const check = await reviews.checkFix(w.alex, finding.id, token());
     expect((await reviews.checkFix(w.alex, finding.id, token())).run.id).toBe(check.run.id);
     const newest = { sha: check.run.commitSha, summary: '', committedAt: '' } as CommitInfo;
-    const last = () => sinceReview(w.store.listRuns(w.alex.id, w.shop.id), newest)?.review.id;
+    const last = () => sinceReview(w.store.listRuns(w.alex.id, w.shop.id), newest, (ids) => w.store.listRunOutcomes(w.alex.id, ids))?.review.id;
     expect(last()).toBe(check.run.id);
 
     expect((await reviews.cancelReview(w.alex.id, check.run.id))?.state).toBe('running');

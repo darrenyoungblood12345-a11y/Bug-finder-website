@@ -52,35 +52,89 @@ export function verdictsOf(store: Pick<Store, 'listRunOutcomes'>, userId: string
   return new Map(finished.map((run) => [run.id, countVerdicts(run, outcomes.get(run.id) ?? [])]));
 }
 
+/**
+ * How a check that was asked for on a commit stands there, by all reviews of that commit together:
+ *  - `verdict`: one of them gave a verdict that can be relied on. A later one that could not tell
+ *    does not take that back.
+ *  - `pending`: none has yet, and one that was asked for it is not finished.
+ *  - `unreliable`: all there is, is a stored pass that does not count.
+ *  - `none`: no review gave a verdict.
+ */
+export type CheckStanding = 'verdict' | 'pending' | 'unreliable' | 'none';
+
+const STANDING_ORDER: readonly CheckStanding[] = ['verdict', 'pending', 'unreliable', 'none'];
+
+/**
+ * By check id, for every check that these runs were asked for. `runs`: those of one commit, without
+ * failed ones. `outcomes`: of the finished ones among them.
+ */
+export function standingsOf(runs: readonly Run[], outcomes: ReadonlyMap<string, readonly Outcome[]>): Map<string, CheckStanding> {
+  const seen = new Map<string, CheckStanding>();
+  for (const run of runs) {
+    for (const ref of run.checksRequested) {
+      const result = outcomes.get(run.id)?.find((r) => r.checkId === ref.id && r.checkVersion === ref.version);
+      let standing: CheckStanding = 'none';
+      if (run.state !== 'complete') standing = 'pending';
+      else if (result !== undefined && givesVerdict(result)) standing = 'verdict';
+      else if (result !== undefined && isUnreliablePass(result)) standing = 'unreliable';
+      const before = seen.get(ref.id);
+      if (before === undefined || STANDING_ORDER.indexOf(standing) < STANDING_ORDER.indexOf(before)) seen.set(ref.id, standing);
+    }
+  }
+  return seen;
+}
+
+export function countStandings(standings: ReadonlyMap<string, CheckStanding>): VerdictCount {
+  const all = [...standings.values()];
+  return { asked: all.length, given: all.filter((s) => s === 'verdict').length, unreliable: all.filter((s) => s === 'unreliable').length };
+}
+
+/** The count over every check that the finished reviews of one commit were asked for, and how many reviews those are. */
+export interface CommitVerdicts extends VerdictCount {
+  reviews: number;
+}
+
 /** What a project's newest reviews can say, to show beside its number of open findings. */
 export interface ReviewStanding {
   latestRun: Run | null;
   /** Null while the latest run has not finished, and when it did not. */
   latestRunVerdicts: VerdictCount | null;
-  /** Of the newest run that finished, which an active or incomplete one can follow. Null when none has. */
-  latestFinished: VerdictCount | null;
+  /**
+   * Of the commit of the newest run that finished, which an active or incomplete one can follow. All
+   * finished runs of that commit count: one with a single check says nothing about the others. Null
+   * when none has finished.
+   */
+  latestFinished: CommitVerdicts | null;
 }
 
 export function reviewStanding(store: Store, userId: string, projectId: string): ReviewStanding {
   const latestRun = store.listRuns(userId, projectId, { limit: 1 })[0] ?? null;
   const finished = latestRun?.state === 'complete' ? latestRun : store.getLatestFinishedRun(userId, projectId);
-  const latestFinished = finished ? (verdictsOf(store, userId, [finished]).get(finished.id) ?? null) : null;
-  return { latestRun, latestRunVerdicts: latestRun && latestRun.id === finished?.id ? latestFinished : null, latestFinished };
+  if (!finished) return { latestRun, latestRunVerdicts: null, latestFinished: null };
+  const ofCommit = store.listFinishedRunsOf(userId, projectId, finished.commitSha);
+  const outcomes = store.listRunOutcomes(userId, ofCommit.map((run) => run.id));
+  return {
+    latestRun,
+    latestRunVerdicts: latestRun?.id === finished.id ? countVerdicts(finished, outcomes.get(finished.id) ?? []) : null,
+    latestFinished: { ...countStandings(standingsOf(ofCommit, outcomes)), reviews: ofCommit.length },
+  };
 }
 
 /**
  * What to say with "no open findings", so that it is not read as "no bugs": null when every check
- * of the newest finished review gave a verdict.
+ * that was asked for on the commit of the newest finished review gave a verdict there.
  */
-export function noFindingsCaveat(latestFinished: VerdictCount | null): string | null {
+export function noFindingsCaveat(latestFinished: CommitVerdicts | null): string | null {
   if (latestFinished === null) return 'No review has finished yet, so this says nothing about whether there are bugs.';
   if (latestFinished.given === latestFinished.asked) return null;
-  const words = `In the latest finished review, ${verdictWords(latestFinished)}`;
-  return latestFinished.given === 0 ? `${words}, so it says nothing about whether its commit has bugs.` : `${words}. The others say nothing about its commit.`;
+  const several = latestFinished.reviews > 1;
+  const words = `In the ${several ? `${latestFinished.reviews} finished reviews of the commit reviewed last` : 'latest finished review'}, ${verdictWords(latestFinished)}`;
+  if (latestFinished.given > 0) return `${words}. The others say nothing about ${several ? 'that' : 'its'} commit.`;
+  return `${words}, so ${several ? 'they say nothing about whether that' : 'it says nothing about whether its'} commit has bugs.`;
 }
 
 /** The same beside a bare number, where there is no room for a sentence. Only for what makes a 0 mean nothing. */
-export function zeroFindingsNote(latestFinished: VerdictCount | null): string | null {
+export function zeroFindingsNote(latestFinished: CommitVerdicts | null): string | null {
   if (latestFinished === null) return 'no finished review';
-  return latestFinished.given === 0 ? 'no verdict in the latest finished review' : null;
+  return latestFinished.given === 0 ? `no verdict in the latest finished review${latestFinished.reviews > 1 ? 's' : ''}` : null;
 }

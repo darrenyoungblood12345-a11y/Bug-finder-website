@@ -182,7 +182,7 @@ describe('run pages', () => {
     lab.offline = true;
     const page = await alex.get(`/projects/${projectId}`);
     expect(page.body).toContain('The lab is offline. Reports stay readable; new reviews cannot start until it is back.');
-    expect(page.body).toMatch(/<button type="submit" class="button button--primary" disabled>Start review<\/button>/);
+    expect(page.body).toMatch(/<button type="submit" class="button button--primary" id="review-start" disabled>Start review<\/button>/);
 
     const form = await reviewForm(alex, projectId, C2);
     const res = await alex.post(`/projects/${projectId}/reviews`, { ...form });
