@@ -84,6 +84,14 @@ export function entriesOf(evidence: ReadonlyArray<Pick<EvidenceRecord, 'type' | 
 }
 
 /**
+ * Raise this with every change to whyVersionUnproven that makes a result count less. A database that
+ * is upgraded has fixes in its history that were recorded under the earlier rule, and the audit in
+ * src/db/input-resolution-audit.ts looks through a history once for each number. Without a new one
+ * it would leave them: 3 is for the form fields of version 3 of the check, which 2 still accepted.
+ */
+export const INPUT_EVIDENCE_RULE = 3;
+
+/**
  * Why nothing that a version of the check calls satisfied for this item is evidence, as a clause;
  * null when it can be. Version 1 could call an item satisfied without having read all of the output,
  * and versions 1 and 2 after a sign-in that the app had not completed, so without the entries having

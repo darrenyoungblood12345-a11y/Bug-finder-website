@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 import { expect, it } from 'vitest';
+import { INPUT_EVIDENCE_RULE } from '../../src/checks/input-evidence.ts';
 import { openStore } from '../../src/db/index.ts';
 
 it('serializes concurrent startup audits before either store is returned', async () => {
@@ -41,7 +42,7 @@ it('serializes concurrent startup audits before either store is returned', async
     }));
     expect(await Promise.all(results)).toEqual(['ok', 'ok']);
     const after = new Database(path);
-    try { expect(after.prepare('SELECT * FROM audit_versions').all()).toEqual([{ name: 'input-resolution', version: 2 }]); }
+    try { expect(after.prepare('SELECT * FROM audit_versions').all()).toEqual([{ name: 'input-resolution', version: INPUT_EVIDENCE_RULE }]); }
     finally { after.close(); }
   } finally {
     Atomics.store(signal, 0, 1); Atomics.notify(signal, 0);
