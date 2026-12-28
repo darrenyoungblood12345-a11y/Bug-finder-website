@@ -17,7 +17,7 @@ export interface AgentLine {
    *
    * `first` is asked when nothing but the site's line is ahead of the turn any more: what still has
    * to be done with this agent's home, or null when that is nothing. The turn joins the site's line
-   * once it is done, so other agents are answered meanwhile. When it rejects, so does the turn.
+   * once it is done, so other agents are answered meanwhile. When it rejects or throws, so does the turn.
    */
   enter(agent: string, user: string, waitMs: number, first?: () => Promise<void> | null): Promise<Place>;
   /** Lets no turn of this agent come up until `until` settles. */
@@ -75,6 +75,19 @@ export function createAgentLine(limits: { agent: number; user: number; site: num
     until.then(release, release);
   }
 
+  /**
+   * What `first` has to do. It is asked wherever a turn comes up, most often after somebody else's, so
+   * an error thrown right there (the site's database cannot be read) must end this turn like one that comes
+   * later: thrown on, it would reach whoever is behind the turn before, or nobody, which ends the process.
+   */
+  function begun(first: Turn['first']): Promise<void> | null {
+    try {
+      return first?.() ?? null;
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
+  }
+
   /** Puts this agent's next question in the site's line, when the agent is free and has none there, and what has to come first is done. */
   function advance(agent: string): void {
     if (held.has(agent) || ready.some((t) => t.agent === agent)) return;
@@ -82,7 +95,7 @@ export function createAgentLine(limits: { agent: number; user: number; site: num
     if (!turn) return;
     const { first } = turn;
     turn.first = null;
-    const work = first?.() ?? null;
+    const work = begun(first);
     if (work !== null) {
       hold(
         agent,

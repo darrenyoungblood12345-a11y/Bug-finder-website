@@ -501,7 +501,8 @@ Docker.**
   stops that run and deletes its session before the same agent is asked anything else. It leaves
   the run of another website that still uses the database alone. A run whose acknowledgement never
   reached the website is looked for among the agent's stored sessions (those whose id begins with
-  `run_`, or that Hermes knows as a run), so do not start runs of your own on these agents. While a
+  `run_`, or that Hermes knows as a run), so do not start runs of your own on these agents. With
+  many stored, that takes several tries, and each goes on where the last one stopped. While a
   run cannot be confirmed over, questions to its agent are answered from the records as "busy" and
   the log says why. That ends at the latest `MODEL_TIMEOUT_MS` plus two minutes after the run
   began: if it is still going then, against all limits, it could save a memory note while the

@@ -3,7 +3,7 @@ import { AgentBusyError } from '../../src/core/errors.ts';
 import type { AgentRun } from '../../src/core/ports.ts';
 import { openStore } from '../../src/db/index.ts';
 import { createHermesAgents } from '../../src/hermes/agents.ts';
-import { createHermesAgentClient } from '../../src/hermes/client.ts';
+import { createHermesAgentClient, sessionSearch } from '../../src/hermes/client.ts';
 import { agentNameFor } from '../../src/hermes/names.ts';
 import { CHAT, GATEWAY, MODEL_LIMITS, SHARED_KEY, fakeHost, hermesConfig } from './helpers.ts';
 import type { FakeHost } from './helpers.ts';
@@ -57,11 +57,11 @@ describe('cleaning up a lost run takes no longer than it is given', () => {
     for (let i = 0; i < 60; i++) host.storedSessions.push({ agent: ALICE, id: `20261222_1015${String(i).padStart(2, '0')}_by_hand` });
     host.runs.set('run_lost0001', { id: 'run_lost0001', agent: ALICE, body: {}, status: 'running', stopRequested: false });
     host.storedSessions.push({ agent: ALICE, id: 'run_lost0001' });
-    const byHand = new Set<string>();
+    const search = sessionSearch();
     let tries = 0;
     for (let over = false; !over; tries++) {
       expect(tries).toBeLessThan(40);
-      const { result, ms } = await timed(client.cleanUp(lost(null), { within: 150, byHand, others: () => new Set() }));
+      const { result, ms } = await timed(client.cleanUp(lost(null), { within: 150, search, others: () => new Set() }));
       expect(ms).toBeLessThan(3000);
       over = result;
     }
@@ -99,6 +99,116 @@ describe('cleaning up a lost run takes no longer than it is given', () => {
     expect(host.calls.filter((c) => c.method === 'GET')).toHaveLength(1);
     host.runs.get('run_lost0001')!.status = 'cancelled';
     expect(await client.cleanUp(lost('run_lost0001'), { within: 60_000, once: true, others: () => new Set() })).toBe(true);
+  });
+});
+
+describe('the search for a lost run goes on where it stopped', () => {
+  /** Alice's agent with `count` sessions of somebody who uses it by hand, listed as Hermes does: the one used last first. */
+  function stored(count: number, options: { pageMs?: number; settleMs?: number } = {}) {
+    let onPage: ((page: number) => void) | null = null;
+    let pages = 0;
+    const list = Array.from({ length: count }, (_, i) => `hand_${i}`);
+    const test = setup(
+      (host) =>
+        (async (input: string | URL | Request, init: RequestInit = {}) => {
+          const url = new URL(String(input));
+          if (!url.pathname.endsWith('/api/sessions')) {
+            const id = /\/api\/sessions\/([^/]+)$/.exec(url.pathname)?.[1];
+            if (id && init.method === 'DELETE') list.splice(list.indexOf(id), 1);
+            return host.fetch(input, init);
+          }
+          await moment(options.pageMs ?? 0);
+          if (init.signal?.aborted) throw init.signal.reason;
+          const offset = Number(url.searchParams.get('offset'));
+          const data = list.slice(offset, offset + 200).map((id) => ({ id }));
+          const answer = Response.json({ data, has_more: data.length === 200 });
+          onPage?.(++pages);
+          return answer;
+        }) as typeof fetch,
+      { settleMs: options.settleMs },
+    );
+    const lose = (at: number) => {
+      test.host.runs.set('run_lost0001', { id: 'run_lost0001', agent: ALICE, body: {}, status: 'running', stopRequested: false });
+      list.splice(at, 0, 'run_lost0001');
+    };
+    return { ...test, list, lose, pages: () => pages, afterPage: (act: (page: number) => void) => (onPage = act) };
+  }
+
+  it('regression: reads on after the pages it has, when one call has only the time for a few of them', async () => {
+    const { host, client, ended, lost, lose, pages } = stored(1500, { pageMs: 60 });
+    lose(1500);
+    const search = sessionSearch();
+    let tries = 1;
+    for (; !(await client.cleanUp(lost(null), { within: 150, once: true, search, others: () => new Set() })); tries++) {
+      expect(ended).toEqual([]);
+      expect(tries).toBeLessThan(60);
+    }
+    expect(tries).toBeGreaterThan(1);
+    expect(host.runs.get('run_lost0001')!.status).toBe('cancelled');
+    expect(host.deletedSessions).toEqual(['run_lost0001']);
+    // Eight pages, and the first once more.
+    expect(pages()).toBeLessThanOrEqual(8 + 1 + tries);
+    // Nobody's session is asked after twice.
+    expect(host.calls.filter((c) => c.path.includes('/v1/runs/hand_')).length).toBe(1500);
+  });
+
+  it('ends a run as soon as its page is there, before the rest of the list', async () => {
+    const { host, client, lost, lose, pages, afterPage } = stored(1500);
+    lose(3);
+    let over = 0;
+    afterPage((page) => void (over ||= host.runs.get('run_lost0001')!.status === 'cancelled' ? page : 0));
+    expect(await client.cleanUp(lost(null), { within: 20_000, others: () => new Set() })).toBe(true);
+    expect(over).toBe(2);
+    expect(pages()).toBeGreaterThan(7);
+  });
+
+  it('does not say that there is none before the list was read to its end', async () => {
+    const { client, ended, lost, afterPage, list } = stored(1500);
+    const search = sessionSearch();
+    const calledOff = new AbortController();
+    afterPage((page) => void (page === 5 && calledOff.abort()));
+    expect(await client.cleanUp(lost(null), { within: 20_000, search, signal: calledOff.signal, others: () => new Set() })).toBe(false);
+    expect(ended).toEqual([]);
+    expect(await client.cleanUp(lost(null), { within: 20_000, search, others: () => new Set() })).toBe(true);
+    expect(ended).toEqual(['agr_1']);
+    expect(list).toHaveLength(1500);
+  });
+
+  it.each([
+    ['others before it are deleted', (list: string[]) => void list.splice(0, 30)],
+    ['more are deleted than a page has', (list: string[]) => void list.splice(0, 390)],
+    ['new ones come before it', (list: string[]) => void list.unshift(...Array.from({ length: 30 }, (_, i) => `new_${i}`))],
+    ['it is used, which puts it first', (list: string[]) => void list.unshift(...list.splice(list.indexOf('run_lost0001'), 1))],
+  ])('misses none when the list changes between two pages: %s', async (_name, change) => {
+    const { host, client, lost, lose, list, afterPage } = stored(900);
+    lose(405);
+    afterPage((page) => void (page === 2 && change(list)));
+    expect(await client.cleanUp(lost(null), { within: 20_000, others: () => new Set() })).toBe(true);
+    expect(host.runs.get('run_lost0001')!.status).toBe('cancelled');
+  });
+
+  it('gets to the others although one session never gets an answer', async () => {
+    const host = fakeHost();
+    host.homes.add(ALICE);
+    host.served.add(ALICE);
+    const ended: string[] = [];
+    const client = createHermesAgentClient(
+      { baseUrl: GATEWAY, agentName: ALICE, apiKey: SHARED_KEY, ...MODEL_LIMITS },
+      { fetch: slowly(host, (_m, url) => url.includes('/v1/runs/stuck'), 60_000), settleMs: 50, runs: { beginAgentRun: () => 'x', setAgentRunId: () => undefined, endAgentRun: (id) => void ended.push(id) } },
+    );
+    host.storedSessions.push({ agent: ALICE, id: 'stuck_1' });
+    host.storedSessions.push({ agent: ALICE, id: 'run_lost0001' });
+    const run = { id: 'agr_1', agentName: ALICE, runId: null, owner: null, startedAt: new Date(Date.now() - 60_000).toISOString() };
+    const search = sessionSearch();
+    for (let i = 0; i < 2; i++) expect(await client.cleanUp(run, { within: 60, search, others: () => new Set() })).toBe(false);
+    expect(host.deletedSessions).toEqual(['run_lost0001']);
+    expect(ended).toEqual([]);
+  });
+
+  it('takes a list without an end for one it cannot read', async () => {
+    const { client, ended, lost } = setup(() => (async () => Response.json({ data: [{ id: 'hand_1' }], has_more: true })) as typeof fetch);
+    expect(await client.cleanUp(lost(null), { within: 60_000, once: true, others: () => new Set() })).toBe(false);
+    expect(ended).toEqual([]);
   });
 });
 
