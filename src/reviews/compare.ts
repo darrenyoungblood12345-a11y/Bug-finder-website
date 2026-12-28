@@ -1,9 +1,9 @@
 import { NON_VERDICT_OUTCOMES, checkRefKey } from '../lab/contract.ts';
-import { CHECK_CATALOG, CHECK_INPUT_NOT_LOGGED, CHECK_MODEL_SOURCE_REVIEW, catalogTitle } from '../checks/catalog.ts';
+import { CHECK_CATALOG, CHECK_COMMITTED_SECRETS, CHECK_INPUT_NOT_LOGGED, CHECK_MODEL_SOURCE_REVIEW, catalogTitle } from '../checks/catalog.ts';
 import { inputEvidence } from '../checks/input-evidence.ts';
 import type { CheckComparison, ComparisonSideState, ObservationChange, RunComparison, Store } from '../core/ports.ts';
 import type { CheckRef, CheckResultWithObservations, CommitRelation, Finding, ObservationWithEvidence, Run, RunReport } from '../core/types.ts';
-import { commitsNotBehind, earlierAnswer, evidenceReader, isUnconfirmedSession, lookedWithoutReporting, observationPath, projectFinding, relationLookup, speaksFor, speaksForItem, whyUnproven, whyUnsettled } from './ledger.ts';
+import { commitsNotBehind, doubtAbout, earlierAnswer, evidenceReader, isUnconfirmedSession, lookedWithoutReporting, observationPath, projectFinding, relationLookup, speaksFor, speaksForItem, whyUnproven, whyUnsettled } from './ledger.ts';
 import type { EvidenceReader, Relation } from './ledger.ts';
 import { observationReliability, resultReliability } from './reliability.ts';
 import { clause, outcomeWords, relationWords, shortSha } from './text.ts';
@@ -105,6 +105,8 @@ function judge(
   hObs: ObservationWithEvidence | null,
   relation: CommitRelation,
   knownBefore: boolean,
+  /** Why the side that did not report the item may have been silent about another one (see doubtAbout in ledger.ts); null when that is clear. */
+  doubt: string | null,
 ): { change: ObservationChange; explanation: string } {
   if (!hasVerdict(base) || !hasVerdict(head)) {
     const reasons = [base, head].filter((s) => !hasVerdict(s)).map(whyNoVerdict);
@@ -139,6 +141,14 @@ function judge(
     }
     if (hObs && knownBefore && earlierAnswer(baseResult, hObs.key)?.state !== 'line_gone') {
       return { change: 'not_evaluated', explanation: `Flagged on commit ${headShort}. The base run on commit ${baseShort} did not flag it, but an earlier review had and that run did not show that the line was gone, so it cannot be called new.` };
+    }
+    if (doubt !== null) {
+      return {
+        change: 'not_evaluated',
+        explanation: baseResult.checkId === CHECK_COMMITTED_SECRETS.id
+          ? `Flagged on commit ${headShort}. On commit ${baseShort} the file had another secret of this kind and name, and which of them came later cannot be told, so it cannot be called new.`
+          : `Flagged on commit ${headShort}. The base run on commit ${baseShort} did not flag it, but it only showed that another line of this finding was gone, so it cannot be called new.`,
+      };
     }
     return { change: 'new', explanation: `Reported on commit ${headShort} but not in the base run on commit ${baseShort}.` };
   }
@@ -184,6 +194,7 @@ function judge(
         explanation: `Not flagged on commit ${headShort}, but ${whyUnsettled(headResult, bObs.key, path) ?? `the head run's result does not show that ${path ?? 'the flagged code'} was reviewed in full`}, so this was not evaluated; it is not a pass and not a fix.`,
       };
     }
+    if (doubt !== null) return { change: 'not_evaluated', explanation: `Not flagged on commit ${headShort}, but ${doubt}. This was not evaluated; it is not a pass and not a fix.` };
     return {
       change: 'no_longer_flagged',
       explanation: `Flagged on commit ${baseShort} and not flagged on commit ${headShort}, a newer commit; not flagged is not proof of a fix.`,
@@ -279,7 +290,10 @@ export function compareReports(store: Store, baseReport: RunReport, headReport: 
       const hObs = headSide.result?.observations.find((o) => o.key === key) ?? null;
       const finding = store.findFinding(base.projectId, ref.id, key);
       const knownBefore = ref.id === CHECK_MODEL_SOURCE_REVIEW.id && finding !== null && finding.createdAt < base.createdAt;
-      const judged = judge(baseSide, headSide, bObs, hObs, relation, knownBefore);
+      const samples = isProblem(bObs) === isProblem(hObs) ? [] : reader.samples(ref.id, key);
+      const [silent, seen] = (isProblem(bObs) ? [head, base] : [base, head]).map((run) => samples.find((sample) => sample.run.id === run.id));
+      const doubt = silent && seen ? doubtAbout(silent, [seen], lookup)?.why ?? null : null;
+      const judged = judge(baseSide, headSide, bObs, hObs, relation, knownBefore, doubt);
       let { change, explanation } = judged;
       // The pairwise result never stands in for the finding's status: an open finding is not fixed.
       if (finding && (finding.status === 'open' || finding.status === 'verification_required') && (change === 'fixed' || change === 'no_longer_flagged')) {

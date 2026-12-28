@@ -1,4 +1,4 @@
-import { CANCELLED_MESSAGE, CONTRACT_VERSION, FAILURE_CODES, checkRefKey, checkResultSchema, jobProgressSchema, jobRequestSchema, jobStatusSchema, modelUsageListSchema } from './contract.ts';
+import { ADDED_REQUEST_FIELDS, CANCELLED_MESSAGE, CONTRACT_VERSION, FAILURE_CODES, checkRefKey, checkResultSchema, jobProgressSchema, jobRequestSchema, jobStatusSchema, modelUsageListSchema } from './contract.ts';
 import type { CheckResultV1, FailureCode, JobAcceptedV1, JobRequestV1, JobStatusV1, LabHealthV1, LabModelsV1 } from './contract.ts';
 import { JobFailure, LabContractError } from './ports.ts';
 import type { JobExecutor, LabEngine } from './ports.ts';
@@ -538,7 +538,10 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
       if (stopped) throw new Error('a stopped engine cannot be started again');
       for (const job of jobs.list()) {
         if (job.state !== 'running') continue;
-        if (job.attempt < maxAttempts) {
+        if (job.cancel_requested) {
+          fail(job, 'cancelled', CANCELLED_MESSAGE);
+          log.info(`job ${job.job_id} was being cancelled when the worker stopped; marked cancelled`);
+        } else if (job.attempt < maxAttempts) {
           job.state = 'queued';
           job.attempt += 1;
           job.started_at = null;
@@ -587,6 +590,7 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
         queued: queuedJobs().length,
         running: running ? 1 : 0,
         detail,
+        request_fields: [...ADDED_REQUEST_FIELDS],
       };
     },
 
@@ -663,6 +667,7 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
       if (!isId(jobId, 'job')) return null;
       if (running?.record.job_id === jobId) {
         running.stopEarly('cancelled');
+        if (running.stopped === 'cancelled' && !running.recorded) recordCancelRequest(running.record);
         return statusOf(jobId);
       }
       const job = jobs.get(jobId);
@@ -686,6 +691,22 @@ export function createLabEngine(options: LabEngineOptions): LabEngine {
       return new Promise((resolve) => idleWaiters.push(resolve));
     },
   };
+
+  /**
+   * It can take a while until a job that was told to stop is over. Should the worker stop meanwhile, the
+   * next start has to know that the job is not to be run again. So the cancellation is not confirmed
+   * before that is on disk, and the website repeats it until then.
+   */
+  function recordCancelRequest(record: StoredJob): void {
+    if (record.cancel_requested) return;
+    try {
+      jobs.save({ ...record, cancel_requested: true });
+    } catch (err) {
+      log.error(`job ${record.job_id}: could not record that it is being cancelled: ${short(errorText(err), 500)}`);
+      throw new LabContractError('internal', 'The lab could not record that the job was cancelled.');
+    }
+    record.cancel_requested = true;
+  }
 
   function statusOf(jobId: string): JobStatusV1 | null {
     if (!isId(jobId, 'job')) return null;

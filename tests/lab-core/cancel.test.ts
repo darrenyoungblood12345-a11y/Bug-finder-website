@@ -1,9 +1,10 @@
+import fs from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it } from 'vitest';
 import { LabUnavailableError } from '../../src/core/errors.ts';
 import { createHttpLabAdapter } from '../../src/lab/adapters.ts';
-import { jobStatusSchema } from '../../src/lab/contract.ts';
+import { CANCELLED_MESSAGE, jobStatusSchema } from '../../src/lab/contract.ts';
 import { createLabEngine } from '../../src/lab/engine.ts';
 import { createFileJobStore, createMemoryJobStore } from '../../src/lab/job-store.ts';
 import type { JobStore } from '../../src/lab/job-store.ts';
@@ -153,6 +154,49 @@ describe('lab engine: cancelling a job', () => {
     expect(state(next, first)).toBe('complete');
     expect(next.status(second)?.failure?.code).toBe('cancelled');
     expect(executor.calls).toHaveLength(1);
+  });
+
+  it.each([['with an attempt left', 2], ['in its last attempt', 1]])('does not run a job again that was being cancelled when the worker stopped, %s', async (_name, maxAttempts) => {
+    const dir = tempDir();
+    const release = deferred();
+    // It does not come to its end before the worker is gone.
+    const engine = createLabEngine({ executor: fakeExecutor(async () => { await release.promise; return []; }), jobs: createFileJobStore(dir), workerId: 'lab-test', maxAttempts, jobTimeoutMs: 5000, logger: quietLogger });
+    engine.start();
+    const id = engine.submit(makeRequest()).job_id;
+    await waitFor(() => state(engine, id) === 'running');
+    expect(engine.cancel(id)?.state).toBe('running');
+    // As it is on disk now, for a worker that starts after a power loss.
+    const copy = tempDir();
+    fs.cpSync(dir, copy, { recursive: true });
+    const executor = fakeExecutor();
+    const next = createLabEngine({ executor, jobs: createFileJobStore(copy), workerId: 'lab-test', maxAttempts, jobTimeoutMs: 5000, logger: quietLogger });
+    engines.push(next, engine);
+    next.start();
+    await next.idle();
+    release.resolve();
+    expect(next.status(id)).toMatchObject({ state: 'failed', attempt: 1, results: null, failure: { code: 'cancelled', message: CANCELLED_MESSAGE } });
+    expect(executor.calls).toHaveLength(0);
+  });
+
+  it('does not say that a running job is being cancelled when that could not be saved, but stops it', async () => {
+    const jobs = createMemoryJobStore();
+    let full = false;
+    const store: JobStore = {
+      ...jobs,
+      save(job) {
+        if (full) throw new Error('disk full (simulated)');
+        jobs.save(job);
+      },
+    };
+    const engine = engineWith(fakeExecutor(untilAborted), { jobs: store });
+    const id = engine.submit(makeRequest()).job_id;
+    await waitFor(() => state(engine, id) === 'running');
+    full = true;
+    expect(() => engine.cancel(id)).toThrow('could not record');
+    full = false;
+    expect(engine.cancel(id)?.job_id).toBe(id);
+    await engine.idle();
+    expect(engine.status(id)?.failure?.code).toBe('cancelled');
   });
 
   it('does not say that a job is cancelled when that could not be saved', async () => {

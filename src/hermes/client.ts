@@ -74,9 +74,10 @@ const RUN_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const startedSchema = z.object({ run_id: z.string().regex(RUN_ID) });
 /** Every run is stored as a session with the run's id. */
 const sessionsSchema = z.object({ data: z.array(z.object({ id: z.string() })), has_more: z.boolean().optional() });
-/** Hermes lists at most so many sessions at a time, and 50 when it is not told. More than all pages together are not read. */
+/** Hermes lists at most so many sessions at a time, and 50 when it is not told. */
 const SESSIONS_PER_PAGE = 200;
-const SESSION_PAGES = 20;
+/** A list that goes on for longer than this is not read to its end: no agent has so many, so the host does not say where it ends. */
+const MOST_SESSIONS = 100_000;
 /** What Hermes begins the ids of runs with. A session without it is somebody's who used the agent by hand. */
 const RUN_ID_PREFIX = 'run_';
 /**
@@ -184,10 +185,11 @@ export interface CleanUp {
   /** Looks once, and does not wait for a run to end or to show up: for one that is too old to be still going. */
   once?: boolean;
   /**
-   * Sessions of this agent that are no run's: somebody used it by hand. Added to, so that the next
-   * call does not ask after them again; there can be more of them than one call has the time for.
+   * How far the search for a run whose id is not known has come. To be kept for the agent's next
+   * call, which goes on from there: there can be more stored than one call has the time for. Only one
+   * call at a time may have it.
    */
-  byHand?: Set<string>;
+  search?: SessionSearch;
   /**
    * The ids of this agent's other recorded runs, which are not to be taken for a run whose id is
    * not known. Null while somebody else may be starting one, whose id is not recorded yet.
@@ -195,6 +197,31 @@ export interface CleanUp {
   others(): ReadonlySet<string> | null;
   /** Ends it early. */
   signal?: AbortSignal;
+}
+
+/** Where the search through what is stored of one agent has got to. Listing and asking go on separately, so neither has to be done over because the other took all of the time. */
+export interface SessionSearch {
+  /** Sessions that nothing is left to do about: no run's (somebody used the agent by hand), or a run's that is over. */
+  readonly done: Set<string>;
+  /** Listed, and not yet known to be no lost run. */
+  readonly open: Set<string>;
+  /** The pass through the list that is under way. It is no proof that something is not stored before its end. */
+  pass: ListPass | null;
+}
+
+interface ListPass {
+  /** When it began: what was stored then is in it, once it is whole. */
+  began: number;
+  /** Everything it has listed. */
+  ids: Set<string>;
+  /** How many sessions of the list lie behind it. */
+  at: number;
+  /** The end was reached, on another page than the first: only the start is left to be read again. */
+  startAgain: boolean;
+}
+
+export function sessionSearch(): SessionSearch {
+  return { done: new Set(), open: new Set(), pass: null };
 }
 
 /** The time that a piece of work has, all of its requests together. */
@@ -334,25 +361,107 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
     return { over: await forget(runId, limit), usage };
   }
 
-  /** The ids of the sessions Hermes has stored for this agent; null when they could not all be read this time. */
-  async function storedSessions(limit: Limit): Promise<string[] | null> {
-    const ids: string[] = [];
+  /** One page of the sessions Hermes has stored for this agent; null when it could not be read this time. */
+  async function sessionPage(offset: number, limit: Limit): Promise<{ ids: string[]; more: boolean } | null> {
     try {
-      for (let page = 0; page < SESSION_PAGES; page++) {
-        const response = await control('GET', `/api/sessions?limit=${SESSIONS_PER_PAGE}&offset=${ids.length}`, limit);
-        if (!response.ok) {
-          await discard(response);
-          return null;
-        }
-        const parsed = sessionsSchema.safeParse(await readJson(response, RUN_ANSWER_BYTES));
-        if (!parsed.success) return null;
-        ids.push(...parsed.data.data.map((s) => s.id));
-        if (!parsed.data.has_more) return ids;
+      const response = await control('GET', `/api/sessions?limit=${SESSIONS_PER_PAGE}&offset=${offset}`, limit);
+      if (!response.ok) {
+        await discard(response);
+        return null;
       }
-      return null;
+      const parsed = sessionsSchema.safeParse(await readJson(response, RUN_ANSWER_BYTES));
+      return parsed.success ? { ids: parsed.data.data.map((s) => s.id), more: parsed.data.has_more === true } : null;
     } catch {
       return null;
     }
+  }
+
+  /**
+   * Reads one more page of the pass that is under way, or begins one, and puts what is new to the
+   * search among what is still to be asked after. Resolves to when the pass began once it is whole.
+   *
+   * The list changes between two pages. One that is deleted moves all behind it up, so every page
+   * begins with the last session of the one before; when that is not one the pass has listed, some may
+   * have been missed, and the pass goes back a page. Hermes puts the session that was used last first,
+   * so one that is used meanwhile can move from the part not read yet to the start. That is
+   * therefore read again at the end.
+   */
+  async function readOn(search: SessionSearch, limit: Limit): Promise<{ wholeSince: number } | 'more' | 'unread'> {
+    const asked = now();
+    const offset = search.pass === null || search.pass.startAgain ? 0 : Math.max(0, search.pass.at - 1);
+    const page = await sessionPage(offset, limit);
+    if (page === null) return 'unread';
+    if (search.pass === null || (offset === 0 && !search.pass.startAgain)) search.pass = { began: asked, ids: new Set(), at: 0, startAgain: false };
+    const { pass } = search;
+    const [first] = page.ids;
+    if (offset > 0 && (first === undefined || !pass.ids.has(first))) {
+      pass.at = Math.max(0, pass.at - SESSIONS_PER_PAGE);
+      return 'more';
+    }
+    for (const id of page.ids) {
+      if (pass.ids.has(id)) continue;
+      pass.ids.add(id);
+      if (RUN_ID.test(id) && !search.done.has(id)) search.open.add(id);
+    }
+    // A page can have more than was asked for (sessions that somebody pinned), which do not count for the offset.
+    const at = offset + Math.min(page.ids.length, SESSIONS_PER_PAGE);
+    if (!pass.startAgain && page.more) {
+      // With one session to a page the next would begin where this one did.
+      if (page.ids.length > 1 && pass.ids.size <= MOST_SESSIONS) {
+        pass.at = at;
+        return 'more';
+      }
+      search.pass = null;
+      return 'unread';
+    }
+    if (!pass.startAgain && offset > 0) {
+      pass.startAgain = true;
+      return 'more';
+    }
+    search.pass = null;
+    return { wholeSince: pass.began };
+  }
+
+  /**
+   * Asks after the sessions that are still open in the search, and ends and removes those that are
+   * runs, but for the `others`. `skip`: those that gave no answer just now; added to. Resolves to
+   * whether one of them was still going until then.
+   */
+  async function askAfterOpen(search: SessionSearch, others: ReadonlySet<string>, skip: Set<string>, limit: Limit, once: boolean | undefined): Promise<boolean> {
+    let found = false;
+    const over = (id: string, removed: boolean): void => {
+      search.open.delete(id);
+      search.done.add(id);
+      if (removed && search.pass?.ids.has(id)) search.pass.at = Math.max(0, search.pass.at - 1);
+    };
+    for (const id of [...search.open]) {
+      if (others.has(id)) {
+        search.open.delete(id);
+        continue;
+      }
+      if (skip.has(id)) continue;
+      // The rest is for the next try, which has fewer to ask after.
+      if (limit.left() === 0) break;
+      const status = await readStatus(id, limit);
+      if (status === 'gone') {
+        // Hermes has restarted since: nothing runs, but what was sent is still stored.
+        if (!id.startsWith(RUN_ID_PREFIX)) over(id, false);
+        else if (await forget(id, limit)) over(id, true);
+      } else if (status !== null) {
+        // One that had already ended may be from before, so the search goes on after it.
+        const going = !ENDED.has(status.status);
+        if ((await settle(id, limit, once)).over) {
+          over(id, true);
+          found ||= going;
+        }
+      }
+      if (search.open.delete(id)) {
+        // To the end: one that never gets an answer must not take the time of all the others each time.
+        search.open.add(id);
+        skip.add(id);
+      }
+    }
+    return found;
   }
 
   /**
@@ -360,44 +469,27 @@ export function createHermesAgentClient(endpoint: HermesEndpoint, deps: HermesCl
    * stored as a session, so it is looked for there, among those that belong to no other record.
    * Resolves to true once a run was found and has ended, or once there is none although it has
    * had the time to show up: the request that starts a run may be worked on after the site is gone.
+   * Both need every stored session to be listed and asked after, by this call and those before it.
    */
   async function settleUnnamed(run: AgentRun, how: CleanUp): Promise<boolean> {
     const limit = limitOf(how.within, how.signal);
     const wouldShowBy = Math.min(Date.parse(run.startedAt), now()) + settleMs;
-    const byHand = how.byHand ?? new Set<string>();
+    const search = how.search ?? sessionSearch();
+    const unanswered = new Set<string>();
     let wait = POLL_FIRST_MS;
+    let found = false;
     for (;;) {
-      const stored = await storedSessions(limit);
+      const listed = await readOn(search, limit);
       // Read after the sessions: whatever is among them was recorded before.
       const others = how.others();
-      let sure = stored !== null && others !== null;
-      let found = false;
-      if (stored !== null && others !== null) {
-        for (const id of stored) {
-          if (others.has(id) || byHand.has(id) || !RUN_ID.test(id)) continue;
-          if (limit.left() === 0) {
-            // The others are for the next try, which has fewer to ask after.
-            sure = false;
-            break;
-          }
-          const status = await readStatus(id, limit);
-          if (status === null) sure = false;
-          else if (status === 'gone') {
-            // Hermes has restarted since: nothing runs, but what was sent is still stored.
-            if (!id.startsWith(RUN_ID_PREFIX)) byHand.add(id);
-            else if (!(await forget(id, limit))) sure = false;
-          } else {
-            // One that had already ended may be from before, so the search goes on after it.
-            const going = !ENDED.has(status.status);
-            if (!(await settle(id, limit, how.once)).over) sure = false;
-            else if (going) found = true;
-          }
-        }
-      }
-      if (sure && (found || now() >= wouldShowBy)) return true;
-      if (how.once || limit.left() === 0) return false;
+      if (others !== null && (await askAfterOpen(search, others, unanswered, limit, how.once))) found = true;
+      if (typeof listed === 'object' && others !== null && search.open.size === 0 && (found || listed.wholeSince >= wouldShowBy)) return true;
+      if (limit.left() === 0) return false;
+      if (listed === 'more') continue;
+      if (how.once) return false;
       await pause(wait, limit);
       wait = Math.min(wait * 2, POLL_MAX_MS);
+      unanswered.clear();
     }
   }
 

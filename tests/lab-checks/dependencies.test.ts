@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -259,7 +260,39 @@ describe('what the registry sends', () => {
     expect(filesIn(path.dirname(runDir)).filter((name) => name.includes('node_modules'))).toEqual(['app/node_modules/web/index.js', 'app/node_modules/web/out/through-link.txt']);
     expect(filesIn(path.dirname(runDir)).some((name) => name.includes('escaped'))).toBe(false);
     expect(readdirSync(outside)).toEqual([]);
-    expect(statSync(path.join(runDir, 'node_modules/web/index.js')).mode & 0o7777).toBe(0o644);
+    expect(statSync(path.join(runDir, 'node_modules/web/index.js')).mode & 0o7777).toBe(0o755);
+  });
+
+  it('keeps the programs of a package programs, for every user, and nothing else', async () => {
+    const registry = fakeRegistry();
+    const script = '#!/bin/sh\necho started\n';
+    const tool = await pack([
+      [{ path: 'package/bin/run', mode: 0o755 }, script],
+      [{ path: 'package/bin/only-owner', mode: 0o700 }, script],
+      [{ path: 'package/bin/set-user', mode: 0o6755 }, script],
+      [{ path: 'package/bin/named.js', mode: 0o644 }, script],
+      [{ path: 'package/lib/', type: 'Directory', mode: 0o700 }],
+      [{ path: 'package/lib/index.js', mode: 0o644 }, ''],
+      [{ path: 'package/run-link', type: 'SymbolicLink', linkpath: 'bin/run' }],
+    ]);
+    const locked = { ...(await registry.add('tool', tool)), bin: { tool: './bin/named.js', out: '../../server.js' } };
+    const source = writeApp({ tool: '1' }, { 'node_modules/tool': locked }, { files: { 'run.sh': script } });
+    const { runDir, prepared } = prepare(source, registry.fetchPackage);
+    expect(await prepared).toMatchObject({ ready: true });
+    const mode = (name: string) => statSync(path.join(runDir, name)).mode & 0o7777;
+    const modes = Object.fromEntries(filesIn(runDir).map((name) => [name, mode(name).toString(8)]));
+    expect(modes).toEqual({
+      'node_modules/tool/bin/named.js': '755',
+      'node_modules/tool/bin/only-owner': '755',
+      'node_modules/tool/bin/run': '755',
+      'node_modules/tool/bin/set-user': '755',
+      'node_modules/tool/lib/index.js': '644',
+      'package-lock.json': '644',
+      'package.json': '644',
+      'run.sh': '644',
+      'server.js': '644',
+    });
+    expect(execFileSync(path.join(runDir, 'node_modules/tool/bin/run'), { encoding: 'utf8' })).toBe('started\n');
   });
 
   it('replaces what a package brings along at the place of another one', async () => {

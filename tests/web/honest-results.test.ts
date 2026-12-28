@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import type { CheckRef, CheckResultV1 } from '../../src/lab/contract.ts';
 import { cookieResult, SESSION_CONFIRMED } from '../reviews/helpers.ts';
-import { C1, NOTES, SHOP, addProject, closeWorlds, finishRun, makeWorld, signIn, startReview, userIdOf } from './helpers.ts';
+import { C1, NOTES, SHOP, addProject, closeWorlds, finishRun, formValue, makeWorld, signIn, startReview, userIdOf } from './helpers.ts';
 import type { Client, World } from './helpers.ts';
 
 afterEach(closeWorlds);
@@ -27,10 +27,10 @@ const NONE = [silent(COOKIE, 'unsupported', 'package.json lists 1 dependency, an
 
 let count = 0;
 /** A stored run; `results` null leaves it running, 'failed' ends it as incomplete. */
-function addRun(world: World, client: Client, projectId: string, checks: CheckRef[], results: CheckResultV1[] | null | 'failed'): string {
+function addRun(world: World, client: Client, projectId: string, checks: CheckRef[], results: CheckResultV1[] | null | 'failed', commitSha = C1): string {
   count += 1;
   const { store } = world.services;
-  const run = store.createRun({ projectId, userId: userIdOf(world, client), mode: 'fixture', commitSha: C1, commitSummary: `stored ${count}`, commitCommittedAt: null, checksRequested: checks, idempotencyKey: `honest-${count}`, snapshotId: 'a'.repeat(64), commitRelations: {} });
+  const run = store.createRun({ projectId, userId: userIdOf(world, client), mode: 'fixture', commitSha, commitSummary: `stored ${count}`, commitCommittedAt: null, checksRequested: checks, idempotencyKey: `honest-${count}`, snapshotId: 'a'.repeat(64), commitRelations: {} });
   if (results === 'failed') store.updateRun(run.id, { state: 'failed', reconciled: true, failure: { code: 'timeout', message: 'Out of time.' } });
   else if (results) {
     store.saveRunResults(run.id, results);
@@ -98,6 +98,131 @@ it('the line that the newest commit has been reviewed says when that review had 
   // Also when that review is not on the page of runs shown.
   const oldest = world.services.store.listRuns(userIdOf(world, client), projectId)[0]!.id;
   expect(text((await client.get(`/projects/${projectId}?runs_before=${oldest}`)).body)).toContain(`${line}, but 0 of 3 checks gave a verdict.`);
+});
+
+describe('several reviews of the newest commit', () => {
+  const FOUND: CheckResultV1 = { ...nothingFlagged, outcome: 'flagged', summary: 'One cookie without HttpOnly.' };
+  const sourceSilent = silent(SOURCE, 'error', 'The files could not be read.');
+
+  /** A project whose stored runs are of the newest commit of its repository. */
+  async function newestWorld() {
+    const { world, client, projectId } = await shopWorld();
+    const newest = SHOP.commits.at(-1)!.sha;
+    const add = (checks: CheckRef[], results: CheckResultV1[] | null | 'failed', sha = newest) => addRun(world, client, projectId, checks, results, sha);
+    const body = async () => (await client.get(`/projects/${projectId}`)).body;
+    /** The checks that the button in the notice would run, null without a button. */
+    const again = async () => {
+      const form = /<form(?:(?!<\/form>)[\s\S])*?Run again on the newest commit<\/button>/.exec(await body())?.[0];
+      return form ? [...form.matchAll(/name="checks" value="([^"]+)"/g)].map((m) => m[1]) : null;
+    };
+    return { world, client, projectId, newest, add, body, page: async () => text(await body()), again };
+  }
+  const LINE = 'the newest on main, has been reviewed';
+
+  it('a narrow one with a verdict does not hide that the full one before it had none', async () => {
+    const { add, page, again, world, client, projectId } = await newestWorld();
+    add(FOUR, [...NONE, sourceSilent]);
+    expect(await page()).toContain(`${LINE}, but 0 of 4 checks gave a verdict.`);
+    add([SOURCE], [nothingFlagged]);
+    const now = await page();
+    expect(now).toContain(`${LINE} 2 times, but over all of these reviews 1 of 4 checks gave a verdict.`);
+    expect(now).toContain('No open findings. In the 2 finished reviews of the commit reviewed last, 1 of 4 checks gave a verdict. The others say nothing about that commit.');
+    expect(await again()).toEqual(['session-cookie-httponly@1', 'input-not-logged@4', 'model-source-review@1']);
+    // The count of a single review stays its own.
+    expect(now).toContain('1 of 1 check gave a verdict');
+    const [reply] = await world.services.assistant.ask({ id: userIdOf(world, client) } as never, projectId, 'Any open findings?');
+    expect(reply!.content).toContain('In the 2 finished reviews of the commit reviewed last, 1 of 4 checks gave a verdict.');
+  });
+
+  it('nothing is held back once every check has a verdict, whichever review gave it', async () => {
+    const { add, page, again } = await newestWorld();
+    add([COOKIE, SOURCE], [silent(COOKIE, 'error', 'The app did not start.'), nothingFlagged]);
+    add([COOKIE], [cookiePass(true)]);
+    const now = await page();
+    expect(now).toContain(`${LINE}.`);
+    expect(now).toContain('No open findings.');
+    expect(now).not.toContain('gave a verdict. The others');
+    expect(await again()).toBeNull();
+  });
+
+  it('a later one that could not tell does not take back an earlier verdict', async () => {
+    const { add, page, again } = await newestWorld();
+    add([COOKIE, SOURCE], [cookiePass(true), FOUND]);
+    add([COOKIE], [silent(COOKIE, 'error', 'The app did not start.')]);
+    expect(await page()).toContain(`${LINE}.`);
+    expect(await again()).toBeNull();
+  });
+
+  it('a check that a narrower review of the same commit left out still has no verdict', async () => {
+    const { add, page, again } = await newestWorld();
+    add([COOKIE, SOURCE], [silent(COOKIE, 'error', 'The app did not start.'), nothingFlagged]);
+    // It has a check that the first one did not have, so it is the last review.
+    add([SOURCE, MODEL], [nothingFlagged, silent(MODEL, 'skipped', 'No model is configured.')]);
+    expect(await page()).toContain(`${LINE} 2 times, but over all of these reviews 1 of 3 checks gave a verdict.`);
+    expect(await again()).toEqual(['session-cookie-httponly@1', 'model-source-review@1']);
+  });
+
+  it('a pass that does not count is not a verdict', async () => {
+    const { add, page, again } = await newestWorld();
+    add([COOKIE, SOURCE], [cookiePass(false), nothingFlagged]);
+    add([SOURCE], [nothingFlagged]);
+    expect(await page()).toContain('over all of these reviews 1 of 2 checks gave a reliable verdict.');
+    expect(await again()).toEqual(['session-cookie-httponly@1']);
+  });
+
+  it('is being reviewed only while a check without a verdict is still to come', async () => {
+    const { add, page, again } = await newestWorld();
+    add([COOKIE, SOURCE], [silent(COOKIE, 'error', 'The app did not start.'), nothingFlagged]);
+    const running = add([COOKIE], null);
+    expect(await page()).toContain('the newest on main, is being reviewed now.');
+    expect(await again()).toBeNull();
+    expect(running).toMatch(/^run_/);
+  });
+
+  it('one that failed says nothing, and one of another commit does not count', async () => {
+    const { add, page } = await newestWorld();
+    add([COOKIE, SOURCE], [cookiePass(true), nothingFlagged], C1);
+    add([COOKIE, SOURCE], [silent(COOKIE, 'error', 'The app did not start.'), nothingFlagged]);
+    add([COOKIE], 'failed');
+    const now = await page();
+    expect(now).toContain(`${LINE}, but 1 of 2 checks gave a verdict.`);
+    expect(now).toContain('In the latest finished review, 1 of 2 checks gave a verdict.');
+  });
+
+  it('the button runs the checks without a verdict, and only those', async () => {
+    const { world, client, projectId, newest, add, body } = await newestWorld();
+    add([COOKIE, SOURCE], [silent(COOKIE, 'error', 'The app did not start.'), nothingFlagged]);
+    const page = await body();
+    const res = await client.post(`/projects/${projectId}/reviews`, { _csrf: formValue(page, '_csrf'), requestToken: formValue(page, 'requestToken'), commitSha: newest, checks: ['session-cookie-httponly@1'] });
+    expect(res.status).toBe(303);
+    const run = world.services.store.listRuns(userIdOf(world, client), projectId)[0]!;
+    expect(run).toMatchObject({ commitSha: newest, checksRequested: [COOKIE] });
+    // The app of this commit does not start, so the check still says nothing.
+    await finishRun(world, client, run.id);
+    expect(text(await body())).toContain(`${LINE} 2 times, but over all of these reviews 1 of 2 checks gave a verdict.`);
+  });
+
+  it('does not offer a check that the lab does not have', async () => {
+    const { world, add, page, again } = await newestWorld();
+    add([COOKIE, SOURCE], [silent(COOKIE, 'error', 'The app did not start.'), nothingFlagged]);
+    const health = world.services.lab.health.bind(world.services.lab);
+    world.services.lab.health = async () => {
+      const now = await health();
+      return now.online ? { ...now, health: { ...now.health, checks: now.health.checks.filter((c) => c.id !== COOKIE.id) } } : now;
+    };
+    expect(await again()).toBeNull();
+    const now = await page();
+    expect(now).toContain(`${LINE}, but 1 of 2 checks gave a verdict.`);
+    expect(now).not.toContain('Nothing is known about that commit');
+  });
+
+  it('the lists of projects say it of all of them', async () => {
+    const { client, add } = await newestWorld();
+    add([COOKIE, SOURCE], [silent(COOKIE, 'error', 'The app did not start.'), nothingFlagged]);
+    add([COOKIE], [silent(COOKIE, 'error', 'The app did not start.')]);
+    // The newest review has no verdict, and the one before it has one: the zero does mean something.
+    expect(text((await client.get('/projects')).body)).not.toContain('no verdict in the latest');
+  });
 });
 
 it('keeps the lists with the longer state inside a narrow screen: they scroll in a box of their own', async () => {

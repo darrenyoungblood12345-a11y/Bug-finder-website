@@ -220,7 +220,7 @@ describe('what a result holds', () => {
     expect(o!.observed).toContain('was not tried');
     expect(o!.remediation).toContain('revoke it');
     expect(o!.remediation).toContain('history');
-    expect(o!.evidence[0]!.data).toEqual({ path: 'src/config.js', line: 3, text: "jwtSecret: '[redacted]" });
+    expect(o!.evidence[0]!.data).toEqual({ path: 'src/config.js', line: 3, text: "jwtSecret: '[redacted]", block: expect.stringMatching(/^[0-9a-f]{16}$/) });
   });
 
   it('keeps its key when the line moves or the secret is replaced by another one', async () => {

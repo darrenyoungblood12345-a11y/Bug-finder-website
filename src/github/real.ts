@@ -10,8 +10,8 @@ import type { Clock } from '../core/clock.ts';
 import { AppError, GitHubAccessInconclusiveError, GitHubAuthRequiredError, RepoNotApprovedError, ValidationError } from '../core/errors.ts';
 import type { ArchiveFileState, AuthorizedRepos, CommitContents, CommitInfo, GitHubProvider, RepoRef, Store } from '../core/ports.ts';
 import type { CommitRelation } from '../core/types.ts';
-import { MAX_ATTRIBUTES_BYTES, archiveFileState, exportIgnoreOf } from './archive-files.ts';
-import type { CommitFiles } from './archive-files.ts';
+import { MAX_ATTRIBUTES_BYTES, archiveFileState, exportIgnoreIn } from './archive-files.ts';
+import type { CommitFiles, ExportIgnore } from './archive-files.ts';
 import { API_TIMEOUT_MS, USER_AGENT, apiHeaders, githubUnavailable, requestUserToken } from './client.ts';
 import { createTokenVault } from './token-vault.ts';
 
@@ -590,22 +590,25 @@ export function createRealGitHubProvider(deps: { config: AppConfig; store: Store
       return status === 'ahead' || status === 'behind' || status === 'identical' || status === 'diverged' ? status : 'unknown';
     },
 
-    async commitContents(userId, repo, sha, names): Promise<CommitContents> {
+    async commitContents(userId, repo, sha, read, listed = []): Promise<CommitContents> {
       if (!SHA_PATTERN.test(sha)) throw new ValidationError('Invalid commit id');
       const tree = `${repoPath(repo)}/git/trees/${sha}`;
       const all = await readJson(await apiGet(userId, `${tree}?recursive=1`), treeSchema);
       // Cut short, the list may lack files of the root, which is then asked for by itself.
       const atRoot = all.truncated ? await readJson(await apiGet(userId, tree), treeSchema) : all;
       if (atRoot !== all && atRoot.truncated) throw githubUnavailable('GitHub did not list a whole directory.');
-      const entries = atRoot.tree.filter((entry) => !entry.path.includes('/'));
+      // A root can hold thousands of entries. The rules look at a few, and only those are worked on.
+      const names = new Set([...read, ...listed]);
+      const entries = atRoot.tree.filter((entry) => names.has(entry.path));
       const isFile = (entry: (typeof entries)[number]) => entry.type === 'blob' && entry.mode !== LINK_MODE;
-      const attributes = entries.find((entry) => entry.path === '.gitattributes' && isFile(entry) && (entry.size ?? 0) <= MAX_ATTRIBUTES_BYTES);
-      const rules = attributes ? await readBlob(userId, repo, attributes.sha) : '';
+      const attributes = entries.length === 0 ? undefined : atRoot.tree.find((entry) => entry.path === '.gitattributes' && isFile(entry));
+      // One that is too large to read may leave out anything.
+      const leftOut: ExportIgnore = !attributes ? () => null : (attributes.size ?? 0) > MAX_ATTRIBUTES_BYTES ? () => true : exportIgnoreIn(await readBlob(userId, repo, attributes.sha));
       const root = await Promise.all(
         entries.map(async (entry) => {
           const size = entry.size ?? 0;
-          const wanted = isFile(entry) && names.includes(entry.path) && size <= MAX_ROOT_FILE_BYTES;
-          const about = { regular: isFile(entry), size, ...(exportIgnoreOf(rules, entry.path) ? { mayBeLeftOut: true as const } : {}) };
+          const wanted = isFile(entry) && read.includes(entry.path) && size <= MAX_ROOT_FILE_BYTES;
+          const about = { regular: isFile(entry), size, ...(leftOut(entry.path) ? { mayBeLeftOut: true as const } : {}) };
           return [entry.path, wanted ? { ...about, text: await readBlob(userId, repo, entry.sha) } : about] as const;
         }),
       );
@@ -635,7 +638,7 @@ export function createRealGitHubProvider(deps: { config: AppConfig; store: Store
       const base = repoPath(repo);
       // Files share directories, and those are asked for once.
       const trees = new Map<string, ReturnType<CommitFiles['tree']>>();
-      const blobs = new Map<string, Promise<string>>();
+      const attributes = new Map<string, Promise<ExportIgnore>>();
       const once = <T>(asked: Map<string, Promise<T>>, id: string, ask: () => Promise<T>): Promise<T> => {
         let answer = asked.get(id);
         if (!answer) asked.set(id, (answer = ask()));
@@ -648,7 +651,7 @@ export function createRealGitHubProvider(deps: { config: AppConfig; store: Store
             if (body.truncated) throw githubUnavailable('GitHub did not list a whole directory.');
             return body.tree.map(({ path: name, ...entry }) => ({ name, ...entry }));
           }),
-        blob: (id) => once(blobs, id, () => readBlob(userId, repo, id)),
+        attributes: (id) => once(attributes, id, async () => exportIgnoreIn(await readBlob(userId, repo, id))),
       };
       const states = await Promise.all(paths.map((file) => archiveFileState(files, sha, file).catch((): ArchiveFileState => 'unknown')));
       return new Map(paths.map((file, i) => [file, states[i]!]));

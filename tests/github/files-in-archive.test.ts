@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { RepoRef } from '../../src/core/ports.ts';
 import { createRealGitHubProvider } from '../../src/github/real.ts';
-import { exportIgnoreOf } from '../../src/github/archive-files.ts';
+import { exportIgnoreIn } from '../../src/github/archive-files.ts';
 import { createTokenVault } from '../../src/github/token-vault.ts';
 import { API, fakeFetch, json, memoryStore, testConfig } from './helpers.ts';
+import { withinMs } from '../lab-checks/time-limit.ts';
 
 /*
  * GitHub leaves files marked `export-ignore` out of the archive a review reads, the .gitattributes
@@ -94,6 +95,21 @@ describe('what a line of .gitattributes says about a path', () => {
     ['[attr]internal export-ignore', 'server.js', true],
     ['* export-ignore\n[a-z]erver.js -export-ignore', 'server.js', true],
   ])('%j about %s', (content, path, marked) => {
-    expect(exportIgnoreOf(content, path)).toBe(marked);
+    expect(exportIgnoreIn(content)(path)).toBe(marked);
+  });
+
+  it('regression: is told in a fraction of a second for a file made to be slow, and in doubt as marked', () => {
+    const slow = [`${'*a'.repeat(9_990)} export-ignore`, `${'*?'.repeat(9_990)} export-ignore`, Array.from({ length: 1_000 }, (_, i) => `*${i}*b export-ignore`).join('\n'), '\n'.repeat(20_000), ' '.repeat(20_000), `"${'\\'.repeat(19_000)}`];
+    const deep = `${'a/'.repeat(2_000)}a.js`;
+    for (const content of slow) {
+      const marks = exportIgnoreIn(content.slice(0, 20_000));
+      const started = performance.now();
+      for (let i = 0; i < 200; i++) marks(i % 2 ? deep : 'server.js');
+      expect(performance.now() - started, content.slice(0, 20)).toBeLessThan(withinMs(500));
+    }
+    expect(exportIgnoreIn(`/${'*b'.repeat(9_990)} export-ignore`)(deep)).toBe(true);
+    // Ordinary rules stay exact, however many paths are asked about.
+    const ordinary = exportIgnoreIn('*.md export-ignore\ndocs/** export-ignore\ntests export-ignore\n');
+    for (let i = 0; i < 2_000; i++) expect(ordinary(`src/file${i}.js`)).toBe(null);
   });
 });

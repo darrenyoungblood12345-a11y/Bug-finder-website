@@ -1,18 +1,24 @@
 import type Database from 'better-sqlite3';
 import type { Store } from '../core/ports.ts';
 import { CHECK_INPUT_NOT_LOGGED } from '../checks/catalog.ts';
-import { whyVersionUnproven } from '../checks/input-evidence.ts';
+import { INPUT_EVIDENCE_RULE, whyVersionUnproven } from '../checks/input-evidence.ts';
+import { eventInvalidated } from '../reviews/history.ts';
 import { evidenceReader, project, projectFinding, relationLookup } from '../reviews/ledger.ts';
 
 /** The detail identifies the exact historical event, not just its run (runs may contain mixed results). */
 export const INPUT_AUDIT_NAME = 'input-resolution';
-const VERSION = 2;
 
-/** Run under one SQLite write transaction before the store escapes to any reader. */
+/**
+ * Withdraws the fixes in the history that the evidence rule of today does not bear out, once for each
+ * INPUT_EVIDENCE_RULE. settleProject only looks at what resolves a finding now; a fix that a later
+ * reopening ended still says "Verified fixed" for its run. One that was withdrawn already, by an
+ * earlier audit or by settleProject, is left alone.
+ * Run under one SQLite write transaction before the store escapes to any reader.
+ */
 export function auditInputResolutions(db: Database.Database, store: Store): void {
   db.transaction(() => {
     const done = db.prepare('SELECT version FROM audit_versions WHERE name = ?').get(INPUT_AUDIT_NAME) as { version: number } | undefined;
-    if (done && done.version >= VERSION) return;
+    if (done && done.version >= INPUT_EVIDENCE_RULE) return;
     const findings = db.prepare(`SELECT f.id, f.project_id AS projectId, p.user_id AS userId
       FROM findings f JOIN projects p ON p.id = f.project_id
       WHERE f.check_id = ? AND f.kind = 'failed_assertion'`).all(CHECK_INPUT_NOT_LOGGED.id) as Array<{ id: string; projectId: string; userId: string }>;
@@ -34,7 +40,7 @@ export function auditInputResolutions(db: Database.Database, store: Store): void
         projection.commitsKnown && projection.commits.every(sha => relation(sha, s.run.commitSha) === 'ahead'));
       const corrected = new Set<string>();
       for (const event of events.filter(e => e.type === 'verified_fixed')) {
-        if (events.some(e => e.type === 'verification_withdrawn' && e.detail.startsWith(`Audit withdrawal of verification event ${event.id}:`))) {
+        if (eventInvalidated(event, events)) {
           corrected.add(event.id);
           continue;
         }
@@ -92,6 +98,6 @@ export function auditInputResolutions(db: Database.Database, store: Store): void
         }
       }
     }
-    db.prepare('INSERT INTO audit_versions (name, version) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET version = excluded.version').run(INPUT_AUDIT_NAME, VERSION);
+    db.prepare('INSERT INTO audit_versions (name, version) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET version = excluded.version').run(INPUT_AUDIT_NAME, INPUT_EVIDENCE_RULE);
   }).immediate();
 }

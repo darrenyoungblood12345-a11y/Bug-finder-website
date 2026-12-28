@@ -61,7 +61,9 @@ personal agent, answers questions about all of the user's projects together.
    another: the website sends the findings it knows with the job (`earlier_findings`), the lab looks
    for their lines in the source and asks the model about those that are still there, and the finding
    closes only when its line is gone or the model pointed to code, found in the source, that takes
-   care of it (`earlier` in the coverage). A line is recognized by a fingerprint that is
+   care of it (`earlier` in the coverage). A finding that was flagged on more than one line, because
+   it was moved or is another line on another branch, is asked about with all of them
+   (`other_lines`), and an answer closes only what was seen on the lines it was asked about. A line is recognized by a fingerprint that is
    made with `LAB_SHARED_SECRET` and the project: a plain hash would confirm a guessed secret, and for
    the same reason no page, export or API answer shows it (`shownEvidence`). Findings from before
    there were fingerprints, or from before that secret was changed, go by their stored excerpt, and
@@ -90,8 +92,10 @@ personal agent, answers questions about all of the user's projects together.
    The input-logging check takes its routes from `bugfinder.json` inside the snapshot, accepts
    only same-origin paths, and posts them only to the app container on the internal network. The
    file also declares what the app answers when it takes an entry; without that answer a field is
-   never called satisfied. The probe compares the answers and reports a yes or no, a status and the
-   path a redirect led to, never a text of a page or an address with a value of the session in it.
+   never called satisfied. The probe compares the answers and reports a yes or no and a status,
+   never a text of a page. Of the address a redirect led to it reports only the usual words of
+   routes and those of `bugfinder.json`; ids and all other parts are replaced before anything
+   leaves the container, and an address with a value of the session in it is left out.
 6. **Text from repositories and from models is data.** It is never treated as instructions,
    and it is always escaped when rendered. Traffic models only write the values that are
    submitted; whether a check passes is decided by the lab from markers it adds itself.

@@ -9,7 +9,7 @@
 import type { ChatPage } from '../chats/exchanges.ts';
 import type { ChatChoice } from '../chats/index.ts';
 import type { ReviewStanding } from '../reviews/verdicts.ts';
-import type { CheckRef, CheckResultV1, JobAcceptedV1, JobRequestV1, JobStatusV1, JsonValue, LabHealthV1, LabModelsV1, ModelState } from '../lab/contract.ts';
+import type { CheckRef, CheckResultV1, FlaggedLineV1, JobAcceptedV1, JobRequestV1, JobStatusV1, JsonValue, LabHealthV1, LabModelsV1, ModelState } from '../lab/contract.ts';
 import type {
   AccessState,
   AssistantMessage,
@@ -104,8 +104,18 @@ export interface StoredCheckResult {
  * `testEntries`: what its evidence says about each test entry of a satisfied item of the
  * input-logging check (see src/checks/input-evidence.ts), with only the start of its text; empty for
  * every other observation.
+ * `flagged`: the line that the model source review flagged; null when it is not on record, and for
+ * every other check.
+ * `block`: in which block of its file a committed secret stands (see src/checks/secret-keys.ts);
+ * null when that is not on record, and for every other check.
  */
-export type ItemObservation = Pick<import('./types.ts').ObservationRecord, 'id' | 'checkResultId' | 'key' | 'status'> & { path: string | null; sessionCheck: JsonValue; testEntries: Array<Record<string, JsonValue>> };
+export type ItemObservation = Pick<import('./types.ts').ObservationRecord, 'id' | 'checkResultId' | 'key' | 'status'> & {
+  path: string | null;
+  sessionCheck: JsonValue;
+  testEntries: Array<Record<string, JsonValue>>;
+  flagged: Omit<FlaggedLineV1, 'path'> | null;
+  block: string | null;
+};
 
 /**
  * What a check of a run came to. `observations` is filled only where the outcome alone does not say
@@ -255,6 +265,8 @@ export interface Store {
   listRunsPage(userId: string, projectId: string, options?: { limit?: number; before?: string }): { runs: Run[]; nextBefore: string | null };
   /** The newest run of the project that finished with its results stored, or null. */
   getLatestFinishedRun(userId: string, projectId: string): Run | null;
+  /** The runs of one commit that finished with their results stored, newest first: the 100 newest of them. */
+  listFinishedRunsOf(userId: string, projectId: string, commitSha: string): Run[];
   /**
    * The outcomes of these runs' checks, by run id, without what the checks observed: enough to say
    * which of them gave a verdict. Runs without a result, and runs that are not the user's, are not in it.
@@ -270,6 +282,8 @@ export interface Store {
   getRunUnscoped(runId: string): Run | null;
   /** System use: the job request recorded with the run, or null for runs recorded before requests were kept. */
   getRunLabRequest(runId: string): JobRequestV1 | null;
+  /** Only for when the lab took the job in another form than the one recorded. */
+  setRunLabRequest(runId: string, request: JobRequestV1): void;
   /**
    * System use: the names this project's repository is known to have or to have had, the present
    * one included, the most likely ones for an old request first.
@@ -561,8 +575,8 @@ export interface CommitContents {
   /** False when GitHub cut its list of files short. */
   complete: boolean;
   /**
-   * What is directly at the root. `text` is there for the regular files that were asked for, unless
-   * they are too large to be of use. `mayBeLeftOut`: `.gitattributes` keeps it, or may keep it, out of
+   * What is directly at the root, of what was asked for. `text` is there for the regular files that
+   * were to be read, unless they are too large to be of use. `mayBeLeftOut`: `.gitattributes` keeps it, or may keep it, out of
    * the archive a review reads.
    */
   root: ReadonlyMap<string, { regular: boolean; size: number; text?: string; mayBeLeftOut?: true }>;
@@ -591,10 +605,10 @@ export interface GitHubProvider {
   /** As compareCommits, with the number of commits that `headSha` has and `baseSha` does not. */
   commitsSince(userId: string, repo: RepoRef, baseSha: string, headSha: string): Promise<CommitDistance>;
   /**
-   * Lists the files of a commit and reads those of `names` that are at its root. Only for a
-   * repository whose access was just confirmed. Throws like `getCommit`, also for an unknown commit.
+   * Lists the files of a commit, reads those of `read` that are at its root, and looks up those of
+   * `listed` there. Only for a repository whose access was just confirmed. Throws like `getCommit`, also for an unknown commit.
    */
-  commitContents?(userId: string, repo: RepoRef, sha: string, names: readonly string[]): Promise<CommitContents>;
+  commitContents?(userId: string, repo: RepoRef, sha: string, read: readonly string[], listed?: readonly string[]): Promise<CommitContents>;
   /**
    * Fetches the source at exactly this commit into the snapshot directory the lab reads,
    * and returns its snapshot id (sha256). The token never leaves this module.

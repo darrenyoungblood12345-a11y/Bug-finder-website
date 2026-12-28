@@ -242,6 +242,7 @@ export interface ExtractSummary {
 const SNAPSHOT_ID = /^[0-9a-f]{64}$/;
 const FILE_TYPES = new Set(['File', 'OldFile', 'ContiguousFile']);
 const FILE_MODE = 0o644;
+const PROGRAM_MODE = 0o755;
 const DIR_MODE = 0o755;
 
 /** Splits an archive path into safe parts, after removing the top-level directory. Null means "skip". */
@@ -292,16 +293,21 @@ export interface ArchiveOptions {
   what: string;
   /** Where below the root its files go. Nothing is written outside. Default: the root itself. */
   below?: readonly string[];
+  /**
+   * Which files may be run as programs, given the path without the top-level directory and whether the
+   * archive says so. Only for an archive that nothing on the lab machine itself runs. Default: none.
+   */
+  mayRun?: (path: string, marked: boolean) => boolean;
 }
 
 /**
  * Unpacks a tar archive somebody else made, without its top-level directory, below `root`: a real
  * path, in which nobody but the lab has made anything, so no symbolic link. Only regular files and
- * directories are written, all with fixed modes, and nothing is run. Throws a JobFailure
+ * directories are written, all with one of the fixed modes above, and nothing is run. Throws a JobFailure
  * `snapshot_invalid` when the archive is at fault, `internal` when the lab's disk is.
  */
 export async function extractArchive(input: Readable, root: string, options: ArchiveOptions): Promise<ExtractSummary> {
-  const { maxEntries, maxTotalBytes, signal, what, below = [] } = options;
+  const { maxEntries, maxTotalBytes, signal, what, below = [], mayRun = () => false } = options;
   const base = path.join(root, ...below);
   const summary: ExtractSummary = { entries: 0, files: 0, directories: 0, skipped: 0, bytes: 0, omitted: [] };
   /** Links left out, judged at the end: what they lead to may come after them in the archive. */
@@ -365,7 +371,7 @@ export async function extractArchive(input: Readable, root: string, options: Arc
           throw diskWriteFailed(`The lab wrote ${onDisk} of ${entry.size} bytes of a ${what} file, so the extracted copy is not used.`);
         }
         summary.bytes += written;
-        await out.chmod(FILE_MODE);
+        await out.chmod(mayRun(parts.join('/'), ((entry.mode ?? 0) & 0o111) !== 0) ? PROGRAM_MODE : FILE_MODE);
       } finally {
         await out.close();
       }

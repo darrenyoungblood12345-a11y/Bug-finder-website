@@ -81,15 +81,15 @@ export function createFixtureGitHubProvider(): FixtureGitHubProvider {
       return { relation: relationOf(steps), count: steps === null ? null : Math.max(0, steps) };
     },
 
-    async commitContents(_userId, ref, sha, names): Promise<CommitContents> {
+    async commitContents(_userId, ref, sha, read, listed = []): Promise<CommitContents> {
       const commit = repoFor(ref)?.commits.find((c) => c.sha === sha);
       if (!commit) throw new ValidationError('Unknown commit');
       const dir = path.join(FIXTURE_REPOS_DIR, commit.revisionDir);
       const entries = await readdir(dir, { recursive: true, withFileTypes: true });
       const root: Map<string, { regular: boolean; size: number; text?: string }> = new Map();
-      for (const entry of entries.filter((e) => e.parentPath === dir)) {
+      for (const entry of entries.filter((e) => e.parentPath === dir && (read.includes(e.name) || listed.includes(e.name)))) {
         const file = path.join(dir, entry.name);
-        const text = entry.isFile() && names.includes(entry.name) ? { text: await readFile(file, 'utf8') } : {};
+        const text = entry.isFile() && read.includes(entry.name) ? { text: await readFile(file, 'utf8') } : {};
         root.set(entry.name, { regular: entry.isFile(), size: (await stat(file)).size, ...text });
       }
       const files = entries.filter((e) => e.isFile()).map((e) => path.relative(dir, path.join(e.parentPath, e.name)).split(path.sep).join('/'));

@@ -5,8 +5,8 @@ import { AgentBusyError, InferenceUnavailableError } from '../core/errors.ts';
 import { holderGone } from '../core/process-lock.ts';
 import type { Logger } from '../compose.ts';
 import type { AgentClient, AgentDirectory, AgentReadiness, AgentRun, ModelChatRequest, ModelChatResponse, Store } from '../core/ports.ts';
-import { AgentHttpError, AgentRunAbandonedError, HERMES_SETTLE_MS, SHORT_ANSWER_BYTES, agentPath, createHermesAgentClient, readJson } from './client.ts';
-import type { AgentRunJournal, HermesAgentClient, HermesClientDeps } from './client.ts';
+import { AgentHttpError, AgentRunAbandonedError, HERMES_SETTLE_MS, SHORT_ANSWER_BYTES, agentPath, createHermesAgentClient, readJson, sessionSearch } from './client.ts';
+import type { AgentRunJournal, HermesAgentClient, HermesClientDeps, SessionSearch } from './client.ts';
 import { createAgentLine } from './line.ts';
 import type { Place } from './line.ts';
 import { DOOR_KEY_HEADER, DOOR_ROUTES } from './door.ts';
@@ -508,8 +508,8 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
   /** Longest an answer can go on: what the site allows it, and then the time it is given to stop. */
   const longestMs = options.model.timeoutMs + settleMs;
   const firstSeen = new Map<string, number>();
-  /** Per agent whose lost runs were looked for: what is stored there that is no run's (see CleanUp). */
-  const byHand = new Map<string, Set<string>>();
+  /** Per agent whose lost runs are looked for: how far that has come (see CleanUp). Only used in a turn of the agent, or while it is held. */
+  const searches = new Map<string, SessionSearch>();
   const followed = new Set<string>();
 
   /** This agent's recorded runs. At the start of its turn none is of the question that has the turn. */
@@ -547,7 +547,8 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
   /**
    * Stops and removes what is left over of this agent's runs, and resolves to those that could not
    * be confirmed over. Everything asked of the agent for that is over after `within`, however many
-   * runs there are. Only while nothing else writes to the agent's home. Never rejects.
+   * runs there are. Only while nothing else writes to the agent's home. Rejects only when the
+   * records cannot be read.
    */
   async function settleLeft(where: Address, within: number): Promise<AgentRun[]> {
     // Those that can still be going first: they are what keeps the agent from its next question.
@@ -559,7 +560,8 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
     // A gateway that gives every name the same home would show, and lose, somebody else's sessions.
     if ((await keepsAgentsApart(where.container)) !== 'yes') return recordsOf(where);
     const key = recordedAs(where);
-    if (!byHand.has(key)) byHand.set(key, new Set());
+    const search = searches.get(key) ?? sessionSearch();
+    searches.set(key, search);
     const until = now() + within;
     for (const run of left) {
       const others = () => {
@@ -568,11 +570,11 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
         return new Set(beside.flatMap((other) => other.runId ?? []));
       };
       if (stopping.signal.aborted || now() >= until) break;
-      await gatewayClient(where).cleanUp(run, { ...worthSpending(run, until - now()), others, byHand: byHand.get(key), signal: stopping.signal });
+      await gatewayClient(where).cleanUp(run, { ...worthSpending(run, until - now()), others, search, signal: stopping.signal });
     }
     if (stopping.signal.aborted) return [];
     const still = recordsOf(where);
-    if (still.length === 0) byHand.delete(key);
+    if (still.length === 0) searches.delete(key);
     return still;
   }
 
@@ -599,8 +601,22 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
   /** After a question: a run whose id never arrived is looked for at once, and what stays recorded is looked after later. */
   async function afterTurn(where: Address): Promise<void> {
     if (stopping.signal.aborted) return;
-    if (recordsOf(where).some((run) => run.runId === null)) await settleLeft(where, wholeSettleMs);
-    if (!stopping.signal.aborted && recordsOf(where).length > 0) follow(where);
+    try {
+      if (recordsOf(where).some((run) => run.runId === null)) await settleLeft(where, wholeSettleMs);
+      if (recordsOf(where).length === 0) return;
+    } catch {
+      // The records cannot be read right now, so there may be one: that is looked after later too.
+    }
+    if (!stopping.signal.aborted) follow(where);
+  }
+
+  /** Whether the records say that no run of this agent is left. False while they cannot be read. */
+  function noneLeft(where: Address): boolean {
+    try {
+      return recordsOf(where).length === 0;
+    } catch {
+      return false;
+    }
   }
 
   /** Tries again in the background, in turns of the agent's own, for as long as one of its answers may be under way. */
@@ -613,14 +629,15 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
     void (async () => {
       for (let wait = RETRY_FIRST_MS; now() < until; wait = Math.min(wait * 2, RETRY_MAX_MS)) {
         await orAborted(later(wait), stopping.signal, siteStopping);
-        if (recordsOf(where).length === 0) return;
+        if (noneLeft(where)) return;
         const place = await line.enter(where.name, SITE_ITSELF, waitMs).catch(() => null);
         if (place === null) continue; // the line is full
         // A question to this agent that comes meanwhile waits for this, so it is short: there are more tries.
-        const attempt = settleLeft(where, shortly);
+        const attempt = settleLeft(where, shortly).catch(() => undefined);
         // The model has nothing to do with it: others may be answered meanwhile.
         place.free(Promise.resolve(), attempt);
-        if ((await attempt).length === 0) return;
+        await attempt;
+        if (noneLeft(where)) return;
       }
       options.logger?.warn(`hermes: agent ${where.name}: a run could still not be confirmed over; it is looked for again with the agent's next question, or at the next start`);
     })()
@@ -649,9 +666,11 @@ export function createHermesAgents(options: HermesAgentsOptions): AgentDirectory
       );
       line.hold(
         where.name,
-        settleLeft(where, wholeSettleMs).then((left) => {
-          if (left.length > 0) follow(where);
-        }),
+        settleLeft(where, wholeSettleMs)
+          .catch(() => undefined)
+          .then(() => {
+            if (!stopping.signal.aborted && !noneLeft(where)) follow(where);
+          }),
       );
     }
   }

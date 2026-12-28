@@ -19,23 +19,35 @@ export interface TreeEntry {
 export interface CommitFiles {
   /** The entries of the directory with this id. Throws when GitHub cannot say. */
   tree(sha: string): Promise<TreeEntry[]>;
-  /** The content of the file with this id. Throws when GitHub cannot say. */
-  blob(sha: string): Promise<string>;
+  /** What the `.gitattributes` file with this id says. Throws when GitHub cannot say. */
+  attributes(sha: string): Promise<ExportIgnore>;
 }
 
 /** A `.gitattributes` file larger than this is not read: it may leave out anything. */
 export const MAX_ATTRIBUTES_BYTES = 20_000;
 
 /**
+ * How many characters of paths and patterns are compared for one `.gitattributes` file, over every
+ * path that is asked about. Real ones need thousands. All of it happens at once, while the website
+ * serves nobody else, and whoever writes the file chooses how long that would be without a limit.
+ */
+const MAX_COMPARISONS = 4_000_000;
+/** What looking at a pattern costs besides, as so many characters: a file can also have very many short ones. */
+const PER_PATTERN = 50;
+
+/**
  * Whether the pattern of a line of `.gitattributes` matches `path`, both seen from the directory the
  * file is in. What is not worked out here (a quoted pattern, a class of characters, an escape)
  * counts as a match, so that a file that may have been left out is never taken for one that was read.
  */
-function mayMatch(pattern: string, path: string): boolean {
+function mayMatch(pattern: string, path: string, effort: { left: number }): boolean {
   if (/["[\]\\]/.test(pattern)) return true;
   const bare = pattern.replace(/\/$/, '');
   // Without a slash, a pattern is about the name alone, in every directory below.
   const text = bare.includes('/') ? path : path.slice(path.lastIndexOf('/') + 1);
+  if (!/[*?]/.test(bare)) return bare.replace(/^\//, '') === text;
+  effort.left -= PER_PATTERN + bare.length * (text.length + 1);
+  if (effort.left < 0) return true;
   // `**` spans directories before a slash, and after one at the end. Elsewhere it is like `*`.
   const parts = (bare.replace(/^\//, '').match(/\*\*\/|\*+|[^*]/gs) ?? []).map((part, i, all) => (part === '**' && !(all[i - 1] === '/' && i === all.length - 1) ? '*' : part));
   // From the last part to the first: whether the parts from here on match the text from each place
@@ -63,9 +75,13 @@ function mayMatch(pattern: string, path: string): boolean {
   return after[0]!;
 }
 
-/** What `content`, a `.gitattributes` file, says about `path` in its directory: marked, unmarked, or nothing. */
-export function exportIgnoreOf(content: string, path: string): boolean | null {
-  let marked: boolean | null = null;
+/** What a `.gitattributes` file says about a path in its directory: marked, unmarked, or nothing. Marked also when that cannot be told. */
+export type ExportIgnore = (path: string) => boolean | null;
+
+/** Reads a `.gitattributes` file once, for all the paths that are asked about afterwards. */
+export function exportIgnoreIn(content: string): ExportIgnore {
+  if (content.length > MAX_ATTRIBUTES_BYTES) return () => true;
+  const rules: Array<{ pattern: string; marks: boolean }> = [];
   for (const line of content.split(/\r\n?|\n/)) {
     const [, pattern, attributes] = /^\s*("(?:[^"\\]|\\.)*"|[^\s"#]\S*)\s+(\S.*)$/.exec(line) ?? [];
     if (!pattern || !attributes) continue;
@@ -74,22 +90,20 @@ export function exportIgnoreOf(content: string, path: string): boolean | null {
     if (last === undefined) continue;
     // A macro can be given to any path, under a name of its own.
     if (pattern.startsWith('[attr]')) {
-      if (last === 'export-ignore') return true;
-    } else if (last === 'export-ignore') {
-      if (mayMatch(pattern, path)) marked = true;
-    } else if (!/["[\]\\*?]/.test(pattern) && mayMatch(pattern, path)) {
-      // The mark is taken back, by a pattern plain enough to be sure that it is about this path.
-      marked = false;
-    }
+      if (last === 'export-ignore') return () => true;
+    } else if (last === 'export-ignore') rules.push({ pattern, marks: true });
+    // The mark is taken back, by a pattern plain enough to be sure that it is about this path.
+    else if (!/["[\]\\*?]/.test(pattern)) rules.push({ pattern, marks: false });
   }
-  return marked;
+  const effort = { left: MAX_COMPARISONS };
+  return (path) => rules.findLast(({ pattern }) => mayMatch(pattern, path, effort))?.marks ?? null;
 }
 
 /** Follows `path` from the root of the commit, as `git archive` does: what is left out is not entered. */
 export async function archiveFileState(files: CommitFiles, commitSha: string, path: string): Promise<ArchiveFileState> {
   const parts = path.split('/');
   /** The `.gitattributes` files passed so far, with the directory each is in ('' or 'dir/'). */
-  const attributes: Array<{ dir: string; content: string }> = [];
+  const attributes: Array<{ dir: string; marks: ExportIgnore }> = [];
   let tree = commitSha;
   let dir = '';
   for (const [index, name] of parts.entries()) {
@@ -98,11 +112,11 @@ export async function archiveFileState(files: CommitFiles, commitSha: string, pa
     if (!entry) return 'deleted';
     const own = entries.find((e) => e.name === '.gitattributes' && e.type === 'blob');
     if (own && (own.size ?? 0) > MAX_ATTRIBUTES_BYTES) return 'left_out';
-    if (own) attributes.push({ dir, content: await files.blob(own.sha) });
+    if (own) attributes.push({ dir, marks: await files.attributes(own.sha) });
     // The deepest file that says something about the entry decides.
     const at = `${dir}${name}`;
     let marked: boolean | null = null;
-    for (const file of attributes) marked = exportIgnoreOf(file.content, at.slice(file.dir.length)) ?? marked;
+    for (const file of attributes) marked = file.marks(at.slice(file.dir.length)) ?? marked;
     if (marked || entry.type === 'commit') return 'left_out';
     if (index === parts.length - 1) return 'in_archive';
     if (entry.type !== 'tree') return 'deleted'; // a file stands where the directory was

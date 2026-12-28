@@ -184,9 +184,17 @@ export async function locateEarlier(
     if (spot) settle(finding, spot);
   }
 
+  /** Settles on the line of its own file that differs from the flagged one only in the secret, if there is one. */
+  const settleOnOtherSecret = (finding: EarlierFindingV1): void => {
+    if (!hasPrint(finding) || !finding.secret) return;
+    const pattern = patterns.get(finding.key)!;
+    const spot = inOwnFile(finding, pattern, (own, line) => fits(pattern, finding.excerpt, own, line) && !onlyReferences(pattern, textAt(own, line)) && isFree(finding, spotAt(finding, pattern, own, line)));
+    if (spot) settle(finding, spot);
+  };
+
   const moved: Array<{ finding: EarlierFindingV1; copies: Spot[] }> = [];
   for (const finding of findings) {
-    const { key, path, excerpt } = finding;
+    const { key, path } = finding;
     if (spots.has(key) || leftOut.some((left) => path === left || path.startsWith(`${left}/`))) continue;
     spots.set(key, null);
     if (finding.resolved) continue;
@@ -196,10 +204,7 @@ export async function locateEarlier(
     // An excerpt with something hidden in it fits examples of a settings file as well, so it is only followed when its file is gone.
     const copies = hasPrint(finding) || !pattern.hasMarks || (gone && pattern.telling) ? inOtherFiles(finding, pattern) : [];
     if (copies.length > (gone || !hasPrint(finding) ? 0 : finding.copies ?? 0)) moved.push({ finding, copies });
-    else if (hasPrint(finding) && finding.secret) {
-      const spot = inOwnFile(finding, pattern, (own, line) => fits(pattern, excerpt, own, line) && !onlyReferences(pattern, textAt(own, line)) && isFree(finding, spotAt(finding, pattern, own, line)));
-      if (spot) settle(finding, spot);
-    }
+    else settleOnOtherSecret(finding);
   }
   // Files that kept their name first, so that two that were moved together are not mixed up.
   const nameOf = (path: string): string => path.split('/').at(-1) ?? path;
@@ -209,5 +214,41 @@ export async function locateEarlier(
       if (free[0]) settle(finding, { ...free[0], sure: free.length === 1 });
     }
   }
+  // The copies elsewhere were other findings' lines, so it was not moved.
+  for (const { finding } of moved) if (!spots.get(finding.key)) settleOnOtherSecret(finding);
   return spots;
+}
+
+/** Where all the lines that a finding was flagged on are now. */
+export interface Whereabouts {
+  /** The first of its lines that is still there, the one flagged last before the others. Null when none is, undefined when none was found and one could not be looked for. */
+  spot: Spot | null | undefined;
+  /** All the places where one of its lines is, `spot` first. */
+  places: readonly Spot[];
+  /** The files of the lines that are nowhere any more. */
+  goneFrom: readonly string[];
+  /** Whether a line of it could not be looked for. */
+  unknown: boolean;
+}
+
+/** `locateEarlier` for findings that name `other_lines` as well: a finding is only gone when all of its lines are. */
+export async function locateFindings(
+  findings: readonly EarlierFindingV1[],
+  files: ReadonlyMap<string, SearchedFile>,
+  leftOut: readonly string[],
+  fingerprint: Fingerprint,
+  pause: () => Promise<void>,
+): Promise<Map<string, Whereabouts>> {
+  // Each line is looked for on its own. A key of the contract has no line break in it, so these cannot be mistaken for one.
+  const lineKey = (key: string, n: number): string => (n === 0 ? key : `${key}\n${n}`);
+  const others = findings.flatMap(({ other_lines = [], ...finding }) =>
+    other_lines.map((line, i): EarlierFindingV1 => ({ key: lineKey(finding.key, i + 1), title: finding.title, severity: finding.severity, ...line })));
+  const spots = await locateEarlier([...findings, ...others], files, leftOut, fingerprint, pause);
+  return new Map(findings.map((finding) => {
+    const lines = [finding, ...(finding.other_lines ?? [])].map(({ path }, n) => ({ path, spot: spots.get(lineKey(finding.key, n)) }));
+    const places: Spot[] = [];
+    for (const { spot } of lines) if (spot && !places.some((place) => place.path === spot.path && place.line === spot.line)) places.push(spot);
+    const unknown = lines.some(({ spot }) => spot === undefined);
+    return [finding.key, { spot: places[0] ?? (unknown ? undefined : null), places, goneFrom: lines.flatMap(({ path, spot }) => (spot === null ? [path] : [])), unknown }];
+  }));
 }

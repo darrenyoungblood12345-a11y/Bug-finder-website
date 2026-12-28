@@ -8,8 +8,9 @@ import {
   checkResultSchema,
   jobFailureSchema,
   jobProgressSchema,
-  modelUsageListSchema,
   jobRequestSchema,
+  modelUsageListSchema,
+  sourceCoverageSchema,
 } from './contract.ts';
 import type { CheckResultV1, JobFailureInfo, JobProgress, JobRequestV1, JobState, ModelUsageV1 } from './contract.ts';
 import { isId } from '../core/ids.ts';
@@ -29,6 +30,8 @@ export interface StoredJob {
   finished_at: string | null;
   /** What this attempt asked of the models. Absent until its executor reports it. */
   model_usage?: ModelUsageV1[];
+  /** Set once a running job was told to stop because it was cancelled: whatever becomes of the worker, it is not run again. */
+  cancel_requested?: true;
 }
 
 export interface JobStore {
@@ -81,17 +84,43 @@ const storedJobSchema = z
   });
 
 /**
- * The model use of a finished job is kept in `<job_id>.model-usage`, next to its job file. A
- * worker from before it was counted refuses a job file with a key it does not know, and would
- * forget the job; a file with this name it leaves alone. Any key added to the job file later
- * needs the same care.
+ * What job files did not have before is kept in files next to them: a worker from before it refuses
+ * a job file with a key or a value it does not know, and would forget the job, while a file with
+ * one of these names it leaves alone. So a worker of an earlier release finds every job, and
+ * reports it as it would have done itself. Anything added to a job later needs the same care: it
+ * goes into one of these files, and `apart` leaves it out of the job file.
  *
- * It is written before the job file and names the ending it belongs to, so whatever a crash
- * leaves of the two, numbers are never shown for another attempt. They are only numbers: when
- * they are missing, damaged or cannot be saved, the job is reported without them.
+ * `<job_id>.added` has what the job cannot be without: the findings that its request names, what the
+ * review answered about them, and that it is, or was, to be cancelled. It is written before the job
+ * file, and a save that cannot write it fails. What belongs to the end of the job names the ending,
+ * as below.
+ */
+const ADDED_SUFFIX = '.added';
+const storedAddedSchema = z.strictObject({
+  format: z.literal(1),
+  earlier_findings: jobRequestSchema.shape.earlier_findings,
+  cancel_requested: z.literal(true).optional(),
+  ending: z
+    .strictObject({
+      attempt: z.number().int().min(1),
+      finished_at: timestamp,
+      /** Its failure is that it was cancelled: a code that the job file gives as "internal". */
+      cancelled: z.literal(true).optional(),
+      /** `earlier` of the coverage, by the place of the result. */
+      earlier: z.array(z.strictObject({ result: z.number().int().min(0), answers: sourceCoverageSchema.shape.earlier.unwrap() })).optional(),
+    })
+    .optional(),
+});
+type StoredAdded = z.infer<typeof storedAddedSchema>;
+
+/**
+ * The model use of a finished job is kept in `<job_id>.model-usage`, for the same reason. It is
+ * written before the job file and names the ending it belongs to, so whatever a crash leaves of
+ * the two, numbers are never shown for another attempt. They are only numbers: when they are
+ * missing, damaged or cannot be saved, the job is reported without them.
  *
- * One release kept it inside the job file. The store takes it out of the files of finished jobs
- * when it opens, so that going back to a worker from before that release forgets none of them.
+ * Some releases kept one or the other inside the job file. The store takes it out when it opens, so
+ * that going back to a worker from before those releases forgets no job.
  */
 const USAGE_SUFFIX = '.model-usage';
 const storedUsageSchema = z.strictObject({
@@ -100,6 +129,45 @@ const storedUsageSchema = z.strictObject({
   finished_at: timestamp,
   model_usage: modelUsageListSchema,
 });
+
+/** The job in the parts it is stored in: what every worker can read in the job file, and what was added since, if there is any. */
+function apart({ model_usage: _usage, cancel_requested, ...job }: StoredJob): { plain: Omit<StoredJob, 'model_usage' | 'cancel_requested'>; added: StoredAdded | null } {
+  const { earlier_findings, ...request } = job.request;
+  const earlier: NonNullable<NonNullable<StoredAdded['ending']>['earlier']> = [];
+  const results = job.results?.map((result, i) => {
+    if (result.coverage?.earlier === undefined) return result;
+    const { earlier: answers, ...coverage } = result.coverage;
+    earlier.push({ result: i, answers });
+    return { ...result, coverage };
+  });
+  const cancelled = job.failure?.code === 'cancelled';
+  const added: StoredAdded = {
+    format: 1,
+    ...(earlier_findings === undefined ? {} : { earlier_findings }),
+    ...(cancel_requested ? { cancel_requested } : {}),
+    ...(job.finished_at !== null && (cancelled || earlier.length > 0)
+      ? { ending: { attempt: job.attempt, finished_at: job.finished_at, ...(cancelled ? { cancelled } : {}), ...(earlier.length > 0 ? { earlier } : {}) } }
+      : {}),
+  };
+  return {
+    // A worker from before cancelling reports the same words under a code it knows.
+    plain: { ...job, request, results: results ?? null, failure: job.failure && cancelled ? { ...job.failure, code: 'internal' } : job.failure },
+    added: Object.keys(added).length > 1 ? added : null,
+  };
+}
+
+/** Puts back what `apart` took out. What the job file itself says comes first. */
+function joined(job: StoredJob, added: StoredAdded): StoredJob {
+  const whole: StoredJob = { ...job };
+  if (added.earlier_findings && !job.request.earlier_findings) whole.request = { ...job.request, earlier_findings: added.earlier_findings };
+  if (added.cancel_requested) whole.cancel_requested = true;
+  const { ending } = added;
+  if (!ending || ending.attempt !== job.attempt || ending.finished_at !== job.finished_at) return whole;
+  if (ending.cancelled && job.failure) whole.failure = { ...job.failure, code: 'cancelled' };
+  const answers = new Map(ending.earlier?.map((entry) => [entry.result, entry.answers]));
+  whole.results = job.results?.map((result, i) => (answers.has(i) && result.coverage && !result.coverage.earlier ? { ...result, coverage: { ...result.coverage, earlier: answers.get(i) } } : result)) ?? null;
+  return whole;
+}
 
 function clone(job: StoredJob): StoredJob {
   return structuredClone(job);
@@ -184,8 +252,8 @@ export function createMemoryJobStore(): JobStore {
 }
 
 /**
- * One JSON file per job, `<job_id>.json`, written atomically, and one for the model use of a
- * finished job (see USAGE_SUFFIX). Existing files are read once, when the store is created;
+ * One JSON file per job, `<job_id>.json`, written atomically, and up to two more next to it (see
+ * ADDED_SUFFIX and USAGE_SUFFIX). Existing files are read once, when the store is created;
  * unreadable or inconsistent files are skipped with a warning.
  */
 export function createFileJobStore(dir: string, options: { logger?: JobStoreLogger } = {}): JobStore {
@@ -201,8 +269,8 @@ export function createFileJobStore(dir: string, options: { logger?: JobStoreLogg
    */
   const tempTag = randomBytes(6).toString('hex');
   const loaded = new Map<string, StoredJob>();
-  /** Finished jobs whose file still has the model use inside. */
-  const usageInside = new Set<string>();
+  /** Jobs whose file still has something inside that an older worker cannot read. */
+  const unreadable = new Set<string>();
   const names = new Set(fs.readdirSync(dir).sort());
 
   for (const name of names) {
@@ -215,9 +283,10 @@ export function createFileJobStore(dir: string, options: { logger?: JobStoreLogg
       }
       continue;
     }
-    if (name.endsWith(USAGE_SUFFIX)) {
-      const jobId = name.slice(0, -USAGE_SUFFIX.length);
-      if (isId(jobId, 'job') && !names.has(`${jobId}.json`)) removeUsage(jobId);
+    const beside = [ADDED_SUFFIX, USAGE_SUFFIX].find((suffix) => name.endsWith(suffix));
+    if (beside !== undefined) {
+      const jobId = name.slice(0, -beside.length);
+      if (isId(jobId, 'job') && !names.has(`${jobId}.json`)) removeBeside(jobId, beside);
       continue;
     }
     if (!name.endsWith('.json')) continue;
@@ -238,14 +307,15 @@ export function createFileJobStore(dir: string, options: { logger?: JobStoreLogg
         continue;
       }
       const { format: _format, model_usage: inside, ...record } = parsed.data;
-      const job: StoredJob = record;
+      let job: StoredJob = record;
+      if (apart(job).added !== null) unreadable.add(expectedId);
+      if (names.has(`${expectedId}${ADDED_SUFFIX}`)) job = withAdded(job);
       if (inside !== undefined) {
         const usage = modelUsageListSchema.safeParse(inside);
         if (usage.success) job.model_usage = usage.data;
         else logger?.warn(`job store: the model use of job ${expectedId} could not be read; the job is reported without it`);
-        // That release only wrote it with the ending. A finished job's file never changes again, so
-        // writing it anew cannot undo anybody's save.
-        if (job.finished_at !== null) usageInside.add(expectedId);
+        // That release only wrote it with the ending.
+        if (job.finished_at !== null) unreadable.add(expectedId);
       }
       if (names.has(`${expectedId}${USAGE_SUFFIX}`)) {
         const usage = readUsage(job);
@@ -266,20 +336,21 @@ export function createFileJobStore(dir: string, options: { logger?: JobStoreLogg
     }
   }
   for (const job of loaded.values()) memory.save(job);
-  takeUsageOut([...loaded.values()].filter((job) => usageInside.has(job.job_id)));
+  makeReadable([...loaded.values()].filter((job) => unreadable.has(job.job_id)));
 
   /**
-   * Writes the files of these finished jobs again in the form an older worker reads. Best effort:
-   * a file that cannot be written stays as it was, is still read here, and is tried at the next start.
+   * Writes the files of these jobs again in the form an older worker reads. The worker holds the lock
+   * of the directory, so nobody else saves a job meanwhile. Best effort: a file that cannot be
+   * written stays as it was, is still read here, and is tried at the next start.
    */
-  function takeUsageOut(jobs: readonly StoredJob[]): void {
-    for (const { model_usage, ...record } of jobs) {
+  function makeReadable(jobs: readonly StoredJob[]): void {
+    for (const job of jobs) {
       try {
-        if (model_usage) replaceFile(record.job_id, USAGE_SUFFIX, { format: 1, attempt: record.attempt, finished_at: record.finished_at, model_usage });
-        // Never before the numbers have a file of their own: this drops them from the job file.
-        replaceFile(record.job_id, '.json', { format: 1, ...record });
+        // The job file comes last: this drops from it what has no other file yet.
+        if (job.model_usage && job.finished_at !== null) replaceUsage(job, job.model_usage);
+        replaceJob(job);
       } catch {
-        logger?.warn(`job store: could not write the file of job ${record.job_id} without its model use; a worker from before model use would skip that job`);
+        logger?.warn(`job store: could not write the file of job ${job.job_id} again for older workers; one of those would skip that job`);
       }
     }
     try {
@@ -290,11 +361,21 @@ export function createFileJobStore(dir: string, options: { logger?: JobStoreLogg
   }
 
   /** Best effort: one that stays is read again at the next start, and matches no job then either. */
-  function removeUsage(jobId: string): void {
+  function removeBeside(jobId: string, suffix: string): void {
     try {
-      fs.rmSync(path.join(dir, `${jobId}${USAGE_SUFFIX}`), { force: true });
+      fs.rmSync(path.join(dir, `${jobId}${suffix}`), { force: true });
     } catch {
-      logger?.warn(`job store: could not remove the model use of job ${jobId}, which is no longer needed`);
+      logger?.warn(`job store: could not remove a file next to that of job ${jobId}, which is no longer needed`);
+    }
+  }
+
+  /** The job with what its other file adds to it. */
+  function withAdded(job: StoredJob): StoredJob {
+    try {
+      return joined(job, storedAddedSchema.parse(JSON.parse(fs.readFileSync(path.join(dir, `${job.job_id}${ADDED_SUFFIX}`), 'utf8'))));
+    } catch {
+      logger?.warn(`job store: what belongs to job ${job.job_id} besides its own file could not be read; the job is kept without the findings of earlier reviews`);
+      return job;
     }
   }
 
@@ -312,21 +393,20 @@ export function createFileJobStore(dir: string, options: { logger?: JobStoreLogg
       return null;
     }
     if (parsed.data.attempt === job.attempt && parsed.data.finished_at === job.finished_at) return parsed.data.model_usage;
-    removeUsage(job.job_id);
+    removeBeside(job.job_id, USAGE_SUFFIX);
     return null;
   }
 
   function saveJob(job: StoredJob): void {
-    const { model_usage, ...record } = job;
-    if (model_usage && job.finished_at !== null) {
+    if (job.model_usage && job.finished_at !== null) {
       try {
-        replaceFile(job.job_id, USAGE_SUFFIX, { format: 1, attempt: job.attempt, finished_at: job.finished_at, model_usage });
+        replaceUsage(job, job.model_usage);
       } catch {
         logger?.warn(`job store: could not save the model use of job ${job.job_id}; after a restart the job is reported without it`);
       }
     }
-    replaceFile(job.job_id, '.json', { format: 1, ...record });
-    // Covers both files: they are in the same directory.
+    replaceJob(job);
+    // Covers all of its files: they are in the same directory.
     let synced: boolean;
     try {
       synced = syncDirectory(dir);
@@ -337,6 +417,16 @@ export function createFileJobStore(dir: string, options: { logger?: JobStoreLogg
       warnedUnsupportedSync = true;
       logger?.warn('job store: this file system cannot sync a directory; a power loss may undo the latest job saves');
     }
+  }
+
+  function replaceUsage(job: StoredJob, model_usage: ModelUsageV1[]): void {
+    replaceFile(job.job_id, USAGE_SUFFIX, { format: 1, attempt: job.attempt, finished_at: job.finished_at, model_usage });
+  }
+
+  function replaceJob(job: StoredJob): void {
+    const { plain, added } = apart(job);
+    if (added) replaceFile(job.job_id, ADDED_SUFFIX, added);
+    replaceFile(job.job_id, '.json', { format: 1, ...plain });
   }
 
   /** Writes a file of this job in one step, so that a crash leaves the old content or the new. */

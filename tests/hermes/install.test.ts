@@ -34,7 +34,7 @@ describe('names of an install on its Docker', () => {
 });
 
 describe('whose the things under an install\'s name are', () => {
-  const nothing: Evidence = { ownId: null, ids: new Set(), containers: false, sameDoor: false, volumes: [], madeFor: null, bare: false, usedBefore: false, keptHere: false };
+  const nothing: Evidence = { ownId: null, ids: new Set(), containers: false, sameDoor: false, volumes: [], madeFor: null, bare: false, usedBefore: false };
   const old = { ...nothing, containers: true };
 
   it.each<[string, Partial<Evidence>, string | null | 'refused']>([
@@ -48,13 +48,14 @@ describe('whose the things under an install\'s name are', () => {
     ['an id made for this folder, which is empty', { ids: new Set([THEIRS]), madeFor: 'here', containers: true }, 'refused'],
     ['an id made for this folder, and nothing else yet', { ids: new Set([THEIRS]), madeFor: 'here', bare: true }, THEIRS],
     ['an id made for this folder, with storage elsewhere', { ids: new Set([THEIRS]), madeFor: 'here', volumes: ['here', 'elsewhere'], usedBefore: true }, 'refused'],
-    ['an id on a door with its settings, with its users\' files here and their volumes gone', { ids: new Set([THEIRS]), sameDoor: true, containers: true, usedBefore: true, keptHere: true }, THEIRS],
-    ['the same without files of any user', { ids: new Set([THEIRS]), sameDoor: true, containers: true, usedBefore: true }, 'refused'],
-    ['the same with a door that has other settings', { ids: new Set([THEIRS]), containers: true, usedBefore: true, keptHere: true }, 'refused'],
-    ['the same with a door made for another folder', { ids: new Set([THEIRS]), sameDoor: true, madeFor: 'elsewhere', containers: true, usedBefore: true, keptHere: true }, 'refused'],
-    ['the same with a user\'s volume that leads elsewhere', { ids: new Set([THEIRS]), sameDoor: true, volumes: ['elsewhere'], containers: true, usedBefore: true, keptHere: true }, 'refused'],
-    ['the same with two ids', { ids: new Set([MINE, THEIRS]), sameDoor: true, containers: true, usedBefore: true, keptHere: true }, 'refused'],
-    ['another id on a door with its settings', { ownId: MINE, ids: new Set([THEIRS]), sameDoor: true, containers: true, usedBefore: true, keptHere: true }, 'refused'],
+    ['an id on a door with its settings, and nothing that ties the folder to it', { ids: new Set([THEIRS]), sameDoor: true, containers: true, usedBefore: true }, 'refused'],
+    ['the same with the id confirmed by the operator', { ownId: THEIRS, ids: new Set([THEIRS]), sameDoor: true, containers: true, usedBefore: true }, THEIRS],
+    ['the same with a user\'s volume that leads here', { ids: new Set([THEIRS]), sameDoor: true, volumes: ['here'], containers: true, usedBefore: true }, THEIRS],
+    ['the same with a door that has other settings', { ids: new Set([THEIRS]), containers: true, usedBefore: true }, 'refused'],
+    ['the same with a door made for another folder', { ids: new Set([THEIRS]), sameDoor: true, madeFor: 'elsewhere', containers: true, usedBefore: true }, 'refused'],
+    ['the same with a user\'s volume that leads elsewhere', { ids: new Set([THEIRS]), sameDoor: true, volumes: ['elsewhere'], containers: true, usedBefore: true }, 'refused'],
+    ['the same with two ids', { ids: new Set([MINE, THEIRS]), sameDoor: true, containers: true, usedBefore: true }, 'refused'],
+    ['another id on a door with its settings', { ownId: MINE, ids: new Set([THEIRS]), sameDoor: true, containers: true, usedBefore: true }, 'refused'],
     ['an id, with storage in both folders', { ids: new Set([THEIRS]), volumes: ['here', 'elsewhere'], usedBefore: true }, 'refused'],
     ['its own id, with all storage elsewhere', { ownId: MINE, ids: new Set([MINE]), volumes: ['elsewhere'], usedBefore: true }, 'refused'],
     ['its own id, with some storage elsewhere', { ownId: MINE, ids: new Set([MINE]), volumes: ['here', 'elsewhere'], usedBefore: true }, MINE],

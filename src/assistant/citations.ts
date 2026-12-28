@@ -437,6 +437,9 @@ function clausesOf(sentence: string): Array<{ text: string; at: number; joinedBy
  * - A finding supports what its status supports (STATUS_SUPPORTS). For "fixed" or "resolved"
  *   with a run cited too, the finding must have been resolved in that run. A finding of
  *   another check than the one the clause names supports nothing.
+ * - A finding that its owner marked as not a problem is unresolved, and yet not counted as open:
+ *   "still open" or "not open any more" by itself is unverified. The mark is no fix either, so
+ *   "fixed" and "resolved" stay contradicted.
  * - A run cited alone supports "fixed" or "resolved" when a finding resolved in it, with a status
  *   that supports the claim, matches the problem the clause names (or, when it names none, the
  *   finding cited just before). A run that resolved no such finding contradicts it.
@@ -480,7 +483,7 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
     const known = newest.get(r.run.projectId);
     if (!known || r.run.createdAt > known.run.createdAt) newest.set(r.run.projectId, r);
   }
-  const openIds = new Set(supplied.findings.filter((f) => f.status === 'open' || f.status === 'verification_required').map((f) => f.id));
+  const openIds = new Set(supplied.findings.filter((f) => (f.status === 'open' || f.status === 'verification_required') && !f.markedNotAProblem).map((f) => f.id));
 
   const checkIds = new Set<string>(CHECK_CATALOG.map((e) => e.ref.id));
   for (const r of supplied.reports) for (const c of r.checks) checkIds.add(c.checkId);
@@ -580,6 +583,8 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
 
   /** What a finding's status says of "fine", "safe" or "still a problem". */
   const findingState = (f: SuppliedFinding, c: ClaimAt, inRuns: string[]): Verdict => {
+    // "Not a problem" is what the owner says of it, and a check says otherwise.
+    if (f.markedNotAProblem && c.claim !== 'secure') return 'unknown';
     const well: Verdict = f.status === 'open' ? 'contradicts' : f.status === 'verified_fixed' ? 'supports' : 'unknown';
     if (c.claim === 'secure') return !c.negated && well === 'contradicts' ? 'contradicts' : 'unknown';
     if ((c.claim === 'good') !== c.negated) return well;
@@ -600,6 +605,8 @@ export function readStatements(text: string, supplied: SuppliedRecords, question
   const findingResolution = (f: SuppliedFinding, c: ClaimAt, inRuns: string[]): Verdict => {
     const holds = STATUS_SUPPORTS[f.status]?.includes(c.claim) ?? false;
     if (c.claim === 'open') {
+      // By the evidence it is, and nobody counts it as open. verified.ts reads whether both are said.
+      if (f.markedNotAProblem) return 'unknown';
       if (f.status === 'verification_required' && inRuns.length > 0) return 'unknown';
       if (holds !== c.negated) return 'supports';
       if (c.negated || inRuns.length === 0) return 'contradicts';

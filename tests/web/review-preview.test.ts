@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { CHECK_CATALOG } from '../../src/checks/catalog.ts';
 import type { ModelState } from '../../src/lab/contract.ts';
-import { C2, C3, NOTES, SHOP, addProject, closeWorlds, makeWorld, reviewForm, signIn, startReview } from './helpers.ts';
+import { C2, C3, NOTES, SHOP, addProject, closeWorlds, formValue, makeWorld, reviewForm, signIn, startReview, userIdOf } from './helpers.ts';
 import { FIXTURE_REPOS } from '../../fixtures/manifest.ts';
 
 afterEach(closeWorlds);
@@ -75,7 +75,7 @@ describe('the warning before a review', () => {
     expect(checks[COOKIES]!.warnings).toEqual(['This commit has no JavaScript or TypeScript files.']);
     expect(checks[MODEL]).toMatchObject({ ticked: false, badge: 'No model set up' });
     // It is a warning: the review can still be started.
-    expect(page).toContain('<button type="submit" class="button button--primary">Start review');
+    expect(page).toContain('<button type="submit" class="button button--primary" id="review-start" data-can-start>Start review');
   });
 
   it('says that a review would give no verdict when the one check that could run is not on the lab yet', async () => {
@@ -109,7 +109,7 @@ describe('the warning before a review', () => {
     const { github } = world.services;
     const contents = github.commitContents!.bind(github);
     const asked: string[] = [];
-    github.commitContents = (user, repo, sha, names) => (asked.push(sha), contents(user, repo, sha, names));
+    github.commitContents = (user, repo, sha, ...names) => (asked.push(sha), contents(user, repo, sha, ...names));
     expect(commitOf((await alex.get(url)).body)).toBe(C3);
     const page = (await alex.get(`${url}?commit=${C2}`)).body;
     expect(commitOf(page)).toBe(C2);
@@ -137,6 +137,73 @@ describe('the warning before a review', () => {
     expect(commitOf(page)).toBe(C2);
     const ticked = Object.entries(checksOf(page)).filter(([, c]) => c.ticked).map(([id]) => id);
     expect(ticked).toEqual([MODEL]);
+  });
+
+  describe('and a review of another commit than the one its checks were shown for', () => {
+    /** The form as a browser sends it, with the boxes and the hidden field of the page. */
+    const sent = (page: string, commitSha: string) => ({
+      _csrf: formValue(page, '_csrf'),
+      requestToken: formValue(page, 'requestToken'),
+      checksFor: formValue(page, 'checksFor'),
+      commitSha,
+      checks: Object.entries(checksOf(page)).filter(([, c]) => c.ticked).map(([id]) => CHECK_CATALOG.find((c) => c.ref.id === id)!).map((c) => `${c.ref.id}@${c.ref.version}`),
+    });
+
+    /** A repository in whose newest commit fewer checks can run than in the one before. */
+    async function changed() {
+      const at = await projectWith(TEAM_NOTES.id, 'available');
+      const { github } = at.world.services;
+      const contents = github.commitContents!.bind(github);
+      const newest = TEAM_NOTES.commits.at(-1)!.sha;
+      const older = TEAM_NOTES.commits.at(-2)!.sha;
+      github.commitContents = async (user, repo, sha, ...names) => (sha === newest ? { files: ['README.md'], complete: true, root: new Map() } : contents(user, repo, sha, ...names));
+      return { ...at, newest, older, runs: () => at.world.services.store.listRuns(userIdOf(at.world, at.alex), at.projectId) };
+    }
+
+    it('starts nothing, and shows that commit with its own checks ticked', async () => {
+      const { alex, url, newest, older, runs } = await changed();
+      const page = (await alex.get(url)).body;
+      expect(formValue(page, 'checksFor')).toBe(newest);
+      expect(checksOf(page)[SESSION]).toMatchObject({ ticked: false });
+
+      const res = await alex.post(`${url}/reviews`, sent(page, older));
+      expect(res.status).toBe(409);
+      expect(runs()).toEqual([]);
+      expect(res.body).toContain(`No review was started: you chose commit ${older.slice(0, 7)}, and the checks you were shown were for commit ${newest.slice(0, 7)}.`);
+      expect(commitOf(res.body)).toBe(older);
+      expect(formValue(res.body, 'checksFor')).toBe(older);
+      expect(res.body).toContain(`<option value="${older}" selected>`);
+      expect(Object.values(checksOf(res.body)).every((c) => c.ticked)).toBe(true);
+
+      // Sent again from there, it starts with what that page shows.
+      expect((await alex.post(`${url}/reviews`, sent(res.body, older))).status).toBe(303);
+      expect(runs()).toHaveLength(1);
+      expect(runs()[0]).toMatchObject({ commitSha: older });
+      expect(runs()[0]!.checksRequested).toHaveLength(CHECK_CATALOG.length);
+    });
+
+    it('starts when the checks are those of the chosen commit, or when nothing was known of any', async () => {
+      const { alex, url, newest, older, runs } = await changed();
+      const page = (await alex.get(url)).body;
+      expect((await alex.post(`${url}/reviews`, sent(page, newest))).status).toBe(303);
+      expect(runs()[0]).toMatchObject({ commitSha: newest, checksRequested: [{ id: SECRETS }, { id: MODEL }] });
+      // The API and the buttons that name their checks send no such field.
+      const { checksFor: _, ...bare } = sent((await alex.get(url)).body, older);
+      expect((await alex.post(`${url}/reviews`, bare)).status).toBe(303);
+      expect((await alex.post(`${url}/reviews`, { ...sent((await alex.get(url)).body, older), checksFor: '' })).status).toBe(303);
+      expect(runs()).toHaveLength(3);
+    });
+
+    it('has in the page what the script needs to prevent it', async () => {
+      const { alex, url } = await changed();
+      const page = (await alex.get(url)).body;
+      const list = /<fieldset class="checks" id="review-checks"[\s\S]*?<\/fieldset>/.exec(page)![0];
+      // Inside the list, so that it is replaced together with the boxes.
+      expect(list).toContain('<input type="hidden" name="checksFor"');
+      expect(page).toContain('id="review-start" data-can-start>');
+      const script = (await alex.get('/static/review-preview.js')).body;
+      for (const name of ['review-checks', 'review-start', 'review-preview-status', 'data-can-start', 'data-commit']) expect(script).toContain(name);
+    });
   });
 
   it('says nothing while the lab is offline, and is not shown to anyone else', async () => {

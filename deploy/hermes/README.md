@@ -236,12 +236,23 @@ when the secret is what changed: then an answer in progress ends.
 
 Back up all of `AGENT_DATA_DIR` with its owners, `install-id` among it. When a folder is put back
 without that file, the manager finds the id again by the users' volumes or by the folder's path
-on the things it made in Docker. Where neither is there (the volumes were removed, and the door is
-of a version that did not note the path), it goes by the door: when that was started with exactly
-this install's settings and secret, and the folder has files of users in it, the door's id is the
-folder's, and the log says so. Otherwise it does not start and changes nothing. Its log then names
-the id that Docker has and says what does not fit. If the folder is that install's, give it its id
-again and start the manager once more: `echo <id> > AGENT_DATA_DIR/install-id`.
+on the things it made in Docker.
+
+Where neither is there (the volumes were removed, and the door is of a version that did not note
+the path), nothing shows that the folder and what Docker has belong together. A door that was
+started with this install's settings and secret does not show it either: the folder can be another
+install's backup, and once it is taken, this install works with the files in it. So the manager
+does not start and changes nothing. Its log names the id that Docker has, and says what the door
+tells and how many users the folder has files of. Look at the folder. When you are sure that it is
+that install's storage, confirm it and start the manager once more:
+
+```sh
+echo <id> > AGENT_DATA_DIR/install-id.confirm
+```
+
+The manager notes the confirmation, with the time and what was known, in
+`AGENT_DATA_DIR/install-id.log` before it changes anything. Then it writes `install-id` again and
+removes the confirmation: it counts once, and only for the id that Docker has.
 
 ### Moving the storage
 
@@ -501,7 +512,8 @@ Docker.**
   stops that run and deletes its session before the same agent is asked anything else. It leaves
   the run of another website that still uses the database alone. A run whose acknowledgement never
   reached the website is looked for among the agent's stored sessions (those whose id begins with
-  `run_`, or that Hermes knows as a run), so do not start runs of your own on these agents. While a
+  `run_`, or that Hermes knows as a run), so do not start runs of your own on these agents. With
+  many stored, that takes several tries, and each goes on where the last one stopped. While a
   run cannot be confirmed over, questions to its agent are answered from the records as "busy" and
   the log says why. That ends at the latest `MODEL_TIMEOUT_MS` plus two minutes after the run
   began: if it is still going then, against all limits, it could save a memory note while the

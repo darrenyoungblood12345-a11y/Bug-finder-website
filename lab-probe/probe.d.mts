@@ -129,8 +129,13 @@ export interface InputAnswer {
   toSignIn?: boolean;
   /** Whether it is the declared answer; absent when none is declared. */
   accepted?: boolean;
-  /** Path and query of a redirect within the app, when it is short, of plain characters and without a value of the session. */
+  /**
+   * Path and query of a redirect within the app, when it is short, of plain characters and without a
+   * value of the session: with "*" for an id and HIDDEN for a part that could be private (see shownTargets).
+   */
   location?: string;
+  /** Set when it is the declared address but for a word where a "*" stands for an id. */
+  wordForStar?: true;
 }
 
 export interface InputProbeResult {
@@ -205,6 +210,12 @@ export function isId(text: string, others: readonly string[]): boolean;
 
 /** For each address the entries of one input led to (null: none), whether it is `pattern` with an id for every "*". */
 export function matchLocations(pattern: string, targets: ReadonlyArray<string | null>): boolean[];
+
+/** Stands in a reported address for a part that could be private. */
+export const HIDDEN: '[hidden]';
+
+/** The addresses that the entries of one input led to, as they may leave the container. `known`: words that the lab was given by the repository. */
+export function shownTargets(targets: readonly string[], known: ReadonlySet<string>): string[];
 
 /** Whether an entry or a fixed value of `submissions` has `text` in it, which is written as in HTML. */
 export function sendsText(submissions: readonly InputSubmission[], text: string): boolean;

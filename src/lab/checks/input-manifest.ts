@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { InputAccepted } from '../../../lab-probe/probe.mjs';
+import { HIDDEN, type InputAccepted } from '../../../lab-probe/probe.mjs';
 import { clipText, plainText } from './common.ts';
 import { rootFilesIn } from './root-files.ts';
 import type { RootFiles } from './root-files.ts';
@@ -97,6 +97,7 @@ const acceptedAnswer = z
       .string()
       .max(MAX_ACCEPTED_LOCATION)
       .refine(isRedirectTarget, 'must be a path with its query, such as "/notes?saved=1", percent-encoded and without a host, "#", "." or ".." segments; "*" stands for an id')
+      .refine((location) => !location.includes(HIDDEN), `still has "${HIDDEN}" in it, which the lab writes for a part it does not show: write that part as the app sends it, or "*" for an id`)
       .optional(),
     // Every page has spaces and dots, and "..." is what the lab writes where the text belongs.
     text: z

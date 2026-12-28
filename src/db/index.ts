@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import Database from 'better-sqlite3';
-import { CHECK_INPUT_NOT_LOGGED, CHECK_SESSION_COOKIE_HTTPONLY } from '../checks/catalog.ts';
+import { CHECK_COMMITTED_SECRETS, CHECK_INPUT_NOT_LOGGED, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../checks/catalog.ts';
 import { ENTRY_START, wordedByEvidence } from '../checks/input-evidence.ts';
 import { githubIssuer } from '../config.ts';
 import { systemClock } from '../core/clock.ts';
@@ -115,6 +115,13 @@ function applyPatch<T extends object, K extends keyof T>(current: T, patch: Part
     if (Object.hasOwn(patch, key) && patch[key] !== undefined) next[key] = patch[key] as T[K];
   }
   return next;
+}
+
+/** The flagged line as evidence of the model source review holds it; null when that does not say how it read. */
+function flaggedLine(data: Record<string, unknown> | null): ItemObservation['flagged'] {
+  if (typeof data?.['line'] !== 'number' || typeof data['excerpt'] !== 'string' || data['excerpt'].trim() === '') return null;
+  const { line, excerpt, line_id, copies, secret } = data;
+  return { line, excerpt, ...(typeof line_id === 'string' ? { line_id } : {}), ...(typeof copies === 'number' ? { copies } : {}), ...(secret === true ? { secret } : {}) };
 }
 
 function isDuplicateIdempotencyKey(err: unknown): boolean {
@@ -280,6 +287,7 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
          NULL, NULL, 0, @createdAt, NULL, NULL, @labRequest)`,
     ),
     runLabRequest: db.prepare('SELECT lab_request FROM runs WHERE id = ?'),
+    setRunLabRequest: db.prepare('UPDATE runs SET lab_request = ? WHERE id = ?'),
     insertSubmission: db.prepare('INSERT INTO run_submissions (id, run_id, sent_at) VALUES (?, ?, ?)'),
     submissionsForRun: db.prepare('SELECT id, sent_at, inconclusive FROM run_submissions WHERE run_id = ? ORDER BY sent_at, rowid'),
     setInconclusive: db.prepare('UPDATE run_submissions SET inconclusive = 1 WHERE run_id = (SELECT run_id FROM run_submissions WHERE id = ?)'),
@@ -333,6 +341,11 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
       `SELECT r.* FROM runs r JOIN projects p ON p.id = r.project_id AND p.user_id = r.user_id
        WHERE r.project_id = ? AND r.user_id = ? AND r.state = 'complete'
        ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1`,
+    ),
+    finishedRunsOfCommit: db.prepare(
+      `SELECT r.* FROM runs r JOIN projects p ON p.id = r.project_id AND p.user_id = r.user_id
+       WHERE r.project_id = ? AND r.user_id = ? AND r.commit_sha = ? AND r.state = 'complete'
+       ORDER BY r.created_at DESC, r.rowid DESC LIMIT 100`,
     ),
     outcomesForRuns: db.prepare(
       `SELECT c.run_id, c.check_id, c.check_version, c.outcome,
@@ -396,7 +409,16 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
                   'text_added_by_lab', e.data -> '$.text_added_by_lab'
                 )) FROM evidence e
                 WHERE e.observation_id = o.id AND e.type = 'note'
-              ) END AS test_entries
+              ) END AS test_entries,
+              CASE WHEN c.check_id = '${CHECK_MODEL_SOURCE_REVIEW.id}' THEN (
+                SELECT json_object('line', json_extract(o.location, '$.line_start'), 'excerpt', e.data -> '$.text', 'line_id', e.data -> '$.line_id', 'copies', e.data -> '$.copies', 'secret', e.data -> '$.secret')
+                FROM evidence e WHERE e.observation_id = o.id AND e.type = 'source_excerpt'
+                ORDER BY e.position, e.rowid LIMIT 1
+              ) END AS flagged,
+              CASE WHEN c.check_id = '${CHECK_COMMITTED_SECRETS.id}' THEN (
+                SELECT e.data ->> '$.block' FROM evidence e WHERE e.observation_id = o.id AND e.type = 'source_excerpt'
+                ORDER BY e.position, e.rowid LIMIT 1
+              ) END AS block
        FROM check_results c
        JOIN observations o ON o.check_result_id = c.id
        WHERE c.project_id = ? AND c.check_id = ?
@@ -990,6 +1012,10 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
       return row ? toRun(row) : null;
     },
 
+    listFinishedRunsOf(userId, projectId, commitSha) {
+      return (q.finishedRunsOfCommit.all(projectId, userId, commitSha) as RunRow[]).map(toRun);
+    },
+
     listRunOutcomes(userId, runIds) {
       const byRun = new Map<string, RunOutcome[]>();
       const rows = q.outcomesForRuns.all(JSON.stringify([...new Set(runIds)]), userId) as Array<Pick<CheckResultRow, 'run_id' | 'check_id' | 'check_version' | 'outcome'> & { observations: string | null }>;
@@ -1025,6 +1051,10 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
     getRunLabRequest(runId) {
       const row = q.runLabRequest.get(runId) as { lab_request: string | null } | undefined;
       return row?.lab_request ? (JSON.parse(row.lab_request) as JobRequestV1) : null;
+    },
+
+    setRunLabRequest(runId, request) {
+      q.setRunLabRequest.run(toJson(request), runId);
     },
 
     listRepoNames(projectId) {
@@ -1284,7 +1314,7 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
     },
 
     listItemObservations(projectId, checkId) {
-      const rows = q.itemObservationsForCheck.all(projectId, checkId) as Array<Pick<ObservationRow, 'id' | 'check_result_id' | 'key' | 'status'> & { path: string | null; session_check: string | null; test_entries: string | null }>;
+      const rows = q.itemObservationsForCheck.all(projectId, checkId) as Array<Pick<ObservationRow, 'id' | 'check_result_id' | 'key' | 'status'> & { path: string | null; session_check: string | null; test_entries: string | null; flagged: string | null; block: string | null }>;
       return rows.map((row) => ({
         id: row.id,
         checkResultId: row.check_result_id,
@@ -1293,6 +1323,8 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
         path: typeof row.path === 'string' ? row.path : null,
         sessionCheck: row.session_check === null ? null : (JSON.parse(row.session_check) as JsonValue),
         testEntries: row.test_entries === null ? [] : (JSON.parse(row.test_entries) as ItemObservation['testEntries']),
+        flagged: flaggedLine(row.flagged === null ? null : (JSON.parse(row.flagged) as Record<string, unknown>)),
+        block: typeof row.block === 'string' ? row.block : null,
       }));
     },
 

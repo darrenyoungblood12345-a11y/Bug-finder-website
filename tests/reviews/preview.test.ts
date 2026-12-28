@@ -7,7 +7,7 @@ import { readInputManifest } from '../../src/lab/checks/input-manifest.ts';
 import { detectStack } from '../../src/lab/checks/stack.ts';
 import { REGISTRY_ORIGIN } from '../../src/lab/dependencies.ts';
 import type { LabModelsV1, ModelState } from '../../src/lab/contract.ts';
-import { PREVIEW_FILES, canRun, forecastChecks, forecastCommit } from '../../src/reviews/preview.ts';
+import { PREVIEW_FILES, PREVIEW_NAMES, canRun, forecastChecks, forecastCommit } from '../../src/reviews/preview.ts';
 
 type Entry = string | { regular?: boolean; size?: number; mayBeLeftOut?: true };
 
@@ -90,7 +90,7 @@ describe('what a commit means for each check', () => {
     for (const repo of FIXTURE_REPOS) {
       const ref = (await github.checkRepoAccess('usr_anyone00', repo.id))!;
       for (const { sha, revisionDir } of repo.commits) {
-        const all = await forecast(await github.commitContents!('usr_anyone00', ref, sha, PREVIEW_FILES));
+        const all = await forecast(await github.commitContents!('usr_anyone00', ref, sha, PREVIEW_FILES, PREVIEW_NAMES));
         const dir = `${FIXTURE_REPOS_DIR}/${revisionDir}`;
         const stack = await detectStack(dir);
         const reading = await readInputManifest(dir);

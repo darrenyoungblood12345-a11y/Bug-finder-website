@@ -195,7 +195,7 @@ function entropy(text: string): number {
 }
 
 /** Random through and through: long hex digits, or letters and digits in a mixture that no name has. */
-function isRandom(value: string): boolean {
+export function isRandom(value: string): boolean {
   if (value.length < 20 || !/^[\w+/=.~-]+$/.test(value) || !/[0-9]/.test(value) || !/[A-Za-z]/.test(value)) return false;
   const body = value.replace(/^[A-Za-z]{1,8}[_-](?:[A-Za-z]{1,8}[_-])?/, '');
   if (/^[0-9a-f]+$/i.test(body)) return body.length >= 24 && entropy(body.toLowerCase()) >= 3;

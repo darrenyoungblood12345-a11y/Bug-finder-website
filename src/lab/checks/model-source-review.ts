@@ -8,7 +8,7 @@ import type { SourceFile, SourceReviewer, SourceReviewInput } from '../ports.ts'
 import { hideLiterals, isHarmlessLiteral, linesInsideComments, literalsModeForFile, modeForFile, redactText, redactWindow, valueScrubber } from '../redact.ts';
 import type { Scrubber } from '../redact.ts';
 import { clipText, elapsedMs, EXPORT_IGNORE_NOTE, isExportIgnore, noVerdictResult, omittedCoverage, sourceCoverage } from './common.ts';
-import { copiesElsewhere, fingerprintWith, locateEarlier, normalizeSpace } from './earlier-lines.ts';
+import { copiesElsewhere, fingerprintWith, locateFindings, normalizeSpace } from './earlier-lines.ts';
 import type { SearchedFile, Spot } from './earlier-lines.ts';
 import { isSourceCodePath } from './cookie-flags-source.ts';
 import { linesInsideText } from './cookie-line.ts';
@@ -138,6 +138,8 @@ interface Asked {
   id: string;
   finding: EarlierFindingV1;
   spot: Spot;
+  /** Whether that is the only one of its lines that can still be there: an answer is about this line alone. */
+  only: boolean;
 }
 
 /** The part of the prompt that asks about them; '' when there are none. */
@@ -531,10 +533,10 @@ interface Reported {
  * one. `known` has the findings by the line they are about, and several problems can be in one line.
  * So a problem is a known one when the model says so, or when one title is the other or a part of it.
  * One with another title is taken for a known one in new words only if the model was asked about that
- * one and gave no answer (`unanswered`), and there are as many of those as could be meant: a finding
- * must not be lost to a new problem.
+ * one in this line and gave no answer (`unanswered`), and there are as many of those as could be meant:
+ * a finding must not be lost to a new problem.
  */
-function keysFor(reported: readonly Reported[], known: ReadonlyMap<string, readonly EarlierFindingV1[]>, unanswered: (finding: EarlierFindingV1) => boolean): string[] {
+function keysFor(reported: readonly Reported[], known: ReadonlyMap<string, readonly EarlierFindingV1[]>, unanswered: (finding: EarlierFindingV1, place: string) => boolean): string[] {
   const keys = new Map<Reported, string>();
   const used = new Set<string>();
   const adopt = (report: Reported, is: (finding: EarlierFindingV1) => boolean): void => {
@@ -543,12 +545,12 @@ function keysFor(reported: readonly Reported[], known: ReadonlyMap<string, reado
     keys.set(report, finding.key);
     used.add(finding.key);
   };
-  const mayBeMeant = (finding: EarlierFindingV1): boolean => unanswered(finding) && !used.has(finding.key);
   for (const report of reported) adopt(report, (finding) => finding.key === report.repeats);
   const isPart = (a: string, b: string): boolean => ` ${b.toLowerCase()} `.includes(` ${a.toLowerCase()} `);
   for (const report of reported) adopt(report, ({ title }) => title.toLowerCase() === report.observation.title.toLowerCase());
   for (const report of reported) adopt(report, ({ title }) => isPart(title, report.observation.title) || isPart(report.observation.title, title));
   for (const [place, findings] of known) {
+    const mayBeMeant = (finding: EarlierFindingV1): boolean => unanswered(finding, place) && !used.has(finding.key);
     const left = reported.filter((report) => report.place === place && !keys.has(report));
     if (left.length <= findings.filter(mayBeMeant).length) for (const report of left) adopt(report, mayBeMeant);
   }
@@ -662,15 +664,15 @@ export function createModelSourceReviewer(deps: { model: ModelClient; secret?: s
         }),
       );
       const fileLines = new Map(included.map((f) => [f.path, allFiles.get(f.path)!] as const));
-      const spots = await locateEarlier(input.earlier ?? [], searched, [...omittedPaths, ...unreadable], fingerprint, yieldToEventLoop);
+      const whereabouts = await locateFindings(input.earlier ?? [], searched, [...omittedPaths, ...unreadable], fingerprint, yieldToEventLoop);
       if (input.signal.aborted) return cancelled();
       // The questions get the room that the files leave.
       let system = SOURCE_REVIEW_SYSTEM_PROMPT;
       let questions: Asked[] = [];
       for (const finding of input.earlier ?? []) {
-        const spot = spots.get(finding.key);
+        const { spot, places, unknown } = whereabouts.get(finding.key)!;
         if (!spot || finding.resolved || !fileLines.has(spot.path)) continue;
-        const next = [...questions, { id: `E${questions.length + 1}`, finding, spot }];
+        const next = [...questions, { id: `E${questions.length + 1}`, finding, spot, only: places.length === 1 && !unknown }];
         const withQuestions = `${SOURCE_REVIEW_SYSTEM_PROMPT}\n${EARLIER_SYSTEM_PROMPT}`;
         if (next.length > Math.min(MAX_QUESTIONS, replyReserveTokens / 2 / TOKENS_PER_ANSWER) || model.estimateTokens(withQuestions) + model.estimateTokens(userText + earlierPrompt(next)) > budget) break;
         system = withQuestions;
@@ -778,16 +780,15 @@ export function createModelSourceReviewer(deps: { model: ModelClient; secret?: s
       const asked = new Map(questions.map((question) => [question.finding.key, { ...question, answer: answers.get(question.id) }] as const));
       const about = new Map<string, EarlierFindingV1[]>();
       for (const finding of input.earlier ?? []) {
-        const spot = spots.get(finding.key);
-        if (spot) about.set(placeOf(spot.path, spot.text), [...(about.get(placeOf(spot.path, spot.text)) ?? []), finding]);
+        for (const place of new Set(whereabouts.get(finding.key)!.places.map((spot) => placeOf(spot.path, spot.text)))) about.set(place, [...(about.get(place) ?? []), finding]);
       }
       const scrubKnown = hiddenAnywhere(fileLines);
-      // "Resolved" counts when it is known which line was asked about, and the code that is said to take care of it is in
-      // the source, and is not the flagged line as it was.
+      // "Resolved" counts when it is known which line was asked about, no other line of the finding can still be there, and
+      // the code that is said to take care of it is in the source, and is not the flagged line as it was.
       const resolved = new Map<string, string>();
-      for (const { finding, spot, answer } of asked.values()) {
+      for (const { finding, spot, only, answer } of asked.values()) {
         const said = normalizeSpace(answer?.reason ?? '');
-        if (!answer || !spot.sure || verdictOf(answer) !== 'resolved' || said === '') continue;
+        if (!answer || !spot.sure || !only || verdictOf(answer) !== 'resolved' || said === '') continue;
         const pointed = { path: answer.path ?? '', quote: answer.quote ?? '' };
         const code = claimLookup(pointed, fileLines) === null ? null : matchClaim(pointed, fileLines);
         if (!code || (!spot.changed && placeOfMatch(code) === placeOf(spot.path, spot.text))) continue;
@@ -809,7 +810,10 @@ export function createModelSourceReviewer(deps: { model: ModelClient; secret?: s
         const repeats = questions.find((question) => question.id === match.claim.id?.trim())?.finding.key ?? null;
         reported.push({ observation: buildObservation(match, recognizedBy(match)), place, lineId: fingerprint(place.slice(match.file.path.length + 1)), repeats });
       }
-      const keys = keysFor(reported, about, ({ key }) => asked.has(key) && !resolved.has(key) && verdictOf(asked.get(key)?.answer) !== 'applies');
+      const keys = keysFor(reported, about, ({ key }, place) => {
+        const question = asked.get(key);
+        return question !== undefined && placeOf(question.spot.path, question.spot.text) === place && !resolved.has(key) && verdictOf(question.answer) !== 'applies';
+      });
       const observations = reported.map(({ observation }, i): ObservationV1 => ({ key: keys[i]!, ...observation }));
       // What the model says still applies is a report as well, of a problem it was told the name of.
       for (const { finding, spot, answer } of asked.values()) {
@@ -834,9 +838,9 @@ export function createModelSourceReviewer(deps: { model: ModelClient; secret?: s
       const coverage = sourceCoverage([...left.paths, ...unreadable, ...droppedPaths, ...doubtful], left.indeterminate || truncated || unplaced || overCap > 0 || unchecked > 0);
       // What became of the findings it did not report. Of a file that the model was not given it says nothing.
       const states = (input.earlier ?? []).flatMap((finding): EarlierAnswerV1[] => {
-        const { key, path } = finding;
-        const spot = spots.get(key);
-        if (spot === undefined || droppedPaths.includes(spot?.path ?? path) || observations.some((o) => o.key === key)) return [];
+        const { key } = finding;
+        const { spot, goneFrom } = whereabouts.get(key)!;
+        if (spot === undefined || (spot ? [spot.path] : goneFrom).some((path) => droppedPaths.includes(path)) || observations.some((o) => o.key === key)) return [];
         const reason = resolved.get(key) ?? null;
         return [{ key, state: reason !== null ? 'resolved' : spot ? 'line_present' : 'line_gone', reason }];
       });

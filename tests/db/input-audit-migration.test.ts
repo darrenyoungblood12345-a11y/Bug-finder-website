@@ -8,6 +8,10 @@ import { MIGRATIONS } from '../../src/db/schema.ts';
 import { openStore } from '../../src/db/index.ts';
 import { reconcileCompletedRun } from '../../src/reviews/reconcile.ts';
 import { compareReports } from '../../src/reviews/compare.ts';
+import { INPUT_EVIDENCE_RULE } from '../../src/checks/input-evidence.ts';
+import { dispositionOf } from '../../src/reviews/disposition.ts';
+import { collectRunExport, runExportMarkdown } from '../../src/reviews/export.ts';
+import { WITHDRAWS_RESOLUTION } from '../../src/reviews/history.ts';
 
 // Actual version-11 files: migration and startup audit both run against persisted history.
 function legacy(setup: (db: Database.Database) => void, check: (store: Store) => void) {
@@ -31,7 +35,7 @@ function legacy(setup: (db: Database.Database) => void, check: (store: Store) =>
       if (i === 0) {
         // Simulate upgrading a database that already ran the previous audit.
         const priorAudit = new Database(path);
-        priorAudit.prepare("UPDATE audit_versions SET version = 1 WHERE name = 'input-resolution'").run();
+        priorAudit.prepare("UPDATE audit_versions SET version = ? WHERE name = 'input-resolution'").run(INPUT_EVIDENCE_RULE - 1);
         priorAudit.close();
       }
     }
@@ -364,4 +368,68 @@ it('withdraws a v3 claim if its ancestry is unknown', () => legacy(db => {
   const item = store.getFinding('u', 'f')!;
   expect(item.finding.status).toBe('verification_required');
   expect(item.events.filter(e => e.type === 'verification_withdrawn')).toHaveLength(1);
+}));
+
+/** A database of today's schema whose history the audit of `INPUT_EVIDENCE_RULE` 2 has been through already. Opened twice: the audit changes nothing the second time. */
+function audited(setup: (db: Database.Database) => void, check: (store: Store) => void) {
+  const dir = mkdtempSync(join(tmpdir(), 'input-audit-second-'));
+  const path = join(dir, 'audited.sqlite');
+  try {
+    openStore({ path }).close();
+    const db = new Database(path);
+    db.pragma('foreign_keys = ON');
+    db.exec(`INSERT INTO users (id, login, display_name, is_fixture, created_at) VALUES ('u', 'user', 'User', 1, '2026');
+      INSERT INTO projects (id, user_id, mode, repo_id, repo_full_name, default_branch, access_state, created_at) VALUES ('p', 'u', 'fixture', 1, 'x/y', 'main', 'ok', '2026');`);
+    setup(db);
+    db.prepare("UPDATE audit_versions SET version = 2 WHERE name = 'input-resolution'").run();
+    expect(db.pragma('foreign_key_check')).toEqual([]);
+    db.close();
+    const histories = [1, 2].map(() => {
+      const store = openStore({ path });
+      try {
+        check(store);
+        return store.getFinding('u', 'f')!.events;
+      } finally { store.close(); }
+    });
+    expect(histories[1]).toEqual(histories[0]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+/** Fixed by version 3 on 'fix', seen again on 'again'; `middle` is recorded in between. */
+function fixedAndReopened(db: Database.Database, key: string, middle: (db: Database.Database) => void = () => undefined) {
+  base(db); sample(db, 'fix', 'fixed', '3', 'satisfied');
+  run(db, 'again', 'c'.repeat(40), ['4']); sample(db, 'again', 'again', '4', 'violated');
+  for (const [from, to] of [['a', 'c'], ['b', 'c']]) db.prepare("INSERT INTO commit_relations VALUES ('p', ?, ?, 'ahead', '2026')").run(from!.repeat(40), to!.repeat(40));
+  finding(db, 'open', null);
+  db.prepare("UPDATE findings SET last_seen_run_id = 'again', last_seen_commit_sha = ? WHERE id = 'f'").run('c'.repeat(40));
+  const add = (id: string, runId: string, observation: string | null, type: string) => db.prepare("INSERT INTO finding_events (id, finding_id, project_id, run_id, observation_id, type, detail, created_at) VALUES (?, 'f', 'p', ?, ?, ?, 'original', '2026')").run(id, runId, observation, type);
+  add('opened', 'base', 'oproblem', 'opened');
+  add('old-event', 'fix', 'ofixed', 'verified_fixed');
+  middle(db);
+  add('reopened', 'again', 'oagain', 'reopened');
+  db.prepare('UPDATE observations SET key = ?').run(key);
+  db.prepare('UPDATE findings SET key = ?').run(key);
+}
+
+it('regression: withdraws a fix of a form field by version 3 that a reopening ended, also where the audit ran before', () => audited(db => fixedAndReopened(db, 'input:/notes:body'), store => {
+  const item = store.getFinding('u', 'f')!;
+  expect(item.finding).toMatchObject({ status: 'open', resolvedRunId: null });
+  expect(item.events.map(e => e.type)).toEqual(['opened', 'verified_fixed', 'reopened', 'verification_withdrawn']);
+  expect(item.events.at(-1)).toMatchObject({ runId: 'fix', detail: expect.stringContaining('Audit withdrawal of verification event old-event:') });
+  expect(dispositionOf(item, 'fix')).toMatchObject({ kind: 'not_settled' });
+  const markdown = runExportMarkdown(collectRunExport(store, 'u', 'fix', '2026-12-28T00:00:00.000Z')!, { baseUrl: 'https://example.org' });
+  expect(markdown).toContain('## Withdrawn verification history');
+  expect(markdown).not.toMatch(/verified fixed (?:then|by this run)/i);
+}));
+
+it('keeps what version 3 showed of the sign-in password before a reopening', () => audited(db => fixedAndReopened(db, 'sign-in-password'), store => {
+  const item = store.getFinding('u', 'f')!;
+  expect(item.events.map(e => e.type)).toEqual(['opened', 'verified_fixed', 'reopened']);
+  expect(dispositionOf(item, 'fix')).toMatchObject({ kind: 'settled_before' });
+}));
+
+it('does not withdraw a fix twice that was taken back when the findings were brought in line', () => audited(db => fixedAndReopened(db, 'input:/notes:body', inner => {
+  inner.prepare("INSERT INTO finding_events (id, finding_id, project_id, run_id, observation_id, type, detail, created_at) VALUES ('taken-back', 'f', 'p', 'fix', NULL, 'verification_withdrawn', ?, '2026')").run(`${WITHDRAWS_RESOLUTION}the evidence on record does not show it.`);
+}), store => {
+  expect(store.getFinding('u', 'f')!.events.map(e => e.id)).toEqual(['opened', 'old-event', 'taken-back', 'reopened']);
 }));

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { shownTargets } from '../../lab-probe/probe.mjs';
 import { inputLoggingResult, type InputLoggingInput, type InputProbeResult } from '../../src/lab/checks/input-logging.ts';
 import type { InputManifest } from '../../src/lab/checks/input-manifest.ts';
 import { submissionsFrom, writeTraffic, type Writing } from '../../src/lab/traffic.ts';
@@ -176,10 +177,16 @@ describe('input-logging result', () => {
   describe('when an answer does not show that the app took the entry', () => {
     const FORM: InputManifest = { signIn: null, inputs: [{ path: '/contact', label: 'Contact', fields: ['message'] }] };
     const DECLARED: InputManifest = { signIn: null, inputs: [{ ...FORM.inputs[0]!, accepted: { status: 303, location: '/thanks' } }] };
-    /** The result when the app answers the four entries with `answers`, the last one for all that are left. */
+    /**
+     * The result when the app answers the four entries with `answers`, the last one for all that are
+     * left. A `location` is given as the app sends it, and reaches the lab as the probe shows it.
+     */
     async function answering(answers: InputProbeResult['submissions'], manifest = FORM) {
       const plan = await planFor(manifest);
-      const probe = { ...allAccepted(0, null), submissions: plan.submissions.map((_, i) => answers[Math.min(i, answers.length - 1)]!) };
+      const submissions = plan.submissions.map((_, i) => answers[Math.min(i, answers.length - 1)]!);
+      const targets = submissions.flatMap(({ location }) => location ?? []);
+      const shown = shownTargets(targets, new Set(['contact']));
+      const probe = { ...allAccepted(0, null), submissions: submissions.map((answer) => (answer.location === undefined ? answer : { ...answer, location: shown.shift()! })) };
       const result = inputLoggingResult(input(plan, { probe }));
       expectValidResult(result);
       return result;
@@ -225,7 +232,7 @@ describe('input-logging result', () => {
 
     it('says that a star stands for an id when the app answered with a word there', async () => {
       const starred: InputManifest = { signIn: null, inputs: [{ ...FORM.inputs[0]!, accepted: { status: 303, location: '/notes/*' } }] };
-      const { reason } = await answering([{ status: 303, accepted: false, location: '/notes/new' }], starred);
+      const { reason } = await answering([{ status: 303, accepted: false, location: '/notes/new', wordForStar: true }], starred);
       expect(reason).toContain('with a redirect to /notes/new, but bugfinder.json declares "accepted": {"status":303,"location":"/notes/*"}. "*" stands for an id, not for a word such as "new".');
     });
 
@@ -241,15 +248,21 @@ describe('input-logging result', () => {
       expect(reason).not.toContain('[redacted]');
     });
 
-    it('puts a star, which works, where the redactor removes an id from the address', async () => {
-      const { reason } = await answering([{ status: 303, location: '/notes?session=1' }]);
-      expect(reason).toContain('with a redirect to /notes?session=[redacted]: add "accepted": {"status":303,"location":"/notes?session=*"} if that is');
+    it.each([
+      ['/notes?session=1', '/notes?session=1'],
+      ['/login?auth=failed', '/login?auth=failed'],
+      ['/n/8f14e45fceea167a', '/n/*'],
+    ])('names a line that can be copied for %s', async (location, line) => {
+      const { reason } = await answering([{ status: 303, location }]);
+      expect(reason).toContain(`with a redirect to ${line}: add "accepted": {"status":303,"location":"${line}"} if that is`);
+      expect(reason).not.toContain('[hidden]');
     });
 
-    it('says that a part is missing where the redactor removes a word from the address', async () => {
-      const { reason } = await answering([{ status: 303, location: '/login?auth=failed' }]);
-      expect(reason).toContain('{"status":303,"location":"/login?auth=[redacted]"}');
-      expect(reason).toContain('The lab removed what looks like a secret from that address: write it as the app sends it.');
+    it('regression: a private value in the address is not in the result, which says that a part is missing', async () => {
+      const { reason, ...rest } = await answering([{ status: 303, location: '/thanks/jane-doe?mail=jane.doe%40example.org' }]);
+      expect(reason).toContain('{"status":303,"location":"/thanks/[hidden]?mail=[hidden]"}');
+      expect(reason).toContain('"[hidden]" stands for a part of the address that the lab does not store, because it could be private: write it as the app sends it.');
+      expect(JSON.stringify([reason, rest])).not.toMatch(/jane|example\.org/i);
     });
 
     it('regression: names only whole lines, and says how many inputs need one too', async () => {
@@ -279,8 +292,8 @@ describe('input-logging result', () => {
 
     it('removes a secret and a marker from the address it names', async () => {
       const secret = 'q8Zr2LmN5tVx7Yb3Kd9Wf1Hs4Gj6Pc0A';
-      const { reason } = await answering([{ status: 303, location: `/done?access_token=${secret}&q=bfm-0123456789abcdef` }]);
-      expect(reason).toContain('/done?access_token=');
+      const { reason } = await answering([{ status: 303, location: `/done?token=${secret}&q=bfm-0123456789abcdef` }]);
+      expect(reason).toContain('/done?token=');
       expect(reason).not.toContain(secret);
       expect(reason).not.toContain('0123456789abcdef');
     });

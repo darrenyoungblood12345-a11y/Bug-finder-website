@@ -182,7 +182,7 @@ function commitQuery(query: unknown): ReviewSelection | null {
 
 /** What the newest commit has over the last review. A count that cannot be had is left out: the page is not worth less for it. */
 async function sinceLastReview(services: Services, user: User, project: Project, repo: RepoRef, newest: CommitInfo | undefined): Promise<SinceReviewWithDistance | null> {
-  const since = sinceReview(services.store.listRuns(user.id, project.id, { limit: RUNS_SCANNED_FOR_LAST_REVIEW }), newest);
+  const since = sinceReview(services.store.listRuns(user.id, project.id, { limit: RUNS_SCANNED_FOR_LAST_REVIEW }), newest, (runIds) => services.store.listRunOutcomes(user.id, runIds));
   if (since === null) return null;
   if (since.reviewed) return { ...since, distance: null };
   try {
@@ -234,7 +234,7 @@ async function projectView(services: Services, user: User, stored: Project, mess
   const page = services.store.listRunsPage(user.id, project.id, { before: runsBefore });
   const active = services.reviews.activeReviews(user.id);
   const { latestRun, latestFinished } = reviewStanding(services.store, user.id, project.id);
-  const shown = [...page.runs, latestRun, since?.onNewest[0]].filter((run) => run !== null && run !== undefined);
+  const shown = [...page.runs, latestRun].filter((run) => run !== null);
   return {
     project,
     lab,
@@ -520,6 +520,12 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
       const commitSha = formField(request.body, 'commitSha');
       if (typeof commitSha !== 'string' || !SHA_PATTERN.test(commitSha)) throw new ValidationError('Choose a commit from the list.');
       selection.commitSha = commitSha;
+      // Which boxes start ticked depends on the commit. Those of another one are not a choice for this one.
+      const shownFor = formField(request.body, 'checksFor');
+      if (typeof shownFor === 'string' && SHA_PATTERN.test(shownFor) && shownFor !== commitSha) {
+        const text = `No review was started: you chose commit ${shortSha(commitSha)}, and the checks you were shown were for commit ${shortSha(shownFor)}. Below are the ones for ${shortSha(commitSha)}. Look at which are ticked, then start the review.`;
+        return sendProjectPage(services, request, reply, user, project.id, { kind: 'warning', text }, 409, undefined, selection);
+      }
       const checks = parseCheckRefs(formField(request.body, 'checks'));
       selection.checks = checks.map((c) => `${c.id}@${c.version}`);
       const requestToken = formField(request.body, 'requestToken');

@@ -1,7 +1,9 @@
 import { CHECK_CATALOG } from '../checks/catalog.ts';
-import type { CatalogEntry, CommitDistance, CommitInfo } from '../core/ports.ts';
+import type { CatalogEntry, CommitDistance, CommitInfo, RunOutcome } from '../core/ports.ts';
 import type { Run } from '../core/types.ts';
 import { isCancelling } from './cancelled.ts';
+import { countStandings, standingsOf } from './verdicts.ts';
+import type { VerdictCount } from './verdicts.ts';
 
 /** How many of a project's newest runs are looked through for the last review. */
 export const RUNS_SCANNED_FOR_LAST_REVIEW = 200;
@@ -17,8 +19,14 @@ export interface SinceReview {
   partialSince: boolean;
   /** The runs of the newest commit that did not fail and are not being cancelled, newest first. */
   onNewest: Run[];
-  /** Whether those runs had every one of these checks. */
+  /** Whether those runs were asked for every check of the last review. */
   reviewed: boolean;
+  /** Whether a check that those runs were asked for has no verdict yet, and one of them that has it is not finished. */
+  pending: boolean;
+  /** How many of the checks that those runs were asked for gave a verdict, all of the runs together. */
+  verdicts: VerdictCount;
+  /** The checks that gave none in any of those runs, in the versions that can be selected now. */
+  silent: CatalogEntry[];
 }
 
 function checkIds(runs: Run[]): Set<string> {
@@ -42,22 +50,30 @@ function lastReviewOf(runs: Run[]): Run | null {
   return last;
 }
 
-/** Null when there is nothing to compare: no commit, or no review that did not fail. `runs`: newest first. */
-export function sinceReview(runs: Run[], newest: CommitInfo | undefined): SinceReview | null {
+/**
+ * Null when there is nothing to compare: no commit, or no review that did not fail. `runs`: newest
+ * first. `outcomesOf`: the stored outcomes of these runs' checks, by run id.
+ */
+export function sinceReview(runs: Run[], newest: CommitInfo | undefined, outcomesOf: (runIds: string[]) => ReadonlyMap<string, readonly RunOutcome[]>): SinceReview | null {
   // A failed run looked at nothing that counts, and one that is being cancelled will not.
   const usable = runs.filter((run) => run.state !== 'failed' && !isCancelling(run));
   const review = lastReviewOf(usable);
   if (review === null || newest === undefined) return null;
   const ids = checkIds([review]);
   const onNewest = usable.filter((run) => run.commitSha === newest.sha);
-  const seen = checkIds(onNewest);
+  // Every check that was asked for on the newest commit, not only those of the last review: one that
+  // gave no verdict in an earlier review of that commit still has none.
+  const standings = standingsOf(onNewest, outcomesOf(onNewest.filter((run) => run.state === 'complete').map((run) => run.id)));
   return {
     newest,
     review,
     checks: CHECK_CATALOG.filter((entry) => ids.has(entry.ref.id)),
     partialSince: review !== usable[0],
     onNewest,
-    reviewed: [...ids].every((id) => seen.has(id)),
+    reviewed: [...ids].every((id) => standings.has(id)),
+    pending: [...standings.values()].includes('pending'),
+    verdicts: countStandings(standings),
+    silent: CHECK_CATALOG.filter(({ ref }) => ['none', 'unreliable'].includes(standings.get(ref.id) ?? '')),
   };
 }
 
