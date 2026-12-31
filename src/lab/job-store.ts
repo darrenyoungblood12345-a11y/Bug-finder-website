@@ -14,6 +14,7 @@ import {
 } from './contract.ts';
 import type { CheckResultV1, JobFailureInfo, JobProgress, JobRequestV1, JobState, ModelUsageV1 } from './contract.ts';
 import { isId } from '../core/ids.ts';
+import { syncDirectory } from '../core/sync-directory.ts';
 
 /** Everything the lab keeps about one job. `seq` orders jobs by acceptance. */
 export interface StoredJob {
@@ -190,33 +191,6 @@ export class UncertainWriteError extends Error {
   constructor(message: string, options?: { cause?: unknown }) {
     super(message, options);
     this.name = 'UncertainWriteError';
-  }
-}
-
-/** Errors from fsync on a directory that mean the file system cannot sync directories at all. */
-const DIRECTORY_SYNC_UNSUPPORTED = new Set(['EINVAL', 'ENOTSUP', 'EOPNOTSUPP']);
-
-/**
- * Makes a rename in `dir` durable. Returns false when this platform or file system cannot sync
- * a directory at all (Windows cannot open one; some file systems refuse fsync on one): the
- * file itself was fsynced, which is all such a platform offers. Any other failure is a real
- * I/O error and is thrown.
- */
-function syncDirectory(dir: string): boolean {
-  if (process.platform === 'win32') return false;
-  const fd = fs.openSync(dir, 'r');
-  try {
-    fs.fsyncSync(fd);
-    return true;
-  } catch (err) {
-    if (DIRECTORY_SYNC_UNSUPPORTED.has((err as NodeJS.ErrnoException).code ?? '')) return false;
-    throw err;
-  } finally {
-    try {
-      fs.closeSync(fd);
-    } catch {
-      // The sync result above is what matters.
-    }
   }
 }
 
