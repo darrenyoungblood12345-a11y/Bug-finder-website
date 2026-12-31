@@ -442,6 +442,112 @@ describe('a finding that was flagged on more than one line', () => {
   });
 });
 
+describe('two findings whose lines read the same', () => {
+  const LINE = 'exec(req.query.command)';
+  const at = (path: string, title: string) => claim({ path, line: 1, quote: LINE, title, category: 'command-injection' });
+  const CLEAN = { 'other.js': 'start();' };
+  type Site = ReturnType<typeof site>;
+  const statusOf = (s: Site, title: string) => s.findings().find((f) => f.title === title)!.status;
+  const answers = (s: Site, runId: string) =>
+    Object.fromEntries((s.w.store.getRunReportUnscoped(runId)!.checks[0]!.coverage?.earlier ?? []).map(({ key, state }) => [s.findings().find((f) => f.key === key)!.title, state]));
+
+  /** A was in archive/task.js and moved to service/work.js; B is in old/task.js. */
+  async function twoMoved() {
+    const s = site();
+    await s.run(C1, { 'archive/task.js': LINE, 'old/task.js': LINE }, { findings: [at('archive/task.js', 'A'), at('old/task.js', 'B')] });
+    await s.run(C2, { 'service/work.js': LINE, 'old/task.js': LINE }, { findings: [at('service/work.js', 'A'), at('old/task.js', 'B')] });
+    expect(s.findings()).toHaveLength(2);
+    return s;
+  }
+
+  it('regression: the place where one was before does not hide that the other one was moved there', async () => {
+    const s = await twoMoved();
+    // A was fixed, and B was moved to where A was once. Nothing but the text of the line tells them apart.
+    const run = await s.run(C3, { 'archive/task.js': LINE, ...CLEAN }, { findings: [] });
+    expect(answers(s, run.id)).toEqual({ A: 'line_present', B: 'line_present' });
+    expect([statusOf(s, 'A'), statusOf(s, 'B')]).toEqual(['open', 'open']);
+
+    // Nor does another review of the same code.
+    await s.run(C3, { 'archive/task.js': LINE, ...CLEAN }, { findings: [] });
+    expect([statusOf(s, 'A'), statusOf(s, 'B')]).toEqual(['open', 'open']);
+    await s.run(C3, CLEAN, { findings: [] });
+    expect([statusOf(s, 'A'), statusOf(s, 'B')]).toEqual(['no_longer_flagged', 'no_longer_flagged']);
+  });
+
+  it('regression: nor does it when the model names one of the two there', async () => {
+    const s = await twoMoved();
+    for (const findings of [[at('archive/task.js', 'A')], []]) {
+      await s.run(C3, { 'archive/task.js': LINE, ...CLEAN }, { findings });
+      expect([statusOf(s, 'A'), statusOf(s, 'B')]).toEqual(['open', 'open']);
+    }
+  });
+
+  it('are closed one by one when each one is where it was', async () => {
+    const s = await twoMoved();
+    await s.run(C3, { 'service/work.js': LINE, 'old/task.js': 'fixed();' }, { findings: [] });
+    expect([statusOf(s, 'A'), statusOf(s, 'B')]).toEqual(['open', 'no_longer_flagged']);
+
+    const other = await twoMoved();
+    await other.run(C3, { 'service/work.js': 'fixed();', 'old/task.js': LINE }, { findings: [] });
+    expect([statusOf(other, 'A'), statusOf(other, 'B')]).toEqual(['no_longer_flagged', 'open']);
+  });
+
+  it('are both open when one line is left in a new file, until that one is gone as well', async () => {
+    const s = site();
+    await s.run(C1, { 'a/one.js': LINE, 'b/two.js': LINE }, { findings: [at('a/one.js', 'A'), at('b/two.js', 'B')] });
+    // The model names it, and so it is one of the two findings; it can be the other one just as well.
+    await s.run(C2, { 'lib/three.js': LINE }, { findings: [at('lib/three.js', 'A')] });
+    expect([statusOf(s, 'A'), statusOf(s, 'B')]).toEqual(['open', 'open']);
+    await s.run(C3, { 'lib/three.js': LINE, ...CLEAN }, { findings: [] });
+    expect([statusOf(s, 'A'), statusOf(s, 'B')]).toEqual(['open', 'open']);
+    await s.run(C3, CLEAN, { findings: [] });
+    expect([statusOf(s, 'A'), statusOf(s, 'B')]).toEqual(['no_longer_flagged', 'no_longer_flagged']);
+  });
+
+  it('are told apart by the name of the file that was moved', async () => {
+    const s = site();
+    await s.run(C1, { 'a/one.js': LINE, 'b/two.js': LINE }, { findings: [at('a/one.js', 'A'), at('b/two.js', 'B')] });
+    await s.run(C2, { 'lib/one.js': LINE, 'lib/two.js': 'fixed();' }, { findings: [] });
+    expect([statusOf(s, 'A'), statusOf(s, 'B')]).toEqual(['open', 'no_longer_flagged']);
+    await s.run(C3, { 'lib/one.js': LINE, 'lib/two.js': 'fixed();' }, { findings: [at('lib/one.js', 'A')] });
+    expect([statusOf(s, 'A'), statusOf(s, 'B')]).toEqual(['open', 'no_longer_flagged']);
+  });
+
+  it.each([['the model named the other one there', [at('archive/task.js', 'A')]], ['the model named none', []]])('are asked to be verified again when an earlier version closed one on the place of the other, and %s', async (_name, named) => {
+    const s = await twoMoved();
+    const wrong = await s.run(C3, { 'archive/task.js': LINE }, { findings: named });
+    const keyB = s.findings().find((f) => f.title === 'B')!.key;
+    // What an earlier version of the website asked, what one of the lab said, and what became of it.
+    const { earlier_findings: asked = [], ...request } = s.w.store.getRunLabRequest(wrong.id)!;
+    s.w.store.setRunLabRequest(wrong.id, { ...request, earlier_findings: asked.map(({ other_lines, ...entry }) => (entry.key === keyB || !other_lines ? entry : { ...entry, other_lines })) });
+    const report = s.w.store.getRunReportUnscoped(wrong.id)!.checks[0]!;
+    const earlier = report.coverage!.earlier!.map((answer) => (answer.key === keyB ? { ...answer, state: 'line_gone' as const } : answer));
+    s.w.store.saveRunResults(wrong.id, [{
+      check: MODEL, kind: 'source_review', outcome: report.outcome, summary: report.summary, reason: report.reason, duration_ms: 1,
+      coverage: { ...report.coverage!, earlier },
+      observations: report.observations.map((o) => ({ key: o.key, title: o.title, status: o.status, severity: o.severity, expected: o.expected, observed: o.observed, location: o.location, remediation: o.remediation, evidence: o.evidence.map(({ type, summary, data, redactions }) => ({ type, summary, data, redactions })) })),
+    }]);
+    const finding = s.findings().find((f) => f.key === keyB)!;
+    s.w.store.updateFinding(finding.id, { status: 'no_longer_flagged', resolvedRunId: wrong.id });
+    s.w.store.addFindingEvent({ findingId: finding.id, projectId: s.w.shop.id, runId: wrong.id, observationId: null, type: 'no_longer_flagged', detail: 'closed by an earlier version' });
+    s.w.store.markFindingsSettled(s.w.shop.id, 4);
+    s.reviews.settleFindings!();
+
+    expect([statusOf(s, 'A'), statusOf(s, 'B')]).toEqual(['open', 'verification_required']);
+    expect(s.last(finding).detail).toContain('a line that reads the same was flagged in archive/task.js for another finding, and nothing shows whether it was moved there from old/task.js');
+
+    const compared = s.reviews.compareRuns(s.w.alex.id, finding.lastSeenRunId, wrong.id)!.checks[0]!.observations.find(({ key }) => key === keyB);
+    expect(compared).toMatchObject({ change: 'not_evaluated', explanation: expect.stringContaining('nothing shows whether it was moved there from old/task.js') });
+
+    // The next review looks for it there too.
+    await s.run(C3, { 'archive/task.js': LINE }, { findings: [] });
+    expect(s.requests.at(-1)!.earlier_findings!.find(({ key }) => key === keyB)).toMatchObject({ path: 'old/task.js', other_lines: [{ path: 'archive/task.js' }] });
+    expect(statusOf(s, 'B')).toBe('verification_required');
+    await s.run(C3, CLEAN, { findings: [] });
+    expect(statusOf(s, 'B')).toBe('no_longer_flagged');
+  });
+});
+
 describe('"Check the fix" of a finding of the model source review', () => {
   const many = Array.from({ length: 225 }, (_, i) => `run(input[${1000 + i}], "unsafe")`);
 

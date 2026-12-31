@@ -1,5 +1,5 @@
 import { createHmac } from 'node:crypto';
-import type { EarlierFindingV1 } from '../contract.ts';
+import type { EarlierFindingV1, FlaggedLineV1 } from '../contract.ts';
 
 /**
  * Finds the lines that earlier model source reviews flagged in the source as it is now. The model
@@ -108,6 +108,14 @@ export function copiesElsewhere(files: ReadonlyMap<string, SearchedFile>, path: 
   return count;
 }
 
+/** A line to look for. */
+export interface EarlierLine extends EarlierFindingV1 {
+  /** Present when it is not the line that the finding was last flagged on, but one that it was on before, or may be on. */
+  former?: true;
+  /** Present when a former line reads like the last one: wherever that went, the last one is looked for. This one counts only where it stood. */
+  onlyThere?: true;
+}
+
 /**
  * Where the flagged line of each finding is now, by the finding's key: null when it is nowhere any
  * more, and no entry when its file is in the source and could not be read (`leftOut`).
@@ -117,9 +125,14 @@ export function copiesElsewhere(files: ReadonlyMap<string, SearchedFile>, path: 
  * then; and when only the secret in it is another one. Findings from before lines had a fingerprint,
  * or from under another key, go by their excerpt. That does not tell what was hidden or how many
  * copies there were, so when in doubt their line is still there.
+ *
+ * Lines of several findings can read the same. A copy is known to be another finding's only when that
+ * one is unresolved and was last flagged right there, or when only its file has the name of the file
+ * the copy is in. Any other copy can be either one's, so it is a place for both: that one of them is
+ * taken to be there does not show that the line of the other one is gone.
  */
 export async function locateEarlier(
-  findings: readonly EarlierFindingV1[],
+  findings: readonly EarlierLine[],
   files: ReadonlyMap<string, SearchedFile>,
   leftOut: readonly string[],
   fingerprint: Fingerprint,
@@ -170,11 +183,14 @@ export async function locateEarlier(
   const taken = new Map<string, string>();
   const lineOf = (finding: EarlierFindingV1): string => `${finding.path}\n${finding.excerpt}`;
   const placeOf = (spot: Spot): string => `${spot.path}\n${spot.text}`;
-  const isFree = (finding: EarlierFindingV1, spot: Spot): boolean => (taken.get(placeOf(spot)) ?? lineOf(finding)) === lineOf(finding);
-  const settle = (finding: EarlierFindingV1, spot: Spot): void => {
-    taken.set(placeOf(spot), lineOf(finding));
+  const isFree = (finding: EarlierFindingV1, spot: Spot, by: ReadonlyMap<string, string> = taken): boolean => (by.get(placeOf(spot)) ?? lineOf(finding)) === lineOf(finding);
+  /** Where a finding was before, or one that is resolved, says nothing of whose line stands there now. */
+  const canTake = ({ former, resolved }: EarlierLine): boolean => !former && !resolved;
+  const settle = (finding: EarlierLine, spot: Spot): void => {
+    if (canTake(finding)) taken.set(placeOf(spot), lineOf(finding));
     spots.set(finding.key, spot);
   };
+  const isLeftOut = (path: string): boolean => leftOut.some((left) => path === left || path.startsWith(`${left}/`));
 
   const patterns = new Map(findings.map((finding) => [finding.key, excerptPattern(finding.excerpt)] as const));
   for (const finding of findings) {
@@ -183,39 +199,59 @@ export async function locateEarlier(
     const spot = inOwnFile(finding, pattern, isFlagged(finding, pattern));
     if (spot) settle(finding, spot);
   }
+  /** What is known to be another finding's, before anything that was moved is looked for. */
+  const standing = new Map(taken);
+  /** By fingerprint: the places where a finding was last flagged and that do not have the line any more. */
+  const left = new Map<string, Set<string>>();
+  for (const finding of findings) {
+    if (!canTake(finding) || !hasPrint(finding) || spots.has(finding.key) || isLeftOut(finding.path)) continue;
+    left.set(finding.line_id!, (left.get(finding.line_id!) ?? new Set()).add(`${finding.line} ${finding.path}`));
+  }
+  /** How many copies of the line there would be in other files if it had not been moved to one: those there were, without the ones that are known to be gone. */
+  const copiesExpected = (finding: EarlierLine): number =>
+    (finding.copies ?? 0) - [...(left.get(finding.line_id!) ?? [])].filter((place) => place.slice(place.indexOf(' ') + 1) !== finding.path).length;
 
   /** Settles on the line of its own file that differs from the flagged one only in the secret, if there is one. */
-  const settleOnOtherSecret = (finding: EarlierFindingV1): void => {
+  const settleOnOtherSecret = (finding: EarlierLine): void => {
     if (!hasPrint(finding) || !finding.secret) return;
     const pattern = patterns.get(finding.key)!;
     const spot = inOwnFile(finding, pattern, (own, line) => fits(pattern, finding.excerpt, own, line) && !onlyReferences(pattern, textAt(own, line)) && isFree(finding, spotAt(finding, pattern, own, line)));
     if (spot) settle(finding, spot);
   };
 
-  const moved: Array<{ finding: EarlierFindingV1; copies: Spot[] }> = [];
+  const moved: Array<{ finding: EarlierLine; copies: Spot[] }> = [];
   for (const finding of findings) {
     const { key, path } = finding;
-    if (spots.has(key) || leftOut.some((left) => path === left || path.startsWith(`${left}/`))) continue;
+    if (spots.has(key) || isLeftOut(path)) continue;
     spots.set(key, null);
     if (finding.resolved) continue;
     await pause();
     const pattern = patterns.get(key)!;
     const gone = !files.has(path);
     // An excerpt with something hidden in it fits examples of a settings file as well, so it is only followed when its file is gone.
-    const copies = hasPrint(finding) || !pattern.hasMarks || (gone && pattern.telling) ? inOtherFiles(finding, pattern) : [];
-    if (copies.length > (gone || !hasPrint(finding) ? 0 : finding.copies ?? 0)) moved.push({ finding, copies });
+    const copies = !finding.onlyThere && (hasPrint(finding) || !pattern.hasMarks || (gone && pattern.telling)) ? inOtherFiles(finding, pattern) : [];
+    if (copies.length > (gone || !hasPrint(finding) ? 0 : Math.max(0, copiesExpected(finding)))) moved.push({ finding, copies });
     else settleOnOtherSecret(finding);
   }
   // Files that kept their name first, so that two that were moved together are not mixed up.
   const nameOf = (path: string): string => path.split('/').at(-1) ?? path;
+  const isNamesake = (finding: EarlierLine, spot: Spot): boolean => nameOf(spot.path) === nameOf(finding.path);
+  const takenByName = new Set<string>();
   for (const sameName of [true, false]) {
     for (const { finding, copies } of moved) {
-      const free = spots.get(finding.key) ? [] : copies.filter((spot) => isFree(finding, spot) && (!sameName || nameOf(spot.path) === nameOf(finding.path)));
-      if (free[0]) settle(finding, { ...free[0], sure: free.length === 1 });
+      const free = spots.get(finding.key) ? [] : copies.filter((spot) => isFree(finding, spot) && (!sameName || isNamesake(finding, spot)));
+      if (!free[0]) continue;
+      settle(finding, { ...free[0], sure: free.length === 1 });
+      if (sameName && canTake(finding)) takenByName.add(placeOf(free[0]));
     }
   }
   // The copies elsewhere were other findings' lines, so it was not moved.
   for (const { finding } of moved) if (!spots.get(finding.key)) settleOnOtherSecret(finding);
+  // Unless nothing tells whose line a copy is: another one that was moved may have got what is this one's.
+  for (const { finding, copies } of moved) {
+    const either = spots.get(finding.key) ? [] : copies.filter((spot) => isFree(finding, spot, standing) && (isNamesake(finding, spot) || !takenByName.has(placeOf(spot))));
+    if (either[0]) spots.set(finding.key, { ...either[0], sure: either.length === 1 });
+  }
   return spots;
 }
 
@@ -231,6 +267,11 @@ export interface Whereabouts {
   unknown: boolean;
 }
 
+/** Whether two lines read the same, as far as both are on record in the same way. */
+function readsLike(a: FlaggedLineV1, b: FlaggedLineV1): boolean {
+  return a.line_id === undefined && b.line_id === undefined ? a.excerpt === b.excerpt : a.line_id === b.line_id;
+}
+
 /** `locateEarlier` for findings that name `other_lines` as well: a finding is only gone when all of its lines are. */
 export async function locateFindings(
   findings: readonly EarlierFindingV1[],
@@ -242,7 +283,7 @@ export async function locateFindings(
   // Each line is looked for on its own. A key of the contract has no line break in it, so these cannot be mistaken for one.
   const lineKey = (key: string, n: number): string => (n === 0 ? key : `${key}\n${n}`);
   const others = findings.flatMap(({ other_lines = [], ...finding }) =>
-    other_lines.map((line, i): EarlierFindingV1 => ({ key: lineKey(finding.key, i + 1), title: finding.title, severity: finding.severity, ...line })));
+    other_lines.map((line, i): EarlierLine => ({ key: lineKey(finding.key, i + 1), title: finding.title, severity: finding.severity, ...line, former: true, ...(readsLike(line, finding) ? { onlyThere: true } : {}) })));
   const spots = await locateEarlier([...findings, ...others], files, leftOut, fingerprint, pause);
   return new Map(findings.map((finding) => {
     const lines = [finding, ...(finding.other_lines ?? [])].map(({ path }, n) => ({ path, spot: spots.get(lineKey(finding.key, n)) }));

@@ -36,7 +36,7 @@ import { SEEN_EVENTS } from './history.ts';
  * The version of this rule. Raise it whenever a change here can give a stored finding another
  * status, resolving run or resolving event: every project is then settled again when the site starts.
  */
-export const FINDING_RULE = 4;
+export const FINDING_RULE = 5;
 
 /** One stored result of a requested check, with its observation of one item (if any). */
 export interface Sample {
@@ -49,6 +49,15 @@ export interface Sample {
   asked?(): readonly FlaggedLineV1[];
   /** Everything that the result reports as a problem. */
   reported?(): readonly ItemObservation[];
+  /** The lines of other findings that may be the one of this item, as far as reviews had told up to this result. */
+  lookalikes?(): readonly Lookalike[];
+}
+
+/** A line that was flagged for another finding and may be the one of the finding in question: see `lookalikes` in evidenceReader. */
+export interface Lookalike {
+  /** The key of the finding that it was flagged for. */
+  of: string;
+  line: FlaggedLineV1;
 }
 
 export function isProblemObservation<T extends { status: string }>(o: T | null | undefined): o is T {
@@ -194,11 +203,18 @@ export function sameLine(a: FlaggedLineV1, b: FlaggedLineV1): boolean {
   return a.line_id !== undefined && madeWith(a.line_id) === madeWith(b.line_id) ? a.line_id === b.line_id : a.excerpt === b.excerpt;
 }
 
+/** Whether two lines read the same, whatever file they are in. */
+function readsLike(a: FlaggedLineV1, b: FlaggedLineV1): boolean {
+  return sameLine({ ...a, path: b.path }, b);
+}
+
 /** Why a result that did not report an item is no answer about one of the problems seen under its key. */
 export interface Doubt {
   problem: Sample;
   /** A clause for a sentence. */
   why: string;
+  /** Set when it is about a line that was flagged for another finding. */
+  lookalike?: true;
 }
 
 /**
@@ -216,7 +232,8 @@ export function doubtAbout(by: Sample, problems: readonly Sample[], relation: Re
  * What a model source review says of a finding, it says of the lines that its request named. The
  * finding can have been seen on another line since, by a review that was still running then: that
  * line may be there all the same. A line that was not named is answered for only when it is an earlier
- * place of one that was: seen before it, on a commit that is behind.
+ * place of one that was: seen before it, on a commit that is behind. And its line may be the one that
+ * another finding was seen on since: that it is gone counts only when it was looked for there too.
  */
 function doubtAboutLine(by: Sample, problems: readonly Sample[], relation: Relation): Doubt | null {
   if (!settledByModelReview(by.result, by.key)) return null;
@@ -232,15 +249,24 @@ function doubtAboutLine(by: Sample, problems: readonly Sample[], relation: Relat
     return is;
   };
   const others = problems.filter((problem) => !isAsked(problem));
-  if (others.length === 0) return null;
+  if (others.length === 0) return doubtAboutLookalike(by, problems, asked);
   const named = problems.filter(isAsked);
   const isFollowedBy = (problem: Sample, later: Sample): boolean =>
     byCreation(problem, later) < 0 && ['ahead', 'identical'].includes(relation(problem.run.commitSha, later.run.commitSha));
   const problem = others.find((other) => !named.some((later) => isFollowedBy(other, later)));
-  if (!problem) return null;
+  if (!problem) return doubtAboutLookalike(by, problems, asked);
   const line = flaggedLineOf(problem.observation);
   const where = line === null ? '' : ` (${line.path}, line ${line.line})`;
   return { problem, why: `it was asked about another line than the one that was flagged on commit ${problem.run.commitSha.slice(0, 7)}${where}, so it does not say whether that one is gone` };
+}
+
+function doubtAboutLookalike(by: Sample, problems: readonly Sample[], asked: readonly FlaggedLineV1[]): Doubt | null {
+  const problem = problems.at(-1);
+  // "Resolved" is said of a line that was found.
+  if (!problem || earlierAnswer(by.result, by.key)?.state !== 'line_gone') return null;
+  const missed = (by.lookalikes?.() ?? []).find(({ of, line }) => !asked.some((other) => sameLine(line, other)) && earlierAnswer(by.result, of)?.state !== 'line_gone');
+  if (!missed) return null;
+  return { problem, why: `a line that reads the same was flagged in ${missed.line.path} for another finding, and nothing shows whether it was moved there from ${problem.observation?.path ?? 'its file'}`, lookalike: true };
 }
 
 /** Of several secrets in a file that only their order tells apart, it is not known which one is gone. */
@@ -390,6 +416,7 @@ export function evidenceReader(store: Store, projectId: string, current: Pick<Ru
   const observations = new Map<string, Map<string, Map<string, ItemObservation>>>();
   const problems = new Map<string, Map<string, ItemObservation[]>>();
   const asked = new Map<string, Map<string, FlaggedLineV1[]>>();
+  const trails = new Map<string, ReturnType<typeof trailsIn>>();
 
   function resultsOf(checkId: string): StoredCheckResult[] {
     let list = results.get(checkId);
@@ -447,9 +474,79 @@ export function evidenceReader(store: Store, projectId: string, current: Pick<Ru
     return byFinding;
   }
 
+  /**
+   * Where reviews flagged each finding of this check, oldest first, by the place of the result among
+   * all of the check; null for a result that said that its line was gone. And the findings by what
+   * their lines read.
+   */
+  function trailsIn(checkId: string) {
+    const placeOf = new Map(resultsOf(checkId).map(({ result }, at) => [result.id, at] as const));
+    const byKey = new Map<string, Array<{ at: number; line: FlaggedLineV1 | null }>>();
+    const byText = new Map<string, Set<string>>();
+    const add = (key: string, at: number, line: FlaggedLineV1 | null): void => {
+      const trail = byKey.get(key);
+      if (trail) trail.push({ at, line });
+      else byKey.set(key, [{ at, line }]);
+      for (const text of line === null ? [] : textsOf(line)) byText.set(text, (byText.get(text) ?? new Set()).add(key));
+    };
+    for (const [key, items] of observationsOf(checkId)) {
+      for (const [id, o] of items) {
+        const at = placeOf.get(id);
+        const line = isProblemObservation(o) ? flaggedLineOf(o) : null;
+        if (at !== undefined && line !== null && hasVerdict(resultsOf(checkId)[at]!.result)) add(key, at, line);
+      }
+    }
+    for (const [at, { result }] of resultsOf(checkId).entries()) {
+      for (const { key, state } of result.coverage?.earlier ?? []) if (state === 'line_gone') add(key, at, null);
+    }
+    for (const trail of byKey.values()) trail.sort((a, b) => a.at - b.at);
+    /** Whether a line of the finding reads like one of another finding: for most none does. */
+    const hasTwin = (key: string): boolean => byKey.get(key)!.some(({ line }) => line !== null && textsOf(line).some((text) => byText.get(text)!.size > 1));
+    const twins = new Set([...byKey.keys()].filter(hasTwin));
+    return { placeOf, byKey, byText, twins };
+  }
+
+  const textsOf = ({ line_id, excerpt }: FlaggedLineV1): string[] => [`excerpt ${excerpt}`, ...(line_id === undefined ? [] : [`id ${line_id}`])];
+
+  /**
+   * The lines of other findings that may be the one of the finding `key`. When a line that reads like
+   * its own is flagged for another finding, at a place where that one was not when `key` was last
+   * seen, then either of the two can have been moved there: nothing but the text of the line tells
+   * them apart. The file can, when it kept its name and only the other finding was in one of that
+   * name. `until`: the result up to which reviews count.
+   */
+  function lookalikesOf(checkId: string, key: string, until: string | null = null): Lookalike[] {
+    let all = trails.get(checkId);
+    if (!all) trails.set(checkId, (all = trailsIn(checkId)));
+    const { placeOf, byKey, byText, twins } = all;
+    if (!twins.has(key)) return [];
+    const end = until === null ? Infinity : (placeOf.get(until) ?? -1);
+    const trailOf = (of: string) => (byKey.get(of) ?? []).filter(({ at }) => at <= end);
+    const own = trailOf(key).flatMap(({ at, line }) => (line === null ? [] : [{ at, line }]));
+    const last = own.at(-1);
+    if (!last) return [];
+    const nameOf = (path: string): string => path.split('/').at(-1)!;
+    const found: Lookalike[] = [];
+    for (const of of new Set(textsOf(last.line).flatMap((text) => [...(byText.get(text) ?? [])]))) {
+      const trail = of === key ? [] : trailOf(of);
+      const then = trail.findLast(({ at }) => at <= last.at);
+      // Seen for the first time after that: nothing says that it was not there all along.
+      if (!then) continue;
+      for (const { line } of trail) {
+        if (line === null || !readsLike(line, last.line) || (then.line !== null && sameLine(line, then.line))) continue;
+        if (own.some((one) => sameLine(one.line, line)) || found.some((one) => sameLine(one.line, line))) continue;
+        const name = nameOf(line.path);
+        if (then.line !== null && name === nameOf(then.line.path) && name !== nameOf(last.line.path)) continue;
+        found.push({ of, line });
+      }
+    }
+    return found;
+  }
+
   return {
     /** Every usable stored result of this check, oldest run first. */
     results: resultsOf,
+    lookalikes: lookalikesOf,
     /** Every stored observation of this check, by item key and then by result. */
     observations: observationsOf,
     /** Every usable stored result of this check, with its observation of `key`, oldest run first. */
@@ -463,6 +560,7 @@ export function evidenceReader(store: Store, projectId: string, current: Pick<Ru
           observation: byResult?.get(result.id) ?? null,
           asked: () => askedIn(run.id).get(key) ?? [],
           reported: () => reportedIn(checkId, result.id),
+          lookalikes: () => lookalikesOf(checkId, key, result.id),
         }))
         .sort(byCreation);
     },

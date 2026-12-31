@@ -59,8 +59,9 @@ export function asksAbout(store: Store, runId: string, finding: Finding): boolea
   const named = store.getRunLabRequest(runId)?.earlier_findings?.find(({ key }) => key === finding.key);
   if (!named || named.resolved) return false;
   const asked = [named, ...(named.other_lines ?? [])];
-  const lines = linesOf(finding, evidenceReader(store, finding.projectId)).slice(0, MAX_OTHER_LINES + 1);
-  return lines.length > 0 && lines.every((line) => asked.some((other) => sameLine(line, other)));
+  const reader = evidenceReader(store, finding.projectId);
+  const [last] = linesOf(finding, reader);
+  return last !== undefined && [last, ...otherLines(finding, last, reader)].every((line) => asked.some((other) => sameLine(line, other)));
 }
 
 /** The lines that reviews flagged a finding on, each once, those stored last first. */
@@ -71,6 +72,18 @@ function linesOf(finding: Finding, reader: EvidenceReader): FlaggedLineV1[] {
     if (line !== null && !lines.some((other) => sameLine(line, other))) lines.push(line);
   }
   return lines;
+}
+
+/**
+ * The lines to ask about besides the one that a finding was `last` flagged on: its earlier ones, and
+ * those of other findings that may be its own. It is not known to be gone while one of them is there.
+ */
+function otherLines(finding: Finding, last: FlaggedLineV1, reader: EvidenceReader): FlaggedLineV1[] {
+  const usable = (line: FlaggedLineV1): boolean => !sameLine(line, last) && flaggedLineSchema.safeParse(line).success;
+  // With another secret in it, a line at such a place is not known to have been this finding's.
+  const lookalikes = reader.lookalikes(finding.checkId, finding.key).map(({ line: { secret: _, ...line } }) => line).filter(usable).slice(0, MAX_OTHER_LINES);
+  // When they do not all fit, the oldest of its own are left out: a result is not taken for an answer about those (see doubtAboutLine in ledger.ts).
+  return [...linesOf(finding, reader).filter(usable).slice(0, MAX_OTHER_LINES - lookalikes.length), ...lookalikes];
 }
 
 /** Null when what is stored does not say which line was flagged. */
@@ -93,9 +106,7 @@ function entryFor(finding: Finding, report: RunReport | null, reader: EvidenceRe
   });
   if (!line.success) return null;
   // A resolved finding is named only so that the problem is known when it comes back.
-  const others = isUnresolved(finding)
-    ? linesOf(finding, reader).filter((other) => !sameLine(other, line.data) && flaggedLineSchema.safeParse(other).success).slice(0, MAX_OTHER_LINES)
-    : [];
+  const others = isUnresolved(finding) ? otherLines(finding, line.data, reader) : [];
   const entry = earlierFindingSchema.safeParse({
     ...line.data,
     key: finding.key,
