@@ -251,7 +251,9 @@ echo <id> > AGENT_DATA_DIR/install-id.confirm
 ```
 
 The manager notes the confirmation, with the time and what was known, in
-`AGENT_DATA_DIR/install-id.log` before it changes anything. Then it writes `install-id` again and
+`AGENT_DATA_DIR/install-id.log` before it changes anything. When it cannot be sure that the note
+is on the disk, it says so and does not go on: a crash could leave the storage taken over and no
+record of who confirmed that. Start it again once the disk works. Then it writes `install-id` again and
 removes the confirmation: it counts once, and only for the id that Docker has.
 
 ### Moving the storage
