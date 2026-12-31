@@ -129,14 +129,19 @@ export interface InputAnswer {
   toSignIn?: boolean;
   /** Whether it is the declared answer; absent when none is declared. */
   accepted?: boolean;
-  /**
-   * Path and query of a redirect within the app, when it is short, of plain characters and without a
-   * value of the session: with "*" for an id and HIDDEN for a part that could be private (see shownTargets).
-   */
-  location?: string;
+  /** For a redirect: where it led. The address itself never leaves the container, nor any part of it. */
+  redirect?: RedirectKind;
   /** Set when it is the declared address but for a word where a "*" stands for an id. */
   wordForStar?: true;
+  /** Set when its path is the declared one and its query is not. */
+  otherQuery?: true;
 }
+
+/**
+ * `form`: the very path the entry was posted to; `form_query`: that path with a query; `page`: another
+ * page of the app; `outside`: no page of the app, or an address that is missing or too long to compare.
+ */
+export type RedirectKind = 'form' | 'form_query' | 'page' | 'outside';
 
 export interface InputProbeResult {
   reachable: boolean;
@@ -210,12 +215,6 @@ export function isId(text: string, others: readonly string[]): boolean;
 
 /** For each address the entries of one input led to (null: none), whether it is `pattern` with an id for every "*". */
 export function matchLocations(pattern: string, targets: ReadonlyArray<string | null>): boolean[];
-
-/** Stands in a reported address for a part that could be private. */
-export const HIDDEN: '[hidden]';
-
-/** The addresses that the entries of one input led to, as they may leave the container. `known`: words that the lab was given by the repository. */
-export function shownTargets(targets: readonly string[], known: ReadonlySet<string>): string[];
 
 /** Whether an entry or a fixed value of `submissions` has `text` in it, which is written as in HTML. */
 export function sendsText(submissions: readonly InputSubmission[], text: string): boolean;

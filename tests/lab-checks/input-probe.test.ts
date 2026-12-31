@@ -94,7 +94,7 @@ describe('runInputProbe', () => {
       wrongPassword: { status: 401, sameCookies: false, page: 200, post: { status: 401, toSignIn: false } },
       signedInAgain: { status: 302, page: 200, post: { status: 303, toSignIn: false } },
       submissions: [
-        { status: 303, toSignIn: false },
+        { status: 303, toSignIn: false, redirect: 'outside' },
         { status: 404, toSignIn: false },
       ],
       error: null,
@@ -182,7 +182,7 @@ describe('runInputProbe', () => {
       // Refused without a cookie: what a request without one got is what this attempt gets.
       wrongPassword: { status: 401, sameCookies: false, page: 200, post: { status: 401, toSignIn: false } },
       signedInAgain: { status: 302, page: 200, post: { status: 303, toSignIn: false } },
-      submissions: [{ status: 303, toSignIn: false }],
+      submissions: [{ status: 303, toSignIn: false, redirect: 'outside' }],
       error: null,
     });
     expect(seen[0]?.body).toBe('user=cli-user&pass=cli-pass');

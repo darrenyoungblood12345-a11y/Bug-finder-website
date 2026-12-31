@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { HIDDEN, type InputAccepted } from '../../../lab-probe/probe.mjs';
+import type { InputAccepted } from '../../../lab-probe/probe.mjs';
 import { clipText, plainText } from './common.ts';
 import { rootFilesIn } from './root-files.ts';
 import type { RootFiles } from './root-files.ts';
@@ -33,6 +33,8 @@ const MAX_FIXED_VALUE = 200;
 /** Of the "location" and the "text" of an accepted answer. The probe has the same limits. */
 const MAX_ACCEPTED_LOCATION = 200;
 const MAX_ACCEPTED_TEXT = 200;
+/** What earlier versions of the lab wrote in a line to copy, for a part of an address that they did not show. Stored results still have it. */
+const HIDDEN = '[hidden]';
 
 export const MAX_ROUTE_PATH = 64;
 /** One path segment. No nested or optional repetition, so it runs in linear time. */
@@ -97,7 +99,7 @@ const acceptedAnswer = z
       .string()
       .max(MAX_ACCEPTED_LOCATION)
       .refine(isRedirectTarget, 'must be a path with its query, such as "/notes?saved=1", percent-encoded and without a host, "#", "." or ".." segments; "*" stands for an id')
-      .refine((location) => !location.includes(HIDDEN), `still has "${HIDDEN}" in it, which the lab writes for a part it does not show: write that part as the app sends it, or "*" for an id`)
+      .refine((location) => !location.includes(HIDDEN), `still has "${HIDDEN}" in it, which stands for a part that a result of the lab does not show: write that part as the app sends it, or "*" for an id`)
       .optional(),
     // Every page has spaces and dots, and "..." is what the lab writes where the text belongs.
     text: z
