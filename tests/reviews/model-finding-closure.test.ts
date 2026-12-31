@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { CHECK_MODEL_SOURCE_REVIEW } from '../../src/checks/catalog.ts';
+import { LabRejectedError, LabUnavailableError } from '../../src/core/errors.ts';
 import type { LabAdapter } from '../../src/core/ports.ts';
 import type { Finding } from '../../src/core/types.ts';
 import { jobRequestSchema, MAX_EARLIER_FINDINGS } from '../../src/lab/contract.ts';
@@ -29,6 +30,8 @@ function site() {
   const review = createModelSourceReviewer({ model, secret: 'the secret of the lab' });
   // The real reviewer with a scripted model, behind the website's real job request.
   let older = false;
+  let rolledBack = false;
+  let next: 'answer lost' | 'not reached' | null = null;
   const lab: LabAdapter = {
     ...scripted,
     async health() {
@@ -37,11 +40,22 @@ function site() {
       return answer;
     },
     async submit(request) {
+      const how = next;
+      next = null;
+      if (how === 'not reached') throw new LabUnavailableError();
+      if (rolledBack) {
+        if (request.earlier_findings) throw new LabRejectedError('invalid_request', 'earlier_findings: unrecognized key');
+        const at = scripted.requests.findIndex((taken) => taken.idempotency_key === request.idempotency_key);
+        if (at !== -1) return { contract_version: '1', job_id: [...scripted.script.keys()][at]!, state: 'queued', duplicate: true };
+      }
       const parsed = jobRequestSchema.parse(JSON.parse(JSON.stringify(request)));
       const sources = Object.entries(files).map(([path, content]) => ({ path, content }));
       scripted.nextResults = await Promise.all(parsed.checks.map(async (check): Promise<CheckResultV1> =>
         check.id === MODEL.id ? review({ check, files: sources, omitted: [], ...(parsed.earlier_findings ? { earlier: parsed.earlier_findings } : {}), signal: new AbortController().signal }) : cookieResult('pass')));
-      return scripted.submit(request);
+      if (rolledBack) scripted.nextScript = { kind: 'status', state: 'queued' };
+      const accepted = await scripted.submit(request);
+      if (how === 'answer lost') throw new LabUnavailableError();
+      return accepted;
     },
   };
   const reviews = service(w, lab);
@@ -64,20 +78,24 @@ function site() {
     },
     /** Whether the lab is from before it could read findings in a request. */
     older: (is: boolean) => void (older = is),
+    /** Whether the worker went back to that release: it refuses such a request, and finds a job it has by the rest of it. */
+    rolledBack: (is: boolean) => void (rolledBack = is),
     /** A review that the lab has and has not finished; the function that is returned lets it finish. */
-    async start(sha: string, source: Files, reply: unknown) {
+    async start(sha: string, source: Files, reply: unknown, how: typeof next = null) {
       files = source;
+      next = how;
       model.reply = () => JSON.stringify(reply);
       w.clock.advance(60_000);
       scripted.nextScript = { kind: 'status', state: 'running' };
       const submit = scripted.submit;
       let results: CheckResultV1[] = [];
+      // For this one job, whether the first attempt makes it or a later one.
       scripted.submit = (request) => {
+        scripted.submit = submit;
         results = scripted.nextResults ?? [];
         return submit(request);
       };
       const { run } = await reviews.startReview(w.alex, w.shop.id, { commitSha: sha, checks: [MODEL], requestToken: token() });
-      scripted.submit = submit;
       return {
         run,
         async finish() {
@@ -485,6 +503,40 @@ describe('a lab that cannot be asked about earlier findings', () => {
     await s.run(C2, { 'src/users.js': FIXED }, { findings: [] });
     expect(s.requests.at(-1)!.earlier_findings).toHaveLength(1);
     expect(s.findings().map((f) => f.status)).toEqual(['no_longer_flagged']);
+  });
+});
+
+describe('a worker that goes back to a release that cannot read earlier findings, while a review waits for it', () => {
+  /** The website asks for a review of the fix and gets no answer. `reached`: whether the worker took the job all the same. */
+  async function unanswered(reached: boolean) {
+    const s = site();
+    await s.run(C1, { 'src/users.js': SOURCE }, { findings: [claim()] });
+    const { run, finish } = await s.start(C2, { 'src/users.js': FIXED }, { findings: [] }, reached ? 'answer lost' : 'not reached');
+    expect(run).toMatchObject({ state: 'queued', labJobId: null });
+    const recorded = () => s.w.store.getRunLabRequest(run.id)!;
+    const asked = recorded();
+    expect(asked.earlier_findings).toMatchObject([{ path: 'src/users.js' }]);
+    s.rolledBack(true);
+    await s.reviews.syncRun(s.w.alex.id, run.id);
+    expect(s.w.store.getRunUnscoped(run.id)).toMatchObject({ labJobId: expect.stringMatching(/^job_/), labUnreachableSince: null });
+    s.rolledBack(false);
+    return { s, asked, recorded, finish };
+  }
+
+  it('regression: what the job was asked stays on record when the older worker only finds the job, and its result settles the finding', async () => {
+    const { s, asked, recorded, finish } = await unanswered(true);
+    expect(recorded()).toEqual(asked);
+    await finish();
+    expect(recorded()).toEqual(asked);
+    expect(s.findings().map((f) => f.status)).toEqual(['no_longer_flagged']);
+  });
+
+  it('records the request without them when that is what started the job, and the finding stays as it is', async () => {
+    const { s, asked, recorded, finish } = await unanswered(false);
+    const { earlier_findings: _, ...plain } = asked;
+    expect(recorded()).toEqual(plain);
+    await finish();
+    expect(s.findings().map((f) => f.status)).toEqual(['open']);
   });
 });
 

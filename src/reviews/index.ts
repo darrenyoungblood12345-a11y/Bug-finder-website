@@ -602,14 +602,21 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     });
   }
 
-  /** Links an accepted job to its run. A terminal state is left for syncRun, which stores results and reconciles findings. */
-  function attachJob(runId: string, accepted: JobAcceptedV1): Run | null {
+  /**
+   * Links an accepted job to its run. A terminal state is left for syncRun, which stores results and reconciles findings.
+   * `taken`: the request that this answer is to, when it differs from the one on record.
+   */
+  function attachJob(runId: string, accepted: JobAcceptedV1, taken: JobRequestV1 | null = null): Run | null {
     return store.transaction(() => {
       const current = store.getRunUnscoped(runId);
       if (!current || isTerminal(current)) return null;
       if (current.labJobId !== null) return current;
       // The lab has the job, so however the other attempts end, they decide nothing.
       store.endSubmissions(runId);
+      // On record is what the job was asked: its result is read by it, and later reviews go by it. Only a
+      // job that was made for this very request says that it was asked something else. A worker that
+      // had the job already compares only what it can read of it, so its answer says nothing of the rest.
+      if (taken !== null && !accepted.duplicate) store.setRunLabRequest(runId, taken);
       const state = accepted.state === 'running' ? 'running' : current.state;
       return store.updateRun(runId, { labJobId: accepted.job_id, state, labUnreachableSince: null });
     });
@@ -645,7 +652,8 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
    *
    * The worker may have gone back to an earlier release since. One that cannot read the findings of
    * earlier reviews refuses the request with them, and has the job, if it does, without them: so
-   * that is tried too. The review then says nothing about those findings.
+   * that is tried too. When that starts a job, the review says nothing about those findings. When the
+   * job was there, it was made for one of the two requests, and only its result shows for which.
    */
   async function submitAgain(request: JobRequestV1, otherNames: string[]): Promise<{ accepted: JobAcceptedV1; taken: JobRequestV1 }> {
     const { earlier_findings, ...plain } = request;
@@ -684,12 +692,9 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     const { request, rebuilt, otherNames } = found;
     await shareSnapshot(stored.snapshotId);
     const { run, submission } = beginResubmission(stored);
-    let accepted: JobAcceptedV1;
+    let answer: { accepted: JobAcceptedV1; taken: JobRequestV1 };
     try {
-      const answer = await submitAgain(request, otherNames);
-      accepted = answer.accepted;
-      // On record is what the lab was asked: later reviews go by it.
-      if (request.earlier_findings && !answer.taken.earlier_findings) store.setRunLabRequest(run.id, answer.taken);
+      answer = await submitAgain(request, otherNames);
     } catch (err) {
       if (err instanceof LabRejectedError && submitErrorKind(err) === 'refused') {
         // The lab has the job, and names it only to the request it was first sent with: nothing on
@@ -711,7 +716,8 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       logger.warn(`reviews: run ${run.id} could not be submitted again yet: ${errorLabel(err)}`);
       return waiting;
     }
-    return attachJob(run.id, accepted) ?? store.getRunUnscoped(run.id) ?? run;
+    const { accepted, taken } = answer;
+    return attachJob(run.id, accepted, request.earlier_findings && !taken.earlier_findings ? taken : null) ?? store.getRunUnscoped(run.id) ?? run;
   }
 
   /** Writes a patch only while the stored run is still active and not reconciled, and only if `accept` allows it. */
