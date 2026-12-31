@@ -2,9 +2,9 @@ import { NON_VERDICT_OUTCOMES, checkRefKey } from '../lab/contract.ts';
 import type { EarlierAnswerV1, FlaggedLineV1, JsonValue, SourceCoverageV1 } from '../lab/contract.ts';
 import { CHECK_COMMITTED_SECRETS, CHECK_INPUT_NOT_LOGGED, CHECK_MODEL_SOURCE_REVIEW, CHECK_SESSION_COOKIE_HTTPONLY } from '../checks/catalog.ts';
 import { entriesOf, whyInputUnproven } from '../checks/input-evidence.ts';
-import { sameSetting } from '../checks/secret-keys.ts';
+import { sameGroup, sameSetting } from '../checks/secret-keys.ts';
 import type { ItemObservation, StoredCheckResult, Store } from '../core/ports.ts';
-import type { CheckResultRecord, CheckResultWithObservations, CommitRelation, EvidenceRecord, Finding, ObservationRecord, ObservationWithEvidence, Run } from '../core/types.ts';
+import type { CheckResultRecord, CheckResultWithObservations, CommitRelation, EvidenceRecord, Finding, FindingDismissal, ObservationRecord, ObservationWithEvidence, Run } from '../core/types.ts';
 import { SEEN_EVENTS } from './history.ts';
 
 /**
@@ -51,6 +51,8 @@ export interface Sample {
   reported?(): readonly ItemObservation[];
   /** The lines of other findings that may be the one of this item, as far as reviews had told up to this result. */
   lookalikes?(): readonly Lookalike[];
+  /** The committed secrets that the result reports under findings with a mark, and that may be the one of this item. */
+  setAside?(): readonly ItemObservation[];
 }
 
 /** A line that was flagged for another finding and may be the one of the finding in question: see `lookalikes` in evidenceReader. */
@@ -269,13 +271,26 @@ function doubtAboutLookalike(by: Sample, problems: readonly Sample[], asked: rea
   return { problem, why: `a line that reads the same was flagged in ${missed.line.path} for another finding, and nothing shows whether it was moved there from ${problem.observation?.path ?? 'its file'}`, lookalike: true };
 }
 
-/** Of several secrets in a file that only their order tells apart, it is not known which one is gone. */
+/** The block that the committed secret of a finding is known to stand in, as far as this observation says. */
+export function blockOf(o: ItemObservation | null): string | null {
+  return o?.secret && !o.secret.unsure ? o.secret.block : null;
+}
+
+/**
+ * Of several secrets in a file that only their order tells apart, it is not known which one is gone.
+ * And one that is reported under a finding that its owner set aside must not be the one of this
+ * finding: nobody would hear of it any more.
+ */
 function doubtAboutSecret(by: Sample, problems: readonly Sample[]): Doubt | null {
-  const problem = problems.findLast(({ observation }) => observation!.block !== null) ?? problems.at(-1);
+  const problem = problems.findLast(({ observation }) => blockOf(observation) !== null) ?? problems.at(-1);
   if (!problem?.observation) return null;
-  const last = problem.observation;
-  const left = (by.reported?.() ?? []).filter((other) => sameSetting(last, other)).length;
-  return left === 0 ? null : { problem, why: `${left === 1 ? 'another secret' : `${left} other secrets`} of this kind and name ${left === 1 ? 'is' : 'are'} still in the file, and which one was taken out cannot be told` };
+  const last = { key: problem.observation.key, block: blockOf(problem.observation) };
+  const left = (by.reported?.() ?? []).filter(({ key, secret }) => sameSetting(last, { key, block: secret?.block ?? null })).length;
+  if (left > 0) return { problem, why: `${left === 1 ? 'another secret' : `${left} other secrets`} of this kind and name ${left === 1 ? 'is' : 'are'} still in the file, and which one was taken out cannot be told` };
+  const [marked] = by.setAside?.() ?? [];
+  if (!marked) return null;
+  const where = marked.secret?.line ? ` (line ${marked.secret.line})` : '';
+  return { problem, why: `a secret of this kind and name that is marked as not a problem is still in the file${where}, and whether it is the one of this finding cannot be told` };
 }
 
 /**
@@ -417,6 +432,7 @@ export function evidenceReader(store: Store, projectId: string, current: Pick<Ru
   const problems = new Map<string, Map<string, ItemObservation[]>>();
   const asked = new Map<string, Map<string, FlaggedLineV1[]>>();
   const trails = new Map<string, ReturnType<typeof trailsIn>>();
+  const marks = new Map<string, Map<string, FindingDismissal>>();
 
   function resultsOf(checkId: string): StoredCheckResult[] {
     let list = results.get(checkId);
@@ -543,6 +559,50 @@ export function evidenceReader(store: Store, projectId: string, current: Pick<Ru
     return found;
   }
 
+  /** The marks that stand on findings of this check, by the key of the finding. */
+  function marksOf(checkId: string): Map<string, FindingDismissal> {
+    let byKey = marks.get(checkId);
+    if (!byKey) {
+      byKey = new Map(store.listFindingsForProject(projectId).flatMap((f) => (f.checkId === checkId && f.dismissal ? [[f.key, f.dismissal] as const] : [])));
+      marks.set(checkId, byKey);
+    }
+    return byKey;
+  }
+
+  /**
+   * The committed secrets that a result reports under findings with a mark, and that may be the one
+   * of the finding `key`. What was marked after the result was in, was marked with it in view. "It no
+   * longer applies" hides nothing: it ends when the secret is reported again.
+   */
+  function setAsideIn(checkId: string, key: string, { run, result }: StoredCheckResult): ItemObservation[] {
+    const standing = marksOf(checkId);
+    if (standing.size === 0 || standing.has(key)) return [];
+    // When a run finished is what the lab says, by its own clock.
+    const inSince = run.finishedAt === null ? Infinity : Math.max(Date.parse(run.finishedAt), Date.parse(run.createdAt));
+    return reportedIn(checkId, result.id).filter((other) => {
+      const mark = sameGroup(other.key, key) ? standing.get(other.key) : undefined;
+      if (!mark || mark.reason === 'outdated' || Date.parse(mark.createdAt) > inSince) return false;
+      return !isWhereItWas(checkId, other, key, result.id);
+    });
+  }
+
+  /**
+   * Whether a secret that is reported in the result `until` is the one that its finding had before, and
+   * not the one of the finding `key`: each of the two always stood in a block of its own, and this one
+   * is closer to its own place in the last result that had both than to the place of the other.
+   */
+  function isWhereItWas(checkId: string, secret: ItemObservation, key: string, until: string): boolean {
+    const [its, others] = [secret.key, key].map((of) => observationsOf(checkId).get(of));
+    const all = resultsOf(checkId).filter(({ result }) => hasVerdict(result)).map(({ result }) => result.id);
+    const ids = all.slice(0, all.indexOf(until) + 1);
+    const placesIn = (items: Map<string, ItemObservation> | undefined): ItemObservation[] => ids.map((id) => items?.get(id)).filter((o) => isProblemObservation(o));
+    const inOneBlock = (places: ItemObservation[]): boolean => places.every((o) => blockOf(o) !== null && blockOf(o) === blockOf(places[0]!));
+    const both = ids.findLast((id) => isProblemObservation(its?.get(id)) && isProblemObservation(others?.get(id)));
+    if (both === undefined || !inOneBlock(placesIn(its)) || !inOneBlock(placesIn(others))) return false;
+    const [now, was, other] = [secret, its!.get(both)!, others!.get(both)!].map((o) => o.secret?.line ?? NaN) as [number, number, number];
+    return Math.abs(now - was) < Math.abs(now - other);
+  }
+
   return {
     /** Every usable stored result of this check, oldest run first. */
     results: resultsOf,
@@ -561,6 +621,7 @@ export function evidenceReader(store: Store, projectId: string, current: Pick<Ru
           asked: () => askedIn(run.id).get(key) ?? [],
           reported: () => reportedIn(checkId, result.id),
           lookalikes: () => lookalikesOf(checkId, key, result.id),
+          setAside: () => setAsideIn(checkId, key, { run, result }),
         }))
         .sort(byCreation);
     },

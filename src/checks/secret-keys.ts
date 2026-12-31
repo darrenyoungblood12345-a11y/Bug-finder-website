@@ -20,7 +20,12 @@ export interface FoundSecret {
   block: string | null;
 }
 
+/** Whether they stand in one file, by one rule and under one name. */
+export function sameGroup(a: string, b: string): boolean {
+  return secretKeyParts(a).group === secretKeyParts(b).group;
+}
+
 /** Whether nothing but their order tells two of them apart: then either can be the other one in another commit. */
 export function sameSetting(a: FoundSecret, b: FoundSecret): boolean {
-  return secretKeyParts(a.key).group === secretKeyParts(b.key).group && (a.block === null || b.block === null || a.block === b.block);
+  return sameGroup(a.key, b.key) && (a.block === null || b.block === null || a.block === b.block);
 }

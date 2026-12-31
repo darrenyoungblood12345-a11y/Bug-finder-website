@@ -117,6 +117,13 @@ function applyPatch<T extends object, K extends keyof T>(current: T, patch: Part
   return next;
 }
 
+/** Where a committed secret stands, as its evidence and its location say. */
+function secretPlace(data: Record<string, unknown> | null): ItemObservation['secret'] {
+  if (data === null) return null;
+  const { line, position, text, block, unsure } = data;
+  return { line: typeof line === 'number' ? line : null, position: Number(position), text: typeof text === 'string' ? text : null, block: typeof block === 'string' ? block : null, unsure: unsure === true };
+}
+
 /** The flagged line as evidence of the model source review holds it; null when that does not say how it read. */
 function flaggedLine(data: Record<string, unknown> | null): ItemObservation['flagged'] {
   if (typeof data?.['line'] !== 'number' || typeof data['excerpt'] !== 'string' || data['excerpt'].trim() === '') return null;
@@ -389,7 +396,7 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
     ),
     checkResultsForRun: db.prepare('SELECT * FROM check_results WHERE run_id = ? ORDER BY position, rowid'),
     checkResultsForProjectCheck: db.prepare(
-      `SELECT c.*, r.commit_sha AS run_commit_sha, r.state AS run_state, r.created_at AS run_created_at, r.checks_requested AS run_checks_requested
+      `SELECT c.*, r.commit_sha AS run_commit_sha, r.state AS run_state, r.created_at AS run_created_at, r.finished_at AS run_finished_at, r.checks_requested AS run_checks_requested
        FROM check_results c JOIN runs r ON r.id = c.run_id AND r.project_id = c.project_id
        WHERE c.project_id = ? AND c.check_id = ?
        ORDER BY r.created_at, r.id, c.position`,
@@ -416,9 +423,10 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
                 ORDER BY e.position, e.rowid LIMIT 1
               ) END AS flagged,
               CASE WHEN c.check_id = '${CHECK_COMMITTED_SECRETS.id}' THEN (
-                SELECT e.data ->> '$.block' FROM evidence e WHERE e.observation_id = o.id AND e.type = 'source_excerpt'
+                SELECT json_object('line', json_extract(o.location, '$.line_start'), 'position', o.position, 'text', e.data -> '$.text', 'block', e.data -> '$.block', 'unsure', e.data -> '$.block_unsure')
+                FROM evidence e WHERE e.observation_id = o.id AND e.type = 'source_excerpt'
                 ORDER BY e.position, e.rowid LIMIT 1
-              ) END AS block
+              ) END AS secret
        FROM check_results c
        JOIN observations o ON o.check_result_id = c.id
        WHERE c.project_id = ? AND c.check_id = ?
@@ -1298,7 +1306,7 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
     // ---- evidence for findings ---------------------------------------------------------
     listCheckResultsForProject(projectId, checkId) {
       const rows = q.checkResultsForProjectCheck.all(projectId, checkId) as Array<
-        CheckResultRow & { run_commit_sha: string; run_state: string; run_created_at: string; run_checks_requested: string }
+        CheckResultRow & { run_commit_sha: string; run_state: string; run_created_at: string; run_finished_at: string | null; run_checks_requested: string }
       >;
       const withCoverage = coverageReader(projectId);
       return rows.map((row) => ({
@@ -1307,6 +1315,7 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
           commitSha: row.run_commit_sha,
           state: row.run_state as Run['state'],
           createdAt: row.run_created_at,
+          finishedAt: row.run_finished_at,
           checksRequested: JSON.parse(row.run_checks_requested) as Run['checksRequested'],
         },
         result: withCoverage(toCheckResult(row), row.run_commit_sha),
@@ -1314,7 +1323,7 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
     },
 
     listItemObservations(projectId, checkId) {
-      const rows = q.itemObservationsForCheck.all(projectId, checkId) as Array<Pick<ObservationRow, 'id' | 'check_result_id' | 'key' | 'status'> & { path: string | null; session_check: string | null; test_entries: string | null; flagged: string | null; block: string | null }>;
+      const rows = q.itemObservationsForCheck.all(projectId, checkId) as Array<Pick<ObservationRow, 'id' | 'check_result_id' | 'key' | 'status'> & { path: string | null; session_check: string | null; test_entries: string | null; flagged: string | null; secret: string | null }>;
       return rows.map((row) => ({
         id: row.id,
         checkResultId: row.check_result_id,
@@ -1324,7 +1333,7 @@ export function openStore(options: { path: string; clock?: Clock; owner?: string
         sessionCheck: row.session_check === null ? null : (JSON.parse(row.session_check) as JsonValue),
         testEntries: row.test_entries === null ? [] : (JSON.parse(row.test_entries) as ItemObservation['testEntries']),
         flagged: flaggedLine(row.flagged === null ? null : (JSON.parse(row.flagged) as Record<string, unknown>)),
-        block: typeof row.block === 'string' ? row.block : null,
+        secret: secretPlace(row.secret === null ? null : (JSON.parse(row.secret) as Record<string, unknown>)),
       }));
     },
 

@@ -252,7 +252,7 @@ function reconcileVerdict(records: Records, run: Run, result: CheckResultWithObs
     if (finding.kind === 'source_suspicion' && result.outcome !== 'flagged' && result.outcome !== 'nothing_flagged') continue;
 
     const { samples, projection } = records.projectionOf(finding);
-    const head = samples.find((s) => s.result.id === result.id) ?? { key: finding.key, run, result, observation: own ? { ...own, path: observationPath(own), sessionCheck: sessionCheckOf(own.evidence), testEntries: entriesOf(own.evidence), flagged: null, block: null } : null };
+    const head = samples.find((s) => s.result.id === result.id) ?? { key: finding.key, run, result, observation: own ? { ...own, path: observationPath(own), sessionCheck: sessionCheckOf(own.evidence), testEntries: entriesOf(own.evidence), flagged: null, secret: null } : null };
     const base = { findingId: finding.id, projectId: run.projectId, runId: run.id, observationId: satisfied?.id ?? null };
     if (projection.resolver?.run.id === run.id) {
       recordResolver(records, finding, projection.resolver, projection);

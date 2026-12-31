@@ -6,6 +6,6 @@ import type { EvidenceRecord } from '../core/types.ts';
  */
 export function shownEvidence(evidence: EvidenceRecord): EvidenceRecord {
   if (evidence.type !== 'source_excerpt') return evidence;
-  const { line_id: _lineId, copies: _copies, secret: _secret, block: _block, ...data } = evidence.data;
+  const { line_id: _lineId, copies: _copies, secret: _secret, block: _block, block_unsure: _unsure, ...data } = evidence.data;
   return { ...evidence, data };
 }
