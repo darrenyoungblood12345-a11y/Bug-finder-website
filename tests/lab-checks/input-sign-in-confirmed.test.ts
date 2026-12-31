@@ -126,7 +126,7 @@ describe('input-logging: a sign-in the lab cannot confirm gives no verdict', () 
       if (req.method === 'POST' && req.path === '/notes') return redirect(res, '/login/?error=1');
     });
     expect(result.outcome).toBe('error');
-    expect(probe.submissions[0]).toEqual({ status: 302, toSignIn: true, accepted: false, location: '/login/?error=1' });
+    expect(probe.submissions[0]).toEqual({ status: 302, toSignIn: true, accepted: false, redirect: 'page' });
   });
 
   it('a working sign-in whose posts are still sent back to the sign-in page', async () => {

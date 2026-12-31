@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { CHECK_INPUT_NOT_LOGGED, SCENARIO_DECLARED_INPUT } from '../../checks/catalog.ts';
 import type { CheckResultV1, EvidenceV1, ObservationV1 } from '../contract.ts';
-import { HIDDEN, sendsText, wrongPasswordFor, type InputAccepted, type InputAnswer, type InputProbeResult } from '../../../lab-probe/probe.mjs';
+import { sendsText, wrongPasswordFor, type InputAccepted, type InputAnswer, type InputProbeResult, type RedirectKind } from '../../../lab-probe/probe.mjs';
 import { DEFAULT_TRAFFIC_DEADLINE_MS, submissionsFrom, writeTraffic, type Submission, type TrafficWriter, type Writing } from '../traffic.ts';
 import { redactClipped, redactText } from '../redact.ts';
 import { clipText, elapsedMs, noVerdictResult, plainText } from './common.ts';
@@ -35,9 +35,10 @@ export const inputProbeResultSchema = z.strictObject({
         status: httpStatus,
         toSignIn: z.boolean().optional(),
         accepted: z.boolean().optional(),
-        // As the probe shows it: with "*" for an id, and a mark for each part that could be private.
-        location: z.string().max(400).regex(/^\/(?:[A-Za-z0-9/?&=._~%+:,@*-]|\[hidden\])*$/).optional(),
+        // No text of the app can come this way, whatever the container prints.
+        redirect: z.enum(['form', 'form_query', 'page', 'outside']).optional(),
         wordForStar: z.literal(true).optional(),
+        otherQuery: z.literal(true).optional(),
       }),
     )
     .max(100),
@@ -249,26 +250,34 @@ function taken(answer: ProbeAnswer): boolean {
 /** Removes from a text of the app or the repository what must not be stored. */
 type Mask = (text: string, max: number) => string;
 
-/** Longer than any address or text of an answer, also with the redactor's marks in it. */
+/** Longer than any address or text that the repository declares, also with the redactor's marks in it. */
 const MAX_ANSWER_TEXT = 400;
 
-/** The answers as "accepted" would declare them, each kind once, in the order they came. The probe already wrote an address as it can be declared. */
-function declarationsOf(answers: readonly InputAnswer[]): string[] {
-  const all = answers.flatMap(({ status, location }): InputAccepted[] => {
-    if (status >= 300) return location === undefined ? [] : [{ status, location }];
-    // The manifest reader refuses this text, so a line that was copied without filling it in is noticed.
-    return [status === 200 ? { status, text: '...' } : { status }];
+/** Stands for what the owner has to write. The manifest reader refuses it, so a line that was copied without filling it in is noticed. */
+const TO_FILL_IN = '...';
+
+const LEADS_TO: Record<RedirectKind, string> = {
+  form: 'to that same path',
+  form_query: 'to that same path, with a query',
+  page: 'to another page of the app',
+  outside: 'that names no page of the app',
+};
+
+/** The answers as "accepted" would declare them, each kind once, in the order they came. Nothing in them is a text of the app: an address is the one the repository declares for the form, or left to fill in. */
+function declarationsOf(formPath: string, answers: readonly InputAnswer[]): string[] {
+  const all = answers.flatMap(({ status, redirect = 'outside' }): InputAccepted[] => {
+    if (status >= 300) return redirect === 'outside' ? [] : [{ status, location: redirect === 'form' ? formPath : TO_FILL_IN }];
+    return [status === 200 ? { status, text: TO_FILL_IN } : { status }];
   });
   return [...new Set(all.map((answer) => `"accepted": ${JSON.stringify(answer)}`))];
 }
 
 /** Why the answers to one declared input do not show that the app took its entries, and what to change in bugfinder.json. */
 function describeUnproven(declared: DeclaredInput, answers: readonly InputAnswer[], submissions: readonly Submission[], mask: Mask): string {
-  const { status, location, wordForStar } = answers[0]!;
+  const { status, redirect = 'outside', wordForStar, otherQuery } = answers[0]!;
   const redirected = status >= 300;
-  const where = location === undefined ? 'that names no page of the app, or one whose address the lab does not show here (too long, unusual, or with a value of the session in it)' : `to ${location}`;
-  const hiddenIn = (text: string): string => (text.includes(HIDDEN) ? ` "${HIDDEN}" stands for a part of the address that the lab does not store, because it could be private: write it as the app sends it.` : '');
-  const answered = `POST ${mask(declared.path, MAX_ANSWER_TEXT)} answered HTTP ${status}${redirected ? ` with a redirect ${where}` : ''}`;
+  const formPath = mask(declared.path, MAX_ANSWER_TEXT);
+  const answered = `POST ${formPath} answered HTTP ${status}${redirected ? ` with a redirect ${LEADS_TO[redirect]}` : ''}`;
   if (declared.accepted) {
     const { accepted: wanted } = declared;
     const line = JSON.stringify({ ...wanted, ...(wanted.location ? { location: mask(wanted.location, MAX_ANSWER_TEXT) } : {}), ...(wanted.text ? { text: mask(wanted.text, MAX_ANSWER_TEXT) } : {}) });
@@ -276,19 +285,19 @@ function describeUnproven(declared: DeclaredInput, answers: readonly InputAnswer
       return `${answered}, but the text of "accepted": ${line} is also in an entry or a "fixed" value the lab sent, and a form shown again may repeat that. Declare a text that nobody would type there, for example with the HTML tag around it.`;
     }
     const textMissing = !redirected && status === wanted.status;
-    return `${answered}${textMissing ? ', without the declared text in what the lab read of the page' : ''}, but bugfinder.json declares "accepted": ${line}. ${wordForStar ? '"*" stands for an id, not for a word such as "new". ' : ''}If the app did take the entry, correct that.${hiddenIn(location ?? '')}`;
+    const differs = wordForStar ? '"*" stands for an id, not for a word such as "new". ' : otherQuery ? 'The path is the declared one, but what follows the "?" is not. ' : '';
+    return `${answered}${textMissing ? ', without the declared text in what the lab read of the page' : ''}, but bugfinder.json declares "accepted": ${line}. ${differs}If the app did take the entry, correct that.`;
   }
   // These two ask for the same post at another address, so nobody has read this one yet.
   if (status === 307 || status === 308) return `${answered}, which asks for the same post there: declare that path instead.`;
-  if (redirected && location === undefined) {
-    return `${answered}. If that is a page of the app and what it answers when it takes an entry, add "accepted": {"status":${status},"location":"..."} with its path and query, and "*" for an id or a part made from the entry, as in "/notes/*". A redirect to another host cannot be declared.`;
+  if (redirected && redirect === 'outside') {
+    return `${answered}. If that is a page of the app and what it answers when it takes an entry, add "accepted": {"status":${status},"location":"${TO_FILL_IN}"} with its path and query. A redirect to another host cannot be declared.`;
   }
-  const declarations = declarationsOf(answers);
-  // Whole lines only: a slug of the entry can make each of them long.
-  const add = declarations.filter((_, i) => i === 0 || declarations.slice(0, i + 1).join(' or ').length <= 500).join(' or ');
-  const text = add.includes('"text"') ? ' (as "text", one that only the page after a taken entry shows)' : '';
-  const each = declarations.length > 2 || add.includes(HIDDEN) ? ' If the app answers each entry in another way, only a difference in an id can be declared: "*" stands for it in "location", as in "/notes/*".' : '';
-  return `${answered}: add ${add}${text}${declarations.length === 1 ? ' if that is' : ', whichever is'} what the app answers when it takes an entry.${hiddenIn(add)}${each}`;
+  const declarations = declarationsOf(formPath, answers);
+  const add = declarations.join(' or ');
+  const text = add.includes(`"text":"${TO_FILL_IN}"`) ? ' (as "text", one that only the page after a taken entry shows)' : '';
+  const location = add.includes(`"location":"${TO_FILL_IN}"`) ? ' (as "location", the path and query it leads to then, with "*" for an id, as in "/notes/*")' : '';
+  return `${answered}: add ${add}${text}${location}${declarations.length === 1 ? ' if that is' : ', whichever is'} what the app answers when it takes an entry.`;
 }
 
 /** `sentences`, one for each input, and then `advice`. Only whole sentences, as many as fit, and how many inputs were left out. */
@@ -300,6 +309,8 @@ function reasonOf(sentences: readonly string[], advice: string): string {
   const most = sentences.findLastIndex((_, i) => withFirst(i + 1).length <= 1000) + 1;
   return withFirst(Math.max(1, most));
 }
+
+const ADDRESS_HINT = 'The lab does not keep the address a redirect leads to, since an app can have something private in it: send the form in a browser to see it.';
 
 const REFUSED_TEXT_HINT =
   'If the app refused the text because a field needs a certain form, such as an email address or a number, move that field from "fields" to "fixed" with a valid value, for example "fixed": {"email":"lab@example.com"}.';
@@ -639,7 +650,8 @@ export function inputLoggingResult(input: InputLoggingInput): CheckResultV1 {
       const undeclared = unproven.some(({ declared }) => !declared.accepted);
       // Only what the app and the repository wrote is masked, each part by itself: in a sentence, "/authors:" reads like the name of a secret.
       const answered = unproven.map(({ declared, answers }) => describeUnproven(declared, answers, submissions, mask));
-      const advice = `An app can answer an entry it refused with a success or redirect status too, so nothing shows that it processed these. ${REFUSED_TEXT_HINT}`;
+      const redirected = unproven.some(({ answers }) => answers.some(({ redirect }) => redirect !== undefined && redirect !== 'form'));
+      const advice = `${redirected ? `${ADDRESS_HINT} ` : ''}An app can answer an entry it refused with a success or redirect status too, so nothing shows that it processed these. ${REFUSED_TEXT_HINT}`;
       return noVerdictResult(
         check,
         KIND,

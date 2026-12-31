@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
-import { inputPlanProblem, isId, matchLocation, matchLocations, runInputProbe, sendsText, shownTargets, type InputAccepted, type InputSubmission } from '../../lab-probe/probe.mjs';
+import { inputPlanProblem, isId, matchLocation, matchLocations, runInputProbe, sendsText, type InputAccepted, type InputSubmission } from '../../lab-probe/probe.mjs';
 import { withinMs } from './time-limit.ts';
 
 let server: Server | null = null;
@@ -61,37 +61,49 @@ describe('the probe compares an answer with the declared one', () => {
   });
 
   it('says nothing about an answer when none is declared', async () => {
-    expect((await post(leadsTo('/notes'), {})).answered).toEqual({ status: 303, toSignIn: false, location: '/notes' });
+    expect((await post(leadsTo('/notes'), {})).answered).toEqual({ status: 303, toSignIn: false, redirect: 'page' });
   });
 
   it.each([
-    ['a long address', `/notes?next=${'a'.repeat(300)}`],
-    ['an address with other characters than plain ones', "/it's"],
-    ['another host', 'https://example.org/notes'],
-    ['one with the session cookie it set in it', '/account?s=abcdef-0123456789', 'sid=abcdef-0123456789; Path=/'],
-    ['one with the id of a signed session cookie in it', '/account?s=abcdef-0123456789', 'sid=s%3Aabcdef-0123456789.c2lnbmF0dXJl; Path=/'],
-    ['one with the password in it', '/account?p=synthetic%2Bpassword'],
-  ])('does not report where a redirect leads when it is %s', async (_name, location, cookie?: string) => {
-    const answer = (res: ServerResponse) => void res.writeHead(303, { location, ...(cookie ? { 'set-cookie': cookie } : {}) }).end();
-    const { probe, answered } = await post(answer, {}, { password: 'synthetic+password' });
-    expect(answered).toEqual({ status: 303, toSignIn: false });
-    expect(JSON.stringify(probe)).not.toContain('0123456789');
+    ['the path of the form', '/forms/contact', 'form'],
+    ['that path, as a fragment of it', '#sent', 'form'],
+    ['that path with a query', 'contact?error=email', 'form_query'],
+    ['another page', '/notes?id=12', 'page'],
+    ['a page below the form', '/forms/contact/12', 'page'],
+    ['another host', 'https://example.org/forms/contact', 'outside'],
+    ['an address that is too long to compare', `/notes?next=${'a'.repeat(3000)}`, 'outside'],
+    ['no address that can be read', 'http://[', 'outside'],
+  ])('says of a redirect that it led to %s', async (_name, location, redirect) => {
+    expect((await post(leadsTo(location), {})).answered).toEqual({ status: 303, toSignIn: false, redirect });
   });
 
-  it('does not report the cookie of the sign-in in an address, and still compares the address', async () => {
-    const accepted = { status: 303, location: '/account?s=*' };
-    const { answered } = await post(leadsTo('/account?s=synthetic-session-1'), { accepted }, { signIn: LOGIN });
-    expect(answered).toEqual({ status: 303, toSignIn: false, accepted: true });
+  it('says of an answer that is no redirect nothing of the kind, and "outside" of one without an address', async () => {
+    expect((await post((res) => void res.writeHead(201, { location: '/notes/1' }).end(), {})).answered).toEqual({ status: 201, toSignIn: false });
+    expect((await post((res) => void res.writeHead(303).end(), {})).answered).toEqual({ status: 303, toSignIn: false, redirect: 'outside' });
   });
 
-  it('nor when the answer replaces that cookie', async () => {
-    const answer = (res: ServerResponse) => void res.writeHead(303, { location: '/account?was=synthetic-session-1', 'set-cookie': 'sid=synthetic-session-2' }).end();
-    expect((await post(answer, {}, { signIn: LOGIN })).answered).toEqual({ status: 303, toSignIn: false });
+  it('says that only the query differs', async () => {
+    const accepted = { status: 303, location: '/notes/*?saved=1' };
+    expect((await post(leadsTo('/notes/12?error=1'), { accepted })).answered).toEqual({ status: 303, toSignIn: false, accepted: false, redirect: 'page', otherQuery: true });
+    expect((await post(leadsTo('/drafts/12?saved=1'), { accepted })).answered).toEqual({ status: 303, toSignIn: false, accepted: false, redirect: 'page' });
   });
 
-  it('still reports an address that has a short cookie value in it by chance', async () => {
-    const answer = (res: ServerResponse) => void res.writeHead(303, { location: '/notes/12', 'set-cookie': 'seen=12' }).end();
-    expect((await post(answer, {})).answered.location).toBe('/notes/12');
+  it.each([
+    ['a value of an allowed word in a named parameter', '/thanks?token=open-code-city'],
+    ['a short number of an account, the same for all entries', '/account?id=42'],
+    ['words of routes only', '/notes/new?user=admin'],
+    ['a name and an email address', '/thanks/jane-doe?email=jane%40example.org'],
+    ['a token', '/thanks?ref=q8Zr2LmN5tVx7Yb3'],
+    ['the session cookie', '/account?s=synthetic-session-1'],
+    ['the password', '/account?p=synthetic%2Bpassword'],
+  ])('regression: no part of an address leaves the container, not even %s, and it is still compared', async (_name, location) => {
+    const later = [{ path: '/forms/contact', fields: { body: 'another' } }];
+    const { probe } = await post(leadsTo(location), {}, { signIn: LOGIN, password: 'synthetic+password', later });
+    expect(probe.submissions).toEqual([{ status: 303, toSignIn: false, redirect: 'page' }, { status: 303, toSignIn: false, redirect: 'page' }]);
+    const declared = await post(leadsTo(location), { accepted: { status: 303, location } }, { signIn: LOGIN, password: 'synthetic+password' });
+    expect(declared.answered).toEqual({ status: 303, toSignIn: false, accepted: true, redirect: 'page' });
+    // Not in any other part of what is reported either.
+    for (const part of location.split(/[/?&=]/).filter((text) => text.length > 3)) expect(JSON.stringify([probe, declared.probe])).not.toContain(part);
   });
 
   it.each([
@@ -110,7 +122,7 @@ describe('the probe compares an answer with the declared one', () => {
 
   it('regression: a star does not take the page of the form for a note', async () => {
     const accepted = { status: 303, location: '/notes/*' };
-    expect((await post(leadsTo('/notes/new'), { accepted })).answered).toEqual({ status: 303, toSignIn: false, accepted: false, location: '/notes/new', wordForStar: true });
+    expect((await post(leadsTo('/notes/new'), { accepted })).answered).toEqual({ status: 303, toSignIn: false, accepted: false, redirect: 'page', wordForStar: true });
   });
 
   it('looks for the declared text on the page, also where two parts of it meet, and never reports the page', async () => {
@@ -241,61 +253,6 @@ describe('what a star stands for is an id', () => {
       isId(text, [text.slice(1), text]);
       expect(performance.now() - started).toBeLessThan(withinMs(50));
     }
-  });
-});
-
-describe('what is reported of an address', () => {
-  const shown = (targets: string[], known: string[] = []) => shownTargets(targets, new Set(known));
-
-  it.each([
-    ['the words of routes', '/notes/new?error=email&saved=1', '/notes/new?error=email&saved=1'],
-    ['words that are written together', '/savedNotes/thank-you', '/savedNotes/thank-you'],
-    ['a short number', '/notes/12', '/notes/12'],
-    ['a name in the path', '/customers/jane-doe', '/customers/[hidden]'],
-    ['a name in the query', '/thanks?name=Jane+Doe', '/thanks?name=[hidden]'],
-    ['an email address, encoded or not', '/thanks?email=jane%40example.org&to=jane@example.org', '/thanks?email=[hidden]&to=[hidden]'],
-    ['a name that is a usual word but for its other half', '/thanks/new-jane', '/thanks/[hidden]'],
-    ['a parameter of an unknown name', '/thanks?jane=1', '/thanks?[hidden]'],
-    ['initials', '/thanks?by=jd', '/thanks?by=[hidden]'],
-    ['a phone number', '/thanks?phone=5550123', '/thanks?phone=*'],
-    ['a token', '/thanks?token=q8Zr2LmN5tVx7Yb3', '/thanks?token=*'],
-    ['a token of words', '/reset/correct-horse-battery', '/reset/[hidden]'],
-    ['a name in letters of another alphabet', '/thanks/%D0%B8%D0%B2%D0%B0%D0%BD', '/thanks/[hidden]'],
-    ['a broken escape', '/thanks/%zz', '/thanks/[hidden]'],
-  ])('%s', (_name, target, expected) => {
-    expect(shown([target])).toEqual([expected]);
-  });
-
-  it('shows the words that the repository declared', () => {
-    expect(shown(['/recepten/nieuw'])).toEqual(['/[hidden]/[hidden]']);
-    expect(shown(['/recepten/nieuw'], ['recepten', 'nieuw'])).toEqual(['/recepten/nieuw']);
-  });
-
-  it('puts a star only where it covers the answer', () => {
-    expect(shown(['/notes/1', '/notes/2', '/notes/new'])).toEqual(['/notes/*', '/notes/*', '/notes/new']);
-    expect(shown(['/notes/1?by=7', '/notes/2?by=nobody'])).toEqual(['/notes/*?by=*', '/notes/*?by=[hidden]']);
-    for (const targets of [['/n/aB3dE', '/n/xY7zW'], ['/t?id=101&k=5', '/t?id=102&k=6'], ['/t/0a1b2c3d']]) {
-      const texts = shown(targets);
-      texts.forEach((text, i) => expect(matchLocations(text, targets)[i], text).toBe(true));
-    }
-  });
-
-  it('takes a hostile address in milliseconds', () => {
-    for (const target of [`/${'a'.repeat(199)}`, `/${'%'.repeat(199)}`, `/${'aB'.repeat(99)}`, '/?&'.repeat(66), `/${'1-'.repeat(99)}`]) {
-      const started = performance.now();
-      shown(Array.from({ length: 40 }, () => target));
-      expect(performance.now() - started).toBeLessThan(withinMs(100));
-    }
-  });
-
-  it('regression: the report of a redirect has no private value of the app in it, and still says whether it is the declared answer', async () => {
-    const target = '/thanks/jane-doe?email=jane%40example.org&ref=q8Zr2LmN5tVx7Yb3';
-    const { probe, answered } = await post(leadsTo(target), { accepted: { status: 303, location: '/thanks/jane-doe?email=jane%40example.org&ref=*' } });
-    expect(answered.accepted).toBe(true);
-    const undeclared = await post(leadsTo(target), {});
-    expect(undeclared.answered).toEqual({ status: 303, toSignIn: false, location: '/thanks/[hidden]?email=[hidden]&ref=*' });
-    expect(JSON.stringify([undeclared.probe])).not.toMatch(/jane|doe|example|q8Zr2/i);
-    expect(JSON.stringify(probe)).not.toContain('q8Zr2');
   });
 });
 

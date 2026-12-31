@@ -601,6 +601,13 @@ What to know about it:
   other keeps its finding, with its history and its mark. Without such names only their order tells
   them apart, so it cannot be told which one was taken out: no finding of that name ends then while
   the file still has a secret under it, and a comparison says why.
+- A secret goes by the mark "Not a problem" of a finding only when it stands where that one stood
+  before, or is the only one in its block. When others were added or taken out in the same block and it
+  cannot be told which is which, it is a new, open finding: mark it once more if it is the same one.
+  And while a marked secret can be the one of another finding, for example because it stands now where
+  that one was, the other finding stays open. If you took that secret out, mark its finding as "It no
+  longer applies". Since the values are not stored, a secret that is replaced by another one in the
+  very same place keeps the mark.
 - **"No longer flagged" does not make a leaked secret safe.** Only the files of the chosen commit are
   read. The old value stays in the history of the repository until it is revoked.
 - In tests, examples and documents only known formats are flagged, one step less serious. Lock files,
@@ -654,9 +661,10 @@ unsupported.
   entry it refused says nothing about one it takes. So a field passes only when every entry of it was
   answered this way. Without `accepted`, or with another answer, a run without a leak has no verdict,
   and its reason says what the app answered and what to add to `bugfinder.json`. A leak fails the
-  check either way. An address in that reason keeps only the words that many apps use in addresses
-  and the ones `bugfinder.json` has: `*` stands for an id, and `[hidden]` for any other part, which
-  could be a name, an email address or a token. Write such a part as the app sends it.
+  check either way. The lab does not keep the address of a redirect, since an app can have a name, an
+  account number or a token in it: the reason says only whether it led back to the form, to another
+  page of the app or to another host. Send the form in a browser to see where it leads, and write
+  that as `location`.
   - `status` is a number from 200 to 399.
   - `location` is needed for a redirect (300 to 399): the path and query it leads to, compared
     exactly. A `*` stands for an id, without `/`, `?` or `&` in it: `/notes/*`. An id has a digit in
@@ -1058,10 +1066,12 @@ Every value in `.env.example` is a placeholder.
   when the flagged line is gone from the source, or when the model, asked about that line, points to
   code in the source that takes care of it. That answer is the model's word and not a proof. A
   flagged line that is only reworded or reformatted counts as gone, and so does one that was moved to
-  a file that the review does not read. One review asks the model about at most 40 findings, in
-  another order each time. A known problem that the model describes in other words without saying
-  which one it means can show up as a second finding. Findings that an earlier version closed because
-  the model did not mention them ask for a new review.
+  a file that the review does not read. When the lines of two findings read the same and one of them
+  is left in a new place, it can be the line of either, so both stay open until it is gone too. One
+  review asks the model about at most 40 findings, in another order each time. A known problem that
+  the model describes in other words without saying which one it means can show up as a second
+  finding. Findings that an earlier version closed because the model did not mention them ask for a
+  new review.
 - At most 60 questions about commits and files go to GitHub each time a review is recorded. What
   is left, or was not answered, is asked again later, so a finding can stay open for some minutes
   (up to a day after repeated failures) although a newer commit passed.

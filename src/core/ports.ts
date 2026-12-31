@@ -92,7 +92,7 @@ export type FindingPatch = Partial<Pick<Finding, 'title' | 'severity' | 'status'
 
 /** A stored check result with the run fields the finding ledger needs (see listCheckResultsForProject). */
 export interface StoredCheckResult {
-  run: Pick<Run, 'id' | 'commitSha' | 'state' | 'createdAt' | 'checksRequested'>;
+  run: Pick<Run, 'id' | 'commitSha' | 'state' | 'createdAt' | 'finishedAt' | 'checksRequested'>;
   result: import('./types.ts').CheckResultRecord;
 }
 
@@ -106,16 +106,27 @@ export interface StoredCheckResult {
  * every other observation.
  * `flagged`: the line that the model source review flagged; null when it is not on record, and for
  * every other check.
- * `block`: in which block of its file a committed secret stands (see src/checks/secret-keys.ts);
- * null when that is not on record, and for every other check.
+ * `secret`: where in its file a committed secret stands; null for every other check.
  */
 export type ItemObservation = Pick<import('./types.ts').ObservationRecord, 'id' | 'checkResultId' | 'key' | 'status'> & {
   path: string | null;
   sessionCheck: JsonValue;
   testEntries: Array<Record<string, JsonValue>>;
   flagged: Omit<FlaggedLineV1, 'path'> | null;
-  block: string | null;
+  secret: SecretPlace | null;
 };
+
+export interface SecretPlace {
+  line: number | null;
+  /** Its place among all that the result reports, which has the secrets of one file from top to bottom. */
+  position: number;
+  /** Its line up to the value, as it is shown; null when that is not on record. */
+  text: string | null;
+  /** In which block of the file (see src/checks/secret-keys.ts); null when that is not on record. */
+  block: string | null;
+  /** Whether the secret may be the one of another finding, so that this may not be the block of its own (see src/reviews/secret-identity.ts). */
+  unsure: boolean;
+}
 
 /**
  * What a check of a run came to. `observations` is filled only where the outcome alone does not say

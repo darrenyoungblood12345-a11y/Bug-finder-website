@@ -126,7 +126,9 @@ export const earlierFindingSchema = flaggedLineSchema.extend({
   severity: z.enum(SEVERITIES),
   /**
    * The other lines that reviews flagged this finding on, newest first: it was moved, or it is another
-   * line on another branch. An answer that the problem is gone is about all of them.
+   * line on another branch. After them come lines that read like its own and were flagged for another
+   * finding, where it is not known which of the two was moved there. An answer that the problem is
+   * gone is about all of them.
    */
   other_lines: z.array(flaggedLineSchema).min(1).max(MAX_OTHER_LINES).optional(),
   /** The stored suggestion, perhaps shortened, to be repeated when the model says that the problem is still there. */

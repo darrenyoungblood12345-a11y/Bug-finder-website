@@ -85,7 +85,7 @@ const TO_ACCOUNT = { status: 303, location: '/account' };
 describe.concurrent('input-logging: an entry counts only when the app answered the way bugfinder.json declares', () => {
   it.each([
     ['shows the form again with HTTP 200', FORM_AGAIN, 'POST /contact answered HTTP 200, but bugfinder.json declares "accepted": {"status":303,"location":"/account"}'],
-    ['redirects back to the form with ?error', BACK_WITH_ERROR, 'POST /contact answered HTTP 303 with a redirect to /contact?error=email, but bugfinder.json declares "accepted": {"status":303,"location":"/account"}'],
+    ['redirects back to the form with ?error', BACK_WITH_ERROR, 'POST /contact answered HTTP 303 with a redirect to that same path, with a query, but bugfinder.json declares "accepted": {"status":303,"location":"/account"}'],
   ])('regression: an app that refuses every entry and %s does not pass', async (_name, refuse, why) => {
     const result = await check({ refuse, logs: LOGS_MESSAGE }, { fields: FIELDS, accepted: TO_ACCOUNT });
     expect(result.outcome).toBe('error');
@@ -106,8 +106,8 @@ describe.concurrent('input-logging: an entry counts only when the app answered t
   });
 
   it.each([
-    ['a redirect', undefined, 'add "accepted": {"status":303,"location":"/account"} if that is what the app answers when it takes an entry'],
-    ['a redirect to an id of its own for each entry', `res.writeHead(302, { location: '/contact/' + taken + '?saved=1' });`, 'add "accepted": {"status":302,"location":"/contact/*?saved=1"} if that is'],
+    ['a redirect', undefined, 'with a redirect to another page of the app: add "accepted": {"status":303,"location":"..."} (as "location", the path and query it leads to then, with "*" for an id, as in "/notes/*") if that is what the app answers when it takes an entry'],
+    ['a redirect back to the form', `res.writeHead(302, { location: '/contact' });`, 'with a redirect to that same path: add "accepted": {"status":302,"location":"/contact"} if that is'],
     ['a page', `res.writeHead(200); res.write('Thank you');`, 'add "accepted": {"status":200,"text":"..."} (as "text", one that only the page after a taken entry shows) if that is'],
     ['HTTP 201', `res.writeHead(201);`, 'add "accepted": {"status":201} if that is'],
   ])('gives no verdict when nothing is declared, and names the line to add for %s', async (_name, take, line) => {
@@ -120,10 +120,14 @@ describe.concurrent('input-logging: an entry counts only when the app answered t
     expect(result.reason!.length).toBeLessThanOrEqual(1000);
   });
 
-  it('passes with exactly the line it named', async () => {
-    const take = `res.writeHead(302, { location: '/contact/' + taken + '?saved=1' });`;
-    const named = /"accepted": (\{[^}]*\})/.exec((await check({ take }, { fields: FIELDS })).reason!)![1]!;
-    expect((await check({ take }, { fields: FIELDS, accepted: JSON.parse(named) })).outcome).toBe('pass');
+  it('passes with exactly the line it named, once the address is filled in where it could not name one', async () => {
+    const named = async (take: string) => JSON.parse(/"accepted": (\{[^}]*\})/.exec((await check({ take }, { fields: FIELDS })).reason!)![1]!) as { status: number; location: string };
+    const back = `res.writeHead(302, { location: '/contact' });`;
+    expect((await check({ take: back }, { fields: FIELDS, accepted: await named(back) })).outcome).toBe('pass');
+    const toEach = `res.writeHead(302, { location: '/contact/' + taken + '?saved=1' });`;
+    const line = await named(toEach);
+    expect((await check({ take: toEach }, { fields: FIELDS, accepted: line })).outcome).toBe('unsupported');
+    expect((await check({ take: toEach }, { fields: FIELDS, accepted: { ...line, location: '/contact/*?saved=1' } })).outcome).toBe('pass');
   });
 
   it('still fails for a leak when nothing is declared, and evaluates only what leaked', async () => {
@@ -182,12 +186,14 @@ describe.concurrent('input-logging: a declared answer that a refused entry could
     expect((await check({ refuse, take }, { ...input, fixed: { email: 'lab@example.com' }, accepted }, POLITE)).outcome).toBe('pass');
   });
 
-  it('never stores the session cookie that the app puts in an address', async () => {
-    const take = `res.writeHead(303, { location: '/account?s=' + /sid=([^;]+)/.exec(req.headers.cookie)[1] });`;
-    const result = await check({ take }, { fields: FIELDS });
-    expect(result.outcome).toBe('error');
-    expect(JSON.stringify(result)).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-/);
-    expect((await check({ take }, { fields: FIELDS, accepted: { status: 303, location: '/account?s=*' } })).outcome).toBe('pass');
+  it('regression: never stores what the app puts in an address: a session cookie, a code made of words, the number of an account', async () => {
+    const take = `res.writeHead(303, { location: '/account?confirmation=open-city-thanks&id=42&s=' + /sid=([^;]+)/.exec(req.headers.cookie)[1] });`;
+    for (const accepted of [undefined, { status: 303, location: '/thanks' }]) {
+      const result = await check({ take }, { fields: FIELDS, ...(accepted ? { accepted } : {}) });
+      expect(result.outcome).toBe('error');
+      expect(JSON.stringify(result)).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-|confirmation|open-city|=42/);
+    }
+    expect((await check({ take }, { fields: FIELDS, accepted: { status: 303, location: '/account?confirmation=open-city-thanks&id=42&s=*' } })).outcome).toBe('pass');
   });
 });
 

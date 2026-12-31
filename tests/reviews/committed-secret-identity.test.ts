@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { CHECK_COMMITTED_SECRETS } from '../../src/checks/catalog.ts';
 import type { LabAdapter } from '../../src/core/ports.ts';
+import type { Finding } from '../../src/core/types.ts';
 import type { CheckResultV1 } from '../../src/lab/contract.ts';
 import { committedSecretsResult } from '../../src/lab/checks/committed-secrets.ts';
 import { reconcileCompletedRun, settleProject } from '../../src/reviews/reconcile.ts';
@@ -121,6 +122,181 @@ describe('two secrets that have one name in one file', () => {
   });
 });
 
+describe('a mark as "Not a problem"', () => {
+  const list = (...passwords: string[]): string => passwords.map((password) => `password: ${password}\n`).join('');
+  type Site = ReturnType<typeof site>;
+  const mark = (s: Site, ...keys: string[]) => {
+    for (const { id, key } of s.findings()) if (keys.includes(key)) s.w.store.dismissFinding(id, { reason: 'accepted', note: '' });
+  };
+  const keysOf = (s: Site) => s.findings().map((f) => f.key).sort((a, b) => a.length - b.length || a.localeCompare(b));
+  /** The lines that the last review found something on, in order: 'marked' where nobody would hear of it. */
+  const seen = (s: Site, runId: string) =>
+    s.w.store.getRunReportUnscoped(runId)!.checks[0]!.observations
+      .map((o) => ({ line: o.location.type === 'source' ? o.location.line_start : 0, finding: s.findings().find((f) => f.key === o.key)! }))
+      .sort((a, b) => a.line - b.line)
+      .map(({ finding }) => (finding.dismissal ? 'marked' : finding.status));
+
+  it('regression: is not taken over by a secret that was put next to the marked one', async () => {
+    for (const source of [list(TWO, ONE), list(ONE, TWO)]) {
+      const s = site();
+      await s.run(C1, list(ONE));
+      mark(s, ...keysOf(s));
+      // Which of the two is the one from before is written nowhere.
+      const run = await s.run(C2, source);
+      expect(seen(s, run.id)).toEqual(['open', 'open']);
+      expect(seen(s, (await s.run(C3, `# more\n${source}`)).id)).toEqual(['open', 'open']);
+    }
+  });
+
+  it('regression: is not taken over by the other secret when the marked one was taken out and a new one put in', async () => {
+    const s = site();
+    await s.run(C1, `password: ${ONE}\nhost: a\npassword: ${TWO}\n`);
+    const [first, second] = keysOf(s) as [string, string];
+    mark(s, first);
+    const run = await s.run(C2, `password: ${TWO}\nhost: a\nport: 1\nuser: b\npassword: ${THREE}\n`);
+    expect(seen(s, run.id)).toEqual(['open', 'open']);
+    expect(s.last(second)).toMatchObject({ type: 'observed_again' });
+    expect(s.last(first)).toMatchObject({ type: 'not_evaluated' });
+  });
+
+  it('regression: is not taken over by a secret that was gone while it was not known which of two that was', async () => {
+    const s = site();
+    s.lab.older(true);
+    await s.run(C1, yaml({ production: ONE, staging: TWO }));
+    const [first, second] = keysOf(s) as [string, string];
+    mark(s, first);
+    s.lab.older(false);
+    // It goes to the one that nobody marked, and can be the other one all the same.
+    const one = await s.run(C2, yaml({ production: ONE }));
+    expect(seen(s, one.id)).toEqual(['open']);
+    expect(s.last(second)).toMatchObject({ type: 'observed_again' });
+    const evidence = s.w.store.getRunReportUnscoped(one.id)!.checks[0]!.observations[0]!.evidence;
+    expect(evidence[0]!.data).toMatchObject({ block_unsure: true });
+    expect(JSON.stringify(evidence.map(shownEvidence))).not.toContain('"block');
+    expect(seen(s, (await s.run(C3, yaml({ production: ONE, staging: TWO }))).id)).toEqual(['open', 'open']);
+    // Nor is one closed when production is taken out, while it can be the one that is left.
+    await s.run(C3, yaml({ staging: TWO }));
+    expect(s.status(second)).toBe('open');
+  });
+
+  it('stays with its secret when lines are added above it, or a secret below it', async () => {
+    const s = site();
+    const two = `password: ${ONE}\nhost: a\npassword: ${TWO}\n`;
+    await s.run(C1, two);
+    mark(s, keysOf(s)[0]!);
+    expect(seen(s, (await s.run(C2, `# more\n\n${two}`)).id)).toEqual(['marked', 'open']);
+    // The two are still as far apart as they were, and no others are.
+    expect(seen(s, (await s.run(C3, `# more\n${two}password: ${THREE}\n`)).id)).toEqual(['marked', 'open', 'open']);
+    expect(s.findings()).toHaveLength(3);
+  });
+
+  it('stays with the secret of its block, whatever changes around it', async () => {
+    const s = site();
+    await s.run(C1, yaml({ development: ONE, test: ONE, production: TWO }));
+    const [development, test, production] = keysOf(s) as [string, string, string];
+    mark(s, development, test);
+    expect(seen(s, (await s.run(C2, `# more\n${yaml({ staging: THREE, development: ONE })}\n\n${yaml({ production: TWO, test: ONE })}`)).id)).toEqual(['open', 'marked', 'open', 'marked']);
+    expect(s.last(production)).toMatchObject({ type: 'observed_again' });
+  });
+
+  it('does not keep another secret that is fixed from being closed', async () => {
+    const [last, first] = [site(), site()];
+    const fixed = '${DB_PASSWORD}';
+    await last.run(C1, yaml({ development: ONE, test: ONE, production: TWO }));
+    mark(last, ...keysOf(last).slice(0, 2));
+    await last.run(C2, `# more\n${yaml({ development: ONE, test: ONE, production: fixed })}`);
+    expect(keysOf(last).map(last.status)).toEqual(['open', 'open', 'no_longer_flagged']);
+
+    await first.run(C1, yaml({ production: TWO, development: ONE, test: ONE }));
+    mark(first, ...keysOf(first).slice(1));
+    await first.run(C2, yaml({ production: fixed, development: ONE, test: ONE }));
+    expect(keysOf(first).map(first.status)).toEqual(['no_longer_flagged', 'open', 'open']);
+  });
+
+  it('stays where all of them are marked, when one is taken out', async () => {
+    const s = site();
+    await s.run(C1, list(ONE, TWO));
+    mark(s, ...keysOf(s));
+    expect(seen(s, (await s.run(C2, list(TWO))).id)).toEqual(['marked']);
+    expect(s.findings()).toHaveLength(2);
+  });
+
+  it('stays with secrets that share one line', async () => {
+    const s = site();
+    const line = `[{"password":"${ONE}"},{"password":"${TWO}"}]\n`;
+    expect(seen(s, (await s.run(C1, line)).id)).toEqual(['open', 'open']);
+    const [first] = keysOf(s) as [string];
+    mark(s, first);
+    expect(seen(s, (await s.run(C2, `\n${line}`)).id).sort()).toEqual(['marked', 'open']);
+    expect(s.last(first)).toMatchObject({ type: 'observed_again' });
+    expect(s.findings()).toHaveLength(2);
+  });
+
+  it('does not come back for another secret after the marked one was taken out', async () => {
+    const [same, other] = [site(), site()];
+    for (const s of [same, other]) {
+      await s.run(C1, list(ONE));
+      mark(s, ...keysOf(s));
+      await s.run(C2, 'host: a\n');
+      expect(s.findings().map((f) => f.status)).toEqual(['no_longer_flagged']);
+    }
+    expect(seen(same, (await same.run(C3, list(ONE))).id)).toEqual(['marked']);
+    expect(seen(other, (await other.run(C3, `host: a\n${list(TWO)}`)).id)).toEqual(['open']);
+  });
+
+  it('keeps the finding of another secret open while the marked one may be that one', async () => {
+    const s = site();
+    await s.run(C1, yaml({ production: ONE, staging: TWO }));
+    const [production, staging] = keysOf(s) as [string, string];
+    mark(s, staging);
+    // Either production was taken out, or staging was and production is called staging now.
+    const run = await s.run(C2, yaml({ staging: TWO }));
+    expect(seen(s, run.id)).toEqual(['marked']);
+    expect(s.status(production)).toBe('open');
+    expect(s.last(production).detail).toContain('a secret of this kind and name that is marked as not a problem is still in the file (line 3), and whether it is the one of this finding cannot be told');
+    // Nothing is out of sight any more once the mark is taken back.
+    s.w.store.restoreFinding(s.findings().find((f) => f.key === staging)!.id);
+    s.w.store.markFindingsSettled(s.w.shop.id, 1);
+    s.reviews.settleFindings!();
+    expect([s.status(production), s.status(staging)]).toEqual(['no_longer_flagged', 'open']);
+    // A mark that is given with the result in view does not open it again.
+    s.w.clock.advance(1000);
+    mark(s, staging);
+    s.w.store.markFindingsSettled(s.w.shop.id, 1);
+    s.reviews.settleFindings!();
+    expect(s.status(production)).toBe('no_longer_flagged');
+  });
+
+  it('that an earlier version gave to the wrong secret does not keep the other finding closed', async () => {
+    const w = world();
+    const store = async (sha: string, blocks: Record<string, string>, keys: Record<string, string>, older = false) => {
+      const result = await committedSecretsResult([{ path: 'config.yml', content: yaml(blocks) }]);
+      const observations = result.observations.map((o, i) => ({ ...o, key: keys[Object.keys(blocks)[i]!] ?? o.key }));
+      w.clock.advance(1000);
+      const run = w.store.createRun({ projectId: w.shop.id, userId: w.alex.id, mode: 'fixture', commitSha: sha, commitSummary: 'x', commitCommittedAt: null, checksRequested: [SECRETS], idempotencyKey: `rv_marked_${token()}`, snapshotId: 'e'.repeat(64), commitRelations: {} });
+      w.store.saveRunResults(run.id, [older ? withoutBlocks({ ...result, observations }) : { ...result, observations }]);
+      reconcileCompletedRun(w.store, run);
+      w.store.updateRun(run.id, { state: 'complete', reconciled: true, finishedAt: w.clock.now().toISOString() });
+      return run;
+    };
+    for (const [base, head] of [[C1, C2], [C2, C3], [C1, C3]] as const) w.store.putCommitRelation(w.shop.id, base, head, 'ahead');
+    const both = { production: ONE, staging: TWO };
+    await store(C1, both, {}, true);
+    const [marked, active] = w.store.listFindings(w.alex.id, w.shop.id).sort((a, b) => a.key.length - b.key.length) as [Finding, Finding];
+    w.store.dismissFinding(marked.id, { reason: 'accepted', note: '' });
+    // With only production left the active finding got that one, and then the mark went to staging when it came back.
+    await store(C1, { production: ONE }, { production: active.key });
+    await store(C2, both, { production: active.key, staging: marked.key });
+    const last = await store(C3, { staging: TWO }, { staging: marked.key });
+    w.store.updateFinding(active.id, { status: 'no_longer_flagged', resolvedRunId: last.id });
+    w.store.markFindingsSettled(w.shop.id, 4);
+
+    settleProject(w.store, w.shop, quietLogger.warn);
+    expect(w.store.getFinding(w.alex.id, active.id)!.finding.status).toBe('verification_required');
+    expect(eventsOf(w.store, w.alex.id, active.id).at(-1)!.detail).toContain('whether it is the one of this finding cannot be told');
+  });
+});
+
 describe('findings from before the lab said in which block a secret stands', () => {
   it('stay the same findings, and none is closed while it cannot be told which one is gone', async () => {
     const s = site();
@@ -213,5 +389,5 @@ it('keeps the digest of the block to itself', async () => {
   expect(JSON.stringify(s.w.store.getRunReportUnscoped(run.id))).toContain('"block":"');
   const shown = s.w.store.getRunReportUnscoped(run.id)!.checks[0]!.observations[0]!.evidence.map(shownEvidence);
   expect(JSON.stringify(shown)).toContain('[redacted]');
-  expect(JSON.stringify(shown)).not.toContain('"block"');
+  expect(JSON.stringify(shown)).not.toContain('"block');
 });

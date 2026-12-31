@@ -14,6 +14,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { syncDirectory } from '../core/sync-directory.ts';
 
 /** The install whose users' containers, networks and volumes carry no prefix, as before installs had names. */
 export const DEFAULT_INSTANCE = 'bugfinder';
@@ -69,15 +70,21 @@ export const readInstallId = (dataDir: string): string | null => idIn(path.join(
  */
 export const confirmedId = (dataDir: string): string | null => idIn(path.join(dataDir, CONFIRM_FILE));
 
-/** On the disk when this returns, before anything is changed because of it. */
+/**
+ * On the disk when this returns, the line and the name of the file, before anything is changed because
+ * of it. What Docker has survives a power failure on its own, and shows from then on that the folder
+ * belongs to the install: a note that was lost would never be asked for again. So when either cannot
+ * be made sure of, this throws, and the folder must not be taken.
+ */
 export function logConfirmation(dataDir: string, line: string): void {
   const handle = fs.openSync(path.join(dataDir, CONFIRMED_LOG), 'a', 0o600);
   try {
-    fs.writeSync(handle, `${line}\n`);
+    fs.writeFileSync(handle, `${line}\n`);
     fs.fsyncSync(handle);
   } finally {
     fs.closeSync(handle);
   }
+  if (!syncDirectory(dataDir)) throw new Error(`The confirmation cannot be noted for certain: the file system of ${dataDir} does not let a program make sure that a new file is kept. Nothing was changed.`);
 }
 
 /** It counts once: a folder that loses its id again later is asked about again. */
@@ -107,6 +114,8 @@ export function writeInstallId(dataDir: string, id: string): void {
     fs.closeSync(handle);
   }
   fs.renameSync(staged, file);
+  // Where that cannot be done, the claim in Docker still names this folder.
+  syncDirectory(dataDir);
 }
 
 // ---- where a user's storage is ---------------------------------------------------------------

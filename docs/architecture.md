@@ -63,7 +63,9 @@ personal agent, answers questions about all of the user's projects together.
    closes only when its line is gone or the model pointed to code, found in the source, that takes
    care of it (`earlier` in the coverage). A finding that was flagged on more than one line, because
    it was moved or is another line on another branch, is asked about with all of them
-   (`other_lines`), and an answer closes only what was seen on the lines it was asked about. A line is recognized by a fingerprint that is
+   (`other_lines`), and an answer closes only what was seen on the lines it was asked about. The lines
+   of several findings can read the same, and nothing else tells them apart when one was moved: a line
+   in a new place, or where another finding was once, counts for each of them that may be there. A line is recognized by a fingerprint that is
    made with `LAB_SHARED_SECRET` and the project: a plain hash would confirm a guessed secret, and for
    the same reason no page, export or API answer shows it (`shownEvidence`). Findings from before
    there were fingerprints, or from before that secret was changed, go by their stored excerpt, and
@@ -77,7 +79,10 @@ personal agent, answers questions about all of the user's projects together.
    and withdraws a resolution that nothing on record supports. Raise the version with the rule.
    What the owner says of a finding ("Not a problem", `src/reviews/dismissal.ts`) is no evidence, so
    it is stored apart (`finding_dismissals`) and never changes a status. Whatever counts or lists
-   open findings leaves the marked ones out and says so.
+   open findings leaves the marked ones out and says so. So nothing may come under a mark that was not
+   meant by it: a committed secret gets the key of a marked finding only when it is known to be that one
+   (`src/reviews/secret-identity.ts`), and no result closes a finding whose secret may be reported
+   under another one's mark (`doubtAboutSecret` in `src/reviews/ledger.ts`).
 4. **Secrets stay on the trusted server.** GitHub tokens are encrypted at rest and never
    reach the browser, the lab, a model prompt or a log line. What the lab itself puts in
    evidence never holds the values of cookies it received or its synthetic password. Of a line
@@ -93,9 +98,9 @@ personal agent, answers questions about all of the user's projects together.
    only same-origin paths, and posts them only to the app container on the internal network. The
    file also declares what the app answers when it takes an entry; without that answer a field is
    never called satisfied. The probe compares the answers and reports a yes or no and a status,
-   never a text of a page. Of the address a redirect led to it reports only the usual words of
-   routes and those of `bugfinder.json`; ids and all other parts are replaced before anything
-   leaves the container, and an address with a value of the session in it is left out.
+   never a text of a page. Of the address a redirect led to it reports only what kind it is (the form
+   again, the form with another query, another page of the app, or another host) and whether it is what
+   `bugfinder.json` declares: no part of the address leaves the container.
 6. **Text from repositories and from models is data.** It is never treated as instructions,
    and it is always escaped when rendered. Traffic models only write the values that are
    submitted; whether a check passes is decided by the lab from markers it adds itself.

@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { shownTargets } from '../../lab-probe/probe.mjs';
-import { inputLoggingResult, type InputLoggingInput, type InputProbeResult } from '../../src/lab/checks/input-logging.ts';
+import { inputLoggingResult, parseInputProbeOutput, type InputLoggingInput, type InputProbeResult } from '../../src/lab/checks/input-logging.ts';
 import type { InputManifest } from '../../src/lab/checks/input-manifest.ts';
 import { submissionsFrom, writeTraffic, type Writing } from '../../src/lab/traffic.ts';
 import { expectValidResult } from './helpers.ts';
@@ -177,63 +176,45 @@ describe('input-logging result', () => {
   describe('when an answer does not show that the app took the entry', () => {
     const FORM: InputManifest = { signIn: null, inputs: [{ path: '/contact', label: 'Contact', fields: ['message'] }] };
     const DECLARED: InputManifest = { signIn: null, inputs: [{ ...FORM.inputs[0]!, accepted: { status: 303, location: '/thanks' } }] };
-    /**
-     * The result when the app answers the four entries with `answers`, the last one for all that are
-     * left. A `location` is given as the app sends it, and reaches the lab as the probe shows it.
-     */
+    /** The result when the app answers the four entries with `answers`, the last one for all that are left. */
     async function answering(answers: InputProbeResult['submissions'], manifest = FORM) {
       const plan = await planFor(manifest);
       const submissions = plan.submissions.map((_, i) => answers[Math.min(i, answers.length - 1)]!);
-      const targets = submissions.flatMap(({ location }) => location ?? []);
-      const shown = shownTargets(targets, new Set(['contact']));
-      const probe = { ...allAccepted(0, null), submissions: submissions.map((answer) => (answer.location === undefined ? answer : { ...answer, location: shown.shift()! })) };
-      const result = inputLoggingResult(input(plan, { probe }));
+      const result = inputLoggingResult(input(plan, { probe: { ...allAccepted(0, null), submissions } }));
       expectValidResult(result);
       return result;
     }
 
     it('one entry that was not answered as declared is enough for no verdict', async () => {
-      const result = await answering([{ status: 303, accepted: false, location: '/contact?error=1' }, { status: 303, accepted: true, location: '/thanks' }], DECLARED);
+      const result = await answering([{ status: 303, accepted: false, redirect: 'form_query' }, { status: 303, accepted: true, redirect: 'page' }], DECLARED);
       expect(result.outcome).toBe('error');
       expect(result.observations).toEqual([]);
-      expect(result.reason).toContain('answered HTTP 303 with a redirect to /contact?error=1, but bugfinder.json declares "accepted": {"status":303,"location":"/thanks"}');
+      expect(result.reason).toContain('POST /contact answered HTTP 303 with a redirect to that same path, with a query, but bugfinder.json declares "accepted": {"status":303,"location":"/thanks"}. If the app did take the entry, correct that.');
     });
 
     it('names both answers, and not one line for both, when the app gave two kinds', async () => {
-      const { reason } = await answering([{ status: 303, location: '/contact?error=1' }, { status: 303, location: '/thanks' }]);
-      expect(reason).toContain('add "accepted": {"status":303,"location":"/contact?error=1"} or "accepted": {"status":303,"location":"/thanks"}, whichever is what the app answers when it takes an entry');
+      const { reason } = await answering([{ status: 303, redirect: 'form' }, { status: 303, redirect: 'page' }]);
+      expect(reason).toContain('add "accepted": {"status":303,"location":"/contact"} or "accepted": {"status":303,"location":"..."} (as "location", the path and query it leads to then, with "*" for an id, as in "/notes/*"), whichever is what the app answers when it takes an entry');
     });
 
-    it('says how to declare an address the lab does not show, and that another host cannot be declared', async () => {
-      const { reason } = await answering([{ status: 303 }]);
-      expect(reason).toContain('answered HTTP 303 with a redirect that names no page of the app, or one whose address the lab does not show here (too long, unusual, or with a value of the session in it)');
-      expect(reason).toContain('add "accepted": {"status":303,"location":"..."} with its path and query, and "*" for an id or a part made from the entry, as in "/notes/*". A redirect to another host cannot be declared.');
+    it('says how to find an address, which the lab does not keep', async () => {
+      const { reason } = await answering([{ status: 303, redirect: 'page' }]);
+      expect(reason).toContain('answered HTTP 303 with a redirect to another page of the app: add "accepted": {"status":303,"location":"..."} (as "location", the path and query it leads to then');
+      expect(reason).toContain('The lab does not keep the address a redirect leads to, since an app can have something private in it: send the form in a browser to see it.');
     });
 
-    it('names one line with a star for ids, also when some have no digit', async () => {
-      const { reason } = await answering(['aBcDeFgH', 'x7Kd92Lm', 'QwErTyUi', 'pLm4kJhg'].map((id) => ({ status: 303, location: `/n/${id}` })));
-      expect(reason).toContain('add "accepted": {"status":303,"location":"/n/*"} if that is what the app answers');
+    it('says that another host cannot be declared', async () => {
+      const { reason } = await answering([{ status: 303, redirect: 'outside' }]);
+      expect(reason).toContain('answered HTTP 303 with a redirect that names no page of the app. If that is a page of the app and what it answers when it takes an entry, add "accepted": {"status":303,"location":"..."} with its path and query. A redirect to another host cannot be declared.');
     });
 
-    it('names a line that can work for the entries that were taken when others were refused', async () => {
-      const { reason } = await answering([{ status: 303, location: '/notes/new' }, { status: 303, location: '/notes/1' }, { status: 303, location: '/notes/2' }, { status: 303, location: '/notes/new' }]);
-      expect(reason).toContain('add "accepted": {"status":303,"location":"/notes/new"} or "accepted": {"status":303,"location":"/notes/*"}, whichever is');
-    });
-
-    it('does not name one line for a number that several entries share, which may tell refused from taken', async () => {
-      const { reason } = await answering([0, 1, 1, 0].map((saved) => ({ status: 303, location: `/contact?saved=${saved}` })));
-      expect(reason).toContain('add "accepted": {"status":303,"location":"/contact?saved=0"} or "accepted": {"status":303,"location":"/contact?saved=1"}, whichever is');
-    });
-
-    it('says what can be declared when each entry led to another word', async () => {
-      const { reason } = await answering(['milk', 'garden', 'a-trip', 'bills-to-pay'].map((slug) => ({ status: 303, location: `/n/${slug}` })));
-      expect(reason).toContain('If the app answers each entry in another way, only a difference in an id can be declared: "*" stands for it in "location", as in "/notes/*".');
-    });
-
-    it('says that a star stands for an id when the app answered with a word there', async () => {
+    it.each([
+      ['a word stands where an id should', { wordForStar: true as const }, '"*" stands for an id, not for a word such as "new".'],
+      ['only the query is another one', { otherQuery: true as const }, 'The path is the declared one, but what follows the "?" is not.'],
+    ])('says so when %s', async (_name, how, why) => {
       const starred: InputManifest = { signIn: null, inputs: [{ ...FORM.inputs[0]!, accepted: { status: 303, location: '/notes/*' } }] };
-      const { reason } = await answering([{ status: 303, accepted: false, location: '/notes/new', wordForStar: true }], starred);
-      expect(reason).toContain('with a redirect to /notes/new, but bugfinder.json declares "accepted": {"status":303,"location":"/notes/*"}. "*" stands for an id, not for a word such as "new".');
+      const { reason } = await answering([{ status: 303, accepted: false, redirect: 'page', ...how }], starred);
+      expect(reason).toContain(`with a redirect to another page of the app, but bugfinder.json declares "accepted": {"status":303,"location":"/notes/*"}. ${why}`);
     });
 
     it('says so when the lab sent the declared text itself', async () => {
@@ -242,60 +223,43 @@ describe('input-logging result', () => {
       expect(reason).toContain('but the text of "accepted": {"status":200,"text":"Thank you"} is also in an entry or a "fixed" value the lab sent, and a form shown again may repeat that. Declare a text that nobody would type there');
     });
 
-    it.each(['/authors', '/sessions', '/account/password', '/api-keys', '/tokens', '/settings/author'])('regression: names the whole line for an address that ends in a word like %s', async (location) => {
-      const { reason } = await answering([{ status: 303, location }]);
-      expect(reason).toContain(`with a redirect to ${location}: add "accepted": {"status":303,"location":"${location}"} if that is what the app answers when it takes an entry.`);
+    it.each(['/authors', '/sessions', '/account/password', '/api-keys', '/tokens', '/settings/author'])('regression: names the whole line for a form at an address that ends in a word like %s', async (path) => {
+      const { reason } = await answering([{ status: 303, redirect: 'form' }], { signIn: null, inputs: [{ path, label: 'Form', fields: ['message'] }] });
+      expect(reason).toContain(`POST ${path} answered HTTP 303 with a redirect to that same path: add "accepted": {"status":303,"location":"${path}"} if that is what the app answers when it takes an entry.`);
       expect(reason).not.toContain('[redacted]');
     });
 
-    it.each([
-      ['/notes?session=1', '/notes?session=1'],
-      ['/login?auth=failed', '/login?auth=failed'],
-      ['/n/8f14e45fceea167a', '/n/*'],
-    ])('names a line that can be copied for %s', async (location, line) => {
-      const { reason } = await answering([{ status: 303, location }]);
-      expect(reason).toContain(`with a redirect to ${line}: add "accepted": {"status":303,"location":"${line}"} if that is`);
-      expect(reason).not.toContain('[hidden]');
-    });
-
-    it('regression: a private value in the address is not in the result, which says that a part is missing', async () => {
-      const { reason, ...rest } = await answering([{ status: 303, location: '/thanks/jane-doe?mail=jane.doe%40example.org' }]);
-      expect(reason).toContain('{"status":303,"location":"/thanks/[hidden]?mail=[hidden]"}');
-      expect(reason).toContain('"[hidden]" stands for a part of the address that the lab does not store, because it could be private: write it as the app sends it.');
-      expect(JSON.stringify([reason, rest])).not.toMatch(/jane|example\.org/i);
+    it('regression: takes no address from the container, whatever it prints', () => {
+      const report = (answer: Record<string, unknown>) => parseInputProbeOutput(JSON.stringify({ ...allAccepted(0, null), submissions: [answer] }));
+      expect(report({ status: 303, redirect: 'page' })?.submissions).toEqual([{ status: 303, redirect: 'page' }]);
+      expect(report({ status: 303, location: '/thanks' })).toBeNull();
+      expect(report({ status: 303, redirect: '/thanks' })).toBeNull();
     });
 
     it('regression: names only whole lines, and says how many inputs need one too', async () => {
       const paths = ['/contact', '/feedback', '/notes', '/tickets', '/comments'];
       const plan = await planFor({ signIn: null, inputs: paths.map((path) => ({ path, label: path, fields: ['message'] })) });
-      const probe = { ...allAccepted(0, null), submissions: plan.submissions.map((s) => ({ status: 303, location: `${s.path}?saved=1` })) };
+      const probe = { ...allAccepted(0, null), submissions: plan.submissions.map(() => ({ status: 303, redirect: 'form' as const })) };
       const reason = inputLoggingResult(input(plan, { probe })).reason!;
       expect(reason.length).toBeLessThanOrEqual(1000);
-      const lines = [...reason.matchAll(/POST (\S+) answered HTTP 303 with a redirect to \S+: add "accepted": (\{[^}]*\}) if that is what the app answers when it takes an entry\./g)];
-      expect(lines.map(([, path, line]) => [path, JSON.parse(line!)])).toEqual(paths.slice(0, 3).map((path) => [path, { status: 303, location: `${path}?saved=1` }]));
+      const lines = [...reason.matchAll(/POST (\S+) answered HTTP 303 with a redirect to that same path: add "accepted": (\{[^}]*\}) if that is what the app answers when it takes an entry\./g)];
+      expect(lines.map(([, path, line]) => [path, JSON.parse(line!)])).toEqual(paths.slice(0, 3).map((path) => [path, { status: 303, location: path }]));
       expect(reason.match(/POST /g)).toHaveLength(3);
       expect(reason).toContain('an entry. 2 more declared inputs need a change in bugfinder.json too. An app can answer');
     });
 
     it('asks for the other path when the app wants the same post there', async () => {
-      const { reason } = await answering([{ status: 308, location: '/contact/' }]);
-      expect(reason).toContain('answered HTTP 308 with a redirect to /contact/, which asks for the same post there: declare that path instead');
+      const { reason } = await answering([{ status: 308, redirect: 'page' }]);
+      expect(reason).toContain('answered HTTP 308 with a redirect to another page of the app, which asks for the same post there: declare that path instead');
     });
 
-    it('keeps the advice whole when the app answers with long addresses', async () => {
-      const manifest = { signIn: null, inputs: ['/a', '/b', '/c', '/d', '/e'].map((path) => ({ path, label: path, fields: ['message'] })) };
-      const { reason } = await answering([{ status: 303, location: `/done/${'a'.repeat(180)}` }], manifest);
+    it('keeps the advice whole when many inputs need a line', async () => {
+      const paths = ['/a', '/b', '/c', '/d', '/e'].map((path) => `${path}/${'long-'.repeat(11)}path`);
+      const { reason } = await answering([{ status: 303, redirect: 'page' }, { status: 200 }], { signIn: null, inputs: paths.map((path) => ({ path, label: path, fields: ['message'] })) });
       expect(reason!.length).toBeLessThanOrEqual(1000);
-      expect(reason).toContain('POST /a answered HTTP 303');
+      expect(reason).toContain(`POST ${paths[0]} answered HTTP 303`);
+      expect(reason).toContain('send the form in a browser to see it.');
       expect(reason).toMatch(/"fixed": \{"email":"lab@example\.com"\}\.$/);
-    });
-
-    it('removes a secret and a marker from the address it names', async () => {
-      const secret = 'q8Zr2LmN5tVx7Yb3Kd9Wf1Hs4Gj6Pc0A';
-      const { reason } = await answering([{ status: 303, location: `/done?token=${secret}&q=bfm-0123456789abcdef` }]);
-      expect(reason).toContain('/done?token=');
-      expect(reason).not.toContain(secret);
-      expect(reason).not.toContain('0123456789abcdef');
     });
   });
 

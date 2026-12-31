@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { EarlierFindingV1 } from '../../src/lab/contract.ts';
-import { copiesElsewhere, excerptPattern, fingerprintWith, locateEarlier, normalizeSpace } from '../../src/lab/checks/earlier-lines.ts';
+import { copiesElsewhere, excerptPattern, fingerprintWith, locateEarlier, locateFindings, normalizeSpace } from '../../src/lab/checks/earlier-lines.ts';
 import type { SearchedFile } from '../../src/lab/checks/earlier-lines.ts';
 
 const QUERY = "db.query('SELECT * FROM users WHERE name = ' + req.query.name)";
@@ -224,5 +224,46 @@ describe('where the line of a finding of an earlier version is now', () => {
     expect(await where(entry, { 'a.js': "'eu-west-1'," })).toBeNull();
     expect(await where(entry, { 'a.js': "'two words'," })).toBe('a.js:1');
     expect(await where(entry, { 'b.js': "'two words'," })).toBeNull();
+  });
+});
+
+describe('where the lines of several findings that read the same are now', () => {
+  const flaggedAt = (path: string, copies: number, ...before: string[]): EarlierFindingV1 => {
+    const lines = before.map((other) => ({ path: other, line: 1, excerpt: QUERY, line_id: print(QUERY), copies }));
+    return known(QUERY, { path, line: 1, copies, ...(lines.length > 0 ? { other_lines: lines } : {}) });
+  };
+  async function placesOf(findings: EarlierFindingV1[], content: Record<string, string>) {
+    const found = await locateFindings(findings, files(content), [], print, async () => {});
+    return findings.map(({ key }) => found.get(key)!.spot?.path ?? null);
+  }
+
+  it('regression: a place where one was before is not taken from another one that can be there', async () => {
+    const [a, b] = [flaggedAt('service/work.js', 1, 'archive/task.js'), flaggedAt('old/task.js', 1)];
+    for (const findings of [[a, b], [b, a]]) expect(await placesOf(findings, { 'archive/task.js': QUERY })).toEqual(['archive/task.js', 'archive/task.js']);
+    // Also when the files of both are still there without the line.
+    expect(await placesOf([a, b], { 'archive/task.js': QUERY, 'service/work.js': 'x', 'old/task.js': 'x' })).toEqual(['archive/task.js', 'archive/task.js']);
+  });
+
+  it('is one place for both when only one is left of two that were moved', async () => {
+    const [a, b] = [flaggedAt('a/one.js', 1), flaggedAt('b/two.js', 1)];
+    for (const findings of [[a, b], [b, a]]) expect(await placesOf(findings, { 'lib/three.js': QUERY })).toEqual(['lib/three.js', 'lib/three.js']);
+    expect(await placesOf([a, b], { 'a/one.js': 'x', 'b/two.js': 'x', 'lib/three.js': QUERY })).toEqual(['lib/three.js', 'lib/three.js']);
+  });
+
+  it('is not the place where another one was flagged last', async () => {
+    const [a, b] = [flaggedAt('service/work.js', 1, 'archive/task.js'), flaggedAt('old/task.js', 1)];
+    expect(await placesOf([a, b], { 'service/work.js': QUERY })).toEqual(['service/work.js', null]);
+    expect(await placesOf([a, b], { 'old/task.js': QUERY, 'service/work.js': 'x' })).toEqual([null, 'old/task.js']);
+  });
+
+  it('is not the place of another one that kept the name of its file', async () => {
+    const [a, b] = [flaggedAt('a/one.js', 1), flaggedAt('b/two.js', 1)];
+    for (const findings of [[a, b], [b, a]]) expect((await placesOf(findings, { 'lib/one.js': QUERY })).sort()).toEqual(['lib/one.js', null].sort());
+  });
+
+  it('is not hidden by a finding that is resolved', async () => {
+    const resolved = { ...flaggedAt('lib/users.js', 0), resolved: true as const };
+    const open = flaggedAt('src/users.js', 0);
+    expect((await placesOf([resolved, open], { 'lib/users.js': QUERY }))[1]).toBe('lib/users.js');
   });
 });

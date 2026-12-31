@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ContainerError, QUIET_MS, createContainerProvisioner } from '../../src/hermes/containers.ts';
 import type { ContainerProvisionerOptions, ContainerSettings, DockerRun } from '../../src/hermes/containers.ts';
 import { agentNameFor, containerKeyFor, containerModelTokenFor, doorAccessKeyFor, doorControlKeyFor, personalAgentNameFor, userContainerNameFor } from '../../src/hermes/names.ts';
@@ -1212,6 +1212,35 @@ describe('container manager: two installs on one Docker', () => {
       };
       await build().start();
       expect(seen.slice(0, 2)).toEqual([expect.stringContaining(id), 'false']);
+    });
+
+    // The first note makes the file, and only the sync of the folder keeps its name through a power failure.
+    it.each([
+      ['fails', 'EIO', 'EIO'],
+      ['is not possible on its file system', 'EINVAL', 'cannot be noted for certain'],
+    ])('regression: changes nothing in Docker, and takes no id, when the sync of the folder %s', async (_name, errno, said) => {
+      const { docker, build, dataDir, id } = await restored(true);
+      confirm(dataDir, id);
+      const claims = () => [docker.volumes.has(CLAIM), fs.existsSync(path.join(dataDir, 'install-id')), fs.existsSync(path.join(dataDir, 'install-id.confirm'))];
+      const sync = fs.fsyncSync;
+      const seen: string[] = [];
+      const spy = vi.spyOn(fs, 'fsyncSync').mockImplementation((fd) => {
+        const isFolder = fs.fstatSync(fd).isDirectory();
+        seen.push(isFolder ? 'folder' : 'file');
+        if (isFolder) throw Object.assign(new Error(`${errno}: fsync`), { code: errno });
+        sync(fd);
+      });
+      try {
+        expect(await code(build().start())).toContain(said);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(seen).toEqual(['file', 'folder']);
+      expect(claims()).toEqual([false, false, true]);
+      // Asked again, and taken, once it can be noted.
+      await build().start();
+      expect(claims()).toEqual([true, true, false]);
+      expect(noted(dataDir).at(-1)).toContain(`The operator confirmed that this folder is the storage of the install ${id}`);
     });
 
     it('changes nothing when the note cannot be written', async () => {
