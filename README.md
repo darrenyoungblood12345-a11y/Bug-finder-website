@@ -786,7 +786,8 @@ Every request carries `Authorization: Bearer <shared secret>`.
   timed-out job has not stopped, a job's result could not be saved to disk yet, or the executor
   reports that it is not ready. Queued jobs wait meanwhile. A job's state only becomes
   `complete` or `failed` once that state is saved, so a restart never changes an outcome the
-  website has seen. Restart the worker if `ok` stays `false`.
+  website has seen. If `ok` stays `false`, inspect its detail; uncertain Docker creation can
+  require operator recovery and must not be treated as safe merely because the worker restarted.
 - The website only uses an answer that matches the run it asked for (commit, key, mode, job,
   snapshot, checks in order, and each result's kind). Anything else fails the run as
   `lab_mismatch` and stores nothing.
@@ -813,7 +814,10 @@ Every request carries `Authorization: Bearer <shared secret>`.
    commit it. `npm start`, `npm run start:worker` and `npm run start:agents` read that file
    (`node --env-file-if-exists=.env`); a variable already set in the shell wins over the file.
 3. On the lab machine, pull the runtime image once (`docker pull node:22-slim` or your own
-   `LAB_RUNTIME_IMAGE`). The lab never pulls images itself. Then `npm run start:worker`.
+   `LAB_RUNTIME_IMAGE`). The lab never pulls images itself. Before starting the worker, adopt
+   the configured `LAB_JOBS_DIR` and `LAB_WORK_DIR` as described in the first-install notes below;
+   first fence and reconcile any earlier workers and outstanding Docker requests. Then run
+   `npm run start:worker`.
 4. On the website machine, set `APP_MODE=live` in `.env` (or start with `APP_MODE=live npm
    start`) and run `npm start`. Put a TLS-terminating reverse proxy in front and set
    `PUBLIC_BASE_URL` to the `https://` address, which also makes the cookies `Secure` and
@@ -892,14 +896,42 @@ Notes from a first install on a small Linux machine:
   while it runs and refuses to start if another live worker holds it; a lock left by a crashed
   worker is taken over. The empty file `worker.lock.guard` beside it stays (the website and the
   agent manager have such files too): the process that runs keeps it locked, which is how several
-  that start at the same moment are told apart. Delete it only when nothing runs. On a file system
-  that cannot lock files the log says so, and nothing may be started twice there.
-  At start-up, and every few minutes after that, the worker removes only
-  its own leftover containers and networks (label `bug-finder-worker`), and at start-up its own
-  stale scratch directories in `LAB_WORK_DIR`. Those of versions before that label may belong to
-  an older worker that still runs, so they are removed once they are two hours old, longer than
-  any job. If Docker does not confirm the cleanup of its own, the worker reports itself not ready
-  and retries until it can.
+  that start at the same moment are told apart. Delete it only when nothing runs. Worker startup
+  and offline scratch adoption refuse to proceed if the exclusive guard is unavailable; other
+  process-lock users may still fall back to a warning. The guard is advisory, not enforced by
+  Docker or older/non-cooperating processes, and does not fence commands already sent to Docker.
+  Do not share the jobs directory across machines or remove/replace the guard while in use.
+  Before first startup, after ensuring all older workers and outstanding Docker requests have
+  been fenced and identifying all earlier scratch locations, create both directories privately
+  and adopt the intended binding with Node 22.18 or later:
+
+  ```sh
+  node src/lab/scratch-binding.ts adopt /absolute/path/to/jobs /absolute/path/to/work
+  ```
+
+  This offline command acquires the worker lock; it cannot determine whether an earlier installation
+  has unresolved requests. Do not adopt after losing a binding, move either directory, or replace a
+  filesystem without first investigating and safely reconciling the previous state. Startup refuses
+  a missing, changed or invalid binding; the recorded path and filesystem identity must match.
+  At start-up and periodically the worker checks only its own containers and networks (label
+  `bug-finder-worker`). It retains prior job scratch rather than assuming age or an empty Docker
+  listing proves that an earlier creation request cannot still run. A creation that does not
+  return a confirmed success leaves the worker unready and its scratch in place; ordinary
+  confirmed-cleanup failures are retried. A normal nonzero probe exit is distinguished from
+  creation failure, but a cancelled or unanswered Docker create, start, or stop operation
+  may remain uncertain and require operator recovery. In particular, an app that exits just
+  before a stop signal can leave an ambiguous response that keeps the worker unready.
+  Scratch can contain project source and generated test input, so protect `LAB_WORK_DIR` and
+  monitor its storage.
+
+  **Recovery requires an operator:** stop the affected worker, identify its owner and retain its
+  scratch. Independently fence all prior senders and intermediaries and establish that the daemon
+  cannot still execute any old request; an empty listing or waiting is not proof. Only then remove
+  and verify that owner's containers and networks, inspect and remove only its retained scratch,
+  and restart the worker. If those preconditions cannot be established, leave the worker stopped
+  and the files in place. Coordinate upgrades from older workers: they may not have retained
+  scratch for an outstanding request. Keep `LAB_WORK_DIR` stable across restart; changing it can
+  hide recovery evidence. Lock checks alone cannot fence a request already sent to Docker.
 - Only one website may use a database. The website holds `app.db.lock` (`fixture.db.lock` in
   fixture mode) next to the database while it runs, and a second one refuses to start, on any
   port, without touching anything; a lock left by a crashed website is taken over. A version from

@@ -38,10 +38,17 @@ async function dockerReason(output: string, logs: Partial<DockerRunResult> = {})
   const snapshotDir = path.join(dir, 'snapshots');
   mkdirSync(snapshotDir);
   const snapshotId = await writeSnapshot(snapshotDir, 'demo-shop/rev-2-httponly-set');
+  let appId = '';
   const docker = stateDocker((args) => {
-    if (args[0] === 'run' && args.includes('--rm')) return { code: 0, stdout: `${JSON.stringify({ reachable: false, signIn: null, error: 'no HTTP response' })}\n`, stderr: '' };
-    if (args[0] === 'inspect') return { code: 0, stdout: 'exited 1\n', stderr: '' };
+    if (args[0] === 'logs' && docker.isProbe(args.at(-1)!)) return { code: 0, stdout: `${JSON.stringify({ reachable: false, signIn: null, error: 'no HTTP response' })}\n`, stderr: '' };
+    if (args[0] === 'inspect' && args.includes('{{.State.Status}} {{.State.ExitCode}}')) {
+      appId = args.at(-1)!;
+      expect(docker.containers.has(appId)).toBe(true);
+      expect(docker.isProbe(appId)).toBe(false);
+      return { code: 0, stdout: 'exited 1\n', stderr: '' };
+    }
     if (args[0] !== 'logs') return undefined;
+    expect(args.at(-1)).toBe(appId);
     const tail = args.includes('--tail') ? Number(args[args.indexOf('--tail') + 1]) : Infinity;
     return { code: 0, stdout: `${output.split('\n').slice(-tail).join('\n')}\n`, stderr: '', ...logs };
   });
@@ -49,6 +56,13 @@ async function dockerReason(output: string, logs: Partial<DockerRunResult> = {})
   const job = makeJob({ repository: 'example-org/shop-app', commitSha: 'a'.repeat(40), snapshotId, checks: [CHECK_SESSION_COOKIE_HTTPONLY] });
   const [result] = await executor.execute({ ...job, mode: 'live' }, makeContext().ctx);
   expectValidResult(result!);
+  expect(appId).toMatch(/^[0-9a-f]{64}$/);
+  const identity = docker.calls.findIndex((args) => args[0] === 'inspect' && args.at(-1) === appId && args.includes('{{.Id}} {{index .Config.Labels "bug-finder-lab"}} {{index .Config.Labels "bug-finder-worker"}} {{index .Config.Labels "bug-finder-job"}} {{.Name}}'));
+  const state = docker.calls.findIndex((args) => args[0] === 'inspect' && args.includes('{{.State.Status}} {{.State.ExitCode}}') && args.at(-1) === appId);
+  const appLogs = docker.calls.findIndex((args) => args[0] === 'logs' && args.includes('--tail') && args.at(-1) === appId);
+  expect(identity).toBeGreaterThanOrEqual(0);
+  expect(state).toBeGreaterThan(identity);
+  expect(appLogs).toBeGreaterThan(state);
   return result!.reason!;
 }
 

@@ -81,6 +81,25 @@ export function mountedAt(args: readonly string[], target: string): string {
 
 export const ok = (stdout = ''): DockerRunResult => ({ code: 0, stdout, stderr: '' });
 
+/** The inspect formats used by the executor, rendered from an actual fake container. */
+export function containerConfig(args: string[]): { name: string; image: string; command: string[] } {
+  let index = 1;
+  const booleanOptions = new Set(['--read-only', '--rm', '-d', '--init']);
+  while (args[index]?.startsWith('-')) {
+    const option = args[index++]!;
+    if (!booleanOptions.has(option) && !option.includes('=')) index++;
+  }
+  return { name: args[args.indexOf('--name') + 1]!, image: args[index]!, command: args.slice(index + 1) };
+}
+
+export function inspectContainer(format: string, id: string, labels: Record<string, string>, config?: ReturnType<typeof containerConfig>): string {
+  return format.replace(/\{\{\.Id\}\}/g, id)
+    .replace(/\{\{index \.Config\.Labels "([^"]+)"\}\}/g, (_all, key: string) => labels[key] ?? '<no value>')
+    .replace(/\{\{\.Name\}\}/g, `/${config?.name ?? ''}`)
+    .replace(/\{\{\.Config\.Image\}\}/g, config?.image ?? '')
+    .replace(/\{\{json \.Config\.Cmd\}\}/g, JSON.stringify(config?.command ?? []));
+}
+
 /**
  * A container CLI that keeps a set of "existing" containers and networks with their labels,
  * so listings and removals behave like Docker's. `answer` can override any command first.
@@ -91,8 +110,26 @@ export function stateDocker(answer?: (args: string[], opts: { timeoutMs: number;
   const networks = new Map<string, Record<string, string>>();
   /** When Docker created something, as it reports it. Without an entry: a moment ago. */
   const created = new Map<string, string>();
+  const containerNames = new Map<string, string>();
+  const networkNames = new Map<string, string>();
+  const probes = new Set<string>();
+  const started = new Set<string>();
+  const configs = new Map<string, ReturnType<typeof containerConfig>>();
   let counter = 0;
-  const newId = () => (++counter).toString(16).padStart(12, '0').replace(/^0/, 'a');
+  const newId = () => createHash('sha256').update(`fake-resource-${++counter}`).digest('hex');
+  const missing = (ref: string): DockerRunResult => ({ code: 1, stdout: '', stderr: `No such container: ${ref}\n` });
+  const resolve = (store: Map<string, Record<string, string>>, names: Map<string, string>, ref: string): string | undefined => {
+    const named = names.get(ref.replace(/^\//, ''));
+    if (named && store.has(named)) return named;
+    if (store.has(ref)) return ref;
+    const matches = [...store.keys()].filter((id) => id.startsWith(ref));
+    return matches.length === 1 ? matches[0] : undefined;
+  };
+
+  const isProbe = (ref: string) => {
+    const id = resolve(containers, containerNames, ref);
+    return id !== undefined && probes.has(id);
+  };
 
   function labelsOf(args: string[]): Record<string, string> {
     const labels: Record<string, string> = {};
@@ -106,12 +143,10 @@ export function stateDocker(answer?: (args: string[], opts: { timeoutMs: number;
   }
 
   function list(store: Map<string, Record<string, string>>, args: string[]): DockerRunResult {
-    const filter = args[args.indexOf('--filter') + 1]!.replace(/^label=/, '');
-    const [key, ...rest] = filter.split('=');
-    const value = rest.join('=');
+    const filters = args.flatMap((arg, i) => arg === '--filter' ? [args[i + 1]!.replace(/^label=/, '').split('=')] : []);
     const format = args.includes('--format') ? args[args.indexOf('--format') + 1]! : null;
     const lines = [...store]
-      .filter(([, labels]) => labels[key!] === value)
+      .filter(([, labels]) => filters.every(([key, ...rest]) => labels[key!] === rest.join('=')))
       .map(([id, labels]) => (format === null ? id : format.replace('{{.ID}}', id).replace(/\{\{\.Label "([^"]+)"\}\}/g, (_all, label: string) => labels[label] ?? '')));
     return ok(lines.map((line) => `${line}\n`).join(''));
   }
@@ -129,31 +164,60 @@ export function stateDocker(answer?: (args: string[], opts: { timeoutMs: number;
       return ok(known.map((id) => `${id} ${JSON.stringify(created.get(id) ?? new Date().toISOString())}\n`).join(''));
     }
     if (cmd === 'image') return ok('sha256:abc\n');
+    if (cmd === 'inspect') {
+      const ref = args.at(-1)!;
+      const id = resolve(containers, containerNames, ref);
+      if (!id) return missing(ref);
+      const format = args[args.indexOf('--format') + 1]!;
+      return ok(`${inspectContainer(format, id, containers.get(id)!, configs.get(id))}\n`);
+    }
     if (cmd === 'network' && sub === 'create') {
-      networks.set(newId(), labelsOf(args));
-      return ok();
+      const name = args.at(-1)!;
+      if (resolve(networks, networkNames, name)) return { code: 1, stdout: '', stderr: 'network already exists\n' };
+      const id = newId();
+      networks.set(id, labelsOf(args));
+      networkNames.set(name, id);
+      return ok(`${id}\n`);
     }
     if (cmd === 'network' && sub === 'ls') return list(networks, args);
     if (cmd === 'network' && sub === 'rm') {
-      // Names are not tracked: removal by name finds nothing, as if already gone; the label sweep removes by id.
-      for (const id of args.slice(2)) networks.delete(id);
+      for (const ref of args.slice(2)) {
+        const id = resolve(networks, networkNames, ref);
+        if (id) networks.delete(id);
+      }
       return ok();
     }
-    // The app finished by itself after it was asked to.
-    if (cmd === 'wait') return ok('93\n');
     if (cmd === 'ps') return list(containers, args);
     if (cmd === 'rm') {
-      for (const id of args.slice(2)) containers.delete(id);
+      for (const ref of args.slice(1).filter((arg) => !arg.startsWith('-'))) {
+        const id = resolve(containers, containerNames, ref);
+        if (id) { containers.delete(id); probes.delete(id); started.delete(id); }
+      }
       return ok();
     }
-    if (cmd === 'run') {
+    if (cmd === 'create' || cmd === 'run') {
+      const name = args.includes('--name') ? args[args.indexOf('--name') + 1] : undefined;
+      if (name && resolve(containers, containerNames, name)) return { code: 1, stdout: '', stderr: 'container name already in use\n' };
       const id = newId();
       containers.set(id, labelsOf(args));
-      if (args.includes('-d')) return ok(`${id}\n`);
+      configs.set(id, containerConfig(args));
+      if (name) containerNames.set(name, id);
+      if (cmd === 'create') { probes.add(id); return ok(`${id}\n`); }
+      if (args.includes('-d')) { started.add(id); return ok(`${id}\n`); }
+      // Legacy attached probe run with --rm.
       containers.delete(id);
       return ok(`${PROBE_PASS_LINE}\n`);
     }
+    if (cmd === 'start' || cmd === 'wait' || cmd === 'logs' || cmd === 'kill') {
+      const ref = args.at(-1)!;
+      const id = resolve(containers, containerNames, ref);
+      if (!id) return missing(ref);
+      if (cmd === 'start') { started.add(id); return ok(`${ref}\n`); }
+      if (cmd === 'kill') return ok(`${ref}\n`);
+      if (cmd === 'wait') return ok(probes.has(id) && started.has(id) ? '0\n' : '93\n');
+      return ok(probes.has(id) && started.has(id) ? `${PROBE_PASS_LINE}\n` : '');
+    }
     return ok();
   };
-  return { run, calls, containers, networks, created };
+  return { run, calls, containers, networks, created, isProbe };
 }

@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { toUSVString } from 'node:util';
 import type { ModelConfig } from '../config.ts';
 import type { ModelClient } from '../core/ports.ts';
 import { createModelClient } from '../model/client.ts';
@@ -117,9 +118,12 @@ export function submittedValue(headMarker: string, text: string, marker: string)
 
 /** One line of plain text, with no marker the model may have copied, or '' when nothing is left. */
 export function cleanWriting(reply: string): string {
-  const oneLine = plainText(reply.replace(/\s+/g, ' ')).replace(MARKER_PATTERN, '').replace(/\s+/g, ' ').trim();
+  const oneLine = plainText(toUSVString(reply).replace(/\s+/g, ' ')).replace(MARKER_PATTERN, '').replace(/\s+/g, ' ').trim();
   const unquoted = oneLine.replace(/^(["'`\u201c\u2018])(.*)(["'`\u201d\u2019])$/u, '$2').trim();
-  return clipText(unquoted, MAX_WRITING_CHARS);
+  if (unquoted.length <= MAX_WRITING_CHARS) return unquoted;
+  // Do not split a supplementary character at the UTF-16 clipping boundary.
+  const prefix = unquoted.slice(0, MAX_WRITING_CHARS - 3).replace(/[\ud800-\udbff]$/, '');
+  return `${prefix}...`;
 }
 
 export interface Writing {
@@ -224,7 +228,7 @@ export async function writeTraffic(
           const message = err instanceof Error ? err.message : String(err);
           return { ok: false, reason: `The local model "${writer.model}" did not write ${where}: ${clipText(plainText(message), 300)}` };
         }
-        const text = cleanWriting(reply);
+        const text = typeof reply === 'string' ? cleanWriting(reply) : '';
         if (!text) return { ok: false, reason: `The local model "${writer.model}" returned no usable text for ${where}.` };
         const marker = newMarker();
         const headMarker = newHeadMarker();

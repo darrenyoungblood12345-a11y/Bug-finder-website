@@ -17,7 +17,7 @@ import { createModelSourceReviewer } from '../../src/lab/checks/model-source-rev
 import { createTrafficWriters } from '../../src/lab/traffic.ts';
 import { createModelClient } from '../../src/model/client.ts';
 import { fakeWriters } from './traffic-helpers.ts';
-import { mountedAt } from './docker-fakes.ts';
+import { containerConfig, inspectContainer, mountedAt } from './docker-fakes.ts';
 
 const ALL: CheckRef[] = [CHECK_SESSION_COOKIE_HTTPONLY, CHECK_COOKIE_FLAGS_SOURCE, CHECK_MODEL_SOURCE_REVIEW];
 const REPOSITORY = 'example-org/shop-app';
@@ -82,14 +82,31 @@ interface Call {
 interface FakeOptions {
   version?: DockerRunResult | 'throw';
   image?: DockerRunResult;
-  probe?: DockerRunResult | 'hang';
+  probe?: DockerRunResult | 'hang' | Promise<DockerRunResult>;
   onProbe?: () => void;
   /** Answers any other command first, when it returns a result. */
-  other?: (args: string[]) => DockerRunResult | undefined;
+  other?: (args: string[]) => DockerRunResult | Promise<DockerRunResult> | undefined;
 }
+
+const resourceId = (name: string) => createHash('sha256').update(name).digest('hex');
 
 function fakeDocker(options: FakeOptions = {}) {
   const calls: Call[] = [];
+  const containers = new Map<string, Record<string, string>>();
+  const networks = new Map<string, Record<string, string>>();
+  const containerNames = new Map<string, string>();
+  const probes = new Set<string>();
+  const probeResults = new Map<string, DockerRunResult>();
+  const configs = new Map<string, ReturnType<typeof containerConfig>>();
+  const resolveContainer = (ref: string) => containerNames.get(ref.replace(/^\//, '')) ?? ref;
+  const labelsOf = (args: string[]) => Object.fromEntries(args.flatMap((arg, i) => arg === '--label' ? [args[i + 1]!.split('=', 2)] : []));
+  const list = (store: Map<string, Record<string, string>>, args: string[]) => {
+    const filters = args.flatMap((arg, i) => arg === '--filter' ? [args[i + 1]!.replace(/^label=/, '').split('=', 2)] : []);
+    const format = args.includes('--format') ? args[args.indexOf('--format') + 1]! : null;
+    return [...store].filter(([, labels]) => filters.every(([key, value]) => labels[key!] === value)).map(([id, labels]) =>
+      format === null ? id : format.replace('{{.ID}}', id).replace(/\{\{\.Label "([^"]+)"\}\}/g, (_all, key: string) => labels[key] ?? ''),
+    ).map((line) => `${line}\n`).join('');
+  };
   const ok = (stdout = ''): DockerRunResult => ({ code: 0, stdout, stderr: '' });
   const run: DockerRun = async (args, opts) => {
     calls.push({ args: [...args], timeoutMs: opts.timeoutMs, hadSignal: Boolean(opts.signal) });
@@ -102,7 +119,51 @@ function fakeDocker(options: FakeOptions = {}) {
       return options.version ?? ok('29.0.0\n');
     }
     if (cmd === 'image' && sub === 'inspect') return options.image ?? ok('sha256:abc\n');
-    if (cmd === 'run' && args.includes('-d')) return ok('containerid\n');
+    if (cmd === 'network' && sub === 'create') {
+      const id = resourceId(args.at(-1)!);
+      networks.set(id, labelsOf(args));
+      return ok(`${id}\n`);
+    }
+    if (cmd === 'ps') return ok(list(containers, args));
+    if (cmd === 'network' && sub === 'ls') return ok(list(networks, args));
+    if (cmd === 'rm') { for (const ref of args.slice(2)) containers.delete(resolveContainer(ref)); return ok(); }
+    if (cmd === 'network' && sub === 'rm') { for (const id of args.slice(2)) networks.delete(id); return ok(); }
+    if (cmd === 'create' || (cmd === 'run' && args.includes('-d'))) {
+      const name = args[args.indexOf('--name') + 1]!;
+      const id = resourceId(name);
+      if (containers.has(id)) return { code: 1, stdout: '', stderr: 'container name already in use\n' };
+      containers.set(id, labelsOf(args));
+      configs.set(id, containerConfig(args));
+      containerNames.set(name, id);
+      probes.delete(id);
+      probeResults.delete(id);
+      if (cmd === 'create') probes.add(id);
+      return ok(`${id}\n`);
+    }
+    if (cmd === 'start' || cmd === 'wait' || cmd === 'logs' || cmd === 'kill') {
+      const ref = args.at(-1)!;
+      const id = resolveContainer(ref);
+      if (!containers.has(id)) return { code: 1, stdout: '', stderr: 'No such container\n' };
+      if (cmd === 'kill') return ok(`${ref}\n`);
+      if (probes.has(id)) {
+        if (cmd === 'start') return ok(`${ref}\n`);
+        if (cmd === 'wait') {
+          options.onProbe?.();
+          if (options.probe === 'hang') return new Promise((_, reject) => {
+            if (opts.signal?.aborted) reject(opts.signal.reason);
+            else opts.signal?.addEventListener('abort', () => reject(opts.signal!.reason), { once: true });
+          });
+          const result = await (options.probe ?? ok(`${probeLine(false)}\n`));
+          probeResults.set(id, result);
+          return ok(`${result.code}\n`);
+        }
+        const result = probeResults.get(id);
+        return result ? { code: 0, stdout: result.stdout, stderr: result.stderr } : ok();
+      }
+      if (cmd === 'wait') return ok('93\n');
+      if (cmd === 'logs') return { code: 0, stdout: '', stderr: 'Cannot start: could not read config/settings.json (ENOENT)\n' };
+      return ok(`${ref}\n`);
+    }
     if (cmd === 'run') {
       options.onProbe?.();
       if (options.probe === 'hang') {
@@ -112,15 +173,18 @@ function fakeDocker(options: FakeOptions = {}) {
       }
       return options.probe ?? ok(`${probeLine(false)}\n`);
     }
-    if (cmd === 'inspect') return ok('exited 1\n');
-    if (cmd === 'wait') return ok('93\n');
-    if (cmd === 'logs') return { code: 0, stdout: '', stderr: 'Cannot start: could not read config/settings.json (ENOENT)\n' };
+    if (cmd === 'inspect') {
+      const id = resolveContainer(args.at(-1)!);
+      if (!containers.has(id)) return { code: 1, stdout: '', stderr: 'No such container\n' };
+      const format = args[args.indexOf('--format') + 1]!;
+      return format.includes('{{.Id}}') ? ok(`${inspectContainer(format, id, containers.get(id)!, configs.get(id))}\n`) : ok('exited 1\n');
+    }
     return ok();
   };
-  return { run, calls };
+  return { run, calls, containers, networks, isProbe: (ref: string) => probes.has(resolveContainer(ref)) && containers.has(resolveContainer(ref)) };
 }
 
-async function setup(revisionDir = 'demo-shop/rev-1-missing-httponly', fake = fakeDocker(), reviewer: ((input: SourceReviewInput) => Promise<CheckResultV1>) | null = null) {
+async function setup(revisionDir = 'demo-shop/rev-1-missing-httponly', fake = fakeDocker(), reviewer: ((input: SourceReviewInput) => Promise<CheckResultV1>) | null = null, cleanupOptions: { abortRecheckMs?: number; cleanupRetryMs?: number } = {}) {
   const snapshotDir = tempDir();
   const workDir = path.join(tempDir(), 'work');
   const snapshotId = await snapshotOf(snapshotDir, revisionDir);
@@ -129,7 +193,7 @@ async function setup(revisionDir = 'demo-shop/rev-1-missing-httponly', fake = fa
   mkdirSync(probeDir, { mode: 0o700 });
   writeFileSync(path.join(probeDir, 'probe.mjs'), PROBE_SOURCE, { mode: 0o600 });
   chmodSync(probeDir, 0o700);
-  const executor = createDockerExecutor({ docker: DOCKER, snapshotDir, workDir, probeDir, sourceReviewer: reviewer, run: fake.run, owner: OWNER });
+  const executor = createDockerExecutor({ docker: DOCKER, snapshotDir, workDir, probeDir, sourceReviewer: reviewer, run: fake.run, owner: OWNER, ...cleanupOptions });
   const job = makeJob({ repository: REPOSITORY, commitSha: COMMIT, snapshotId, checks: ALL });
   job.mode = 'live';
   return { executor, job, workDir, fake, snapshotId };
@@ -152,28 +216,59 @@ function hasSequence(args: string[], seq: string[]): boolean {
   return args.some((_, i) => seq.every((value, j) => args[i + j] === value));
 }
 
-const runCalls = (calls: Call[]) => calls.filter((c) => c.args[0] === 'run');
+const runCalls = (calls: Call[]) => calls.filter((c) => c.args[0] === 'run' || c.args[0] === 'create');
 const names = (calls: Call[]) => {
   const app = runCalls(calls).find((c) => c.args.includes('-d'))!;
   const appName = app.args[app.args.indexOf('--name') + 1]!;
   const network = app.args[app.args.indexOf('--network') + 1]!;
-  const probe = runCalls(calls).find((c) => c.args.includes('--rm'))!;
+  const probe = runCalls(calls).find((c) => c.args[0] === 'create')!;
   const probeName = probe.args[probe.args.indexOf('--name') + 1]!;
   return { appName, network, probeName };
 };
 
-function expectCleanup(calls: Call[]): void {
+function expectCleanup(calls: Call[], passes: number | 'scheduled' = 1): void {
   const { appName, network, probeName } = names(calls);
+  const suffix = network.slice(3, 15);
+  const format = ['--format', '{{.ID}} {{.Label "bug-finder-worker"}}'];
+  const ps = ['ps', '-a', '--no-trunc', '--filter', `label=bug-finder-job=${suffix}`, '--filter', 'label=bug-finder-lab=1', ...format];
+  const ls = ['network', 'ls', '--no-trunc', '--filter', `label=bug-finder-job=${suffix}`, '--filter', 'label=bug-finder-lab=1', ...format];
   const cleanup = calls.filter((c) => c.args[0] === 'rm' || (c.args[0] === 'network' && c.args[1] === 'rm'));
   expect(cleanup.map((c) => c.args)).toEqual([
-    ['rm', '-f', appName],
-    ['rm', '-f', probeName],
-    ['network', 'rm', network],
+    ['rm', '-f', resourceId(appName), resourceId(probeName)],
+    ['network', 'rm', resourceId(network)],
   ]);
+  expect(cleanup.flatMap((c) => c.args)).not.toContain(probeName);
+  const scoped = calls.filter((c) => c.args.includes(`label=bug-finder-job=${suffix}`) && (c.args[0] === 'ps' || c.args[1] === 'ls'));
+  const count = scoped.length / 4;
+  if (passes === 'scheduled') expect([1, 2]).toContain(count);
+  else expect(count).toBe(passes);
+  expect(scoped.map((c) => c.args)).toEqual(Array.from({ length: count }, () => [ps, ls, ps, ls]).flat());
   for (const call of cleanup) expect(call.hadSignal).toBe(false);
 }
 
+function expectRetained(fake: ReturnType<typeof fakeDocker>): void {
+  const { appName, network } = names(fake.calls);
+  expect(fake.containers.has(resourceId(appName))).toBe(true);
+  expect(fake.networks.has(resourceId(network))).toBe(true);
+  expect(fake.calls.filter((c) => c.args[0] === 'rm' || (c.args[0] === 'network' && c.args[1] === 'rm'))).toEqual([]);
+}
+
 describe('docker executor', () => {
+  it('fake keeps probe lifecycle separate from app logs and wait', async () => {
+    const fake = fakeDocker({ probe: { code: 7, stdout: 'probe output\n', stderr: 'probe error\n' } });
+    const opts = { timeoutMs: 1000 };
+    const app = (await fake.run(['run', '-d', '--name', 'app', 'image'], opts)).stdout.trim();
+    const probe = (await fake.run(['create', '--name', 'probe', '--label', 'bug-finder-lab=1', 'image'], opts)).stdout.trim();
+    expect(app).toMatch(/^[0-9a-f]{64}$/);
+    expect(probe).toMatch(/^[0-9a-f]{64}$/);
+    expect(probe).not.toBe(app);
+    expect(fake.containers.get(probe)).toEqual({ 'bug-finder-lab': '1' });
+    expect((await fake.run(['start', probe], opts)).stdout).toBe(`${probe}\n`);
+    expect((await fake.run(['wait', probe], opts)).stdout).toBe('7\n');
+    expect(await fake.run(['logs', probe], opts)).toEqual({ code: 0, stdout: 'probe output\n', stderr: 'probe error\n' });
+    expect((await fake.run(['wait', app], opts)).stdout).toBe('93\n');
+    expect((await fake.run(['logs', app], opts)).stderr).toContain('Cannot start');
+  });
   it('declares itself', async () => {
     const { executor } = await setup();
     expect(executor.runner).toBe('docker');
@@ -193,7 +288,7 @@ describe('docker executor', () => {
       for (const seq of HARDENING) expect(hasSequence(call.args, seq), `${seq.join(' ')} in ${call.args.join(' ')}`).toBe(true);
       expect(call.args).toContain(DOCKER.runtimeImage);
     }
-    const [app, probe] = [runs.find((c) => c.args.includes('-d'))!, runs.find((c) => c.args.includes('--rm'))!];
+    const [app, probe] = [runs.find((c) => c.args.includes('-d'))!, runs.find((c) => c.args[0] === 'create')!];
     const { appName, network, probeName } = names(fake.calls);
     expect(appName).toMatch(/^bf-[0-9a-f]{12}-app$/);
     expect(probeName).toMatch(/^bf-[0-9a-f]{12}-probe$/);
@@ -238,7 +333,7 @@ describe('docker executor', () => {
     let seen: { dir: number; file: number; text: string } | null = null;
     const fake = fakeDocker({
       other: (args) => {
-        if (args[0] === 'run' && args.includes('--rm')) {
+        if (args[0] === 'create') {
           const dir = mountedAt(args, '/probe');
           seen = { dir: statSync(dir).mode & 0o777, file: statSync(path.join(dir, 'probe.mjs')).mode & 0o777, text: readFileSync(path.join(dir, 'probe.mjs'), 'utf8') };
         }
@@ -298,13 +393,43 @@ describe('docker executor', () => {
     expectCleanup(fake.calls);
   });
 
-  it('abort during the probe -> rejects, and cleanup still happens', async () => {
+  it('abort during the probe retains resources until creation answers, then cleans up', async () => {
     const controller = new AbortController();
-    const fake = fakeDocker({ probe: 'hang', onProbe: () => setTimeout(() => controller.abort(new Error('stopped')), 10) });
-    const { executor, job, workDir } = await setup('demo-shop/rev-1-missing-httponly', fake);
-    await expect(executor.execute(job, makeContext(controller.signal).ctx)).rejects.toThrow('stopped');
-    expectCleanup(fake.calls);
-    expect(readdirSync(workDir)).toEqual([]);
+    let finishProbe!: (result: DockerRunResult) => void;
+    const probe = new Promise<DockerRunResult>((resolve) => (finishProbe = resolve));
+    let probeId = '';
+    const fake = fakeDocker({ other: (args) => {
+      if (args[0] === 'start') {
+        probeId = args[1]!;
+        setTimeout(() => controller.abort(new Error('stopped')), 10);
+        return probe;
+      }
+      return undefined;
+    } });
+    const { executor, job, workDir } = await setup('demo-shop/rev-1-missing-httponly', fake, null, { cleanupRetryMs: 60_000 });
+    try {
+      await expect(executor.execute(job, makeContext(controller.signal).ctx)).rejects.toThrow('stopped');
+      expectRetained(fake);
+      expect(executor.readiness().ok).toBe(false);
+      expect(readdirSync(workDir)).toHaveLength(1);
+      await executor.retryCleanup();
+      expectRetained(fake);
+      expect(executor.readiness().ok).toBe(false);
+      expect(readdirSync(workDir)).toHaveLength(1);
+
+      // Only after the still-running command finishes and a fresh listing confirms cleanup.
+      finishProbe({ code: 0, stdout: `${probeId}\n`, stderr: '' });
+      await expect.poll(async () => {
+        await executor.retryCleanup();
+        return executor.readiness().ok;
+      }, { timeout: 2000, interval: 10 }).toBe(true);
+      expectCleanup(fake.calls);
+      expect(fake.containers.size).toBe(0);
+      expect(fake.networks.size).toBe(0);
+      expect(readdirSync(workDir)).toEqual([]);
+    } finally {
+      executor.close();
+    }
   });
 
   it('docker version failing -> runtime_unavailable', async () => {
@@ -427,32 +552,93 @@ describe('docker executor', () => {
   });
 
   it('regression: an ordinary error inside the session-cookie check -> that check errors, the job goes on', async () => {
+    let listingsUnavailable = false;
     const fake = fakeDocker({
       other: (args) => {
         if (args[0] === 'network' && args[1] === 'create') throw new Error('spawn failed: secret detail');
+        if (args[0] === 'ps' && listingsUnavailable) return { code: 1, stdout: '', stderr: 'daemon unavailable' };
+        return undefined;
+      },
+    });
+    const { executor, job, workDir } = await setup('demo-shop/rev-1-missing-httponly', fake, null, { abortRecheckMs: 40, cleanupRetryMs: 60_000 });
+    try {
+      await executor.recoverLeftovers();
+      expect(executor.readiness().ok).toBe(true);
+      listingsUnavailable = true;
+      const results = await executor.execute(job, makeContext().ctx);
+      results.forEach(expectValidResult);
+      expect(results[0]).toMatchObject({ kind: 'assertion', outcome: 'error', reason: 'The check failed inside the lab before it produced a result.' });
+      expect(JSON.stringify(results[0])).not.toContain('secret detail');
+      expect(results[1]?.outcome).toBe('flagged');
+      expect(readdirSync(workDir)).toHaveLength(1);
+      await executor.retryCleanup();
+      expect(executor.readiness().ok).toBe(false);
+      expect(readdirSync(workDir)).toHaveLength(1);
+
+      listingsUnavailable = false;
+      await executor.retryCleanup();
+      expect(executor.readiness().ok).toBe(false);
+      expect(readdirSync(workDir)).toHaveLength(1);
+    } finally {
+      executor.close();
+    }
+  });
+
+  it('regression: an unanswered probe creation retains resources and blocks readiness', async () => {
+    const fake = fakeDocker({
+      other: (args) => {
+        if (args[0] === 'create') throw new Error('boom');
         return undefined;
       },
     });
     const { executor, job, workDir } = await setup('demo-shop/rev-1-missing-httponly', fake);
-    const results = await executor.execute(job, makeContext().ctx);
-    results.forEach(expectValidResult);
-    expect(results[0]).toMatchObject({ kind: 'assertion', outcome: 'error', reason: 'The check failed inside the lab before it produced a result.' });
-    expect(JSON.stringify(results[0])).not.toContain('secret detail');
-    expect(results[1]?.outcome).toBe('flagged');
-    expect(readdirSync(workDir)).toEqual([]);
+    try {
+      const results = await executor.execute(job, makeContext().ctx);
+      expect(results[0]?.outcome).toBe('error');
+      expectRetained(fake);
+      expect(executor.readiness().ok).toBe(false);
+      expect(readdirSync(workDir)).toHaveLength(1);
+      await executor.retryCleanup();
+      expectRetained(fake);
+      expect(executor.readiness().ok).toBe(false);
+      expect(readdirSync(workDir)).toHaveLength(1);
+    } finally { executor.close(); }
   });
 
-  it('regression: the probe run throwing -> error, with cleanup', async () => {
+  it('shares an in-flight cleanup when a retry fires during its first listing', async () => {
+    let delayed = false;
+    let release!: () => void;
+    let listingStarted!: () => void;
+    const started = new Promise<void>((resolve) => { listingStarted = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
     const fake = fakeDocker({
       other: (args) => {
-        if (args[0] === 'run' && args.includes('--rm')) throw new Error('boom');
+        // A definitive Docker answer allows cleanup; malformed output still makes the check error.
+        if (args[0] === 'logs' && fake.isProbe(args.at(-1)!)) return { code: 0, stdout: 'invalid probe output', stderr: '' };
+        if (args[0] === 'ps' && args.some((arg) => arg.startsWith('label=bug-finder-job=')) && !delayed) {
+          delayed = true;
+          const app = runCalls(fake.calls).find((call) => call.args.includes('-d'))!;
+          const appId = resourceId(app.args[app.args.indexOf('--name') + 1]!);
+          const probeId = resourceId(names(fake.calls).probeName);
+          listingStarted();
+          return gate.then(() => ({ code: 0, stdout: `${appId} ${OWNER}\n${probeId} ${OWNER}\n`, stderr: '' }));
+        }
         return undefined;
       },
     });
     const { executor, job } = await setup('demo-shop/rev-1-missing-httponly', fake);
-    const results = await executor.execute(job, makeContext().ctx);
-    expect(results[0]?.outcome).toBe('error');
-    expect(fake.calls.filter((c) => c.args[0] === 'rm').length).toBeGreaterThanOrEqual(2);
+    try {
+      const execution = executor.execute(job, makeContext().ctx);
+      await started;
+      const retry = executor.retryCleanup();
+      // Allow the already-scheduled retry timer to fire while the listing is held.
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      release();
+      await retry;
+      const results = await execution;
+      expect(results[0]?.outcome).toBe('error');
+      expectCleanup(fake.calls, 1);
+    } finally { release(); executor.close(); }
   });
 
   it('regression: reading the source failing -> the source checks error, the job goes on', async () => {
@@ -486,70 +672,105 @@ describe('docker executor', () => {
     expect(readdirSync(workDir)).toEqual([]);
   });
 
-  it('regression: after cleanup, removes anything still carrying the job label', async () => {
+  it('regression: cleanup removes only this worker’s matching job IDs and retries a failed network removal', async () => {
     let suffix = '';
+    let failedNetwork = false;
+    const a = 'a'.repeat(64), b = 'b'.repeat(64), c = 'c'.repeat(64);
+    const foreign = 'd'.repeat(64), legacy = 'e'.repeat(64), otherJob = 'f'.repeat(64);
+    const missingLabContainer = '1'.repeat(64), wrongLabContainer = '2'.repeat(64);
+    const missingLabNetwork = '3'.repeat(64), wrongLabNetwork = '4'.repeat(64);
     const fake = fakeDocker({
       other: (args) => {
-        if (args[0] === 'network' && args[1] === 'create') suffix = args.find((a) => a.startsWith('bug-finder-job='))!.split('=')[1]!;
-        if (args[0] === 'ps') return { code: 0, stdout: 'aaaaaaaaaaaa\nnot an id\nbbbbbbbbbbbb\n', stderr: '' };
-        if (args[0] === 'network' && args[1] === 'ls') return { code: 0, stdout: 'cccccccccccc\n', stderr: '' };
-        if (args[0] === 'network' && args[1] === 'rm' && args[2] === 'cccccccccccc') return { code: 1, stdout: '', stderr: 'in use' };
+        if (args[0] === 'network' && args[1] === 'create') {
+          suffix = args.find((arg) => arg.startsWith('bug-finder-job='))!.split('=')[1]!;
+          const labels = { 'bug-finder-lab': '1', 'bug-finder-worker': OWNER, 'bug-finder-job': suffix };
+          fake.containers.set(a, labels); fake.containers.set(b, labels);
+          fake.networks.set(c, labels);
+          fake.containers.set(foreign, { ...labels, 'bug-finder-worker': 'someone-else' });
+          fake.containers.set(legacy, { ...labels, 'bug-finder-worker': '' });
+          fake.containers.set(otherJob, { ...labels, 'bug-finder-job': '123456789abc' });
+          // Matching worker and job labels alone do not make a resource a lab resource.
+          const { 'bug-finder-lab': _lab, ...noLab } = labels;
+          fake.containers.set(missingLabContainer, noLab);
+          fake.containers.set(wrongLabContainer, { ...labels, 'bug-finder-lab': '0' });
+          fake.networks.set(missingLabNetwork, noLab);
+          fake.networks.set(wrongLabNetwork, { ...labels, 'bug-finder-lab': '0' });
+        }
+        if (args[0] === 'network' && args[1] === 'rm' && !failedNetwork) {
+          failedNetwork = true;
+          return { code: 1, stdout: '', stderr: 'in use' };
+        }
         return undefined;
       },
     });
     const { executor, job } = await setup('demo-shop/rev-1-missing-httponly', fake);
-    await executor.execute(job, makeContext().ctx);
-    const { appName, probeName, network } = names(fake.calls);
-    const after = fake.calls.slice(fake.calls.findIndex((c) => c.args[0] === 'rm')).map((c) => c.args);
-    expect(after).toEqual([
-      ['rm', '-f', appName],
-      ['rm', '-f', probeName],
-      ['network', 'rm', network],
-      ['ps', '-aq', '--filter', `label=bug-finder-job=${suffix}`],
-      ['rm', '-f', 'aaaaaaaaaaaa', 'bbbbbbbbbbbb'],
-      ['network', 'ls', '-q', '--filter', `label=bug-finder-job=${suffix}`],
-      ['network', 'rm', 'cccccccccccc'],
-      ['network', 'ls', '-q', '--filter', `label=bug-finder-job=${suffix}`],
-      ['network', 'rm', 'cccccccccccc'],
-      // Listed again to confirm they are gone.
-      ['ps', '-aq', '--filter', `label=bug-finder-job=${suffix}`],
-      ['network', 'ls', '-q', '--filter', `label=bug-finder-job=${suffix}`],
-    ]);
-    expect(suffix).toMatch(/^[0-9a-f]{12}$/);
-    for (const call of fake.calls.slice(-8)) expect(call.hadSignal).toBe(false);
+    try {
+      await executor.execute(job, makeContext().ctx);
+      const { appName, probeName, network } = names(fake.calls);
+      const format = ['--format', '{{.ID}} {{.Label "bug-finder-worker"}}'];
+      const ps = ['ps', '-a', '--no-trunc', '--filter', `label=bug-finder-job=${suffix}`, '--filter', 'label=bug-finder-lab=1', ...format];
+      const ls = ['network', 'ls', '--no-trunc', '--filter', `label=bug-finder-job=${suffix}`, '--filter', 'label=bug-finder-lab=1', ...format];
+      const start = fake.calls.findIndex((call) => call.args.join(' ') === ps.join(' '));
+      expect(start).toBeGreaterThanOrEqual(0);
+      const after = fake.calls.slice(start);
+      // Both inventories must be listed before removing any immutable IDs.
+      expect(after.map((call) => call.args)).toEqual([
+        ps, ls, ['rm', '-f', a, b, resourceId(appName), resourceId(probeName)],
+        ['network', 'rm', c, resourceId(network)],
+        ls, ['network', 'rm', c, resourceId(network)], ps, ls,
+      ]);
+      expect([...fake.containers.keys()].sort()).toEqual([foreign, legacy, otherJob, missingLabContainer, wrongLabContainer].sort());
+      expect([...fake.networks.keys()].sort()).toEqual([missingLabNetwork, wrongLabNetwork].sort());
+      for (const call of after) expect(call.hadSignal).toBe(false);
+    } finally { executor.close(); }
   });
 
-  it('sweepLabLeftovers removes this worker\'s and old unowned containers and networks, confirms, and never throws', async () => {
+  it('refuses all removals if either complete inventory contains a malformed row', async () => {
+    for (const invalid of ['containers', 'networks'] as const) {
+      const calls: string[][] = [];
+      const run: DockerRun = async (args) => {
+        calls.push(args);
+        const kind = args[0] === 'ps' ? 'containers' : 'networks';
+        const id = kind === 'containers' ? 'a'.repeat(64) : 'b'.repeat(64);
+        // Even a malformed row after a valid owned ID invalidates the entire inventory.
+        return { code: 0, stdout: `${id} ${OWNER}\n${kind === invalid ? 'not-an-id someone-else\n' : ''}`, stderr: '' };
+      };
+      const outcome = await sweepLabLeftovers(run, OWNER);
+      expect(outcome).toEqual({
+        found: { containers: invalid === 'containers' ? 0 : 1, networks: invalid === 'networks' ? 0 : 1 },
+        removed: { containers: 0, networks: 0 }, confirmed: false, answered: false,
+      });
+      const format = ['--format', '{{.ID}} {{.Label "bug-finder-worker"}}'];
+      expect(calls).toEqual([
+        ['ps', '-a', '--no-trunc', '--filter', 'label=bug-finder-lab=1', ...format],
+        ['network', 'ls', '--no-trunc', '--filter', 'label=bug-finder-lab=1', ...format],
+      ]);
+    }
+  });
+
+  it('sweepLabLeftovers removes only this worker’s resources, confirms, and never throws', async () => {
     const calls: string[][] = [];
-    const removed = { containers: false, networks: false, unowned: false };
-    const hoursAgo = (hours: number) => new Date(Date.now() - hours * 3_600_000).toISOString().replace('Z', '123456Z');
+    const removed = { containers: false, networks: false };
     const run: DockerRun = async (args) => {
       calls.push(args);
       if (args[0] === 'rm') removed.containers = true;
-      if (args[0] === 'network' && args[1] === 'rm') removed[args[2]!.startsWith('d') ? 'unowned' : 'networks'] = true;
-      // Unowned: one from long ago, one that an older worker may be using now, and one of unknown age.
-      if (args[0] === 'network' && args[1] === 'inspect') return { code: 1, stdout: `${'d'.repeat(64)} "${hoursAgo(3)}"\n${'e'.repeat(64)} "${hoursAgo(1)}"\n${'f'.repeat(64)} null\n`, stderr: 'No such network' };
-      // Another worker's container is never removed, and stays listed.
+      if (args[0] === 'network' && args[1] === 'rm') removed.networks = true;
+      // Other workers' and unowned resources stay listed but are never removed.
       if (args[0] === 'ps') return { code: 0, stdout: `${removed.containers ? '' : `${'a'.repeat(64)} ${OWNER}\n`}${'b'.repeat(64)} someone-else\n`, stderr: '' };
-      if (args[0] === 'network' && args[1] === 'ls') return { code: 0, stdout: `${removed.networks ? '' : `${'c'.repeat(64)} ${OWNER}\n`}${removed.unowned ? '' : `${'d'.repeat(64)} \n`}${'e'.repeat(64)} \n${'f'.repeat(64)} \n`, stderr: '' };
+      if (args[0] === 'network' && args[1] === 'ls') return { code: 0, stdout: `${removed.networks ? '' : `${'c'.repeat(64)} ${OWNER}\n`}${'d'.repeat(64)} \n${'e'.repeat(64)} \n${'f'.repeat(64)} \n`, stderr: '' };
       return { code: 0, stdout: '', stderr: '' };
     };
     const outcome = await sweepLabLeftovers(run, OWNER);
-    expect(outcome).toEqual({ found: { containers: 1, networks: 2 }, removed: { containers: 1, networks: 2 }, confirmed: true, answered: true });
+    expect(outcome).toEqual({ found: { containers: 1, networks: 1 }, removed: { containers: 1, networks: 1 }, confirmed: true, answered: true });
     const format = ['--format', '{{.ID}} {{.Label "bug-finder-worker"}}'];
     expect(calls).toEqual([
       ['ps', '-a', '--no-trunc', '--filter', 'label=bug-finder-lab=1', ...format],
-      ['rm', '-f', 'a'.repeat(64)],
       ['network', 'ls', '--no-trunc', '--filter', 'label=bug-finder-lab=1', ...format],
+      ['rm', '-f', 'a'.repeat(64)],
       ['network', 'rm', 'c'.repeat(64)],
       ['ps', '-a', '--no-trunc', '--filter', 'label=bug-finder-lab=1', ...format],
       ['network', 'ls', '--no-trunc', '--filter', 'label=bug-finder-lab=1', ...format],
-      // Then the unowned ones, by age.
-      ['ps', '-a', '--no-trunc', '--filter', 'label=bug-finder-lab=1', ...format],
-      ['network', 'ls', '--no-trunc', '--filter', 'label=bug-finder-lab=1', ...format],
-      ['network', 'inspect', '--format', '{{.Id}} {{json .Created}}', 'd'.repeat(64), 'e'.repeat(64), 'f'.repeat(64)],
-      ['network', 'rm', 'd'.repeat(64)],
-      ['network', 'ls', '--no-trunc', '--filter', 'label=bug-finder-lab=1', ...format],
+
     ]);
 
     const empty: string[][] = [];
@@ -559,7 +780,7 @@ describe('docker executor', () => {
         return { code: 0, stdout: '', stderr: '' };
       }, OWNER),
     ).toEqual({ found: { containers: 0, networks: 0 }, removed: { containers: 0, networks: 0 }, confirmed: true, answered: true });
-    expect(empty.map((a) => a[0])).toEqual(['ps', 'network', 'ps', 'network', 'ps', 'network']);
+    expect(empty.map((a) => a[0])).toEqual(['ps', 'network', 'ps', 'network']);
 
     await expect(
       sweepLabLeftovers(async () => {
@@ -579,18 +800,21 @@ describe('docker executor: generated input not in captured output', () => {
   function inputDocker(appOutput: (plan: Plan, password: string) => string, probeStatus = 303) {
     let plan: Plan | null = null;
     let password = '';
+    let probeOutput = '';
     const fake = fakeDocker({
       other: (args) => {
         if (args[0] === 'run' && args.includes('-d')) {
           password = args.find((a) => a.startsWith('LAB_SYNTHETIC_PASSWORD='))!.slice('LAB_SYNTHETIC_PASSWORD='.length);
           return undefined;
         }
-        if (args[0] === 'run' && args.includes('--rm')) {
+        if (args[0] === 'create') {
           const dir = mountedAt(args, '/probe');
           plan = JSON.parse(readFileSync(path.join(dir, 'inputs.json'), 'utf8')) as Plan;
           const line = { reachable: true, signIn: { status: 302, cookieCount: 1 }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, signedInAgain: { status: 302, page: 200 }, submissions: plan.submissions.map(() => ({ status: probeStatus, accepted: probeStatus < 400 })), error: null };
-          return { code: 0, stdout: `${JSON.stringify(line)}\n`, stderr: '' };
+          probeOutput = `${JSON.stringify(line)}\n`;
+          return undefined;
         }
+        if (args[0] === 'logs' && fake.isProbe(args.at(-1)!)) return { code: 0, stdout: probeOutput, stderr: '' };
         if (args[0] === 'logs') return { code: 0, stdout: appOutput(plan!, password), stderr: '' };
         return undefined;
       },
@@ -626,13 +850,18 @@ describe('docker executor: generated input not in captured output', () => {
     expect(plan.submissions).toHaveLength(4);
     // The probe compares each answer with the one that bugfinder.json declares.
     expect(plan.submissions.every((s) => JSON.stringify(s.accepted) === '{"status":303,"location":"/"}')).toBe(true);
-    const probe = runCalls(fake.calls).find((c) => c.args.includes('--rm'))!;
+    const probe = runCalls(fake.calls).find((c) => c.args[0] === 'create')!;
     expect(probe.args.slice(-6)).toEqual([DOCKER.runtimeImage, 'node', '/probe/probe.mjs', 'http://app:8080', '--inputs', '/probe/inputs.json']);
     for (const call of runCalls(fake.calls)) {
       for (const seq of HARDENING) expect(hasSequence(call.args, seq), `${seq.join(' ')} in ${call.args.join(' ')}`).toBe(true);
     }
     const { appName } = names(fake.calls);
-    expect(fake.calls.some((c) => c.args.join(' ') === `logs ${appName}`)).toBe(true);
+    const appId = resourceId(appName);
+    const inspected = fake.calls.findIndex((c) => c.args[0] === 'inspect' && c.args.at(-1) === appId && c.args.includes('{{.Id}} {{index .Config.Labels "bug-finder-lab"}} {{index .Config.Labels "bug-finder-worker"}} {{index .Config.Labels "bug-finder-job"}} {{.Name}}'));
+    const appLogs = fake.calls.findIndex((c) => c.args[0] === 'logs' && c.args[1] === appId);
+    expect(appId).toMatch(/^[0-9a-f]{64}$/);
+    expect(inspected).toBeGreaterThanOrEqual(0);
+    expect(appLogs).toBeGreaterThan(inspected);
     expectCleanup(fake.calls);
     expect(readdirSync(workDir)).toEqual([]);
     expect(JSON.stringify(result)).not.toMatch(/bfm-[0-9a-f]{16}/);

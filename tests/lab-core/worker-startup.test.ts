@@ -10,6 +10,8 @@ import type { RunningWorker } from '../../src/lab/worker-startup.ts';
 import { systemProbe } from '../../src/core/process-lock.ts';
 import type { LockProbe } from '../../src/core/process-lock.ts';
 import { WorkerLockError } from '../../src/lab/worker-lock.ts';
+import { adoptScratchBinding, SCRATCH_BINDING_FILE } from '../../src/lab/scratch-binding.ts';
+import * as jobStore from '../../src/lab/job-store.ts';
 import { makeJob } from '../lab-checks/helpers.ts';
 import { makeTempDirs, stateDocker, writeProbeDir, writeSnapshot } from '../lab-checks/docker-fakes.ts';
 
@@ -28,6 +30,12 @@ function configFor(dataDir: string, overrides: Partial<WorkerConfig> = {}): Work
   return { ...config, host: '127.0.0.1', port: 0, ...overrides };
 }
 
+function adoptFor(config: WorkerConfig): void {
+  mkdirSync(config.jobsDir, { recursive: true });
+  mkdirSync(config.workDir, { recursive: true });
+  adoptScratchBinding(config.jobsDir, config.workDir);
+}
+
 function portOf(worker: RunningWorker): number {
   return (worker.server.server.address() as AddressInfo).port;
 }
@@ -39,13 +47,14 @@ async function startBusyWorker(dataDir: string) {
   let probing!: () => void;
   const probeStarted = new Promise<void>((resolve) => (probing = resolve));
   const docker = stateDocker(async (args) => {
-    if (args[0] === 'run' && args.includes('--rm')) {
+    if (args[0] === 'start' && docker.isProbe(args.at(-1)!)) {
       probing();
       await gate;
     }
     return undefined;
   });
   const config = configFor(dataDir);
+  adoptFor(config);
   mkdirSync(config.snapshotDir, { recursive: true });
   const snapshotId = await writeSnapshot(config.snapshotDir, 'demo-shop/rev-2-httponly-set');
   const worker = await startWorker({ config, logger: quiet, sourceReviewer: null, trafficWriters: [], run: docker.run, probeDir: writeProbeDir(temps.make()) });
@@ -64,10 +73,31 @@ function jobFiles(dir: string): Record<string, string> {
 }
 
 describe('lab worker startup', () => {
+  it.each(['missing', 'mismatch'] as const)('rejects a %s scratch binding before opening the store or calling Docker', async (scenario) => {
+    const config = configFor(temps.make());
+    mkdirSync(config.jobsDir, { recursive: true });
+    mkdirSync(config.workDir, { recursive: true });
+    if (scenario === 'mismatch') {
+      adoptFor(config);
+      config.workDir = path.join(temps.make(), 'other-work');
+      mkdirSync(config.workDir);
+    }
+    const leftover = path.join(config.jobsDir, '.job_abcdefgh12.ab12.tmp');
+    writeFileSync(leftover, 'preserve');
+    const openStore = vi.spyOn(jobStore, 'createFileJobStore');
+    const docker = stateDocker();
+    await expect(startWorker({ config, logger: quiet, sourceReviewer: null, trafficWriters: [], run: docker.run }))
+      .rejects.toThrow(scenario === 'missing' ? /adopt/i : /mismatch/i);
+    expect(docker.calls).toEqual([]);
+    expect(openStore).not.toHaveBeenCalled();
+    expect(readFileSync(leftover, 'utf8')).toBe('preserve');
+  });
+
   it('starts in order: lock, socket, sweep of its own leftovers, then jobs', async () => {
     const dataDir = temps.make();
     const docker = stateDocker();
     const config = configFor(dataDir);
+    adoptFor(config);
     const worker = await startWorker({ config, logger: quiet, sourceReviewer: null, trafficWriters: [], run: docker.run });
     workers.push(worker);
     expect(worker.lock.held()).toBe(true);
@@ -108,7 +138,7 @@ describe('lab worker startup', () => {
     // Another jobs directory, so the lock is free, but the same address.
     const otherData = temps.make();
     const otherConfig = configFor(otherData, { port: portOf(first.worker) });
-    mkdirSync(otherConfig.jobsDir, { recursive: true });
+    adoptFor(otherConfig);
     // A job record that startup recovery would requeue: a copy of the first worker's running job.
     const [name, body] = Object.entries(jobFiles(first.config.jobsDir))[0]!;
     expect(JSON.parse(body).state).toBe('running');
@@ -117,7 +147,7 @@ describe('lab worker startup', () => {
     const second = stateDocker();
     await expect(startWorker({ config: otherConfig, logger: quiet, sourceReviewer: null, trafficWriters: [], run: second.run })).rejects.toThrow(/EADDRINUSE|address already in use/);
     expect(second.calls).toEqual([]);
-    expect(readdirSync(otherConfig.jobsDir).sort()).toEqual([interrupted.name, 'worker.lock.guard']); // which is empty, and stays
+    expect(readdirSync(otherConfig.jobsDir).sort()).toEqual([SCRATCH_BINDING_FILE, interrupted.name, 'worker.lock.guard'].sort()); // guard is empty, and stays
     expect(readFileSync(path.join(otherConfig.jobsDir, interrupted.name), 'utf8')).toBe(interrupted.body);
 
     expect(first.docker.containers.size).toBeGreaterThan(0);
@@ -132,7 +162,9 @@ describe('lab worker startup', () => {
     expect(running.length).toBeGreaterThan(0);
 
     // A second worker, with its own jobs directory and port, talking to the same Docker.
-    const worker = await startWorker({ config: configFor(temps.make()), logger: quiet, sourceReviewer: null, trafficWriters: [], run: first.docker.run });
+    const config = configFor(temps.make());
+    adoptFor(config);
+    const worker = await startWorker({ config, logger: quiet, sourceReviewer: null, trafficWriters: [], run: first.docker.run });
     workers.push(worker);
     expect([...first.docker.containers.keys()]).toEqual(running);
 
@@ -145,7 +177,9 @@ describe('lab worker startup', () => {
     const docker = stateDocker();
     docker.containers.set('aaaaaaaaaaaa', { 'bug-finder-lab': '1', 'bug-finder-job': 'abcdefabcdef' });
     docker.networks.set('bbbbbbbbbbbb', { 'bug-finder-lab': '1', 'bug-finder-job': 'abcdefabcdef' });
-    const worker = await startWorker({ config: configFor(temps.make()), logger: quiet, sourceReviewer: null, trafficWriters: [], run: docker.run });
+    const config = configFor(temps.make());
+    adoptFor(config);
+    const worker = await startWorker({ config, logger: quiet, sourceReviewer: null, trafficWriters: [], run: docker.run });
     workers.push(worker);
     expect(docker.containers.size + docker.networks.size).toBe(2);
     expect(worker.engine.health().ok).toBe(true);
@@ -153,7 +187,7 @@ describe('lab worker startup', () => {
 
   it('regression: a start that loses its lock while it sweeps gives Docker no further command and recovers no job', async () => {
     const config = configFor(temps.make());
-    mkdirSync(config.jobsDir, { recursive: true });
+    adoptFor(config);
     const docker = stateDocker((args) => {
       if (args[0] !== 'ps') return undefined;
       docker.containers.set('aaaaaaaaaaaa', { 'bug-finder-lab': '1' });
@@ -168,7 +202,7 @@ describe('lab worker startup', () => {
 
   it('regression: a start whose lock another starter takes over right after it took it stops before touching jobs or Docker', async () => {
     const config = configFor(temps.make());
-    mkdirSync(config.jobsDir, { recursive: true });
+    adoptFor(config);
     const lockPath = path.join(config.jobsDir, 'worker.lock');
     const machine = (pid: number): LockProbe => ({ pid, bootId: () => 'boot-a', procStart: (p) => (p === 100 ? null : String(p)), pidExists: (p) => p !== 100 });
     // A stale lock from process 100, which is gone, and a temp file the job store would remove as it opens.

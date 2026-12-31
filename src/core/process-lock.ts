@@ -237,9 +237,11 @@ function locksWork(dir: string, file: string): boolean {
 
 /**
  * Takes the lock in `dir` (which must exist) or throws ProcessLockError naming the reason.
- * Touches nothing else in the directory.
+ * With requireGuard, never create, replace or clean the lock record without the exclusive guard.
+ * The guard file itself may be created even when acquisition fails. This is advisory locking,
+ * not a fence against non-cooperating processes or requests already sent to another service.
  */
-export function acquireProcessLock(dir: string, subject: LockSubject, probe: LockProbe = systemProbe): ProcessLock {
+export function acquireProcessLock(dir: string, subject: LockSubject, probe: LockProbe = systemProbe, options: { requireGuard?: boolean } = {}): ProcessLock {
   const { file, holder, guards } = subject;
   const lockPath = path.join(dir, file);
   const guardPath = `${lockPath}.guard`;
@@ -261,10 +263,14 @@ export function acquireProcessLock(dir: string, subject: LockSubject, probe: Loc
   }
   if (guard.state === 'busy') {
     refuseIfHeld();
-    if (locksWork(dir, file)) {
+    if (options.requireGuard || locksWork(dir, file)) {
       throw new ProcessLockError(`Another ${holder} is starting or running: it keeps ${guardPath} locked. Only one ${holder} may use a ${guards}; this one is not starting.`);
     }
     guard = { state: 'unusable', reason: 'every file there counts as locked' };
+  }
+
+  if (options.requireGuard && guard.state !== 'held') {
+    throw new ProcessLockError('Exclusive worker guard unavailable; lock acquisition refused.');
   }
 
   try {

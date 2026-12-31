@@ -2,9 +2,10 @@
  * Starting a lab worker, in an order that is safe when a second copy is started by mistake:
  *
  * 1. Take the jobs directory's lock. Another worker holds it: stop, touching nothing.
- * 2. Bind the listening socket. Taken: stop, before any container or job is touched.
- * 3. Remove this worker's leftover containers, networks and scratch directories.
- * 4. Recover interrupted jobs and start taking work.
+ * 2. Verify the previously adopted scratch binding; otherwise stop without opening jobs or Docker.
+ * 3. Bind the listening socket. Taken: stop, before any container or job is touched.
+ * 4. Recheck the binding, then remove this worker's leftover containers, networks and scratch directories.
+ * 5. Recover interrupted jobs and start taking work.
  *
  * Kept apart from worker-main.ts so the order can be tested.
  */
@@ -22,6 +23,7 @@ import type { TrafficWriter } from './traffic.ts';
 import { acquireWorkerLock, WorkerLockError } from './worker-lock.ts';
 import type { LockProbe, WorkerLock } from './worker-lock.ts';
 import { createWorkerServer } from './worker-server.ts';
+import { verifyScratchBinding } from './scratch-binding.ts';
 
 export interface WorkerLogger {
   info(msg: string): void;
@@ -52,10 +54,9 @@ export interface RunningWorker {
 
 export async function startWorker(options: WorkerStartOptions): Promise<RunningWorker> {
   const { config, logger } = options;
-  for (const dir of [config.jobsDir, config.workDir]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(config.jobsDir, { recursive: true, mode: 0o700 });
 
-  const lock = acquireWorkerLock(config.jobsDir, options.lockProbe);
-  if (lock.warning) logger.warn(lock.warning);
+  const lock = acquireWorkerLock(config.jobsDir, options.lockProbe, { requireGuard: true });
   // A crash leaves the file behind; the next start sees that its process is gone.
   const releaseOnExit = () => lock.release();
   process.once('exit', releaseOnExit);
@@ -70,6 +71,9 @@ export async function startWorker(options: WorkerStartOptions): Promise<RunningW
   let engine: LabEngine | null = null;
   let server: FastifyInstance | null = null;
   try {
+    stillHeld();
+    verifyScratchBinding(config.jobsDir, config.workDir);
+    stillHeld();
     executor = createDockerExecutor({
       docker: config.docker,
       snapshotDir: config.snapshotDir,
@@ -80,7 +84,11 @@ export async function startWorker(options: WorkerStartOptions): Promise<RunningW
       fetchPackage: config.installDependencies ? (options.fetchPackage ?? fetchFromRegistry) : null,
       run: options.run ?? defaultDockerRun(config.docker.bin),
       owner: lock.ownerKey,
-      held: () => lock.held(),
+      held: () => {
+        if (!lock.held()) return false;
+        verifyScratchBinding(config.jobsDir, config.workDir);
+        return lock.held();
+      },
       logger,
     });
     // The job store removes leftover temp files as it opens.
@@ -101,6 +109,8 @@ export async function startWorker(options: WorkerStartOptions): Promise<RunningW
     // left behind are removed before any job runs. Only this worker's: another worker's
     // live review on the same Docker host is left alone. The sweep itself stops as soon as the
     // lock is lost.
+    stillHeld();
+    verifyScratchBinding(config.jobsDir, config.workDir);
     stillHeld();
     const recovered = await executor.recoverLeftovers();
     stillHeld();

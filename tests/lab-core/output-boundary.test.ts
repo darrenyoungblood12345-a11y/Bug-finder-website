@@ -152,7 +152,8 @@ describe('an app that has a container to itself', () => {
 process.on('SIGUSR2', () => app.kill('SIGUSR2'));
 app.on('exit', (code) => process.exit(code ?? 1));`;
 
-  it('regression: did not finish while any process is left that did not start it', async () => {
+  // Container-wide process detection reads Linux /proc; other hosts cannot exercise it.
+  it.skipIf(process.platform !== 'linux')('regression: did not finish while any process is left that did not start it', async () => {
     const other = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20_000)'], { stdio: 'ignore' });
     try {
       expect(await drainScript("console.log('ready');")).toBe(DRAINED_EXIT_CODE);
@@ -188,12 +189,19 @@ require('node:child_process').spawn('/bin/sh', ['-c', ${command}], { stdio: 'inh
 /** The same check over a fake container CLI, whose `answer` sees every command first. */
 async function runDocker(answer: (args: string[], body: () => string) => DockerRunResult | undefined) {
   let body = '';
+  let probeOutput = '';
+  let probeId = '';
   const docker = stateDocker((args) => {
-    if (args[0] === 'run' && args.includes('--rm')) {
+    if (args[0] === 'create') {
       const dir = mountedAt(args, '/probe');
       const plan = JSON.parse(readFileSync(path.join(dir, 'inputs.json'), 'utf8')) as { submissions: Array<{ fields: Record<string, string> }> };
       body = JSON.stringify(plan.submissions[0]!.fields);
-      return ok(`${JSON.stringify({ reachable: true, signIn: { status: 302, cookieCount: 1 }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, signedInAgain: { status: 302, page: 200 }, submissions: plan.submissions.map(() => ({ status: 303, accepted: true })), error: null })}\n`);
+      probeOutput = `${JSON.stringify({ reachable: true, signIn: { status: 302, cookieCount: 1 }, session: { target: 'redirect', withCookies: 200, withoutCookies: 302 }, wrongPassword: { status: 401, sameCookies: false, page: 302 }, signedInAgain: { status: 302, page: 200 }, submissions: plan.submissions.map(() => ({ status: 303, accepted: true })), error: null })}\n`;
+      return undefined;
+    }
+    if (docker.isProbe(args.at(-1)!)) {
+      if (args[0] === 'start') probeId = args.at(-1)!;
+      return args[0] === 'logs' ? ok(probeOutput) : undefined;
     }
     return answer(args, () => body) ?? (args[0] === 'logs' ? ok('listening\n') : undefined);
   });
@@ -213,19 +221,28 @@ async function runDocker(answer: (args: string[], body: () => string) => DockerR
   job.mode = 'live';
   const [result] = await executor.execute(job, makeContext().ctx);
   expectValidResult(result!);
-  return { outcome: result!.outcome, calls: docker.calls };
+  return { outcome: result!.outcome, calls: docker.calls, probeId };
 }
 
 describe('docker executor: the same boundary', () => {
   it('starts the app so it can be asked to finish, waits for its end, then reads the output', async () => {
-    const { outcome, calls } = await runDocker(() => undefined);
+    const { outcome, calls, probeId } = await runDocker(() => undefined);
     expect(outcome).toBe('pass');
     const app = calls.find((args) => args[0] === 'run' && args.includes('-d'))!;
     // The shell that copies the source is replaced by the app, so the signal reaches the app.
     expect(app.at(-5)).toMatch(/&& exec node "\$@"$/);
     expect(app.slice(-3)).toEqual([...CONTAINER_DRAIN_NODE_ARGS, 'server.js']);
-    const order = calls.map((args) => args[0]!).filter((cmd) => ['kill', 'wait', 'logs'].includes(cmd));
+    expect(probeId).toMatch(/^[0-9a-f]{64}$/);
+    const order = calls.filter((args) => args.at(-1) !== probeId).map((args) => args[0]!).filter((cmd) => ['kill', 'wait', 'logs'].includes(cmd));
     expect(order).toEqual(['logs', 'logs', 'kill', 'wait', 'logs']);
+    const kill = calls.find((args) => args[0] === 'kill')!;
+    const appId = kill.at(-1)!;
+    expect(appId).toMatch(/^[0-9a-f]{64}$/);
+    expect(appId).not.toBe(probeId);
+    const inspect = calls.findIndex((args) => args[0] === 'inspect' && args.at(-1) === appId);
+    expect(inspect).toBeGreaterThanOrEqual(0);
+    expect(inspect).toBeLessThan(calls.indexOf(kill));
+    expect(calls.some((args) => args[0] === 'wait' && args.at(-1) === appId)).toBe(true);
   });
 
   it('finds entries printed while the app finishes', async () => {
@@ -242,7 +259,9 @@ describe('docker executor: the same boundary', () => {
     for (const waited of [{ ...failed, cutOff: true }, ok('137\n'), ok('1\n'), ok('0\n'), ok('')]) {
       expect((await runDocker((args) => (args[0] === 'wait' ? waited : undefined))).outcome).toBe('error');
     }
-    expect((await runDocker((args) => (args[0] === 'kill' ? failed : undefined))).outcome).toBe('error');
+    const unanswered = await runDocker((args) => (args[0] === 'kill' ? failed : undefined));
+    expect(unanswered.outcome).toBe('error');
+    expect(unanswered.calls.some((args) => args[0] === 'rm' || (args[0] === 'network' && args[1] === 'rm'))).toBe(false);
   }, 30_000);
 
   it('gives no verdict when the output cannot be read again after the end', async () => {

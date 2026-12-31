@@ -121,22 +121,26 @@ async function setup(checks: CheckRef[], fake: Fake, revision = 'team-notes/rev-
   const probes: Array<{ timeoutMs: number; endsInMs: number; submissions: number }> = [];
   let values: string[] = [];
   let password = '';
+  let probeOutput: DockerRunResult = ok(`${PROBE_PASS_LINE}\n`);
   const docker = stateDocker((args, opts) => {
     if (fake.silent?.(args)) return new Promise(() => {});
     if (args[0] === 'run' && args.includes('-d')) password = args.find((a) => a.startsWith('LAB_SYNTHETIC_PASSWORD='))!.split('=')[1]!;
-    if (args[0] === 'wait' && fake.neverDrains) return hangs(opts);
-    if (args[0] === 'logs') return fake.logs?.(values, password, args, opts.signal) ?? ok('listening\n');
-    if (args[0] !== 'run' || !args.includes('--rm')) return undefined;
+    const probeCommand = docker.isProbe(args.at(-1)!);
+    if (args[0] === 'wait' && fake.neverDrains && !probeCommand) return hangs(opts);
+    if (args[0] === 'logs') return probeCommand ? probeOutput : (fake.logs?.(values, password, args, opts.signal) ?? ok('listening\n'));
+    if (args[0] !== 'create') return undefined;
     const endsAt = Number(args.find((a) => a.startsWith('LAB_PROBE_ENDS_AT='))?.split('=')[1]);
     const seen = { timeoutMs: opts.timeoutMs, endsInMs: endsAt - Date.now(), submissions: 0 };
     probes.push(seen);
+    probeOutput = ok(`${PROBE_PASS_LINE}\n`);
     if (!args.includes('--inputs')) return undefined;
     const plan = JSON.parse(readFileSync(path.join(mountedAt(args, '/probe'), 'inputs.json'), 'utf8')) as { submissions: Array<{ fields: Record<string, string> }> };
     values = plan.submissions.flatMap((s) => Object.values(s.fields));
     seen.submissions = plan.submissions.length;
-    if (fake.probe) return fake.probe;
+    if (fake.probe) { probeOutput = fake.probe; return undefined; }
     const { session, wrongPassword, signedInAgain } = JSON.parse(PROBE_PASS_LINE);
-    return ok(JSON.stringify({ reachable: true, signIn: { status: 302, cookieCount: 1 }, signInSentAt: 1, session, wrongPassword, signedInAgain, submissions: plan.submissions.map(() => ({ status: 303, toSignIn: false, accepted: true })), error: null }));
+    probeOutput = ok(JSON.stringify({ reachable: true, signIn: { status: 302, cookieCount: 1 }, signInSentAt: 1, session, wrongPassword, signedInAgain, submissions: plan.submissions.map(() => ({ status: 303, toSignIn: false, accepted: true })), error: null }));
+    return undefined;
   });
   const snapshotDir = temps.make();
   const snapshotId = await writeSnapshot(snapshotDir, revision);
@@ -151,6 +155,8 @@ async function setup(checks: CheckRef[], fake: Fake, revision = 'team-notes/rev-
     owner: 'ownerkey-tests',
   });
   executors.push(executor);
+  await executor.recoverLeftovers();
+  expect(executor.readiness().ok).toBe(true);
   const job = makeJob({ repository: 'example-org/shop-app', commitSha: 'a'.repeat(40), snapshotId, checks });
   job.mode = 'live';
   return { executor, job, probes };

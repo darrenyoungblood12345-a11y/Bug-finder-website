@@ -13,6 +13,6 @@ export type { LockProbe, ProcessLock as WorkerLock } from '../core/process-lock.
 export const WORKER_LOCK_FILE = 'worker.lock';
 const SUBJECT: LockSubject = { file: WORKER_LOCK_FILE, holder: 'lab worker', guards: 'jobs directory' };
 
-export function acquireWorkerLock(dir: string, probe: LockProbe = systemProbe): ProcessLock {
-  return acquireProcessLock(dir, SUBJECT, probe);
+export function acquireWorkerLock(dir: string, probe: LockProbe = systemProbe, options: { requireGuard?: boolean } = {}): ProcessLock {
+  return acquireProcessLock(dir, SUBJECT, probe, options);
 }

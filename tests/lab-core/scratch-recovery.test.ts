@@ -21,6 +21,8 @@ const executors: DockerExecutor[] = [];
 afterEach(() => {
   vi.mocked(fsp.rm).mockImplementation(real.rm);
   vi.mocked(fsp.readdir).mockImplementation(real.readdir as typeof fsp.readdir);
+  vi.mocked(fsp.rm).mockClear();
+  vi.mocked(fsp.readdir).mockClear();
   for (const executor of executors.splice(0)) executor.close();
   temps.cleanup();
 });
@@ -53,24 +55,60 @@ function gate() {
 const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
 
 describe('docker executor: recovery and new jobs do not overlap', () => {
-  it('stays not ready after the containers are gone until the scratch directories are gone too', async () => {
-    let down = true;
-    const docker = stateDocker((args) => (down && args[0] === 'ps' ? { code: 1, stdout: '', stderr: 'no answer' } : undefined));
+  it('does not remove owned Docker resources while prior scratch exists', async () => {
+    const docker = stateDocker();
+    const owned = { 'bug-finder-lab': '1', 'bug-finder-worker': OWNER, 'bug-finder-job': 'abcdefabcdef' };
+    docker.containers.set('aaaaaaaaaaaa', owned);
+    docker.networks.set('bbbbbbbbbbbb', owned);
     const { executor, workDir } = await setup(docker.run);
     seedStale(workDir);
-    await executor.recoverLeftovers();
-    down = false;
-
-    const removal = gate();
-    vi.mocked(fsp.rm).mockImplementation(async (...args) => {
-      await removal.pass();
-      return real.rm(...args);
-    });
-    const retry = executor.retryCleanup();
-    await removal.waiting;
+    expect((await executor.recoverLeftovers()).docker.confirmed).toBe(false);
+    await executor.retryCleanup();
+    await executor.lookForStrays();
+    expect(docker.calls.filter((args) => args[0] === 'rm' || (args[0] === 'network' && args[1] === 'rm'))).toEqual([]);
+    expect(docker.containers.has('aaaaaaaaaaaa')).toBe(true);
+    expect(docker.networks.has('bbbbbbbbbbbb')).toBe(true);
+    expect(readdirSync(workDir)).toEqual([STALE]);
     expect(executor.readiness().ok).toBe(false);
-    removal.open();
-    await retry;
+  });
+  it('fences stray sweeps while the startup scratch scan is in flight', async () => {
+    const docker = stateDocker();
+    const owned = { 'bug-finder-lab': '1', 'bug-finder-worker': OWNER, 'bug-finder-job': 'abcdefabcdef' };
+    docker.containers.set('aaaaaaaaaaaa', owned);
+    const { executor, workDir } = await setup(docker.run);
+    seedStale(workDir);
+    const listing = gate();
+    vi.mocked(fsp.readdir).mockImplementation((async (dir: string) => {
+      if (dir === workDir) await listing.pass();
+      return real.readdir(dir);
+    }) as unknown as typeof fsp.readdir);
+    const recovering = executor.recoverLeftovers();
+    await listing.waiting;
+    await executor.lookForStrays();
+    expect(docker.calls.some((args) => args[0] === 'rm' || (args[0] === 'network' && args[1] === 'rm'))).toBe(false);
+    listing.open();
+    expect((await recovering).docker.confirmed).toBe(false);
+    expect(docker.containers.has('aaaaaaaaaaaa')).toBe(true);
+  });
+
+  it('retains prior scratch and blocks after Docker answers until operator intervention', async () => {
+    let down = true;
+    const docker = stateDocker((args) => (down && args[0] === 'ps' ? { code: 1, stdout: '', stderr: 'no answer' } : undefined));
+    const { executor, job, workDir } = await setup(docker.run);
+    seedStale(workDir);
+    expect((await executor.recoverLeftovers()).docker.confirmed).toBe(false);
+    down = false;
+    await executor.retryCleanup();
+    expect(executor.readiness()).toMatchObject({ ok: false, detail: expect.stringContaining('Operator intervention') });
+    expect(readdirSync(workDir)).toEqual([STALE]);
+    expect(vi.mocked(fsp.rm)).not.toHaveBeenCalledWith(path.join(workDir, STALE), expect.anything());
+    await expect(executor.execute(job, makeContext().ctx)).rejects.toMatchObject({ code: 'runtime_unavailable' });
+    expect(docker.calls.some((args) => args[0] === 'run')).toBe(false);
+
+    // Simulate an offline operator who has independently ruled out delayed Docker creates.
+    // This fixture uses only fake Docker and a temporary directory; no real resources exist.
+    await real.rm(path.join(workDir, STALE), { recursive: true, force: true });
+    await executor.retryCleanup();
     expect(executor.readiness()).toEqual({ ok: true, detail: null });
     expect(readdirSync(workDir)).toEqual([]);
   });
@@ -81,11 +119,11 @@ describe('docker executor: recovery and new jobs do not overlap', () => {
     const docker = stateDocker(async (args) => {
       if (down && args[0] === 'ps') return { code: 1, stdout: '', stderr: 'no answer' };
       // Holds the job in its probe, so its directory is in use for as long as the test needs.
-      if (args[0] === 'run' && args.includes('--rm')) await probe.pass();
+      if (args[0] === 'start' && docker.isProbe(args.at(-1)!)) await probe.pass();
       return undefined;
     });
     const { executor, job, workDir } = await setup(docker.run);
-    seedStale(workDir);
+    mkdirSync(workDir, { recursive: true });
     if (down) await executor.recoverLeftovers();
     down = false;
     const listing = gate();
@@ -96,12 +134,18 @@ describe('docker executor: recovery and new jobs do not overlap', () => {
     const recovery = when === 'retry' ? executor.retryCleanup() : executor.recoverLeftovers();
     await listing.waiting;
     const running = executor.execute(job, makeContext().ctx);
+    // Observe a premature rejection immediately, including while waiting for the probe.
+    const prematureFinish = running.then(
+      () => { throw new Error('job finished before reaching its probe'); },
+      (error) => { throw error; },
+    );
+    void prematureFinish.catch(() => {});
     await settle();
     const early = readdirSync(workDir);
     listing.open();
     await recovery;
-    await probe.waiting;
-    // The stale directory is gone, and the one the job is using is not.
+    await Promise.race([probe.waiting, prematureFinish]);
+    // Recovery saw an empty work directory; the admitted job owns its directory.
     const live = readdirSync(workDir);
     probe.open();
     const outcomes = (await running).map((r) => r.outcome);
@@ -109,8 +153,33 @@ describe('docker executor: recovery and new jobs do not overlap', () => {
     expect(live).not.toContain(STALE);
     expect(outcomes).toEqual(['pass', 'nothing_flagged']);
     // Nothing of the job may exist before that: the listing under way would take it for a leftover.
-    expect(early).toEqual([STALE]);
+    expect(early).toEqual([]);
     expect(readdirSync(workDir)).toEqual([]);
+  });
+
+  it.each(['startup recovery', 'retry'])('a waiting job is rejected when listing finds prior scratch (%s)', async (when) => {
+    let down = when === 'retry';
+    const docker = stateDocker((args) => (down && args[0] === 'ps' ? { code: 1, stdout: '', stderr: 'no answer' } : undefined));
+    const { executor, job, workDir } = await setup(docker.run);
+    seedStale(workDir);
+    if (down) await executor.recoverLeftovers();
+    down = false;
+    const listing = gate();
+    vi.mocked(fsp.readdir).mockImplementation((async (dir: string) => {
+      if (dir === workDir) await listing.pass();
+      return real.readdir(dir);
+    }) as unknown as typeof fsp.readdir);
+    const recovery = when === 'retry' ? executor.retryCleanup() : executor.recoverLeftovers();
+    await listing.waiting;
+    const rejected = expect(executor.execute(job, makeContext().ctx)).rejects.toMatchObject({ code: 'runtime_unavailable' });
+    await settle();
+    expect(readdirSync(workDir)).toEqual([STALE]);
+    expect(docker.calls.some((args) => args[0] === 'run')).toBe(false);
+    listing.open();
+    await recovery;
+    await rejected;
+    expect(executor.readiness()).toMatchObject({ ok: false, detail: expect.stringContaining('Operator intervention') });
+    expect(readdirSync(workDir)).toEqual([STALE]);
   });
 
   it('a job that arrives while leftover containers are being removed waits, and keeps its own containers', async () => {
@@ -156,20 +225,26 @@ describe('docker executor: scratch directories that cannot be removed', () => {
     throw Object.assign(new Error('EBUSY: simulated'), { code: 'EBUSY' });
   };
 
-  it('a stale one keeps the worker not ready until a retry removes it', async () => {
-    const { executor, workDir } = await setup(stateDocker().run, 5);
+  it('prior scratch remains blocked across automatic retries, even if removal would succeed', async () => {
+    const docker = stateDocker();
+    const { executor, workDir } = await setup(docker.run, 5);
     seedStale(workDir);
     vi.mocked(fsp.rm).mockImplementation(refuse);
-    expect(await executor.recoverLeftovers()).toMatchObject({ docker: { confirmed: true }, scratchRemoved: 0 });
-    expect(executor.readiness()).toMatchObject({ ok: false, detail: expect.stringContaining('scratch') });
+    expect(await executor.recoverLeftovers()).toMatchObject({ docker: { confirmed: false }, scratchRemoved: 0 });
+    expect(executor.readiness()).toMatchObject({ ok: false, detail: expect.stringContaining('Operator intervention') });
+    expect(vi.mocked(fsp.rm)).not.toHaveBeenCalled();
     vi.mocked(fsp.rm).mockImplementation(real.rm);
-    await expect.poll(() => executor.readiness().ok, { timeout: 2000, interval: 10 }).toBe(true);
-    expect(existsSync(path.join(workDir, STALE))).toBe(false);
+    const scans = vi.mocked(fsp.readdir).mock.calls.length;
+    await expect.poll(() => vi.mocked(fsp.readdir).mock.calls.length, { timeout: 2000, interval: 10 }).toBeGreaterThan(scans);
+    await executor.retryCleanup();
+    expect(executor.readiness().ok).toBe(false);
+    expect(existsSync(path.join(workDir, STALE))).toBe(true);
+    expect(vi.mocked(fsp.rm)).not.toHaveBeenCalledWith(path.join(workDir, STALE), expect.anything());
   });
 
   it('an unreadable scratch folder is not taken as empty', async () => {
     const { executor, workDir } = await setup(stateDocker().run);
-    seedStale(workDir);
+    mkdirSync(workDir, { recursive: true });
     vi.mocked(fsp.readdir).mockImplementation(refuse);
     await executor.recoverLeftovers();
     expect(executor.readiness().ok).toBe(false);

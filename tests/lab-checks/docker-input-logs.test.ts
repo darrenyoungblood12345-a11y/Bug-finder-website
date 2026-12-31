@@ -27,12 +27,15 @@ interface Plan {
 async function runCheck(logs: (args: string[], plan: Plan, password: string) => DockerRunResult, probeExtra: Record<string, unknown> = {}) {
   let plan: Plan | null = null;
   let password = '';
+  let probeOutput = '';
+  let probeId = '';
   const docker = stateDocker((args) => {
+    if (args[0] === 'start' && docker.isProbe(args.at(-1)!)) probeId = args.at(-1)!;
     if (args[0] === 'run' && args.includes('-d')) {
       password = args.find((a) => a.startsWith('LAB_SYNTHETIC_PASSWORD='))!.slice('LAB_SYNTHETIC_PASSWORD='.length);
       return undefined;
     }
-    if (args[0] === 'run' && args.includes('--rm')) {
+    if (args[0] === 'create') {
       const dir = mountedAt(args, '/probe');
       plan = JSON.parse(readFileSync(path.join(dir, 'inputs.json'), 'utf8')) as Plan;
       const line = {
@@ -43,8 +46,10 @@ async function runCheck(logs: (args: string[], plan: Plan, password: string) => 
         error: null,
         ...probeExtra,
       };
-      return ok(`${JSON.stringify(line)}\n`);
+      probeOutput = `${JSON.stringify(line)}\n`;
+      return undefined;
     }
+    if (args[0] === 'logs' && docker.isProbe(args.at(-1)!)) return ok(probeOutput);
     if (args[0] === 'logs') return logs(args, plan!, password);
     return undefined;
   });
@@ -66,7 +71,7 @@ async function runCheck(logs: (args: string[], plan: Plan, password: string) => 
   job.mode = 'live';
   const [result] = await executor.execute(job, makeContext().ctx);
   expectValidResult(result!);
-  return { result: result!, calls: docker.calls, plan: () => plan! };
+  return { result: result!, calls: docker.calls, probeId, plan: () => plan! };
 }
 
 describe('docker executor: app output larger than the lab reads', () => {
@@ -137,13 +142,14 @@ describe('docker executor: a password printed at start-up', () => {
 describe('docker executor: an app that writes its log in batches', () => {
   it('fails an entry the app printed after the lab first looked, and reads until the output is quiet', async () => {
     let reads = 0;
-    const { result, calls } = await runCheck((_args, plan) => {
+    const { result, calls, probeId } = await runCheck((_args, plan) => {
       reads++;
       // The batch with the entries lands between the first and second read.
       return reads === 1 ? ok('listening\n') : ok(`listening\nbatch ${JSON.stringify(plan.submissions[0]!.fields)}\n`);
     });
     expect(result.outcome).toBe('fail');
     // Three reads until it is quiet, and one after the app finished.
-    expect(calls.filter((args) => args[0] === 'logs').length).toBe(4);
+    expect(probeId).toMatch(/^[0-9a-f]{64}$/);
+    expect(calls.filter((args) => args[0] === 'logs' && args.at(-1) !== probeId).length).toBe(4);
   });
 });
