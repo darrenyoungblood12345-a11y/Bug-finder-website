@@ -282,6 +282,17 @@ describe('a review in which every check gave a verdict', () => {
   });
 });
 
+it('labels missing check results according to the recorded run state', async () => {
+  const { world, client, projectId } = await shopWorld();
+  const complete = addRun(world, client, projectId, [COOKIE], []);
+  const failed = addRun(world, client, projectId, [COOKIE], 'failed');
+  const queued = addRun(world, client, projectId, [COOKIE], null);
+  const card = async (id: string) => text((await client.get(`/runs/${id}`)).body).split('Checks')[1];
+  expect(await card(complete)).toContain('No result (the run finished)');
+  expect(await card(failed)).toContain('No result (the run did not finish)');
+  expect(await card(queued)).toContain('Waiting for the lab');
+});
+
 describe('the newest review has no results', () => {
   it('no review yet, then one that is running or did not finish: no count, and no claim about bugs', async () => {
     const { world, client, projectId } = await shopWorld();

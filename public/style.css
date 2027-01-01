@@ -564,7 +564,7 @@ p { overflow-wrap: anywhere; }
 .personal-agent__greeting h2 { margin: 0 0 .65rem; font-size: clamp(2rem, 3vw, 2.7rem); line-height: 1.14; }
 .personal-agent__greeting > p { margin: 0 0 1.6rem; color: var(--color-muted); }
 .personal-agent__composer { max-width: 47rem; width: 100%; margin: 0 auto; text-align: left; }
-.personal-agent__composer .stack-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .75rem; align-items: end; padding: .85rem; background: var(--color-surface); border: 1px solid #b9c8bd; border-radius: 4px; box-shadow: 0 3px 10px rgba(52, 44, 31, .08); }
+.personal-agent__composer .stack-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .75rem; align-items: end; padding: .85rem; background: var(--color-surface); border: 1px solid #687b70; border-radius: 4px; box-shadow: 0 3px 10px rgba(52, 44, 31, .08); }
 .personal-agent__composer .stack-form:focus-within { border-color: var(--color-link); }
 .personal-agent__composer .field { min-width: 0; margin: 0; font-size: .82rem; font-weight: 650; color: var(--color-muted); }
 .personal-agent__composer textarea { height: 2.8rem; min-height: 2.8rem; max-height: 14rem; margin: .25rem 0 0; padding: .3rem 0; border: 0; background: transparent; resize: vertical; font-size: 1rem; line-height: 1.4; }
@@ -580,19 +580,19 @@ p { overflow-wrap: anywhere; }
 
 .project-actions { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin: 1rem 0 0; padding: 0 0 6.75rem; background: transparent; }
 .project-actions::after { content: ''; position: absolute; right: 0; bottom: 0; left: 0; height: 6rem; background: url('/static/images/sandstone-shelf.webp') center top / 100% auto no-repeat; filter: drop-shadow(0 3px 2px rgba(58, 38, 25, .18)); pointer-events: none; }
-.project-actions .button { display: inline-flex; align-items: center; min-height: 44px; background: #fffdf9; border-color: #b9c8cc; color: #293330; }
+.project-actions .button { display: inline-flex; align-items: center; min-height: 44px; background: #fffdf9; border-color: #687b70; color: #293330; }
 .project-actions .button--primary { background: #345c57; border-color: #345c57; color: #fff; }
 .project-actions .button:hover { background: #e8ede5; color: #254740; }
 .project-actions .button--primary:hover { background: #254740; color: #fff; }
 
 ::selection { background: #d6e2d5; color: #293330; }
 input, select, textarea { max-width: 100%; color: var(--color-text); font: inherit; accent-color: var(--color-link); }
-select, textarea, input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]):not([type="submit"]) { border: 1px solid #b9c8cc; border-radius: var(--radius); background: #fff; padding: .55rem .65rem; }
-.button { padding: .55rem .9rem; border-color: #b9c8cc; font-weight: 650; line-height: 1.3; }
-.button:hover:not(:disabled) { background: #e8ede5; color: #254740; border-color: #859b8c; }
+select, textarea, input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]):not([type="submit"]) { border: 1px solid #687b70; border-radius: var(--radius); background: #fff; padding: .55rem .65rem; }
+.button { min-height: 44px; padding: .55rem .9rem; border-color: #687b70; font-weight: 650; line-height: 1.3; }
+.button:hover:not(:disabled) { background: #e8ede5; color: #254740; border-color: #687b70; }
 .button--primary { background: #345c57; border-color: #345c57; color: #fff; }
 .button--primary:hover:not(:disabled) { background: #254740; color: #fff; }
-.button--link { padding: 0; border: 0; }
+.button--link { min-width: 44px; padding: 0; border: 0; }
 .button--small { padding: .3rem .65rem; }
 @media (max-width: 48rem) {
   body { padding-left: 0; }
@@ -608,6 +608,8 @@ select, textarea, input:not([type="checkbox"]):not([type="radio"]):not([type="hi
   .site-nav__link--current { border-bottom-color: #dbc0a8; }
   .site-header__account { flex: 1 0 100%; flex-direction: row; flex-wrap: wrap; align-items: center; max-width: none; margin: .25rem 0 0; padding: .65rem 0 0; background: transparent; }
   .site-main { padding-top: 1.5rem; }
+  .table-scroll::before { content: 'Scroll sideways if needed'; display: block; margin-bottom: .35rem; color: var(--color-muted); font-size: .8rem; }
+  .table-scroll:has(.table--projects)::before { display: none; }
   .personal-agent__workspace { grid-template-columns: minmax(0, 1fr); gap: 1rem; }
   .personal-agent__workspace .chat__rail { position: static; max-height: none; padding: 0 0 .8rem; border-right: 0; border-bottom: 1px solid var(--color-border); }
   .personal-agent__workspace .chat__rail .chat__toggle-label { display: inline-flex; min-height: 44px; align-items: center; }

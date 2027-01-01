@@ -69,6 +69,13 @@ function writingBlock(e: EvidenceRecord, checkVersion: string): SafeHtml | null 
     </p>
     <blockquote class="writing" dir="auto">${text}</blockquote>
     ${added === null ? '' : html`<p class="muted">The lab added the words at its end, "${added}", and looked for the text only together with them.</p>`}
+    <p><strong>Evidence (${e.type}):</strong> ${e.summary}</p>
+    ${e.redactions.length
+      ? html`<p class="muted">Removed before storing:</p><ul class="redactions">${e.redactions.map((r) => html`<li>${r}</li>`)}</ul>`
+      : html`<p class="muted">Nothing was removed from this evidence.</p>`}
+    <details class="evidence-disclosure"><summary>Show evidence details</summary>
+      ${jsonBlock(shownEvidence(e).data)}
+    </details>
   </div>`;
 }
 
@@ -137,17 +144,19 @@ function markedNote(findings: FindingWithEvents[], result: CheckResultWithObserv
   return html`<p>${dismissedBadge()} <a href="/findings/${marked.id}">You marked this finding as not a problem</a></p>`;
 }
 
-function checkBlock(title: string, kindLabel: string, result: CheckResultWithObservations | null, finished: boolean, findings: FindingWithEvents[]): SafeHtml {
+function checkBlock(title: string, kindLabel: string, ref: { id: string; version: string }, result: CheckResultWithObservations | null, state: Run['state'], findings: FindingWithEvents[]): SafeHtml {
   if (!result) {
     return html`<article class="card check">
       <h3>${title}</h3>
       <p class="muted">${kindLabel}</p>
-      <p>${finished ? noResultBadge() : html`<span class="badge badge--active">Waiting for the lab</span>`}</p>
+      <p class="muted">Check <code>${ref.id}@${ref.version}</code></p>
+      <p>${state === 'complete' ? html`<span class="badge badge--noverdict">No result (the run finished)</span>` : state === 'failed' ? noResultBadge() : html`<span class="badge badge--active">Waiting for the lab</span>`}</p>
     </article>`;
   }
   return html`<article class="card check">
     <h3>${title}</h3>
     <p class="muted">${kindLabel} &middot; ${formatDuration(result.durationMs)}</p>
+    <p class="muted">Check <code>${ref.id}@${ref.version}</code></p>
     <p>${outcomeBadge(result.outcome)}</p>
     <p>${result.summary}</p>
     ${resultReliability(result).reliability === 'unconfirmed_session_negative_evidence' ? html`<p class="notice notice--warning">${UNCONFIRMED_SESSION_WARNING}</p>` : ''}
@@ -304,7 +313,7 @@ export function renderRun(ctx: PageContext, view: RunView): string {
     // A retired version keeps the title of its check: the bare id (`input-not-logged`) says more than the check shows.
     const title = entry?.title ?? catalogTitle(ref.id);
     const kind = result?.kind ?? entry?.kind ?? 'assertion';
-    return checkBlock(title, CHECK_KIND_LABELS[kind], result, finished, view.events);
+    return checkBlock(title, CHECK_KIND_LABELS[kind], ref, result, run.state, view.events);
   });
 
   const events = view.events.length
@@ -325,9 +334,9 @@ export function renderRun(ctx: PageContext, view: RunView): string {
       ${failure}
       ${run.state === 'complete' ? resultNotice(view.report) : ''}
       <section class="card">${status}</section>
-      ${modelSection(run, view.syncFailed || Boolean(run.labUnreachableSince ?? run.labJobMissingSince))}
       <h2 class="section-heading">Checks</h2>
       ${checkBlocks}
+      ${modelSection(run, view.syncFailed || Boolean(run.labUnreachableSince ?? run.labJobMissingSince))}
       <section class="card">
         <h2>What this run changed in findings</h2>
         ${events}

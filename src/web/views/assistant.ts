@@ -102,6 +102,9 @@ export function renderAssistant(ctx: PageContext, view: AssistantView): string {
   const { base, current: chat } = view.chats;
   const refused = view.refused ?? null;
   const noQuestion = lacksQuestion(messages);
+  // Pages contain whole modern turns, including late replies. Legacy messages have no reliable
+  // turn identity, and an outage notice alone is not the records answer that normally follows it.
+  const answered = new Set(messages.filter((m) => m.role === 'assistant' && m.source !== 'outage' && m.turnId).map((m) => m.turnId));
   const conversation =
     messages.length === 0
       ? html`<p class="muted">No questions yet.</p>`
@@ -111,7 +114,7 @@ export function renderAssistant(ctx: PageContext, view: AssistantView): string {
           messages.map(
             (m, i) => html`<li class="conversation__message conversation__message--${m.source}"${i === messages.length - 1 && !view.part?.later ? html` id="${NEWEST_MESSAGE_ID}"` : ''}>
             <p class="conversation__meta"><strong>${SOURCE_LABELS[m.source]}</strong> <span class="muted">${formatTime(m.createdAt)}</span></p>${noQuestion(m) ? html`<p class="muted">${NO_QUESTION_TEXT}</p>` : ''}
-            <div class="prewrap" id="${m.id}">${linkCitations(m.content, m.citations)}</div>
+            <div class="prewrap" id="${m.id}">${linkCitations(m.content, m.citations)}</div>${m.role === 'user' && m.turnId && !answered.has(m.turnId) ? html`<p class="muted">No answer is recorded for this question on this page. It may still be processing.</p>` : ''}
           </li>`,
           ),
         )}</ol>`;
@@ -147,11 +150,11 @@ ${refused?.question ?? ''}</textarea></label>
         <ul class="plain-list">
           ${view.notes.map(
             (n) => html`<li class="note"><span class="prewrap">${n.body}</span> <span class="muted">${formatTime(n.createdAt)}</span>
-              <form method="post" action="/projects/${project.id}/notes/${n.id}/delete" class="inline-form">${csrfField(ctx)}<button type="submit" class="button button--link">Delete</button></form></li>`,
+              <form method="post" action="/projects/${project.id}/notes/${n.id}/delete" class="inline-form">${csrfField(ctx)}<input type="hidden" name="chatId" value="${chat?.id ?? 'new'}"><button type="submit" class="button button--link" aria-label="Delete note: ${Array.from(n.body).slice(0, 80).join('')} (${n.id})">Delete</button></form></li>`,
           )}
         </ul>
         <form method="post" action="/projects/${project.id}/notes" class="stack-form">
-          ${csrfField(ctx)}
+          ${csrfField(ctx)}<input type="hidden" name="chatId" value="${chat?.id ?? 'new'}">
           <label class="field">New note <textarea name="body" rows="2" maxlength="2000" required></textarea></label>
           <button type="submit" class="button">Add note</button>
         </form>

@@ -9,6 +9,7 @@ colors:
   background: "#f5f1e9"
   surface: "#fffdf9"
   border: "#d9d0c2"
+  control-border: "#687b70"
   rail: "#1d130e"
   pass-bg: "#e1eee5"
   pass-text: "#245b3d"
@@ -104,7 +105,7 @@ Controls and status badges use a restrained 2px radius; ledger sections and comp
 - **Shell:** a skip link targets main content; the labeled main navigation marks the current page with `aria-current`. The fixture banner is a note. Keep account and sign-out controls functional.
 - **Ledger sections and facts:** use ruled sections and headings for related work, and definition lists for labeled metadata such as commit, state, expected and observed values. Use notices for information, warnings and errors; the shared notice helper assigns status or alert roles.
 - **Tables:** retain table headers and scopes. Wrap wide tables in a labeled, keyboard-focusable `.table-scroll` region. Provide textual empty, unavailable and access states.
-- **Actions and forms:** primary buttons are agave green; secondary buttons are light and bordered, with hover, disabled and visible focus states. Keep native labels, fieldsets, controls and server-side form behavior, including CSRF fields.
+- **Actions and forms:** primary buttons are agave green; secondary buttons are light and bordered, with hover, disabled and visible focus states. Use the darker control-border color for interactive boundaries, separate from the lighter decorative rule. Keep native labels, fieldsets, controls and server-side form behavior, including CSRF fields.
 - **Personal agent:** make the new-question composer the focal point; keep useful starters and clearly identify record-based or unavailable answers. Existing sessions remain searchable and reachable in the rail, while the conversation and reply composer occupy the main reading area. On phones, the history rail collapses behind its keyboard-accessible toggle.
 - **Evidence and comparison:** show expected versus observed, reliability and redaction context. Native `details`/`summary` disclosures expose evidence and captured output; preserve readable wrapping and keyboard access. Align base and head in a ruled comparison map, stating their actual commit relationship and per-check outcomes without implying ancestry when it is unknown.
 - **Trace:** use `.trace` as an ordered list of actual dated finding events and user decisions, linked to runs; show the empty state when no history is recorded.

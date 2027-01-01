@@ -748,11 +748,19 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
     return reply.redirect(assistantChats(project), 303);
   });
 
+  /** Ignore missing, stale or foreign form context rather than redirecting to an unowned chat. */
+  const noteReturn = (userId: string, project: Project, body: unknown): string => {
+    const base = assistantChats(project);
+    const id = formField(body, 'chatId');
+    if (id === 'new') return chatHref(base, 'new');
+    return isId(id, 'chat') && services.assistant.chat(userId, project.id, id) ? chatHref(base, id) : base;
+  };
+
   app.post('/projects/:projectId/notes', async (request, reply) => {
     const { user } = requirePost(services, request);
     const project = ownedProject(services, user.id, params(request)['projectId']);
     services.assistant.addNote(user, project.id, textField(request.body, 'body', 'The note'));
-    return reply.redirect(`/projects/${project.id}/assistant`, 303);
+    return reply.redirect(noteReturn(user.id, project, request.body), 303);
   });
 
   app.post('/projects/:projectId/notes/:noteId/delete', async (request, reply) => {
@@ -761,7 +769,7 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
     const noteId = idParam(params(request)['noteId'], 'note');
     if (!services.assistant.listNotes(user.id, project.id).some((n) => n.id === noteId)) throw new NotFoundError();
     services.assistant.deleteNote(user.id, noteId);
-    return reply.redirect(`/projects/${project.id}/assistant`, 303);
+    return reply.redirect(noteReturn(user.id, project, request.body), 303);
   });
 
   // ---- the user's own stats ---------------------------------------------------------------

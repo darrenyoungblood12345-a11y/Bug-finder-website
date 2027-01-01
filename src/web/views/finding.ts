@@ -41,11 +41,6 @@ export function renderFinding(ctx: PageContext, data: FindingWithEvents, weak: b
 
         <p><strong>Status:</strong> ${findingState(finding)}</p>
         ${weak ? html`<p class="notice notice--warning">${typeof weak === 'string' ? weak : WEAK_RESULT_NOTE}</p>` : ''}</header>
-      <section class="card trace-panel" aria-labelledby="finding-trace-heading">
-        <h2 class="section-heading" id="finding-trace-heading">Change trace</h2>
-        <p class="muted">Recorded events and your decisions, in time order.</p>
-        ${history.length ? html`<ol class="events trace">${history.map(({ entry }) => entry)}</ol>` : html`<p class="muted">No history is recorded for this finding.</p>`}
-      </section>
       <section class="card">
         <dl class="facts">
           <dt>Kind</dt><dd>${FINDING_KIND_LABELS[finding.kind]}</dd>
@@ -57,6 +52,11 @@ export function renderFinding(ctx: PageContext, data: FindingWithEvents, weak: b
           ${finding.resolvedRunId ? html`<dt>Resolved by</dt><dd><a href="/runs/${finding.resolvedRunId}">${finding.resolvedRunId}</a></dd>` : ''}
         </dl>
 
+      </section>
+      <section class="card trace-panel" aria-labelledby="finding-trace-heading">
+        <h2 class="section-heading" id="finding-trace-heading">Change trace</h2>
+        <p class="muted">Recorded events and your decisions, in time order.</p>
+        ${history.length ? html`<ol class="events trace">${history.map(({ entry }) => entry)}</ol>` : html`<p class="muted">No history is recorded for this finding.</p>`}
       </section>
       ${checkFix ? checkFixSection(ctx, finding, checkFix) : ''}
       ${problemSection(finding, seen.problem, seen.githubWebUrl)}

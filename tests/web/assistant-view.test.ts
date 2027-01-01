@@ -55,6 +55,18 @@ describe('assistant page: who is answering', () => {
     expect(body).toContain('Your agent for this project is unavailable. Reports are unaffected.');
   });
 
+  it('treats an outage notice without the records response as no recorded answer', () => {
+    const question = { ...message('user', 'Question'), turnId: 'turn-one' };
+    const outage = { ...message('outage', 'Unavailable'), turnId: 'turn-one' };
+    const records = { ...message('records', 'Records answer'), turnId: 'turn-one' };
+    const render = (messages: AssistantMessage[]) => renderAssistant(
+      { mode: 'live', user: null, csrfToken: 'token' },
+      { project, status: { available: false, configured: true, model: null, mode: 'live' }, changes: { baseRun: null, headRun: null, lines: [] }, chats, messages, notes: [] },
+    );
+    expect(render([question, outage])).toContain('No answer is recorded for this question on this page. It may still be processing.');
+    expect(render([question, outage, records])).not.toContain('No answer is recorded for this question');
+  });
+
   it('keeps the wording for the bare local model', () => {
     const body = page({ available: true, configured: true, model: 'local-model-name', mode: 'live', backend: 'model' });
     expect(body).toContain('The local model (local-model-name) is available.');

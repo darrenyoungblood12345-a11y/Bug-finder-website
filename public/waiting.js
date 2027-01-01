@@ -4,7 +4,8 @@
 //    twice by a second click.
 // 2. While a question waits for its answer (the conversation list or the list of chats carries
 //    data-pending), both lists are replaced by fresh copies from the server every few seconds,
-//    so the answer shows without a reload and without touching what the person is typing.
+//    so the answer shows without a reload and without touching what the person is typing. A
+//    refresh waits while keyboard focus is inside either list, to avoid removing the focused link.
 (function () {
   'use strict';
 
@@ -79,7 +80,11 @@
 
   var asking = false;
   var timer = window.setInterval(function () {
-    if (asking || document.hidden) return;
+    var focusInList = LIST_IDS.some(function (id) {
+      var list = document.getElementById(id);
+      return list && list.contains(document.activeElement);
+    });
+    if (asking || document.hidden || focusInList) return;
     asking = true;
     window
       .fetch(source(), { credentials: 'same-origin', headers: { accept: 'text/html' } })

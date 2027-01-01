@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createAssistantService } from '../../src/assistant/index.ts';
 import { CHAT_BUSY_TEXT, CHAT_LIST_LIMIT, EARLIER_CHAT_TITLE } from '../../src/chats/index.ts';
 import { fixedClock } from '../../src/core/clock.ts';
 import { ValidationError } from '../../src/core/errors.ts';
@@ -7,6 +8,7 @@ import { ASSISTANT_STARTERS } from '../../src/web/views/assistant.ts';
 import { NO_QUESTION_TEXT, chatRail } from '../../src/web/views/chats.ts';
 import type { ChatListView } from '../../src/web/views/chats.ts';
 import { PERSONAL_STARTERS } from '../../src/web/views/personal-agent.ts';
+import { fakeModel } from '../assistant/helpers.ts';
 import { Client, NOTES, SHOP, addProject, closeWorlds, escapeHtml, makeWorld, signIn, userIdOf } from './helpers.ts';
 import type { Res, World } from './helpers.ts';
 
@@ -350,6 +352,152 @@ describe('chats: what belongs to which place', () => {
     expect(listed((await alex.get(notes)).body).map((c) => c.title)).toEqual(['about the notes']);
     expect(listed((await alex.get('/agent')).body).map((c) => c.title)).toEqual(['about everything']);
     expect((await alex.get(`${shop}?q=notes`)).body).not.toContain('about the notes');
+  });
+
+  it('keeps the open project chat or new-chat page after adding and deleting a note', async () => {
+    const world = makeWorld();
+    const alex = await signIn(world.app);
+    const projectId = await addProject(alex, SHOP.id);
+    const base = `/projects/${projectId}/assistant`;
+    const first = await ask(alex, `${base}/chats/new/ask`, 'first chat');
+    await ask(alex, `${base}/chats/new/ask`, 'most recent chat');
+    const csrf = await alex.csrf();
+    const page = await alex.get(`${base}/chats/${first}`);
+    expect(page.body).toContain(`name="chatId" value="${first}"`);
+    const added = await alex.post(`/projects/${projectId}/notes`, { _csrf: csrf, chatId: first, body: 'remember this' });
+    expect(added.location).toBe(`${base}/chats/${first}`);
+    const note = world.services.assistant.listNotes(userIdOf(world, alex), projectId)[0]!;
+    const withNote = await alex.get(added.location!);
+    expect(withNote.body).toContain('remember this');
+    expect(withNote.body.split(`name="chatId" value="${first}"`)).toHaveLength(3);
+    const deleted = await alex.post(`/projects/${projectId}/notes/${note.id}/delete`, { _csrf: csrf, chatId: first });
+    expect(deleted.location).toBe(`${base}/chats/${first}`);
+    expect((await alex.get(deleted.location!)).body).not.toContain('remember this');
+    const fresh = await alex.get(`${base}/chats/new`);
+    expect(fresh.body).toContain('name="chatId" value="new"');
+    const inNew = await alex.post(`/projects/${projectId}/notes`, { _csrf: csrf, chatId: 'new', body: 'another note' });
+    expect(inNew.location).toBe(`${base}/chats/new`);
+  });
+
+  it('uses a safe note return for invalid, missing, foreign and stale chat IDs, and enforces CSRF', async () => {
+    const world = makeWorld();
+    const alex = await signIn(world.app, 'fixture-alex');
+    const blake = await signIn(world.app, 'fixture-blake');
+    const projectId = await addProject(alex, SHOP.id);
+    const otherId = await addProject(alex, NOTES.id);
+    const blakeProject = await addProject(blake, SHOP.id);
+    const base = `/projects/${projectId}/assistant`;
+    const foreign = await ask(blake, `/projects/${blakeProject}/assistant/chats/new/ask`, 'foreign');
+    const otherProject = await ask(alex, `/projects/${otherId}/assistant/chats/new/ask`, 'different project');
+    const personal = await ask(alex, '/agent/chats/new/ask', 'personal');
+    const stale = await ask(alex, `${base}/chats/new/ask`, 'deleted');
+    const csrf = await alex.csrf();
+    await alex.post(`${base}/chats/${stale}/delete`, { _csrf: csrf });
+    const addUrl = `/projects/${projectId}/notes`;
+    for (const chatId of ['', 'not-an-id', '//evil.example', 'chat_doesnotexist0000', foreign, otherProject, personal, stale]) {
+      const added = await alex.post(addUrl, { _csrf: csrf, chatId, body: 'note' });
+      expect(added.status).toBe(303);
+      expect(added.location).toBe(base);
+      const note = world.services.assistant.listNotes(userIdOf(world, alex), projectId)[0]!;
+      const deleted = await alex.post(`${addUrl}/${note.id}/delete`, { _csrf: csrf, chatId });
+      expect(deleted.status).toBe(303);
+      expect(deleted.location).toBe(base);
+    }
+    expect((await alex.post(addUrl, { _csrf: csrf, body: 'legacy' })).location).toBe(base);
+    const note = world.services.assistant.listNotes(userIdOf(world, alex), projectId)[0]!;
+    for (const token of ['', await blake.csrf()]) {
+      expect((await alex.post(addUrl, { _csrf: token, chatId: 'new', body: 'bad' })).status).toBe(403);
+      expect((await alex.post(`${addUrl}/${note.id}/delete`, { _csrf: token, chatId: 'new' })).status).toBe(403);
+    }
+    expect(world.services.assistant.listNotes(userIdOf(world, alex), projectId).map((n) => n.id)).toEqual([note.id]);
+  });
+
+  it('gives duplicate and hostile note text distinct escaped delete names', async () => {
+    const world = makeWorld();
+    const alex = await signIn(world.app);
+    const projectId = await addProject(alex, SHOP.id);
+    const body = 'same "<script>" & note';
+    const userId = userIdOf(world, alex);
+    const first = world.services.store.addProjectNote({ userId, projectId, body, author: 'user' });
+    const second = world.services.store.addProjectNote({ userId, projectId, body, author: 'user' });
+    const page = await alex.get(`/projects/${projectId}/assistant`);
+    expect(page.body).toContain(`aria-label="Delete note: same &quot;&lt;script&gt;&quot; &amp; note (${first.id})"`);
+    expect(page.body).toContain(`aria-label="Delete note: same &quot;&lt;script&gt;&quot; &amp; note (${second.id})"`);
+    expect(page.body).not.toContain('<script>');
+  });
+
+  it('identifies a persisted question with no recorded answer after an unexpected error', async () => {
+    const world = makeWorld();
+    const alex = await signIn(world.app);
+    const projectId = await addProject(alex, SHOP.id);
+    const base = `/projects/${projectId}/assistant`;
+    const chat = await ask(alex, `${base}/chats/new/ask`, 'earlier question');
+    const add = world.services.store.addAssistantMessage.bind(world.services.store);
+    const fault = vi.spyOn(world.services.store, 'addAssistantMessage').mockImplementation((input) => {
+      if (input.role === 'assistant') throw new Error('simulated storage failure');
+      return add(input);
+    });
+    const response = await alex.post(`${base}/chats/${chat}/ask`, { _csrf: await alex.csrf(), question: 'saved before error' });
+    expect(response.status).toBe(500);
+    fault.mockRestore();
+    const page = await alex.get(`${base}/chats/${chat}`);
+    expect(questionsShown(page.body)).toEqual(['earlier question', 'saved before error']);
+    expect(page.body).toContain('No answer is recorded for this question on this page. It may still be processing.');
+    expect(page.body).not.toContain('Your question was not sent');
+    expect(page.body).not.toContain('Retry');
+  });
+
+  it('does not call an in-flight turn failed, and matches late answers by turn', async () => {
+    const world = makeWorld();
+    const alex = await signIn(world.app);
+    const projectId = await addProject(alex, SHOP.id);
+    const base = `/projects/${projectId}/assistant`;
+    const chat = await ask(alex, `${base}/chats/new/ask`, 'first question');
+    let release!: (value: string) => void;
+    let started!: () => void;
+    const gate = new Promise<string>((resolve) => { release = resolve; });
+    const entered = new Promise<void>((resolve) => { started = resolve; });
+    let calls = 0;
+    const model = fakeModel({ reply: () => { if (++calls === 1) { started(); return gate; } return 'fast answer'; } });
+    world.services.assistant = createAssistantService({ store: world.services.store, reviews: world.services.reviews, model, mode: 'live' });
+    const csrf = await alex.csrf();
+    const pending = alex.post(`${base}/chats/${chat}/ask`, { _csrf: csrf, question: 'slow question' });
+    try {
+      await entered;
+      const fast = await alex.post(`${base}/chats/${chat}/ask`, { _csrf: csrf, question: 'fast question' });
+      expect(fast.status).toBe(303);
+      const during = (await alex.get(`${base}/chats/${chat}`)).body;
+      const marker = 'No answer is recorded for this question on this page. It may still be processing.';
+      expect(during.split(marker)).toHaveLength(2);
+      expect(during.indexOf('slow question')).toBeLessThan(during.indexOf(marker));
+      expect(during.indexOf(marker)).toBeLessThan(during.indexOf('fast question'));
+      expect(during).not.toContain('failed');
+      release('slow answer');
+      expect((await pending).status).toBe(303);
+      const after = (await alex.get(`${base}/chats/${chat}`)).body;
+      expect(after).toContain('slow answer');
+      expect(after).toContain('fast answer');
+      expect(after).not.toContain(marker);
+    } finally {
+      release('slow answer');
+      await pending;
+    }
+  });
+
+  it('does not infer missing answers for legacy messages with no turn identity', async () => {
+    const world = makeWorld();
+    const alex = await signIn(world.app);
+    const projectId = await addProject(alex, SHOP.id);
+    const userId = userIdOf(world, alex);
+    const { store } = world.services;
+    const chat = store.createChat({ userId, projectId, title: 'legacy' });
+    for (const [role, content] of [['user', 'old question one'], ['user', 'old question two'], ['assistant', 'ambiguous answer']] as const) {
+      store.addAssistantMessage({ userId, projectId, chatId: chat.id, role, content, citations: [], source: role === 'user' ? 'user' : 'records' });
+    }
+    const page = await alex.get(`/projects/${projectId}/assistant/chats/${chat.id}`);
+    expect(page.body).toContain('old question one');
+    expect(page.body).toContain('ambiguous answer');
+    expect(page.body).not.toContain('No answer is recorded for this question');
   });
 
   it("keeps a project's own cards on its assistant page, under the chat", async () => {

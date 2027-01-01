@@ -2,7 +2,7 @@ import type { RunComparison } from '../../core/ports.ts';
 import type { ObservationWithEvidence, Run } from '../../core/types.ts';
 import { html } from '../html.ts';
 import type { SafeHtml } from '../html.ts';
-import { SIDE_STATE_LABELS, changeBadge, outcomeBadge, relationSentence, shortSha } from '../labels.ts';
+import { SIDE_STATE_LABELS, changeBadge, formatTime, outcomeBadge, relationSentence, runStateBadge, shortSha } from '../labels.ts';
 import { layout } from '../layout.ts';
 import type { PageContext } from '../layout.ts';
 import { findingState } from './dismissal.ts';
@@ -13,11 +13,16 @@ function runHeader(label: string, run: Run): SafeHtml {
     <p><a href="/runs/${run.id}">${run.id}</a></p>
     <p><code>${run.commitSha}</code></p>
     <p>${run.commitSummary}</p>
+    <p><strong>Recorded state:</strong> ${runStateBadge(run)}</p>
+    <p>Requested: ${formatTime(run.createdAt)}</p>
+    ${run.finishedAt ? html`<p>Finished: ${formatTime(run.finishedAt)}</p>` : ''}
+    ${run.labUnreachableSince ? html`<p class="notice notice--warning">Lab unreachable as last recorded since ${formatTime(run.labUnreachableSince)}.</p>` : ''}
+    ${run.labJobMissingSince ? html`<p class="notice notice--warning">Lab job missing as last recorded since ${formatTime(run.labJobMissingSince)}.</p>` : ''}
   </div>`;
 }
 
 function side(label: string, o: (ObservationWithEvidence & { reliable: boolean }) | null): SafeHtml {
-  if (!o) return html`<div class="compare__side"><h4>${label}</h4><p class="muted">Not observed in this run.</p></div>`;
+  if (!o) return html`<div class="compare__side"><h4>${label}</h4><p class="muted">No observation recorded for this item in this run.</p></div>`;
   return html`<div class="compare__side">
     <h4>${label}: ${o.status}</h4>
     <p><strong>Reliability:</strong> ${o.reliable ? 'Reliable' : 'Unreliable negative evidence'}</p>
@@ -43,6 +48,7 @@ export function renderCompare(ctx: PageContext, projectId: string, repoFullName:
     title: 'Compare runs',
     body: html`<header class="page-intro"><p><a href="/projects/${projectId}">Back to the project</a></p><h1 class="page-intro__title">Compare runs of ${repoFullName}</h1></header>
       <section class="card">
+        <p class="muted">Showing stored run information; this comparison does not refresh the lab.</p>
         <div class="compare compare--map">${runHeader('Base run', cmp.base)}${runHeader('Head run', cmp.head)}</div>
         <p>${relationSentence(cmp.relation, shortSha(cmp.head.commitSha), shortSha(cmp.base.commitSha))}</p>
         <p class="muted">A finding counts as fixed only when the same check passes on a newer commit.</p>
@@ -50,7 +56,8 @@ export function renderCompare(ctx: PageContext, projectId: string, repoFullName:
       ${cmp.checks.map(
         (c) => html`<section class="card">
           <h2 class="section-heading">${c.title}</h2>
-          <div class="table-scroll" role="region" aria-label="${c.title}: base and head results" tabindex="0">
+          <p class="muted">Check <code>${c.check.id}@${c.check.version}</code></p>
+          <div class="table-scroll" role="region" aria-label="${c.title} (${c.check.id}@${c.check.version}): base and head results" tabindex="0">
             <table class="table table--outcomes">
               <thead><tr><th scope="col">Base</th><th scope="col">Head</th></tr></thead>
               <tbody><tr><td>${outcomeCell(c.base, c.baseState)}</td><td>${outcomeCell(c.head, c.headState)}</td></tr></tbody>

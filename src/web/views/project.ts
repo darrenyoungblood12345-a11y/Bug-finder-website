@@ -153,7 +153,7 @@ function compareForm(view: ProjectView): SafeHtml {
   const note = hasOtherPages(view)
     ? html`<p class="muted">These lists show runs on this page${runs.some((r) => r.id === latest?.id) ? '' : ' and the latest run'}. To compare across pages, choose "Use as base", then open the page with the other run.</p>`
     : '';
-  return html`${note}<form method="get" action="/projects/${view.project.id}/compare" class="form-row">
+  return html`<p class="muted">Changes are shown from the base run to the head run. Choose the base as the reference and the head as the run to compare against it.</p>${note}<form method="get" action="/projects/${view.project.id}/compare" class="form-row">
     <label>Base run <select name="base">${options.map((r) => runOption(r, r.id === base?.id))}</select></label>
     <label>Head run <select name="head">${options.map((r) => runOption(r, r.id === head?.id))}</select></label>
     <button type="submit" class="button">Compare</button>
@@ -204,9 +204,9 @@ function checkOption(view: ProjectView, check: CatalogEntry): SafeHtml {
             ${forecastBadge(forecast)}
           ${offered ? '' : html`<p><strong>Not available:</strong> the connected lab does not offer version ${check.ref.version} of this check, so it cannot be selected. The operator may need to update the lab.</p>`}
           ${checkWarning(forecast)}
+          <p>${check.description}</p>
           <details class="evidence-disclosure">
             <summary>About ${check.title}: coverage and limitations</summary>
-            <p>${check.description}</p>
             <p class="muted">Not tested: ${check.notTested}</p>
             <p class="muted">Supported: ${check.supportedStacks}</p>
           </details>
@@ -263,10 +263,11 @@ export function renderProject(ctx: PageContext, view: ProjectView): string {
         <h2 class="section-heading" id="project-overview-heading">Project overview</h2>
         <dl class="facts">
           <dt>Default branch</dt><dd>${project.defaultBranch}</dd>
-          <dt>Access</dt><dd>${access}${project.accessCheckedAt ? html` <span class="muted">(checked ${formatTime(project.accessCheckedAt)})</span>` : ''}</dd>
+          <dt>Last-recorded access</dt><dd>${access}${project.accessCheckedAt ? html` <span class="muted">(checked ${formatTime(project.accessCheckedAt)})</span>` : ''}</dd>
           <dt>Lab</dt><dd>${view.lab.online ? 'Online' : 'Offline'}</dd>
-          <dt>Last run</dt><dd>${last ? html`<a href="/runs/${last.id}">${shortSha(last.commitSha)} ${last.commitSummary}</a> ${runResultBadge(last, view.verdicts.get(last.id))}` : 'No runs yet'}</dd>
+          <dt>Last run</dt><dd>${last ? html`<a href="/runs/${last.id}">${shortSha(last.commitSha)} ${last.commitSummary}</a> ${runResultBadge(last, view.verdicts.get(last.id))} <span class="muted">(created ${formatTime(last.createdAt)})</span>` : 'No runs yet'}</dd>
         </dl>
+        ${project.accessState !== 'revoked' && view.commits.state !== 'ok' && view.commits.state !== 'not_loaded' ? commitSelect(view) : ''}
         ${project.accessState === 'revoked' ? '' : recheckForm(ctx, project)}
         <p><a href="/projects/${project.id}/assistant">Ask the assistant about this project</a></p>
       </section>
@@ -283,7 +284,7 @@ export function renderProject(ctx: PageContext, view: ProjectView): string {
       ${setAsideSection(view.findings)}
       <section class="card" aria-label="Resolved findings">
         <h2>Resolved findings</h2>
-        ${resolved.length ? findingRows('Resolved findings', resolved) : html`<p class="muted">No resolved findings.</p>`}
+        ${resolved.length ? html`<details class="evidence-disclosure"><summary>Show resolved findings (${resolved.length})</summary>${findingRows('Resolved findings', resolved)}</details>` : html`<p class="muted">No resolved findings.</p>`}
       </section>
       <section class="card" id="start-review" aria-labelledby="start-review-heading">
         <h2 class="section-heading" id="start-review-heading">Start a review</h2>

@@ -37,7 +37,8 @@ describe('change trace evidence', () => {
     expect(trace).toBeGreaterThan(-1);
     expect(out.indexOf('<strong>Status:</strong>')).toBeLessThan(trace);
     expect(out.indexOf('Weak verification warning')).toBeLessThan(trace);
-    expect(trace).toBeLessThan(out.indexOf('<dt>Kind</dt>'));
+    expect(out.indexOf('<dt>Kind</dt>')).toBeLessThan(trace);
+    expect(out.indexOf('<dt>Last seen</dt>')).toBeLessThan(trace);
     expect(trace).toBeLessThan(out.indexOf('<h2>What was found</h2>'));
     expect(out).toContain('class="events trace"');
     expect(out).toContain('class="card trace-panel"');
@@ -52,8 +53,30 @@ describe('change trace evidence', () => {
     expect(out).not.toContain('<dt>Resolved by</dt>');
   });
 
+  it('labels recorded run context, distinct check versions and absent observations without implying evaluation', () => {
+    const base = { id: 'base', state: 'running', failure: null, cancelRequestedAt: null, labUnreachableSince: '2026-01-01T02:00:00Z', labJobMissingSince: '2026-01-01T03:00:00Z', createdAt: '2026-01-01T01:00:00Z', finishedAt: null, commitSha: 'aaaaaaa', commitSummary: 'Base' };
+    const head = { ...base, id: 'head', state: 'complete', labUnreachableSince: null, labJobMissingSince: null, createdAt: '2026-02-01T02:00:00Z', finishedAt: '2026-02-01T03:00:00Z', commitSha: 'bbbbbbb', commitSummary: 'Head' };
+    const entry = { title: 'Check', base: null, head: null, baseState: 'pending', headState: 'missing', observations: [{ title: 'Item', change: 'not_evaluated', explanation: 'No verdict.', base: null, head: null, findingId: null }] };
+    const cmp = { base, head, relation: 'unknown', checks: [{ ...entry, check: { id: 'check', version: '1' } }, { ...entry, check: { id: 'check', version: '2' } }] } as unknown as RunComparison;
+    const out = renderCompare(ctx, 'p', 'org/repo', cmp);
+    expect(out).toContain('Showing stored run information; this comparison does not refresh the lab.');
+    expect(out).toContain('Recorded state:');
+    expect(out).toContain('Running');
+    expect(out).toContain('Finished');
+    expect(out).toContain('Requested: 2026-01-01 01:00:00 UTC');
+    expect(out).toContain('Lab unreachable as last recorded since 2026-01-01 02:00:00 UTC');
+    expect(out).toContain('Lab job missing as last recorded since 2026-01-01 03:00:00 UTC');
+    expect(out).toContain('Finished: 2026-02-01 03:00:00 UTC');
+    expect(out).toContain('check@1');
+    expect(out).toContain('check@2');
+    expect(out).toContain('No observation recorded for this item in this run.');
+    expect(out).not.toContain('Not observed in this run.');
+    expect(out).toContain('Requested; the run has not finished yet');
+    expect(out).toContain('Requested; the finished run has no result for this check');
+  });
+
   it('compares the actual side states and does not invent commit ancestry', () => {
-    const cmp = { base: { id: 'base', commitSha: 'aaaaaaa', commitSummary: 'Base' }, head: { id: 'head', commitSha: 'bbbbbbb', commitSummary: 'Head' }, relation: 'unknown', checks: [{ title: 'Check', base: { outcome: 'fail', summary: 'Reported', reason: null, reliabilityWarning: 'Historical warning text' }, head: null, headState: 'incomplete', observations: [] }] } as unknown as RunComparison;
+    const cmp = { base: { id: 'base', state: 'complete', createdAt: '2026-01-01T00:00:00Z', commitSha: 'aaaaaaa', commitSummary: 'Base' }, head: { id: 'head', state: 'failed', createdAt: '2026-02-01T00:00:00Z', commitSha: 'bbbbbbb', commitSummary: 'Head' }, relation: 'unknown', checks: [{ check: { id: 'check', version: '1' }, title: 'Check', base: { outcome: 'fail', summary: 'Reported', reason: null, reliabilityWarning: 'Historical warning text' }, head: null, headState: 'incomplete', observations: [] }] } as unknown as RunComparison;
     const out = renderCompare(ctx, 'p', 'org/repo', cmp);
     expect(out).toContain('relation unknown');
     expect(out).toContain('class="compare compare--map"');

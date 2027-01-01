@@ -33,7 +33,7 @@ function projectTable(projects: ProjectSummary[]): SafeHtml {
     <tbody role="rowgroup">
       ${projects.map(
         ({ project, latestRun, latestRunVerdicts, latestFinished, openFindings, verificationRequired }) => html`<tr role="row">
-          <td role="cell"><span class="project-cell-label" aria-hidden="true">Repository</span><span><a href="/projects/${project.id}">${project.repoFullName}</a>${project.accessState === 'revoked' ? html` <span class="badge badge--error">Access revoked</span>` : ''}</span></td>
+          <td role="cell"><span class="project-cell-label" aria-hidden="true">Repository</span><span><a href="/projects/${project.id}">${project.repoFullName}</a>${project.accessState === 'revoked' ? html` <span class="badge badge--error">Last-recorded access: revoked</span>` : ''}</span></td>
           <td role="cell"><span class="project-cell-label" aria-hidden="true">Latest run</span><span>${latestRun ? html`<a href="/runs/${latestRun.id}">${shortSha(latestRun.commitSha)}</a> ${runResultBadge(latestRun, latestRunVerdicts)} <span class="muted">&middot; ${formatTime(latestRun.createdAt)}</span>` : html`<span class="muted">No runs yet</span>`}</span></td>
           <td role="cell"><span class="project-cell-label" aria-hidden="true">Open findings</span><span>${openFindings}${openFindings === 0 && zeroFindingsNote(latestFinished) ? html` <span class="muted">(${zeroFindingsNote(latestFinished)})</span>` : ''}</span></td>
           <td role="cell"><span class="project-cell-label" aria-hidden="true">Verification required</span><span>${verificationRequired}</span></td>
@@ -82,7 +82,7 @@ export function renderProjects(ctx: PageContext, view: ProjectsView): string {
     body: html`<div class="page-intro page-intro--projects"><h1 class="page-intro__title">Your projects</h1>
       <a class="button button--primary" href="#add-repository">+ Add repository</a></div>
       ${view.message ? notice(view.message.kind, view.message.text) : ''}
-      <section class="card project-index" aria-labelledby="projects-heading"><h2 class="section-heading" id="projects-heading">Repositories</h2>${projectTable(view.projects)}</section>
+      <section class="card project-index" aria-labelledby="projects-heading"><h2 class="section-heading" id="projects-heading">Repositories</h2>${projectTable(view.projects)}<p class="muted">Ask across projects in the <a href="/agent">Personal agent</a>.</p></section>
 
       <section class="card" aria-labelledby="add-repository-heading" id="add-repository"><h2 class="section-heading" id="add-repository-heading">Add a repository</h2>${repoSection(ctx, view)}</section>`,
   });

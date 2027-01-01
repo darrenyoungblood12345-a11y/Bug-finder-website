@@ -19,7 +19,18 @@ describe('input-logging evidence on the run page', () => {
     expect(out).toContain('Found in the captured output');
     expect(out).toContain('<blockquote class="writing" dir="auto">&lt;script&gt;alert(1)&lt;/script&gt; &quot;list&quot; &amp; more</blockquote>');
     expect(out).not.toContain('<script>');
-    expect(out).not.toContain('class="json"');
+    expect(out).toContain('<summary>Show evidence details</summary>');
+  });
+
+  it('shows writing metadata and redactions without rendering HTML from stored fields', () => {
+    const out = evidenceBlock(record('note', { model: 'm', user_type: 'u', field: 'f', text: 'hello', in_logs: false, text_searched: true, marker: '<marker>', extra: '<script>' }, ['Removed <secret>'])).toString();
+    expect(out).toContain('A summary');
+    expect(out).toContain('Removed &lt;secret&gt;');
+    expect(out).toContain('<summary>Show evidence details</summary>');
+    expect(out).toContain('&quot;text_searched&quot;: true');
+    expect(out).toContain('&lt;marker&gt;');
+    expect(out).not.toContain('<script>');
+    expect(out).not.toContain('Nothing was removed');
   });
 
   it('says when a writing was not found', () => {
@@ -95,6 +106,7 @@ describe('an input-logging result on the run page', () => {
       expect(result.includes('could count a test entry that the app had rejected')).toBe(version === '3');
       expect(result).toContain('Pass');
       expect(result).toContain('<h3>Generated input not in captured output</h3>');
+      expect(result).toContain(`input-not-logged@${version}`);
     }
     expect(page(CHECK_INPUT_NOT_LOGGED.id, CHECK_INPUT_NOT_LOGGED.version)).toContain(NOTE);
     expect(page(CHECK_INPUT_NOT_LOGGED.id, CHECK_INPUT_NOT_LOGGED.version)).not.toContain('Historical warning');
