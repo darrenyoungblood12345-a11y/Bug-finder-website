@@ -781,7 +781,6 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
     if (!chat) throw new NotFoundError();
     return chat;
   };
-  const latestPersonalChat = (userId: string): Chat | null => services.personalAgent.chats(userId, { limit: 1 })[0] ?? null;
 
   /**
    * Puts a question in line in a chat and opens the chat at it. The answer is not waited for: the
@@ -800,10 +799,10 @@ export function registerPageRoutes(app: FastifyInstance, services: Services): vo
     }
   }
 
-  // The chat with the newest message, as the header links to it.
+  // The header always opens a new conversation; past chats remain in the rail.
   app.get('/agent', async (request, reply) => {
     const { user } = requireAuth(services, request);
-    return sendPersonalAgentPage(services, request, reply, user, latestPersonalChat(user.id));
+    return sendPersonalAgentPage(services, request, reply, user, null);
   });
 
   app.get('/agent/chats/new', async (request, reply) => {

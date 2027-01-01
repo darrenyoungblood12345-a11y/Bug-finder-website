@@ -192,7 +192,8 @@ describe('personal agent, live mode, real service with a stand-in agent host', (
       expect(res.status, res.body).toBe(303);
       action = res.location!.replace('#newest', '/ask');
     }
-    const waiting = await owner.client.get('/agent');
+    const address = action.replace(/\/ask$/, '');
+    const waiting = await owner.client.get(address);
     expect(waiting.body).toContain('data-pending="true"');
     expect(waiting.body).toContain('First question');
     expect(waiting.body).toContain('Being answered now.');
@@ -202,7 +203,7 @@ describe('personal agent, live mode, real service with a stand-in agent host', (
 
     release[0]!('The first answer.');
     await new Promise((resolve) => setTimeout(resolve, 20));
-    const half = await owner.client.get('/agent');
+    const half = await owner.client.get(address);
     expect(half.body).toContain('The first answer.');
     expect(half.body).toContain('data-pending="true"');
     expect(half.body).toContain('Being answered now.');
@@ -210,7 +211,7 @@ describe('personal agent, live mode, real service with a stand-in agent host', (
 
     release[1]!('The second answer.');
     await world.services.personalAgent.idle();
-    const done = await owner.client.get('/agent');
+    const done = await owner.client.get(address);
     expect(done.body).toContain('The second answer.');
     expect(done.body).not.toContain('data-pending');
     expect(done.body.indexOf('The first answer.')).toBeLessThan(done.body.indexOf('Second question'));

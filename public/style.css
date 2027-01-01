@@ -460,17 +460,26 @@ a:hover { color: #254740; }
 .skip-link { position: fixed; z-index: 100; left: 1rem; top: -5rem; padding: .65rem 1rem; background: #fff; color: #1d3544; border-radius: var(--radius); font-weight: 700; }
 .skip-link:focus { top: 1rem; }
 #main-content:focus { outline: none; }
-.site-header { isolation: isolate; position: fixed; inset: 0 auto 0 0; z-index: 10; width: 15rem; overflow-y: auto; display: flex; flex-direction: column; flex-wrap: nowrap; align-items: stretch; justify-content: flex-start; gap: 0; padding: 2rem 1rem 1.25rem; background: linear-gradient(90deg, #291a14 0%, #291a14 68%, transparent 94%); border: 0; color: #fff; }
-.site-header::before { content: ''; position: absolute; inset: 0; z-index: -1; background: url('/static/images/cliff-navigation-grounded.webp') right top / cover no-repeat; filter: drop-shadow(5px 4px 4px rgba(50, 32, 21, .22)); pointer-events: none; }
+/* Keep the interactive rail at 15rem; only its artwork reaches into the gutter. */
+.site-header { --cliff-width: 16rem; --cliff-image: url('/static/images/cliff-navigation-bounded.webp'); --cliff-nav-y: 9.1535rem; --cliff-row-step: calc(23.25px + 1.45rem); isolation: isolate; position: fixed; inset: 0 auto 0 0; z-index: 10; width: var(--cliff-width); overflow-y: auto; display: flex; flex-direction: column; flex-wrap: nowrap; align-items: flex-start; justify-content: flex-start; gap: 0; padding: 2rem 1rem 1.25rem; background: linear-gradient(90deg, #291a14 0 11rem, transparent 14rem); border: 0; color: #fff; pointer-events: none; }
+@supports (height: 1lh) { .site-header { --cliff-row-step: calc(1lh + 1.45rem); } }
+.site-header::before { content: ''; position: absolute; inset: 0; z-index: -1; background: var(--cliff-image) left top / 100% 100% no-repeat; filter: drop-shadow(5px 4px 4px rgba(50, 32, 21, .22)); pointer-events: none; }
+.site-header > * { pointer-events: auto; }
 .site-header__brand { display: block; padding: .45rem .75rem 0; background: transparent; color: #fff; font-size: 1.3rem; letter-spacing: -.035em; }
 .site-header__brand::before { content: none; }
 .site-header__brand:hover { color: #fff; }
 .site-header__caption { padding: .1rem .75rem .55rem; background: transparent; color: #fff; font-size: .67rem; letter-spacing: .13em; text-transform: uppercase; font-weight: 700; }
-.site-nav { display: flex; flex-direction: column; gap: .15rem; margin: 2.6rem 0 0; padding: .4rem 0; background: transparent; }
+.site-nav { display: flex; flex-direction: column; gap: .15rem; width: 13rem; margin: 2.6rem 0 0; padding: .4rem 0; background: transparent; }
 .site-nav::before { content: none; }
-.site-nav__link { display: block; padding: .65rem .75rem; color: #fff; border: 0; border-left: 3px solid transparent; border-radius: 0; font-weight: 550; }
-.site-nav__link:hover { color: #fff; background: rgba(20, 12, 8, .4); text-decoration: underline; }
-.site-nav__link--current { color: #fff; background: rgba(20, 12, 8, .4); border-left-color: #f1c6a6; font-weight: 700; }
+.site-nav__link { position: relative; isolation: isolate; display: block; padding: .65rem .75rem; color: #fff; border: 0; border-left: 3px solid transparent; border-radius: 0; font-weight: 550; }
+/* The shading uses the cliff image's alpha; script aligns it if the rows reflow.
+   CSS offsets keep the current marker and navigation functional without script. */
+.site-nav__link::before { content: ''; position: absolute; inset: 0 -2rem 0 -3px; z-index: -1; pointer-events: none; background: rgba(20, 12, 8, .4); mask: var(--cliff-image) -1rem calc(0px - var(--cliff-row-y, var(--cliff-nav-y))) / var(--cliff-width) 100vh no-repeat; opacity: 0; }
+.site-nav__link:nth-child(2) { --cliff-row-y: calc(var(--cliff-nav-y) + var(--cliff-row-step)); }
+.site-nav__link:nth-child(3) { --cliff-row-y: calc(var(--cliff-nav-y) + var(--cliff-row-step) + var(--cliff-row-step)); }
+.site-nav__link:hover { color: #fff; text-decoration: underline; }
+.site-nav__link--current { color: #fff; border-left-color: #f1c6a6; font-weight: 700; }
+.site-nav__link:hover::before, .site-nav__link--current::before { opacity: 1; }
 .site-header__account { display: flex; flex-direction: column; align-items: flex-start; gap: .6rem; max-width: 10rem; margin-top: auto; padding: .75rem; border: 0; background: transparent; color: #fff; font-size: .8rem; overflow-wrap: anywhere; }
 .site-header__account .button--link { color: #fff; font-weight: 600; }
 .site-header :focus-visible { outline-color: #c6e3e8; }
@@ -538,6 +547,37 @@ p { overflow-wrap: anywhere; }
 .table { font-variant-numeric: tabular-nums; }
 .chat__empty { text-align: left; }
 .chat__starters { justify-content: flex-start; }
+
+/* Personal agent: the question is the entry point; prior chats form a quiet rail. */
+.personal-agent > h1 { margin: 0 0 1rem; font-family: var(--font-body, system-ui, sans-serif); font-size: .95rem; font-weight: 700; letter-spacing: 0; }
+.personal-agent__workspace { grid-template-columns: 14.5rem minmax(0, 1fr); gap: clamp(1.5rem, 3vw, 3rem); align-items: stretch; }
+.personal-agent__workspace .chat__rail { padding: .25rem 1rem .5rem 0; background: transparent; border: 0; border-right: 1px solid var(--color-border); border-radius: 0; }
+.personal-agent__workspace .chat__rail-top > .button:not(.chat__toggle-label) { min-height: 44px; display: inline-flex; align-items: center; }
+.personal-agent__workspace .chat__search { margin: 1rem 0; }
+.personal-agent__workspace .chat-list__item--current { background: #e8e4d9; border-color: #beb4a5; }
+.personal-agent__main { min-width: 0; padding: 0; border: 0; }
+.personal-agent--no-history.personal-agent--new .personal-agent__workspace { display: block; }
+.personal-agent--no-history.personal-agent--new .chat__rail { display: none; }
+.personal-agent--new .personal-agent__main { display: flex; flex-direction: column; justify-content: center; min-height: clamp(25rem, 56vh, 36rem); }
+.personal-agent--new .chat__empty { width: 100%; padding: 1.5rem 0; text-align: center; }
+.personal-agent__greeting { max-width: 47rem; margin: 0 auto; }
+.personal-agent__greeting h2 { margin: 0 0 .65rem; font-size: clamp(2rem, 3vw, 2.7rem); line-height: 1.14; }
+.personal-agent__greeting > p { margin: 0 0 1.6rem; color: var(--color-muted); }
+.personal-agent__composer { max-width: 47rem; width: 100%; margin: 0 auto; text-align: left; }
+.personal-agent__composer .stack-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .75rem; align-items: end; padding: .85rem; background: var(--color-surface); border: 1px solid #b9c8bd; border-radius: 4px; box-shadow: 0 3px 10px rgba(52, 44, 31, .08); }
+.personal-agent__composer .stack-form:focus-within { border-color: var(--color-link); }
+.personal-agent__composer .field { min-width: 0; margin: 0; font-size: .82rem; font-weight: 650; color: var(--color-muted); }
+.personal-agent__composer textarea { height: 2.8rem; min-height: 2.8rem; max-height: 14rem; margin: .25rem 0 0; padding: .3rem 0; border: 0; background: transparent; resize: vertical; font-size: 1rem; line-height: 1.4; }
+.personal-agent__composer button { min-width: 4rem; min-height: 44px; }
+.personal-agent__starters { justify-content: center; margin-top: 1rem; }
+.personal-agent__starters .button { min-height: 40px; font-size: .83rem; font-weight: 550; white-space: normal; }
+.personal-agent--active .personal-agent__main { display: flex; flex-direction: column; min-height: min(65vh, 42rem); }
+.personal-agent--active .conversation { flex: 1; }
+.personal-agent--active .personal-agent__composer { position: sticky; bottom: .75rem; z-index: 2; margin-top: auto; }
+.personal-agent .conversation__message--user { background: #e6e9df; }
+.personal-agent__note { max-width: 47rem; width: 100%; margin: .7rem auto 0; font-size: .82rem; }
+.personal-agent__scope { margin-top: 1.5rem; }
+
 .project-actions { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin: 1rem 0 0; padding: 0 0 6.75rem; background: transparent; }
 .project-actions::after { content: ''; position: absolute; right: 0; bottom: 0; left: 0; height: 6rem; background: url('/static/images/sandstone-shelf.webp') center top / 100% auto no-repeat; filter: drop-shadow(0 3px 2px rgba(58, 38, 25, .18)); pointer-events: none; }
 .project-actions .button { display: inline-flex; align-items: center; min-height: 44px; background: #fffdf9; border-color: #b9c8cc; color: #293330; }
@@ -556,16 +596,27 @@ select, textarea, input:not([type="checkbox"]):not([type="radio"]):not([type="hi
 .button--small { padding: .3rem .65rem; }
 @media (max-width: 48rem) {
   body { padding-left: 0; }
-  .site-header { position: static; width: 100%; padding: .9rem 1rem; flex-direction: row; flex-wrap: wrap; align-items: center; gap: .4rem 1rem; background: linear-gradient(rgba(29, 19, 14, .86), rgba(29, 19, 14, .86)), url('/static/images/sandstone-strata.webp') center / cover; }
+  .site-header { position: static; width: 100%; padding: .9rem 1rem; flex-direction: row; flex-wrap: wrap; align-items: center; gap: .4rem 1rem; background: linear-gradient(rgba(29, 19, 14, .86), rgba(29, 19, 14, .86)), url('/static/images/sandstone-strata.webp') center / cover; pointer-events: auto; }
   .site-header::before { display: none; }
   .site-header__brand { padding: 0; background: transparent; }
   .site-header__caption { padding: 0; background: transparent; }
   .site-nav { flex: 1 0 100%; flex-direction: row; flex-wrap: wrap; gap: .25rem; margin: .5rem 0 0; padding: 0; background: transparent; }
   .site-nav::before { display: none; }
   .site-nav__link { padding: .5rem .65rem; border-left: 0; border-bottom: 3px solid transparent; }
+  .site-nav__link::before { display: none; }
+  .site-nav__link:hover, .site-nav__link--current { background: rgba(20, 12, 8, .4); }
   .site-nav__link--current { border-bottom-color: #dbc0a8; }
   .site-header__account { flex: 1 0 100%; flex-direction: row; flex-wrap: wrap; align-items: center; max-width: none; margin: .25rem 0 0; padding: .65rem 0 0; background: transparent; }
   .site-main { padding-top: 1.5rem; }
+  .personal-agent__workspace { grid-template-columns: minmax(0, 1fr); gap: 1rem; }
+  .personal-agent__workspace .chat__rail { position: static; max-height: none; padding: 0 0 .8rem; border-right: 0; border-bottom: 1px solid var(--color-border); }
+  .personal-agent__workspace .chat__rail .chat__toggle-label { display: inline-flex; min-height: 44px; align-items: center; }
+  .personal-agent__workspace .chat__search { margin: .75rem 0; }
+  .personal-agent--new .personal-agent__main { min-height: 20rem; }
+  .personal-agent__greeting h2 { font-size: 2rem; }
+  .personal-agent__starters .button { width: 100%; }
+  .personal-agent__starters form { width: 100%; }
+  .personal-agent--active .personal-agent__main { min-height: 24rem; }
   .project-actions { padding-bottom: 4.25rem; }
   .project-actions::after { height: 3.5rem; }
   /* Keep all four project facts visible on a phone without losing table semantics. */
@@ -581,7 +632,8 @@ select, textarea, input:not([type="checkbox"]):not([type="radio"]):not([type="hi
 }
 @media (prefers-contrast: more) {
   .site-header { background: #291a14; }
-  .site-header::before, .project-actions::after { display: none; }
+  .site-header::before, .site-nav__link::before, .project-actions::after { display: none; }
+  .site-nav__link:hover, .site-nav__link--current { background: rgba(20, 12, 8, .4); }
   .project-actions { padding-bottom: .8rem; }
 }
 @media (forced-colors: active) {
@@ -589,7 +641,7 @@ select, textarea, input:not([type="checkbox"]):not([type="radio"]):not([type="hi
   .project-actions { background: Canvas; }
   .site-header a, .site-header__account .button--link { color: LinkText; }
   .site-nav__link--current { border-color: LinkText; text-decoration: underline; }
-  .site-header::before, .project-actions::after { display: none; }
+  .site-header::before, .site-nav__link::before, .project-actions::after { display: none; }
   .project-actions { padding-bottom: .8rem; }
   .landscape-ground { display: none; }
 }

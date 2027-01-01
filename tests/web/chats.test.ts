@@ -66,7 +66,7 @@ describe.each(PLACES)('chats of the $name', (place) => {
     const alex = await signIn(world.app);
     const base = await place.open(world, alex);
     const id = await ask(alex, `${base}/chats/new/ask`, place.starters[0]!);
-    for (const url of [`${base}/chats/${id}`, base]) {
+    for (const url of [`${base}/chats/${id}`, ...(base === '/agent' ? [] : [base])]) {
       const page = await alex.get(url);
       expect(page.status).toBe(200);
       expect(page.body).toContain(`<h2 class="chat__title">${escapeHtml(place.starters[0]!)}</h2>`);
@@ -99,8 +99,8 @@ describe.each(PLACES)('chats of the $name', (place) => {
     const two = await alex.get(`${base}/chats/${second}`);
     expect(questionsShown(two.body)).toEqual(['second chat, first question']);
     expect(listed(two.body).map((c) => c.current)).toEqual([false, true]);
-    // The address without a chat opens the one asked in last.
-    expect(questionsShown((await alex.get(base)).body)).toEqual(['first chat, first question', 'first chat, second question']);
+    // Personal agent starts fresh; the project assistant still opens the most recent chat.
+    expect(questionsShown((await alex.get(base)).body)).toEqual(base === '/agent' ? [] : ['first chat, first question', 'first chat, second question']);
     // A new chat is still one click away, and empty.
     const fresh = await alex.get(`${base}/chats/new`);
     expect(questionsShown(fresh.body)).toEqual([]);
@@ -203,7 +203,8 @@ describe.each(PLACES)('chats of the $name', (place) => {
     const after = await alex.get(base);
     expect(listed(after.body).map((c) => c.href)).toEqual([`${base}/chats/${kept}`]);
     expect(after.body).not.toContain('to be deleted');
-    expect(questionsShown(after.body)).toEqual(['to be kept']);
+    expect(questionsShown(after.body)).toEqual(base === '/agent' ? [] : ['to be kept']);
+    expect(questionsShown((await alex.get(`${base}/chats/${kept}`)).body)).toEqual(['to be kept']);
     // Deleting it again finds nothing.
     expect((await alex.post(`${base}/chats/${gone}/delete`, { _csrf: await alex.csrf() })).status).toBe(404);
   });
@@ -293,6 +294,37 @@ describe.each(PLACES)('chats of the $name', (place) => {
   });
 });
 
+describe('personal agent landing', () => {
+  it('marks only an unfiltered empty history as no-history and retains the list', async () => {
+    const world = makeWorld();
+    const alex = await signIn(world.app);
+    const first = await alex.get('/agent');
+    expect(first.body).toContain('personal-agent--no-history');
+    expect(first.body).toContain('id="chat-list"');
+    for (const query of ['?q=missing', '?all=1']) {
+      expect((await alex.get(`/agent${query}`)).body).not.toContain('personal-agent--no-history');
+    }
+    await ask(alex, '/agent/chats/new/ask', 'Existing chat');
+    expect((await alex.get('/agent')).body).not.toContain('personal-agent--no-history');
+  });
+
+  it('opens a fresh composer with history after the first question, and reopens the conversation', async () => {
+    const world = makeWorld();
+    const alex = await signIn(world.app);
+    const id = await ask(alex, '/agent/chats/new/ask', 'How are my projects?');
+    const landing = await alex.get('/agent');
+    expect(landing.body).toContain('class="personal-agent personal-agent--new"');
+    expect(landing.body).toContain('What would you like to know?');
+    expect(landing.body).toContain('action="/agent/chats/new/ask"');
+    expect(questionsShown(landing.body)).toEqual([]);
+    expect(listed(landing.body).map((c) => [c.href, c.current])).toEqual([[`/agent/chats/${id}`, false]]);
+    const reopened = await alex.get(`/agent/chats/${id}`);
+    expect(reopened.body).toContain('class="personal-agent personal-agent--active"');
+    expect(questionsShown(reopened.body)).toEqual(['How are my projects?']);
+    expect(reopened.body).toContain(`action="/agent/chats/${id}/ask"`);
+  });
+});
+
 describe('chats: what belongs to which place', () => {
   it("does not open a project's chat under another project, nor under the personal agent, nor the other way round", async () => {
     const world = makeWorld();
@@ -349,7 +381,7 @@ describe('chats that were there before chats existed', () => {
     const chat = store.createChat({ userId, projectId: null, title: EARLIER_CHAT_TITLE });
     store.addPersonalAgentMessage({ userId, chatId: chat.id, role: 'user', content: 'asked long ago', citations: [], source: 'user', turnId: 't1' });
     store.addPersonalAgentMessage({ userId, chatId: chat.id, role: 'assistant', content: 'answered long ago', citations: [], source: 'records', turnId: 't1' });
-    const page = await alex.get('/agent');
+    const page = await alex.get(`/agent/chats/${chat.id}`);
     expect(page.body).toContain(`<h2 class="chat__title">${EARLIER_CHAT_TITLE}</h2>`);
     expect(questionsShown(page.body)).toEqual(['asked long ago']);
     expect(await ask(alex, `/agent/chats/${chat.id}/ask`, 'asked today')).toBe(chat.id);

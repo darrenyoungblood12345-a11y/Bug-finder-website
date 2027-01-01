@@ -1,4 +1,4 @@
-// The site works without this script. It adds two things to pages with a question form.
+// The site works without this script. It also aligns cliff shading when navigation text reflows.
 //
 // 1. A form with data-waiting shows that text on its button once it is sent and cannot be sent
 //    twice by a second click.
@@ -7,6 +7,30 @@
 //    so the answer shows without a reload and without touching what the person is typing.
 (function () {
   'use strict';
+
+  // Keep each link's photo mask in the cliff's coordinate system even if text wraps.
+  // Without script the links and the CSS current-page marker still work.
+  var rail = document.querySelector('.site-header');
+  var nav = rail && rail.querySelector('.site-nav');
+  if (nav) {
+    var links = nav.querySelectorAll('.site-nav__link');
+    function alignCliff() {
+      var top = rail.getBoundingClientRect().top;
+      Array.prototype.forEach.call(links, function (link) {
+        var offset = link.getBoundingClientRect().top - top + rail.scrollTop + 'px';
+        if (link.style.getPropertyValue('--cliff-row-y') !== offset) link.style.setProperty('--cliff-row-y', offset);
+      });
+    }
+    alignCliff();
+    window.addEventListener('resize', alignCliff);
+    if (window.ResizeObserver) {
+      var observer = new window.ResizeObserver(alignCliff);
+      observer.observe(rail);
+      Array.prototype.forEach.call(rail.children, function (child) { observer.observe(child); });
+      Array.prototype.forEach.call(links, function (link) { observer.observe(link); });
+    }
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(alignCliff, function () {});
+  }
 
   Array.prototype.forEach.call(document.querySelectorAll('form[data-waiting]'), function (form) {
     var button = form.querySelector('button[type="submit"]');

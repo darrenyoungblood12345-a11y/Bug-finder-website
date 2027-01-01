@@ -31,6 +31,7 @@ interface Fake extends PersonalAgentService {
 /** The stand-in gives each user one chat, which exists from their first message on. */
 const chatIdOf = (userId: string) => `chat_${userId.slice(4)}`;
 const chatOf = (userId: string): Chat => ({ id: chatIdOf(userId), userId, projectId: null, title: 'The one chat', createdAt: TIME, lastMessageAt: TIME });
+const chatAddressOf = (world: World, client: Client) => `/agent/chats/${chatIdOf(userIdOf(world, client))}`;
 
 /** Everything is keyed by user id, as in the real service. Installed after the routes are registered. */
 function install(world: World): Fake {
@@ -111,7 +112,7 @@ describe('personal agent: access', () => {
     expect(res.location).toBe(`/agent/chats/${chatIdOf(userIdOf(world, alex))}#newest`);
     expect(fake.asked).toEqual([{ userId: userIdOf(world, alex), question: 'What changed?\nAnd why?' }]);
 
-    const after = (await alex.get('/agent')).body;
+    const after = (await alex.get(chatAddressOf(world, alex))).body;
     expect(after.match(/id="newest"/g)).toHaveLength(1);
     expect(after.indexOf('id="newest"')).toBeGreaterThan(after.indexOf('<strong>You</strong>'));
     expect(after).toMatch(/id="newest">\s*<p[^>]*><strong>From the records<\/strong>/);
@@ -124,7 +125,7 @@ describe('personal agent: access', () => {
     const blake = await signIn(world.app, 'fixture-blake');
     await alex.post('/agent/ask', { _csrf: await alex.csrf(), question: 'A question only Alex asked' });
     fake.listed.set(userIdOf(world, alex), [listed('example-org/alex-repo')]);
-    expect((await alex.get('/agent')).body).toContain('A question only Alex asked');
+    expect((await alex.get(chatAddressOf(world, alex))).body).toContain('A question only Alex asked');
     const other = (await blake.get('/agent')).body;
     expect(other).not.toContain('only Alex asked');
     expect(other).not.toContain('alex-repo');
@@ -193,7 +194,7 @@ describe('personal agent: the conversation', () => {
       message('outage', 'The agent could not be reached.'),
       message('records', `From the records: [${RUN_ID}].`),
     ]);
-    const { body } = await alex.get('/agent');
+    const { body } = await alex.get(chatAddressOf(world, alex));
     expect([...body.matchAll(/<p class="conversation__meta"><strong>([^<]*)<\/strong>/g)].map((m) => m[1])).toEqual(['You', 'Your agent', 'Outage notice', 'From the records']);
     expect(body).toContain('2026-12-19 12:00:00 UTC');
     expect(body).toContain('Why &lt;img src=x onerror=1&gt;?');
@@ -222,7 +223,7 @@ describe('personal agent: questions that wait for their answer', () => {
       { turnId: 'msg_3', chatId: chatIdOf(id), ahead: 1 },
       { turnId: 'msg_4', chatId: chatIdOf(id), ahead: 5 },
     ]);
-    const { body } = await alex.get('/agent');
+    const { body } = await alex.get(chatAddressOf(world, alex));
     expect(LIST.exec(body)![1]).toBe(' data-pending="true"');
     const items = body.split('<li class="conversation__message').slice(1);
     expect(items.map((item) => /^ conversation__message--(\w+)/.exec(item)![1])).toEqual(['user', 'agent', 'user', 'waiting', 'user', 'waiting', 'user', 'waiting']);
@@ -241,7 +242,7 @@ describe('personal agent: questions that wait for their answer', () => {
     const fake = install(world);
     const alex = await signIn(world.app);
     fake.conversations.set(userIdOf(world, alex), [turn('1', 'user', 'answered question'), turn('1', 'records', 'its answer')]);
-    const { body } = await alex.get('/agent');
+    const { body } = await alex.get(chatAddressOf(world, alex));
     expect(LIST.exec(body)![1]).toBeUndefined();
     expect(body).not.toContain('conversation__message--waiting');
     expect(body).not.toContain(NOT_ANSWERED_TEXT);
@@ -252,7 +253,7 @@ describe('personal agent: questions that wait for their answer', () => {
     const fake = install(world);
     const alex = await signIn(world.app);
     fake.conversations.set(userIdOf(world, alex), [turn('1', 'user', 'lost in a restart')]);
-    const { body } = await alex.get('/agent');
+    const { body } = await alex.get(chatAddressOf(world, alex));
     expect(LIST.exec(body)![1]).toBeUndefined();
     expect(body).toContain(NOT_ANSWERED_TEXT);
     expect(body).not.toContain('conversation__message--waiting');
@@ -303,7 +304,7 @@ describe('personal agent: the project of each cited record', () => {
         { type: 'finding', id: finding },
       ]),
     ]);
-    const { body } = await alex.get('/agent');
+    const { body } = await alex.get(chatAddressOf(world, alex));
     expect(body).toContain(`In ${SHOP.fullName}, all passed in ${label('runs', notesRun, NOTES.fullName)}, unlike ${label('findings', finding, SHOP.fullName)}.`);
   });
 
@@ -322,7 +323,7 @@ describe('personal agent: the project of each cited record', () => {
         { type: 'finding', id: finding },
       ]),
     ]);
-    const { body } = await blake.get('/agent');
+    const { body } = await blake.get(chatAddressOf(world, blake));
     expect(body).toContain(`See [<a href="/runs/${run}">${run}</a>] and [<a href="/findings/${finding}">${finding}</a>].`);
     expect(body).not.toContain('citation__project');
     expect(body).not.toContain(SHOP.fullName);
@@ -346,7 +347,7 @@ describe('personal agent: the project of each cited record', () => {
         { type: 'run', id: elsewhere },
       ]),
     ]);
-    const { body } = await alex.get('/agent');
+    const { body } = await alex.get(chatAddressOf(world, alex));
     expect(body).toContain(`${label('runs', here, 'example-org/&lt;b&gt;&quot;one&quot;&lt;/b&gt;')} [<a href="/runs/${elsewhere}">${elsewhere}</a>]`);
     expect(body).not.toContain('other-mode');
   });
@@ -378,7 +379,7 @@ describe('personal agent: the project of each cited record', () => {
     const world = makeWorld();
     const fake = install(world);
     const alex = await signIn(world.app);
-    const shown = async () => (await alex.get('/agent')).body.includes(CITATION_NOTE);
+    const shown = async () => (await alex.get(chatAddressOf(world, alex))).body.includes(CITATION_NOTE);
     fake.conversations.set(userIdOf(world, alex), [message('records', 'Nothing yet.')]);
     expect(await shown()).toBe(false);
     fake.current = READY;

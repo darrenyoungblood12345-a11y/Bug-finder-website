@@ -8,7 +8,7 @@ import { csrfField, layout, notice } from '../layout.ts';
 import type { PageContext } from '../layout.ts';
 import { SOURCE_LABELS, linkCitations } from './assistant.ts';
 import type { CitationProject } from './assistant.ts';
-import { NEWEST_MESSAGE_ID, NO_QUESTION_TEXT, askAction, chatHead, chatHref, chatLayout, lacksQuestion, newChatIntro, whichChatForm, withMoreMessages } from './chats.ts';
+import { NEWEST_MESSAGE_ID, NO_QUESTION_TEXT, askAction, chatHead, chatHref, chatRail, lacksQuestion, whichChatForm, withMoreMessages } from './chats.ts';
 import type { ChatChoiceView, ChatListView, ShownPart } from './chats.ts';
 
 export { NEWEST_MESSAGE_ID };
@@ -151,31 +151,39 @@ export function renderPersonalAgent(ctx: PageContext, view: PersonalAgentView): 
           ]),
         )}</ol>`;
   const choice = view.whichChat ? whichChatForm(ctx, base, view.whichChat, { label: QUESTION_LABEL, question: refused?.question ?? '', waiting: 'Sending…' }) : null;
+  const noHistory = view.chats.chats.length === 0 && view.chats.search === '' && !view.chats.more && !view.chats.all;
+  const composer = html`<form method="post" action="${askAction(base, chat)}" class="stack-form" data-waiting="Sending…">
+    ${csrfField(ctx)}
+    <label class="field">${QUESTION_LABEL} <textarea name="question" rows="3" maxlength="2000" required>
+${refused?.question ?? ''}</textarea></label>
+    <button type="submit" class="button button--primary">Ask</button>
+  </form>`;
+  const starters = html`<div class="chat__starters personal-agent__starters">
+    ${PERSONAL_STARTERS.map((question) => html`<form method="post" action="${askAction(base, null)}" class="inline-form" data-waiting="Sending…">
+      ${csrfField(ctx)}<input type="hidden" name="question" value="${question}"><button type="submit" class="button">${question}</button>
+    </form>`)}
+  </div>`;
   return layout(ctx, {
     section: 'agent',
     title: chat ? `${chat.title} - Personal agent` : 'Personal agent',
     // The newline after <textarea> is dropped by the browser, so one the person typed first is kept.
-    body: html`<h1>Personal agent</h1>
+    body: html`<div class="personal-agent personal-agent--${chat ? 'active' : 'new'}${noHistory ? ' personal-agent--no-history' : ''}"><h1>Personal agent</h1>
       ${refused ? notice('error', `Your question was not sent. ${refused.reason}${refused.reason.endsWith('.') ? '' : '.'}`) : ''}
       ${view.problem ? notice('error', view.problem) : ''}
       ${view.status.mode !== 'fixture' ? notice('info', personalStatusLine(view.status)) : ''}
-      ${choice ?? chatLayout(
-        view.chats,
-        html`${chat
-            ? html`${chatHead(ctx, base, chat, view.part?.stored ?? messages.length)}${conversation}`
-            : newChatIntro(ctx, base, { heading: expected === 'records' ? 'New chat' : 'New chat with your agent', starters: PERSONAL_STARTERS, waiting: 'Sending…' })}
-          ${agentSpeaks ? html`<p class="muted">${CITATION_NOTE}</p>` : ''}
-          <form method="post" action="${askAction(base, chat)}" class="stack-form" data-waiting="Sending…">
-            ${csrfField(ctx)}
-            <label class="field">${QUESTION_LABEL} <textarea name="question" rows="3" maxlength="2000" required>
-${refused?.question ?? ''}</textarea></label>
-            ${waitNote ? html`<p class="muted">${waitNote}</p>` : ''}
-            <button type="submit" class="button button--primary">Ask</button>
-          </form>`,
-      )}
-      <section class="card">
+      ${choice ?? html`<div class="chat personal-agent__workspace">
+          ${chatRail(view.chats)}
+          <section class="card chat__main personal-agent__main">
+            ${chat
+              ? html`${chatHead(ctx, base, chat, view.part?.stored ?? messages.length)}${conversation}<div class="personal-agent__composer">${composer}</div>`
+              : html`<div class="chat__empty"><div class="personal-agent__greeting"><h2>What would you like to know?</h2><p>Ask about your projects and their review records.</p><div class="personal-agent__composer">${composer}</div>${starters}</div></div>`}
+            ${waitNote ? html`<p class="muted personal-agent__note">${waitNote}</p>` : ''}
+            ${agentSpeaks ? html`<p class="muted personal-agent__note">${CITATION_NOTE}</p>` : ''}
+          </section>
+      </div>`}
+      <section class="card personal-agent__scope">
         <h2>${PROJECTS_HEADING[expected]}</h2>
         ${projectList(view)}
-      </section>`,
+      </section></div>`,
   });
 }
