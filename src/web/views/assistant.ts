@@ -78,7 +78,7 @@ export function linkCitations(text: string, citations: Citation[], projectOf?: C
 }
 
 function statusLine(view: AssistantView): string {
-  if (view.status.mode === 'fixture') return 'Fixture mode has no model: answers come straight from the records.';
+  if (view.status.mode === 'fixture') return '';
   if (view.status.backend === 'agent') {
     if (view.status.agent === 'pending' && view.status.gateway) {
       return "Your own agent for this project will be set up when you ask your first question. It keeps its memory for this project only, and it answers from this project's records.";
@@ -123,8 +123,8 @@ export function renderAssistant(ctx: PageContext, view: AssistantView): string {
     body: html`<h1>Assistant for ${project.repoFullName}</h1>
       ${refused ? notice('error', `Your question was not sent. ${refused.reason}${refused.reason.endsWith('.') ? '' : '.'}`) : ''}
       ${view.problem ? notice('error', view.problem) : ''}
-      ${notice('info', statusLine(view))}
-      <p class="muted">This assistant is about this project only. To ask about all of your projects together, open the <a href="/agent">Personal agent</a> page.</p>
+      ${view.status.mode !== 'fixture' ? notice('info', statusLine(view)) : ''}
+      <p class="muted">Ask about all projects in <a href="/agent">Personal agent</a>.</p>
       ${choice ?? chatLayout(
         view.chats,
         html`${chat ? html`${chatHead(ctx, base, chat, view.part?.stored ?? messages.length)}${conversation}` : newChatIntro(ctx, base, { heading: 'New chat about this project', starters: ASSISTANT_STARTERS, waiting: ASKING })}

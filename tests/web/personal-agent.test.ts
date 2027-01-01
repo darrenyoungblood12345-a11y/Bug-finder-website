@@ -3,7 +3,7 @@ import { ValidationError } from '../../src/core/errors.ts';
 import type { PersonalAgentProject, PersonalAgentService, PersonalAgentStatus, PersonalAgentWaiting } from '../../src/core/ports.ts';
 import type { Chat, PersonalAgentMessage, Project, Run } from '../../src/core/types.ts';
 import { linkCitations } from '../../src/web/views/assistant.ts';
-import { NEW_CHAT_HINT } from '../../src/web/views/chats.ts';
+
 import { CITATION_NOTE, NOT_ANSWERED_TEXT, personalStatusLine } from '../../src/web/views/personal-agent.ts';
 import { C1, Client, NOTES, SHOP, addProject, closeWorlds, finishRun, formValue, makeWorld, signIn, startReview, userIdOf } from './helpers.ts';
 import type { World } from './helpers.ts';
@@ -103,7 +103,8 @@ describe('personal agent: access', () => {
     expect(fake.asked).toEqual([]);
 
     const page = await alex.get('/agent');
-    expect(page.body).toContain(NEW_CHAT_HINT);
+    expect(page.body).toContain('class="chat__empty"');
+
     expect(page.body).toMatch(/<textarea name="question"[^>]*maxlength="2000"[^>]*required>/);
     const res = await alex.post('/agent/ask', { _csrf: formValue(page.body, '_csrf'), question: 'What changed?\r\nAnd why?' });
     expect(res.status).toBe(303);
@@ -127,7 +128,7 @@ describe('personal agent: access', () => {
     const other = (await blake.get('/agent')).body;
     expect(other).not.toContain('only Alex asked');
     expect(other).not.toContain('alex-repo');
-    expect(other).toContain(NEW_CHAT_HINT);
+    expect(other).toContain('class="chat__empty"');
   });
 
   it('carries the same security headers as the other pages', async () => {
@@ -199,6 +200,7 @@ describe('personal agent: the conversation', () => {
     expect(body).toContain('<div class="prewrap" id="msg_00000000cccc">&lt;script&gt;alert(1)&lt;/script&gt;\nSee ');
     expect(withoutSiteScript(body)).not.toContain('<script');
     expect(body).not.toContain('<img');
+    expect(body).not.toContain('<img src=x onerror=1>');
     expect(body.split(`href="/runs/${RUN_ID}"`)).toHaveLength(2); // the second mention has no citation
     expect(body).toContain(`href="/findings/${FINDING_ID}"`);
     expect(body).toContain('not [run_00000000dddd].');
@@ -393,7 +395,7 @@ const STILL_TRIED = 'Each question is still tried with your agent first, and is 
 
 /** Every other sentence on the page about who answers, by what the status lets it expect. */
 const SENTENCES = {
-  records: ['<h2>What the answers cover</h2>', 'Answers come from the records of these projects.'],
+  records: ['<h2>What the answers cover</h2>'],
   doubtful: ['Whether your agent or the records answer, the answer is about these projects.', 'An answer may take a while, because your agent is tried first.'],
   agent: ['Each question is sent to your agent with the records of these projects, as far as they fit.', 'Your agent may take a while to answer.'],
 };
@@ -401,8 +403,8 @@ type Expected = keyof typeof SENTENCES;
 
 describe('personal agent: who answers', () => {
   const cases: Array<[string, PersonalAgentStatus, string, Expected]> = [
-    ['fixture mode', FIXTURE, 'Fixture mode has no personal agent: answers come straight from the records', 'records'],
-    ['no agent host', { ...FIXTURE, mode: 'live' }, 'Personal agents are not set up on this site: answers come straight from the records', 'records'],
+    ['fixture mode', FIXTURE, '', 'records'],
+    ['no agent host', { ...FIXTURE, mode: 'live' }, 'No personal agent is configured. Answers use project records.', 'records'],
     ['ready', READY, 'Your own personal agent is available. It covers all of your projects and keeps its memory for you alone.', 'agent'],
     ['pending', { ...READY, agent: 'pending' }, 'Your own personal agent will be set up when you ask your first question. It covers all of your projects', 'agent'],
     ['unchecked', { ...READY, agent: 'unchecked' }, 'Your questions go to your own personal agent. Whether it can answer is checked when you ask; if it cannot, the records answer.', 'agent'],
@@ -420,7 +422,8 @@ describe('personal agent: who answers', () => {
     const alex = await signIn(world.app);
     fake.listed.set(userIdOf(world, alex), [listed('example-org/one')]);
     const { body } = await alex.get('/agent');
-    expect(body).toContain(line);
+    if (line) expect(body).toContain(line);
+    else expect(body).toContain('assistants answer from records, not a model.');
     for (const [kind, sentences] of Object.entries(SENTENCES)) {
       for (const sentence of sentences) expect(body.includes(sentence), sentence).toBe(kind === expected);
     }
@@ -490,8 +493,7 @@ describe('navigation', () => {
     install(world);
     const alex = await signIn(world.app);
     const projectId = await addProject(alex, SHOP.id);
-    const pointer = 'To ask about all of your projects together, open the <a href="/agent">Personal agent</a> page.';
-    expect((await alex.get('/projects')).body).toContain(pointer);
-    expect((await alex.get(`/projects/${projectId}/assistant`)).body).toContain(`This assistant is about this project only. ${pointer}`);
+    expect((await alex.get('/projects')).body).toContain('href="/agent">Personal agent</a>');
+    expect((await alex.get(`/projects/${projectId}/assistant`)).body).toContain('Ask about all projects in <a href="/agent">Personal agent</a>.');
   });
 });

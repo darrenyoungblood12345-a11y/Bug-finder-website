@@ -117,6 +117,7 @@ describe('escaping', () => {
     const projects = await alex.get('/projects');
     expect(projects.body).not.toContain(SCRIPT);
     expect(projects.body).not.toContain('<img');
+    expect(projects.body).not.toContain(IMG);
     expect(projects.body).toContain(SCRIPT_ESCAPED);
     expect(projects.body).toContain(IMG_ESCAPED);
 

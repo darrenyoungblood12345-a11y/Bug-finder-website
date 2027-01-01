@@ -343,7 +343,7 @@ describe('what a run changed in findings', () => {
 
     const label = 'Verification withdrawn (not a new failure)';
     const page = await findingPage(); // the first page anybody opens is right already
-    expect(page).toContain('<dt>Status</dt><dd><span class="badge badge--noverdict">Verification required</span></dd>');
+    expect(page).toContain('<strong>Status:</strong> <span class="badge badge--noverdict">Verification required</span>');
     expect(page).not.toContain('<dt>Resolved by</dt>');
     expect(page).toContain(`<strong>${label}</strong>`);
     expect(page).toContain('does not show that the sign-in was confirmed');

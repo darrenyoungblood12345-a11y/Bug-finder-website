@@ -98,7 +98,7 @@ describe('demo click path', () => {
     expect(ask.status).toBe(303);
     const assistant = await alex.get(`/projects/${projectId}/assistant`);
     expect(assistant.status).toBe(200);
-    expect(assistant.body).toContain('Fixture mode has no model: answers come straight from the records');
+    expect(assistant.body).toContain('assistants answer from records, not a model.');
     expect(assistant.body).toContain('From the records');
     expect(assistant.body).toContain(`<a href="/runs/${run1}">${run1}</a>`);
     expect(assistant.body).toContain(`<a href="/runs/${run2}">${run2}</a>`);

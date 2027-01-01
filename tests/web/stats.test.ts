@@ -35,6 +35,8 @@ describe('stats page, fixture mode', () => {
     expect(page.body).toContain(FIXTURE_BANNER);
     expect(page.body).toContain('<h1>Your stats</h1>');
     expect(page.body).toContain(STATS_INTRO);
+    expect(page.body).toContain('<summary>How token use is counted</summary>');
+    expect(page.body).toContain('No assistant answers counted yet. Answers before tracking began were not counted.');
   });
 
   it('shows the three cards in order, the two of the agent host saying why they are empty', async () => {

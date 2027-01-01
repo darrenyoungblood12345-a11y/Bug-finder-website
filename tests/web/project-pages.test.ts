@@ -163,7 +163,7 @@ describe('run history beyond the newest 50', () => {
     const ids = addRuns(world, userId, projectId, 53);
 
     const first = await alex.get(`/projects/${projectId}`);
-    expect(first.body).toContain('More runs exist than are listed here.');
+    expect(first.body).toContain('Older runs');
     expect(first.body).not.toContain(`href="/runs/${ids[0]}"`);
     const next = /href="\/projects\/[^"?]+\?runs_before=(run_[0-9a-z]+)"/.exec(first.body)?.[1];
     expect(next).toBe(ids[3]);
@@ -199,7 +199,7 @@ describe('run history beyond the newest 50', () => {
     const first = await alex.get(`/projects/${projectId}`);
     expect(options(first.body, 'base').chosen).toEqual([ids[118]]);
     expect(options(first.body, 'head').chosen).toEqual([ids[119]]);
-    expect(first.body).toContain('These lists hold the runs on this page');
+    expect(first.body).toContain('These lists show runs on this page');
     expect(first.body).toContain(`href="/projects/${projectId}?compare_base=${ids[90]}"`);
 
     // Choose a run of the first page as base, then walk to the older pages with the link shown.

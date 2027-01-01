@@ -28,15 +28,15 @@ export interface ProjectsView {
 
 function projectTable(projects: ProjectSummary[]): SafeHtml {
   if (projects.length === 0) return html`<p class="muted">No repositories added yet. Add one below to start a review.</p>`;
-  return html`<div class="table-scroll" role="region" aria-label="Your projects" tabindex="0"><table class="table">
-    <thead><tr><th>Repository</th><th>Last run</th><th>Open findings</th><th>Verification required</th></tr></thead>
-    <tbody>
+  return html`<div class="table-scroll" role="region" aria-label="Your projects" tabindex="0"><table class="table table--projects" role="table">
+    <thead role="rowgroup"><tr role="row"><th scope="col">Repository</th><th scope="col">Latest run</th><th scope="col">Open findings</th><th scope="col">Verification required</th></tr></thead>
+    <tbody role="rowgroup">
       ${projects.map(
-        ({ project, latestRun, latestRunVerdicts, latestFinished, openFindings, verificationRequired }) => html`<tr>
-          <td><a href="/projects/${project.id}">${project.repoFullName}</a>${project.accessState === 'revoked' ? html` <span class="badge badge--error">Access revoked</span>` : ''}</td>
-          <td>${latestRun ? html`<a href="/runs/${latestRun.id}">${shortSha(latestRun.commitSha)}</a> ${runResultBadge(latestRun, latestRunVerdicts)} <span class="muted">&middot; ${formatTime(latestRun.createdAt)}</span>` : html`<span class="muted">No runs yet</span>`}</td>
-          <td>${openFindings}${openFindings === 0 && zeroFindingsNote(latestFinished) ? html` <span class="muted">(${zeroFindingsNote(latestFinished)})</span>` : ''}</td>
-          <td>${verificationRequired}</td>
+        ({ project, latestRun, latestRunVerdicts, latestFinished, openFindings, verificationRequired }) => html`<tr role="row">
+          <td role="cell"><span class="project-cell-label" aria-hidden="true">Repository</span><span><a href="/projects/${project.id}">${project.repoFullName}</a>${project.accessState === 'revoked' ? html` <span class="badge badge--error">Access revoked</span>` : ''}</span></td>
+          <td role="cell"><span class="project-cell-label" aria-hidden="true">Latest run</span><span>${latestRun ? html`<a href="/runs/${latestRun.id}">${shortSha(latestRun.commitSha)}</a> ${runResultBadge(latestRun, latestRunVerdicts)} <span class="muted">&middot; ${formatTime(latestRun.createdAt)}</span>` : html`<span class="muted">No runs yet</span>`}</span></td>
+          <td role="cell"><span class="project-cell-label" aria-hidden="true">Open findings</span><span>${openFindings}${openFindings === 0 && zeroFindingsNote(latestFinished) ? html` <span class="muted">(${zeroFindingsNote(latestFinished)})</span>` : ''}</span></td>
+          <td role="cell"><span class="project-cell-label" aria-hidden="true">Verification required</span><span>${verificationRequired}</span></td>
         </tr>`,
       )}
     </tbody>
@@ -66,7 +66,7 @@ function repoSection(ctx: PageContext, view: ProjectsView): SafeHtml {
         added.has(repo.id)
           ? html`<li class="repo-list__item"><span>${repo.fullName}</span> <a href="/projects/${added.get(repo.id) as string}" class="muted">already added</a></li>`
           : html`<li class="repo-list__item"><span>${repo.fullName}</span>
-              <form method="post" action="/projects" class="inline-form">${csrfField(ctx)}<input type="hidden" name="repoId" value="${repo.id}"><button type="submit" class="button button--small">Add</button></form></li>`,
+              <form method="post" action="/projects" class="inline-form">${csrfField(ctx)}<input type="hidden" name="repoId" value="${repo.id}"><button type="submit" class="button button--small" aria-label="Add ${repo.fullName}">Add</button></form></li>`,
       )}
       ${notApproved.map((repo) => html`<li class="repo-list__item repo-list__item--disabled"><span>${repo.fullName}</span> <span class="muted">not on the operator's approved list</span></li>`)}
     </ul>
@@ -79,10 +79,11 @@ export function renderProjects(ctx: PageContext, view: ProjectsView): string {
   return layout(ctx, {
     section: 'projects',
     title: 'Projects',
-    body: html`<h1>Your projects</h1>
+    body: html`<div class="page-intro page-intro--projects"><h1 class="page-intro__title">Your projects</h1>
+      <a class="button button--primary" href="#add-repository">+ Add repository</a></div>
       ${view.message ? notice(view.message.kind, view.message.text) : ''}
-      <section class="card">${projectTable(view.projects)}</section>
-      <p class="muted">Each project has an assistant for questions about that project. To ask about all of your projects together, open the <a href="/agent">Personal agent</a> page.</p>
-      <section class="card"><h2>Add a repository</h2>${repoSection(ctx, view)}</section>`,
+      <section class="card project-index" aria-labelledby="projects-heading"><h2 class="section-heading" id="projects-heading">Repositories</h2>${projectTable(view.projects)}</section>
+
+      <section class="card" aria-labelledby="add-repository-heading" id="add-repository"><h2 class="section-heading" id="add-repository-heading">Add a repository</h2>${repoSection(ctx, view)}</section>`,
   });
 }

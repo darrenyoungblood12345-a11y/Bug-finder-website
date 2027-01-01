@@ -51,9 +51,9 @@ describe('comparison reliability', () => {
       expect(page.body).toContain('Observed violations remain valid.');
       expect(page.body).toContain('Unreliable negative evidence');
     }
-    expect(page.body).toMatch(/Head: violated<\/h5>\s*<p><strong>Reliability:<\/strong> Reliable<\/p>/);
+    expect(page.body).toMatch(/Head: violated<\/h4>\s*<p><strong>Reliability:<\/strong> Reliable<\/p>/);
     expect(page.body).toContain(version === '4'
-      ? '<h5>Head: satisfied</h5>\n    <p><strong>Reliability:</strong> Reliable</p>'
-      : '<h5>Head: satisfied</h5>\n    <p><strong>Reliability:</strong> Unreliable negative evidence</p>');
+      ? '<h4>Head: satisfied</h4>\n    <p><strong>Reliability:</strong> Reliable</p>'
+      : '<h4>Head: satisfied</h4>\n    <p><strong>Reliability:</strong> Unreliable negative evidence</p>');
   });
 });

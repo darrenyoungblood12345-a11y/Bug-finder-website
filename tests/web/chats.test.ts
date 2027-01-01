@@ -4,7 +4,7 @@ import { fixedClock } from '../../src/core/clock.ts';
 import { ValidationError } from '../../src/core/errors.ts';
 import type { Chat, ChatSummary } from '../../src/core/types.ts';
 import { ASSISTANT_STARTERS } from '../../src/web/views/assistant.ts';
-import { NEW_CHAT_HINT, NO_QUESTION_TEXT, chatRail } from '../../src/web/views/chats.ts';
+import { NO_QUESTION_TEXT, chatRail } from '../../src/web/views/chats.ts';
 import type { ChatListView } from '../../src/web/views/chats.ts';
 import { PERSONAL_STARTERS } from '../../src/web/views/personal-agent.ts';
 import { Client, NOTES, SHOP, addProject, closeWorlds, escapeHtml, makeWorld, signIn, userIdOf } from './helpers.ts';
@@ -50,7 +50,7 @@ describe.each(PLACES)('chats of the $name', (place) => {
     for (const url of [base, `${base}/chats/new`]) {
       const page = await alex.get(url);
       expect(page.status).toBe(200);
-      expect(page.body).toContain(NEW_CHAT_HINT);
+      expect(page.body).toContain('class="chat__empty"');
       expect(page.body).toContain('No chats yet.');
       expect(listed(page.body)).toEqual([]);
       expect(page.body).toContain(`<a class="button" href="${base}/chats/new">+ New chat</a>`);
@@ -73,7 +73,7 @@ describe.each(PLACES)('chats of the $name', (place) => {
       expect(questionsShown(page.body)).toEqual([escapeHtml(place.starters[0]!)]);
       expect(page.body).toContain('From the records');
       expect(page.body.match(/id="newest"/g)).toHaveLength(1);
-      expect(page.body).not.toContain(NEW_CHAT_HINT);
+      expect(page.body).not.toContain('class="chat__empty"');
       // The next question goes on in this chat.
       expect(page.body).toContain(`<form method="post" action="${base}/chats/${id}/ask" class="stack-form"`);
       expect(listed(page.body)).toEqual([{ href: `${base}/chats/${id}`, title: escapeHtml(place.starters[0]!), meta: expect.stringMatching(/^\d\d-\d\d \d\d:\d\d UTC · 2 msgs$/), current: true }]);
@@ -224,7 +224,7 @@ describe.each(PLACES)('chats of the $name', (place) => {
 
     const inNew = await alex.post(`${base}/chats/new/ask`, { _csrf: await alex.csrf(), question: '   ' });
     expect(inNew.status).toBe(400);
-    expect(inNew.body).toContain(NEW_CHAT_HINT);
+    expect(inNew.body).toContain('class="chat__empty"');
     // No chat was made for it.
     expect(listed(inNew.body)).toHaveLength(1);
   });

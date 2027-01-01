@@ -96,7 +96,7 @@ describe('the limit on the site', () => {
     const page = await alex.get(`/projects/${notes}`);
     expect(page.body).toContain('Your reviews in progress (3 of at most 3)');
     expect(page.body.match(/action="\/runs\/run_[0-9a-z]+\/cancel"/g)).toHaveLength(3);
-    expect(page.body).toContain('You have as many reviews in progress as you can have at a time (3)');
+    expect(page.body).toContain("You've reached your limit of 3 reviews in progress.");
 
     const refused = await alex.post(`/projects/${notes}/reviews`, { ...form });
     expect(refused.status).toBe(429);

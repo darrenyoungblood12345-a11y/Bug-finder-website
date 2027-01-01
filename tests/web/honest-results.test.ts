@@ -225,10 +225,10 @@ describe('several reviews of the newest commit', () => {
   });
 });
 
-it('keeps the lists with the longer state inside a narrow screen: they scroll in a box of their own', async () => {
+it('keeps project and run lists in a labelled narrow-screen-safe region', async () => {
   const { world, client, projectId } = await shopWorld();
   addRun(world, client, projectId, FOUR, NONE);
-  expect((await client.get('/projects')).body).toContain('<div class="table-scroll" role="region" aria-label="Your projects" tabindex="0"><table class="table">');
+  expect((await client.get('/projects')).body).toContain('<div class="table-scroll" role="region" aria-label="Your projects" tabindex="0"><table class="table table--projects" role="table">');
   expect((await client.get(`/projects/${projectId}`)).body).toContain('<div class="table-scroll" role="region" aria-label="Runs" tabindex="0"><table class="table">');
 });
 
@@ -252,7 +252,7 @@ describe('a review in which some checks gave a verdict', () => {
     expect(run).toContain('Nothing is known from the others: Session cookie is HttpOnly could not run');
     expect(run).toContain('State Finished 1 of 4 checks gave a verdict');
     expect(text((await client.get(`/projects/${projectId}`)).body)).toContain('No open findings. In the latest finished review, 1 of 4 checks gave a verdict. The others say nothing about its commit.');
-    expect((await client.get('/projects')).body).toContain('<td>0</td>');
+    expect((await client.get('/projects')).body).toContain('aria-hidden="true">Open findings</span><span>0</span>');
   });
 
   it('says how many problems they reported', async () => {

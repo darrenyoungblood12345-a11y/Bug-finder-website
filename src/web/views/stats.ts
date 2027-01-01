@@ -10,7 +10,7 @@ export interface StatsView {
   cards: StatCard[];
 }
 
-export const STATS_INTRO = 'These numbers are yours alone. Nothing on this page can be changed from here.';
+export const STATS_INTRO = 'These stats cover your account.';
 
 export const PERIOD_LABELS: Record<StatsPeriodId, string> = { '7d': 'Last 7 days', '30d': 'Last 30 days', all: 'All time' };
 export const TOKEN_SOURCE_LABELS: Record<TokenUseSource, string> = {
@@ -51,12 +51,12 @@ function tokenCell(sum: TokenSum, zero: string, gaps: ReviewGaps | null): SafeHt
 }
 
 export const TOKENS_NOTE =
-  'Tokens are counted by the model server and the agent host with each answer, and added up here. An answer of an agent can take several calls of its model: they count as one call here, with all of their tokens. A review counts under the time it finished, with the last numbers the lab reported for its latest attempt. A question that got no answer from a model or an agent (an outage, a timeout, an answer from the records) is counted only when what it used was reported all the same.';
+  'The model server and agent host report token use. Each agent answer counts as one call, including tokens from all its model calls. Reviews count when finished, using the lab’s latest numbers for the latest attempt. Questions without a model or agent answer, including record-based answers, count only when usage was reported.';
 
 export function answersSinceNote(tokens: TokenUseStat): string {
   return tokens.answersCountedSince
-    ? `Answers of your personal agent and of your projects' assistants are counted since ${formatTime(tokens.answersCountedSince)}. Earlier answers were not counted.`
-    : "No answer of your personal agent or of a project's assistant has been counted yet. Answers given before this page existed were not counted.";
+    ? `Assistant answers are counted since ${formatTime(tokens.answersCountedSince)}. Earlier answers were not counted.`
+    : 'No assistant answers counted yet. Answers before tracking began were not counted.';
 }
 
 function tokensCard(tokens: TokenUseStat): SafeHtml {
@@ -74,8 +74,8 @@ function tokensCard(tokens: TokenUseStat): SafeHtml {
         </tbody>
       </table>
     </div>
-    <p class="muted">${TOKENS_NOTE}</p>
-    <p class="muted">${answersSinceNote(tokens)}</p>`;
+    <p class="muted">${answersSinceNote(tokens)}</p>
+    <details><summary>How token use is counted</summary><p class="muted">${TOKENS_NOTE}</p></details>`;
 }
 
 // ---- agent memory ----------------------------------------------------------------------

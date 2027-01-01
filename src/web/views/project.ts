@@ -77,7 +77,7 @@ export const REVOKED_TEXT = 'Access to this repository was revoked or could not 
 
 function findingRows(label: string, findings: Finding[]): SafeHtml {
   return html`<div class="table-scroll" role="region" aria-label="${label}" tabindex="0"><table class="table">
-    <thead><tr><th>Finding</th><th>Kind</th><th>Check</th><th>Severity</th><th>Status</th></tr></thead>
+    <thead><tr><th scope="col">Finding</th><th scope="col">Kind</th><th scope="col">Check</th><th scope="col">Severity</th><th scope="col">Status</th></tr></thead>
     <tbody>
       ${findings.map(
         (f) => html`<tr>
@@ -98,7 +98,7 @@ function activeReviews(ctx: PageContext, { active: { reviews, limit } }: Project
   return html`<section class="card">
         <h2>Your reviews in progress (${reviews.length} of at most ${limit})</h2>
         <div class="table-scroll" role="region" aria-label="Your reviews in progress" tabindex="0"><table class="table">
-          <thead><tr><th>Review</th><th>State</th><th></th></tr></thead>
+          <thead><tr><th scope="col">Review</th><th scope="col">State</th><th scope="col">Action</th></tr></thead>
           <tbody>${reviews.map(({ run, repoFullName }) => {
             const place = placeInLine(run);
             return html`<tr><td><a href="/runs/${run.id}">${shortSha(run.commitSha)}</a> ${run.commitSummary} <span class="muted">(${repoFullName})</span></td>
@@ -133,8 +133,7 @@ function runPager(view: ProjectView): SafeHtml {
   if (view.runsBefore !== null) links.push(html`<a href="${historyUrl(view, null, view.compareBase)}">Newest runs</a>`);
   if (view.nextRunsBefore !== null) links.push(html`<a href="${historyUrl(view, view.nextRunsBefore, view.compareBase)}">Older runs</a>`);
   if (links.length === 0) return html``;
-  const note = view.nextRunsBefore !== null ? html`<span class="muted">More runs exist than are listed here.</span> ` : '';
-  return html`<p class="pager">${note}${links.map((link, i) => html`${i > 0 ? ' · ' : ''}${link}`)}</p>`;
+  return html`<p class="pager">${links.map((link, i) => html`${i > 0 ? ' · ' : ''}${link}`)}</p>`;
 }
 
 function compareForm(view: ProjectView): SafeHtml {
@@ -152,7 +151,7 @@ function compareForm(view: ProjectView): SafeHtml {
   const head = (chosen === null ? latest : runs.find((r) => r.id !== chosen.id)) ?? options.find((r) => r.id !== chosen?.id);
   const base = chosen ?? options.find((r) => r.id !== head?.id);
   const note = hasOtherPages(view)
-    ? html`<p class="muted">These lists hold the runs on this page${runs.some((r) => r.id === latest?.id) ? '' : ' and the latest run'}. To compare with a run on another page, choose "Use as base" next to a run, then open the page with the other run.</p>`
+    ? html`<p class="muted">These lists show runs on this page${runs.some((r) => r.id === latest?.id) ? '' : ' and the latest run'}. To compare across pages, choose "Use as base", then open the page with the other run.</p>`
     : '';
   return html`${note}<form method="get" action="/projects/${view.project.id}/compare" class="form-row">
     <label>Base run <select name="base">${options.map((r) => runOption(r, r.id === base?.id))}</select></label>
@@ -205,9 +204,12 @@ function checkOption(view: ProjectView, check: CatalogEntry): SafeHtml {
             ${forecastBadge(forecast)}
           ${offered ? '' : html`<p><strong>Not available:</strong> the connected lab does not offer version ${check.ref.version} of this check, so it cannot be selected. The operator may need to update the lab.</p>`}
           ${checkWarning(forecast)}
-          <p>${check.description}</p>
-          <p class="muted">Not tested: ${check.notTested}</p>
-          <p class="muted">Supported: ${check.supportedStacks}</p>
+          <details class="evidence-disclosure">
+            <summary>About ${check.title}: coverage and limitations</summary>
+            <p>${check.description}</p>
+            <p class="muted">Not tested: ${check.notTested}</p>
+            <p class="muted">Supported: ${check.supportedStacks}</p>
+          </details>
         </div>`;
 }
 
@@ -230,7 +232,7 @@ function reviewForm(ctx: PageContext, view: ProjectView): SafeHtml {
       ${view.checks.map((check) => checkOption(view, check))}
     </fieldset>
     ${view.active.reviews.length >= view.active.limit
-      ? html`<p class="notice notice--warning">You have as many reviews in progress as you can have at a time (${view.active.limit}). Wait until one is finished, or cancel one above, before you start another.</p>`
+      ? html`<p class="notice notice--warning">You've reached your limit of ${view.active.limit} reviews in progress. Wait for one to finish or cancel one above before starting another.</p>`
       : ''}
     <button type="submit" class="button button--primary" id="review-start"${canSubmit ? html` data-can-start` : html` disabled`}>Start review</button>
   </form>`;
@@ -248,11 +250,17 @@ export function renderProject(ctx: PageContext, view: ProjectView): string {
     section: 'projects',
     title: project.repoFullName,
     scripts: view.preview ? ['review-preview.js'] : [],
-    body: html`<h1>${project.repoFullName}</h1>
+    body: html`<div class="page-intro page-intro--project-detail"><p><a href="/projects">All projects</a></p>
+      <h1 class="page-intro__title">${project.repoFullName}</h1>
       <p><a class="button" href="/projects/${project.id}/export">Export all findings</a></p>
+
+      <nav class="project-actions" aria-label="Project shortcuts"><a class="button button--primary" href="#start-review">Start a review</a>
+      <a class="button" href="#open-findings">Open findings</a>
+      <a class="button" href="#runs">Runs and comparison</a></nav></div>
       ${view.message ? notice(view.message.kind, view.message.text) : ''}
       ${view.lab.online ? '' : notice('warning', LAB_OFFLINE_TEXT)}
-      <section class="card">
+      <section class="card" aria-labelledby="project-overview-heading">
+        <h2 class="section-heading" id="project-overview-heading">Project overview</h2>
         <dl class="facts">
           <dt>Default branch</dt><dd>${project.defaultBranch}</dd>
           <dt>Access</dt><dd>${access}${project.accessCheckedAt ? html` <span class="muted">(checked ${formatTime(project.accessCheckedAt)})</span>` : ''}</dd>
@@ -263,33 +271,33 @@ export function renderProject(ctx: PageContext, view: ProjectView): string {
         <p><a href="/projects/${project.id}/assistant">Ask the assistant about this project</a></p>
       </section>
       ${activeReviews(ctx, view)}
-      <section class="card">
-        <h2>Start a review</h2>
-        ${view.since ? sinceReviewNotice(ctx, { since: view.since, projectId: project.id, branch: project.defaultBranch, lab: view.lab, requestToken: view.repeatToken }) : ''}
-        ${reviewForm(ctx, view)}
-      </section>
-      <section class="card">
-        <h2>Verification required (${needsVerification.length})</h2>
+      <section class="card" aria-labelledby="verification-heading">
+        <h2 class="section-heading" id="verification-heading">Verification required (${needsVerification.length})</h2>
         <p>A prior verification was withdrawn; this does not mean a new failure was observed.</p>
         ${needsVerification.length ? findingRows('Findings that require verification', needsVerification) : html`<p class="muted">No findings require verification.</p>`}
       </section>
-      <section class="card">
+      <section class="card" id="open-findings" aria-label="Open findings">
         <h2>Open findings</h2>
         ${open.length ? findingRows('Open findings', open) : html`<p class="muted">No open findings.${caveat ? ` ${caveat}` : ''}</p>`}
       </section>
       ${setAsideSection(view.findings)}
-      <section class="card">
+      <section class="card" aria-label="Resolved findings">
         <h2>Resolved findings</h2>
         ${resolved.length ? findingRows('Resolved findings', resolved) : html`<p class="muted">No resolved findings.</p>`}
       </section>
-      <section class="card">
-        <h2>Runs</h2>
+      <section class="card" id="start-review" aria-labelledby="start-review-heading">
+        <h2 class="section-heading" id="start-review-heading">Start a review</h2>
+        ${view.since ? sinceReviewNotice(ctx, { since: view.since, projectId: project.id, branch: project.defaultBranch, lab: view.lab, requestToken: view.repeatToken }) : ''}
+        ${reviewForm(ctx, view)}
+      </section>
+      <section class="card" id="runs" aria-labelledby="runs-heading">
+        <h2 class="section-heading" id="runs-heading">Runs</h2>
         ${runs.length === 0
           ? last
             ? html`<p class="empty">There are no older runs.</p>`
             : html`<p class="empty">No runs yet. Pick a commit and the checks above, then start a review.</p>`
           : html`<div class="table-scroll" role="region" aria-label="Runs" tabindex="0"><table class="table">
-              <thead><tr><th>Commit</th><th>State</th><th>Started</th><th></th></tr></thead>
+              <thead><tr><th scope="col">Commit</th><th scope="col">State</th><th scope="col">Started</th><th scope="col">Actions</th></tr></thead>
               <tbody>${runs.map(
                 (r) => html`<tr><td><a href="/runs/${r.id}">${shortSha(r.commitSha)}</a> ${r.commitSummary}</td><td>${runResultBadge(r, view.verdicts.get(r.id))}</td><td>${formatTime(r.createdAt)}</td>
                   <td>${last && r.id !== last.id ? html`<a href="/projects/${project.id}/compare?base=${r.id}&head=${last.id}">Compare with latest</a>` : ''}${hasOtherPages(view) ? html` ${r.id === view.compareBase?.id ? html`<span class="muted">Chosen as base</span>` : html`<a href="${historyUrl(view, view.runsBefore, r)}">Use as base</a>`}` : ''}</td></tr>`,

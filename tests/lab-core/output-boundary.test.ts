@@ -152,7 +152,8 @@ describe('an app that has a container to itself', () => {
 process.on('SIGUSR2', () => app.kill('SIGUSR2'));
 app.on('exit', (code) => process.exit(code ?? 1));`;
 
-  it('regression: did not finish while any process is left that did not start it', async () => {
+  // Container-wide process detection reads Linux /proc; other hosts cannot exercise it.
+  it.skipIf(process.platform !== 'linux')('regression: did not finish while any process is left that did not start it', async () => {
     const other = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20_000)'], { stdio: 'ignore' });
     try {
       expect(await drainScript("console.log('ready');")).toBe(DRAINED_EXIT_CODE);

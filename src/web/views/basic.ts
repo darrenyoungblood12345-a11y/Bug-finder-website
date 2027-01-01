@@ -10,7 +10,7 @@ export interface SignInView {
 }
 
 export function renderSignIn(ctx: PageContext, view: SignInView): string {
-  const intro = html`<p class="lead">Bug Finder runs approved security checks against a chosen commit of your repository, shows what each check expected and observed, and tells you whether a later commit really fixed it.</p>`;
+  const intro = html`<p class="lead">Collide runs approved security checks against a chosen commit of your repository, shows what each check expected and observed, and tells you whether a later commit really fixed it.</p>`;
   let action;
   if (ctx.mode === 'fixture') {
     action = html`<h2>Choose a demo user</h2>
@@ -29,8 +29,9 @@ export function renderSignIn(ctx: PageContext, view: SignInView): string {
   }
   return layout(ctx, {
     title: 'Sign in',
-    body: html`<section class="card">
-      <h1>Bug Finder</h1>
+    body: html`<section class="card sign-in">
+      <p class="sign-in__eyebrow">Change trace</p>
+      <h1>Sign in to Collide</h1>
       ${intro}
       ${view.message ? notice('error', view.message) : ''}
       ${action}

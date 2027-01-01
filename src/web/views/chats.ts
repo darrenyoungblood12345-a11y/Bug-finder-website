@@ -45,8 +45,6 @@ export const NEWEST_MESSAGE_ID = 'newest';
 /** In the address of a chat, the word that stands for one that does not exist yet. */
 export const NEW_CHAT_SLUG = 'new';
 
-/** What a new chat says in place of messages. */
-export const NEW_CHAT_HINT = 'Type a question below, or pick a past chat from the list.';
 
 export const chatHref = (base: string, chatId: string): string => `${base}/chats/${chatId}`;
 /** The part of a chat with this message, opened at it. */
@@ -153,7 +151,7 @@ export function chatHead(ctx: PageContext, base: string, chat: Chat, messageCoun
 export function newChatIntro(ctx: PageContext, base: string, options: { heading: string; starters: string[]; waiting: string }): SafeHtml {
   return html`<div class="chat__empty">
     <h2>${options.heading}</h2>
-    <p class="muted">${NEW_CHAT_HINT}</p>
+
     <div class="chat__starters">
       ${options.starters.map(
         (question) => html`<form method="post" action="${askAction(base, null)}" class="inline-form" data-waiting="${options.waiting}">

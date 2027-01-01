@@ -43,7 +43,9 @@ describe('"Not a problem" on the site', () => {
     expect(openPart.length).toBeGreaterThan(0);
     expect(openPart).not.toContain(url);
     expect(project.slice(project.indexOf('<h2>Marked as not a problem (1)</h2>'), project.indexOf('<h2>Resolved findings</h2>'))).toContain(url);
-    expect((await alex.get('/projects')).body).toMatch(/<td>1<\/td>\s*<td>0<\/td>/);
+    const listing = (await alex.get('/projects')).body;
+    expect(listing).toContain('aria-hidden="true">Open findings</span><span>1</span>');
+    expect(listing).toContain('aria-hidden="true">Verification required</span><span>0</span>');
     expect((await alex.get(`/runs/${runId}`)).body).toContain('You marked this finding as not a problem');
     expect((await alex.get(`/api/v1${url}`)).json()).toMatchObject({ finding: { status: 'open', dismissal: { reason: 'wrong', note } } });
 

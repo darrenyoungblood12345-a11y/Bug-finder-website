@@ -2,7 +2,7 @@ import type { Mode, User } from '../core/types.ts';
 import { html } from './html.ts';
 import type { HtmlValue, SafeHtml } from './html.ts';
 
-export const FIXTURE_BANNER = 'Fixture mode: built-in demo users, repositories and lab. Nothing here is a live result.';
+export const FIXTURE_BANNER = 'Fixture mode: demo users, repositories and lab. Results are not live; assistants answer from records, not a model.';
 
 export interface PageContext {
   mode: Mode;
@@ -68,22 +68,26 @@ export function layout(ctx: PageContext, page: PageOptions): string {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 ${refresh}
-<title>${page.title} - Bug Finder</title>
+<title>${page.title} - Collide</title>
 <link rel="stylesheet" href="/static/style.css">
 <script src="/static/waiting.js" defer></script>${(page.scripts ?? []).map((name) => html`
 <script src="/static/${name}" defer></script>`)}
 </head>
 <body>
+<a class="skip-link" href="#main-content">Skip to main content</a>
 <header class="site-header">
-  <a class="site-header__brand" href="/">Bug Finder</a>
+  <a class="site-header__brand" href="/">Collide</a>
+  <span class="site-header__caption">Change trace</span>
   ${ctx.user ? navigation(page.section) : ''}
   ${account}
 </header>
 ${banner}
 <main class="site-main">
+<span id="main-content" tabindex="-1"></span>
 ${page.body}
 </main>
-<footer class="site-footer">Bug Finder shows what a check observed on a commit, and whether a fix changed it.</footer>
+<div class="landscape-ground landscape-ground--${page.section ?? 'neutral'}" aria-hidden="true"></div>
+
 </body>
 </html>
 `.value;

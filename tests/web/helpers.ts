@@ -16,7 +16,7 @@ export const C1 = SHOP.commits[0]!.sha;
 export const C2 = SHOP.commits[1]!.sha;
 export const C3 = SHOP.commits[2]!.sha;
 export const ALL_CHECK_VALUES = ['session-cookie-httponly@1', 'cookie-flags-source@1', 'model-source-review@1'];
-export const FIXTURE_BANNER = 'Fixture mode: built-in demo users, repositories and lab. Nothing here is a live result.';
+export const FIXTURE_BANNER = 'Fixture mode: demo users, repositories and lab. Results are not live; assistants answer from records, not a model.';
 
 export interface World {
   services: Services;

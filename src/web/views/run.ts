@@ -79,7 +79,9 @@ function logLinesBlock(e: EvidenceRecord): SafeHtml | null {
   return html`<div class="evidence">
     <p><strong>Evidence (${e.type}):</strong> ${e.summary}</p>
     ${e.redactions.length ? html`<ul class="redactions">${e.redactions.map((r) => html`<li>${r}</li>`)}</ul>` : ''}
-    <pre class="json log-lines">${lines.join('\n')}</pre>
+    <details class="evidence-disclosure"><summary>Show captured output</summary>
+      <pre class="json log-lines">${lines.join('\n')}</pre>
+    </details>
   </div>`;
 }
 
@@ -92,7 +94,9 @@ export function evidenceBlock(e: EvidenceRecord, checkVersion: string): SafeHtml
     ${e.redactions.length
       ? html`<p class="muted">Removed before storing:</p><ul class="redactions">${e.redactions.map((r) => html`<li>${r}</li>`)}</ul>`
       : html`<p class="muted">Nothing was removed from this evidence.</p>`}
-    ${jsonBlock(shownEvidence(e).data)}
+    <details class="evidence-disclosure"><summary>Show evidence details</summary>
+      ${jsonBlock(shownEvidence(e).data)}
+    </details>
   </div>`;
 }
 
@@ -311,8 +315,9 @@ export function renderRun(ctx: PageContext, view: RunView): string {
     section: 'projects',
     title: `Run on ${run.commitSha.slice(0, 7)}`,
     refreshSeconds: active ? 3 : undefined,
-    body: html`<h1>Review of ${project.repoFullName}</h1>
+    body: html`<header class="page-intro"><h1 class="page-intro__title">Review of ${project.repoFullName}</h1>
       <p><a class="button" href="/runs/${run.id}/export">Export report</a>${active && !isCancelling(run) ? html` ${cancelReviewForm(ctx, run.id)}` : ''}</p>
+      </header>
       ${isCancelling(run) ? notice('info', 'This review is being cancelled. It ends as soon as the lab has stopped it.') : ''}
       ${run.state === 'complete' && run.cancelRequestedAt ? notice('info', 'This review was finished before it could be cancelled, so its results are here.') : ''}
       ${view.syncFailed ? notice('warning', 'The latest status could not be fetched from the lab. Showing the stored run.') : ''}
@@ -321,7 +326,7 @@ export function renderRun(ctx: PageContext, view: RunView): string {
       ${run.state === 'complete' ? resultNotice(view.report) : ''}
       <section class="card">${status}</section>
       ${modelSection(run, view.syncFailed || Boolean(run.labUnreachableSince ?? run.labJobMissingSince))}
-      <h2>Checks</h2>
+      <h2 class="section-heading">Checks</h2>
       ${checkBlocks}
       <section class="card">
         <h2>What this run changed in findings</h2>

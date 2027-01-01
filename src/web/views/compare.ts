@@ -9,7 +9,7 @@ import { findingState } from './dismissal.ts';
 
 function runHeader(label: string, run: Run): SafeHtml {
   return html`<div class="compare__side">
-    <h3>${label}</h3>
+    <h2>${label}</h2>
     <p><a href="/runs/${run.id}">${run.id}</a></p>
     <p><code>${run.commitSha}</code></p>
     <p>${run.commitSummary}</p>
@@ -17,9 +17,9 @@ function runHeader(label: string, run: Run): SafeHtml {
 }
 
 function side(label: string, o: (ObservationWithEvidence & { reliable: boolean }) | null): SafeHtml {
-  if (!o) return html`<div class="compare__side"><h5>${label}</h5><p class="muted">Not observed in this run.</p></div>`;
+  if (!o) return html`<div class="compare__side"><h4>${label}</h4><p class="muted">Not observed in this run.</p></div>`;
   return html`<div class="compare__side">
-    <h5>${label}: ${o.status}</h5>
+    <h4>${label}: ${o.status}</h4>
     <p><strong>Reliability:</strong> ${o.reliable ? 'Reliable' : 'Unreliable negative evidence'}</p>
     <p><strong>Expected:</strong> ${o.expected}</p>
     <p><strong>Observed:</strong> ${o.observed}</p>
@@ -41,15 +41,15 @@ export function renderCompare(ctx: PageContext, projectId: string, repoFullName:
   return layout(ctx, {
     section: 'projects',
     title: 'Compare runs',
-    body: html`<h1>Compare runs of ${repoFullName}</h1>
+    body: html`<header class="page-intro"><p><a href="/projects/${projectId}">Back to the project</a></p><h1 class="page-intro__title">Compare runs of ${repoFullName}</h1></header>
       <section class="card">
-        <div class="compare">${runHeader('Base run', cmp.base)}${runHeader('Head run', cmp.head)}</div>
+        <div class="compare compare--map">${runHeader('Base run', cmp.base)}${runHeader('Head run', cmp.head)}</div>
         <p>${relationSentence(cmp.relation, shortSha(cmp.head.commitSha), shortSha(cmp.base.commitSha))}</p>
         <p class="muted">A finding counts as fixed only when the same check passes on a newer commit.</p>
       </section>
       ${cmp.checks.map(
         (c) => html`<section class="card">
-          <h2>${c.title}</h2>
+          <h2 class="section-heading">${c.title}</h2>
           <div class="table-scroll" role="region" aria-label="${c.title}: base and head results" tabindex="0">
             <table class="table table--outcomes">
               <thead><tr><th scope="col">Base</th><th scope="col">Head</th></tr></thead>
@@ -58,7 +58,7 @@ export function renderCompare(ctx: PageContext, projectId: string, repoFullName:
           </div>
           ${c.observations.map(
             (o) => html`<div class="observation">
-              <h4>${o.title} ${changeBadge(o.change)}</h4>
+              <h3>${o.title} ${changeBadge(o.change)}</h3>
               <p>${o.explanation}</p>
               <div class="compare">${side('Base', o.base)}${side('Head', o.head)}</div>
               ${o.findingId ? html`<p>${o.findingStatus ? html`Finding status now: ${findingState({ status: o.findingStatus, dismissal: o.findingDismissal })} ` : ''}<a href="/findings/${o.findingId}">View the finding</a></p>` : ''}

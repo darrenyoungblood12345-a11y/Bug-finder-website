@@ -53,9 +53,9 @@ export function expectedAnswer(status: PersonalAgentStatus): 'records' | 'doubtf
 const STILL_TRIED = 'Each question is still tried with your agent first, and is answered from the records if your agent cannot answer it. Reports are unaffected.';
 
 export function personalStatusLine(status: PersonalAgentStatus): string {
-  if (status.mode === 'fixture') return 'Fixture mode has no personal agent: answers come straight from the records of all of your projects.';
+  if (status.mode === 'fixture') return '';
   const expected = expectedAnswer(status);
-  if (expected === 'records') return 'Personal agents are not set up on this site: answers come straight from the records of all of your projects.';
+  if (expected === 'records') return 'No personal agent is configured. Answers use project records.';
   if (expected === 'doubtful') {
     const state = status.agent === 'unavailable' && status.gateway ? 'The agent host is reachable, but your personal agent is not ready.' : 'Your personal agent looks unavailable right now.';
     return `${state} ${STILL_TRIED}`;
@@ -74,7 +74,7 @@ const PROJECTS_HEADING = {
 };
 
 const PROJECTS_NOTE = {
-  records: 'Answers come from the records of these projects.',
+  records: null,
   doubtful: 'Whether your agent or the records answer, the answer is about these projects. If your agent answers, it was given their records as far as they fit.',
   agent: 'Each question is sent to your agent with the records of these projects, as far as they fit.',
 };
@@ -109,7 +109,8 @@ export const CITATION_NOTE =
 
 function projectList(view: PersonalAgentView): SafeHtml {
   if (view.projects.length === 0) return html`<p>You have no projects yet, so there are no records to ask about. <a href="/projects">Add a repository on the projects page</a>.</p>`;
-  return html`<p class="muted">${PROJECTS_NOTE[expectedAnswer(view.status)]}</p>
+  const note = PROJECTS_NOTE[expectedAnswer(view.status)];
+  return html`${note ? html`<p class="muted">${note}</p>` : ''}
     <ul class="plain-list agent-projects">
       ${view.projects.map(
         ({ project, latestRun, latestRunVerdicts, latestFinished, openFindings, verificationRequired }) => html`<li class="agent-projects__item"><a href="/projects/${project.id}">${project.repoFullName}</a>:
@@ -157,7 +158,7 @@ export function renderPersonalAgent(ctx: PageContext, view: PersonalAgentView): 
     body: html`<h1>Personal agent</h1>
       ${refused ? notice('error', `Your question was not sent. ${refused.reason}${refused.reason.endsWith('.') ? '' : '.'}`) : ''}
       ${view.problem ? notice('error', view.problem) : ''}
-      ${notice('info', personalStatusLine(view.status))}
+      ${view.status.mode !== 'fixture' ? notice('info', personalStatusLine(view.status)) : ''}
       ${choice ?? chatLayout(
         view.chats,
         html`${chat
